@@ -5,7 +5,7 @@
 A Magisk/KernelSU/APatch module that proxies **the traffic of apps you picked**
 through an unmodified official sing-box, classifying packets in the kernel on
 socket UID. No VPN, no address rewriting, nothing touched for apps not picked.
-Rust daemon (`fluxd`) + hand-written BPF loader; arm64 Android, kernel 5.15+.
+Rust daemon (`fluxd`) + GKI-line `LOCAL_OUT` module; arm64 Android, kernel 5.15+.
 
 ## Where things live
 
@@ -27,7 +27,7 @@ is wrong?**
 |---|---|
 | Proposing or reviewing a design | `docs/philosophy.md` — run its review checklist |
 | Implementing anything | `docs/spec/blueprint.md` for the part you touch |
-| RC4 delivery path (until it lands in spec) | `docs/plan/rc4.md` |
+| RC5 delivery path (until it lands in spec) | `docs/plan/rc5.md` |
 | Citing a section, allocating a number | `docs/index.md` |
 | Changing user-visible behaviour | `docs/spec/interaction.md` (§27) |
 | Deciding what needs the owner's approval | `docs/governance.md` GOV-1 |
