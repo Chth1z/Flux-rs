@@ -7,9 +7,10 @@
   disagree, this document is wrong.
 - Audience: implementers, human or model. It assumes no knowledge of the
   previous repository and requires no earlier document.
-- ABI source of truth: `bpf/include/flux_abi.h`, which defines `FLUX_ABI_MAGIC`
-  and carries its change log — the value is not restated here, so this document
-  cannot lag behind it; data-plane skeleton: `bpf/flux.bpf.c`.
+- Live data-plane skeleton: `kmod/fluxrs_hook.c` and `kmod/fluxrs.h`. The BPF
+  header `bpf/include/flux_abi.h` (`FLUX_ABI_MAGIC`) remains the source of
+  truth for leftover map/program identity until that embed is removed; it is
+  not the unique capture path.
 - Section numbers are global and never reused. `§N → file` mapping and the
   identifier rules are in `../index.md`; current progress is in
   `../plan/implementation.md`, never here.
@@ -105,9 +106,11 @@ does not (`../governance.md` GOV-6.2).
 
 1. Resolve `userId:packageName` to a UID exactly, and state the shared-UID
    merge semantics openly.
-2. Capture IPv4/IPv6 TCP client flows **initiated by** a selected UID — one
-   immutable decision on the first `SYN && !ACK` — and IPv4/IPv6 UDP datagrams
-   sent by that UID.
+2. Capture IPv4/IPv6 TCP client flows **initiated by** a selected UID and
+   IPv4/IPv6 UDP datagrams sent by that UID. Every selected packet is
+   `NF_STOLEN` at `LOCAL_OUT`; the app socket remains the sender. Unselect
+   publishes `SET_UIDS` without that UID, then `SOCK_DESTROY` for its live
+   TCP (§7.6). There is no SK_STORAGE decision on the app socket.
 3. Apply the fixed safety bypass, the device's own addresses, and the user's
    CIDR bypass. Resolve no domain names. The LOCAL_OUT hook MUST `NF_ACCEPT`
    the fixed prefixes and the ABI listener hosts (hardcoded, lockstepped with
@@ -123,9 +126,10 @@ does not (`../governance.md` GOV-6.2).
    sing-box TProxy inbound.
 6. Manage the engine's `check`, start, candidate switch, exit and crash
    recovery.
-7. Drive every state change from rtnetlink, inotify, pidfd, signalfd, the BPF
-   ringbuf, the control socket and timerfd. **No periodic polling** (§29.3
-   records the one deliberate exception and why it is not polling).
+7. Drive every state change from rtnetlink, inotify, pidfd, signalfd, the
+   control socket, timerfd, and `/dev/fluxrs` `GET_STATUS`. **No periodic
+   polling** (§29.3 records the one deliberate exception and why it is not
+   polling).
 8. Stay Direct on unknown device layouts, missing capabilities, object
    conflicts and unsupported paths, and give the per-item reason in `status`.
 9. Produce a single clean module ZIP that installs under all three managers.
@@ -648,159 +652,143 @@ fields (GOV-3 correction of D23's unpublished export sentence; GOV-1.2).
 
 ```
 a selected app's socket
- └─(1) TC egress on a supported physical interface (chain 0, direct-action, preference selected per §8.5.3)
-        flx_cap_l2 (ARPHRD_ETHER) or flx_cap_l3 (ARPHRD_RAWIP / a confirmed CLAT TUN)
-        ├─ unselected / bypassed / pre-admission failure -> TC_ACT_UNSPEC (AOSP CLAT and OEM continue; Android's own path)
-        ├─ failure past the admission boundary   -> TC_ACT_SHOT
-        └─ admitted -> L2 rewrites nothing / L3 pushes a 14-byte header -> bpf_redirect(flxrs0, 0)
- └─(2) veth flxrs0 --kernel veth_xmit--> flxrs1 (eth_type_trans sets PACKET_OTHERHOST)
- └─(3) flxrs1 TC ingress: flx_in, which first corrects attribution with bpf_skb_change_type(PACKET_HOST)
-        ├─ invalid snapshot / active=0 / not IP -> TC_ACT_SHOT
-        ├─ TCP SYN && !ACK: fixed-tuple listener lookup -> guard -> bpf_sk_assign -> TC_ACT_OK
-        ├─ other TCP, fragments included: TC_ACT_OK, leaving the kernel's request/established lookup to it
-        └─ UDP: per-datagram lookup -> guard -> assign -> TC_ACT_OK
- └─(4) input routing: ip rule `iif flxrs1 lookup 20260` -> `local default dev lo` -> RTN_LOCAL
- └─(5) the official sing-box TProxy inbound (flux-in-v4/v6) accepts or recvmsgs, original destination intact
+ └─(1) NF_INET_LOCAL_OUT (GKI-line fluxrs.ko), classified on sk_uid
+        ├─ live=0 / listeners unset / UID miss / bypass hit -> NF_ACCEPT (Android's own path)
+        └─ selected -> NF_STOLEN (the app socket remains the sender)
+ └─(2) process-context worker (MUST NOT deliver on the LOCAL_OUT stack, §0.6.34)
+        linearize → skb_gso_reset → checksum_help → skb_scrub_packet
+        loopback local dst → nf_tproxy assign → ip_local_deliver / ip6_input
+        IPv6 TCP: IP6CB.nhoff = offsetof(ipv6hdr, nexthdr) (§0.6.42)
+ └─(3) the official sing-box TProxy inbound (flux-in-v4/v6) accepts or recvmsgs, original destination intact
         - TCP destination = the accepted socket's LocalAddr()
         - UDP destination = the IP(V6)_RECVORIGDSTADDR cmsg
- └─(6) sing-box's ordinary outbound socket (root, uid 0, absent from uid_policy) -> Android netd routes it natively
+ └─(4) sing-box's ordinary outbound socket (root, uid 0, never in SET_UIDS) -> Android netd routes it natively
 ```
 
 Three properties hold along the whole path: **IP and port are never rewritten**;
-the hot path for unselected traffic is identity helpers, one control snapshot, and one HASH miss; and
-when the engine is gone, the next new SYN or datagram misses the listener lookup
-*before* the redirect and goes Direct.
+the unselected floor is `sk_uid` plus a UID-table miss then `NF_ACCEPT`, with
+no L3 parse; and when the control fd closes, `live=0` so the next packet is
+Direct before any steal.
+
+The previous unique path (TC egress → veth `flxrs0`/`flxrs1` → `bpf_sk_assign`)
+is **superseded** (C13, §0.6.43). Its algorithm remains under §7.3–§7.5 and
+§8.1–§8.6 so leftover objects can still be recognised. MUST NOT create those
+objects, attach physical TC, or fall back to them.
 
 ## 2.2 Failure is admission-bounded, not fail-open
 
 "Fail-open" is the wrong word for what this design guarantees, and using it in
-user-facing text was a real error rather than a simplification. The guarantee has
-a boundary, and the boundary is admission.
+user-facing text was a real error rather than a simplification. The guarantee
+has a boundary, and the boundary is **`NF_STOLEN`**.
 
 | Moment | Failure semantics |
 |---|---|
-| A TCP flow has no immutable `CAPTURED` decision yet; the current UDP datagram has not been redirected | `TC_ACT_UNSPEC`, Direct along Android's own path |
-| A TCP flow holds a valid `CAPTURED` decision | internal inconsistency, generation mismatch or a failed ingress handoff MUST drop or reset. Leaking to the real destination is forbidden |
-| The packet has already been redirected to the veth | the redirect cannot be undone atomically, so later failures may drop |
+| `live=0`, listeners unset, UID-table miss, reserved/self-addr/policy bypass hit | `NF_ACCEPT`, Direct along Android's own LOCAL_OUT path |
+| Steal queue full | **today** `NF_ACCEPT` (selected leak). MUST become a counted class (rc.5 batch 4); silent Direct after the user selected the UID is a contract hole, not a Direct success |
+| The hook has returned `NF_STOLEN` | worker linearize / checksum / `nf_tproxy` / local-dst / deliver failure MUST `kfree_skb`. Leaking to the real destination is forbidden |
 | The engine's listener still exists but its event loop is wedged | not detectable here; there is no heartbeat (§2.2.3(3)) |
 
-So `../guide/` may say "failures before admission stay direct". It MUST NOT say
+So `../guide/` may say "failures before steal stay direct". It MUST NOT say
 "no failure can ever break your network". **That is a security boundary, not an
-implementation shortfall:** once a flow is admitted, its packets carry a
-destination the app believes is being proxied, and quietly sending them to the
-real destination would defeat the reason the user selected that app.
+implementation shortfall:** once a packet is stolen, it carries a destination
+the app believes is being proxied, and quietly sending it to the real
+destination would defeat the reason the user selected that app.
 
-**Egress "not taking over" is always `TC_ACT_UNSPEC`. Using `TC_ACT_OK` for
-egress Direct is forbidden**, because it terminates the classifier chain and
-skips CLAT and OEM programs. `TC_ACT_OK` is for ingress only. The Flux capture
-filter MUST be reachable within chain 0 for that protocol, and a successful
-attach does not establish reachability (§8.5).
+**"Not taking over" is always `NF_ACCEPT`.** There is no TC classifier chain
+on this path, so `TC_ACT_UNSPEC` / `TC_ACT_OK` are leftover identities
+only (§7.3 superseded). Physical `clsact` reachability is not a capture
+precondition.
 
-### 2.2.1 Guaranteed Direct (`TC_ACT_UNSPEC`)
+### 2.2.1 Guaranteed Direct (`NF_ACCEPT`)
 
-For the **first SYN of a TCP socket not yet admitted** and for the **current UDP
-datagram**, every pre-redirect failure below is Direct:
+Every pre-steal failure below is Direct. The hook returns before
+`NF_STOLEN`; Android continues as if Flux classified nothing:
 
-- `skb->sk` is null, `bpf_sk_fullsock()` returns null, or
-  `bpf_get_socket_uid()` returns the overflow uid;
-- `uid_policy` misses, or the UID is `DRAINING` and this is a new connection;
-- the family, protocol, header or L2 layout is unsupported — VLAN, an unknown
-  ARPHRD, a non-IP EtherType;
-- an unknown IPv6 extension header, or the parse bound is exceeded;
-- a hit in the fixed safety bypass, the local-address bypass or the user's CIDR
-  bypass — **fragments take this step too**;
-- the control snapshot is invalid or `active == 0`;
-- the actual listener lookup for that family and protocol misses, or the guard
-  does not match;
-- **both** the TCP decision storage `CREATE` and the concurrent read-only retry
-  fail — this packet goes Direct with no stickiness, and a later SYN may decide
-  again;
-- the current interface has no successfully attached Flux filter, meaning no
-  Flux program runs there at all.
+- `live == 0` (control fd closed, including `SIGKILL` of fluxd);
+- `skb->sk` is null, or `sk_uid` is the overflow uid;
+- the sorted UID table misses — **this is the unselected floor**, and it
+  does no L3 parse;
+- a hit in the fixed safety bypass, the local-address bypass or the user's
+  CIDR bypass (`SET_BYPASS`);
+- listeners have not been published, or the family/protocol is not TCP/UDP
+  IPv4/IPv6.
+
+There is no SK_STORAGE `DRAINING` decision and no per-interface attach
+gate. Unselect is `SET_UIDS` without that UID, then `SOCK_DESTROY` for
+its live TCP (§7.6). A later packet from that UID is a UID miss ⇒ Direct.
 
 ### 2.2.2 MUST drop or reset (past the admission boundary)
 
-- `bpf_sk_storage_get(...F_CREATE)` returned, or a concurrent read-only retry
-  observed, an immutable `CAPTURED(gen)` — **this is the TCP admission
-  boundary**, and a `DIRECT` storage entry is not admission. From here neither
-  this packet nor any later parseable packet may go direct because of an internal
-  Flux error;
-- a selected, active IP fragment with no TCP decision that missed the bypass
-  (`drop_selected_fragment`; L4 is not proven);
-- any failure after `bpf_skb_change_head()` has added the internal Ethernet
-  header on a raw-IP interface;
-- any failure after the EtherType has been written at the L3 entry — the L2 entry
-  writes nothing, so it has no such boundary;
-- any enqueue, veth or routing failure after `bpf_redirect()` has returned;
-- an admitted TCP flow meeting `active=0` or an expired `generation`;
-- a parse, listener lookup, guard or `bpf_sk_assign()` failure on ingress;
-- a TCP final ACK or data reaching the local stack with no request or established
-  socket, which the kernel answers with RST or a drop.
+- the hook returned `NF_STOLEN` — **this is the admission boundary**. From
+  here the skb MUST be delivered to the TPROXY listener or `kfree_skb`.
+  Putting it back on the app socket's original destination is forbidden;
+- linearize, `skb_gso_reset`, `skb_checksum_help`, `skb_scrub_packet`,
+  loopback local-dst attach, `nf_tproxy` assign, or
+  `ip_local_deliver` / `ip6_input` fails in the worker;
+- a TCP final ACK or data reaching the local stack with no request or
+  established socket, which the kernel answers with RST or a drop.
+
+Queue-full `NF_ACCEPT` is **not** this class today. It is a selected packet
+that never entered, reported as Direct. rc.5 batch 4 MUST count it so it
+cannot hide inside `stolen` / `miss_listener`.
+
+The superseded TC/veth admission boundary (`CAPTURED` SK_STORAGE,
+`bpf_skb_change_head`, `bpf_redirect`, `bpf_sk_assign` on `flxrs1`) MUST
+NOT be reintroduced as a live path. Those objects are leftover identities
+only (§8.1).
 
 ### 2.2.3 Boundaries that cannot be removed, and are therefore published
 
-1. **No stickiness across interfaces.** When Android reroutes an existing socket
-   onto a VPN TUN, an unknown layout or an interface with no attachment, Flux has
-   no global hook and the packet takes Android's own path. Absolute flow
-   stickiness is not claimed.
-2. **Late control packets.** A TIME_WAIT ACK or abortive RST after the socket has
-   been destroyed may carry no full socket and no UID, and goes
-   `TC_ACT_UNSPEC`. No tuple tombstone is kept.
-3. **A wedged event loop is undetectable.** If the process is alive and the
-   listener socket still exists but the event loop has stopped, this data plane
-   cannot tell, and new flows are captured and stall. There is **no** heartbeat,
-   periodic probe or watchdog packet. The official sing-box source also allows a
-   fatal accept or read error to close one listener without exiting the process —
-   that class **is** caught by the fault notification of §7.4 on the next
-   relevant packet and heals; an internal failure with no traffic at all is not.
-4. **Both legs are counted.** AOSP's per-UID and per-interface accounting sees
-   the app's original leg, and sing-box's root outbound is a second leg. Flux does
-   not falsify TrafficStats to cancel this out, so per-UID figures in Settings do
-   not equal bytes on the physical link.
-5. **The interface churn window.** Physical interfaces change constantly on
-   Android: Wi-Fi to cellular handover, one `rmnet_data*` appearing and
-   disappearing per PDN, netd creating and destroying `v4-*` CLAT on demand.
-   Between "a new interface comes up and starts carrying traffic" and "fluxd
-   receives the rtnetlink event and finishes attaching" there is an
-   **irreducible window** in which traffic takes Android's own path. This is
-   consistent with §2.2.1 and is not a defect, but it **MUST be published**: Flux
-   does not claim to carry all traffic at all times. The window is bounded by
-   rtnetlink delivery latency plus the debounce of §10.4, on the order of
-   hundreds of milliseconds. **The same window reopens periodically because netd
-   deletes `clsact`** — see §8.5.1, where that is routine rather than
-   exceptional.
-6. **Proxied traffic loses the app's DSCP marking.** AOSP's `dscpPolicy` attaches
-   at **egress pref 5** on the physical interface
-   (`DscpPolicyTracker.java:50-51`), and a captured packet returns
-   `TC_ACT_REDIRECT`, ending the chain — so as long as our preference is below 5,
-   dscpPolicy never sees those packets. sing-box's **outbound leg** still passes
-   through it, but that is a root socket and cannot carry the per-UID DSCP policy
-   the app requested through `ConnectivityManager`. **Net effect: app-level QoS
-   marking is lost for proxied traffic.** The impact is confined to carrier
-   networks that act on DSCP, and the measured Samsung device carries five
-   further `tosMarker` egress programs, so more downstream consumers are affected
-   than this entry alone names.
-7. **conntrack counts twice.** Crossing the veth necessarily calls
-   `skb_scrub_packet()`, which calls `nf_reset_ct()`, so every proxied flow is
-   re-established in the veth peer's PREROUTING and netfilter sees it twice. This
-   compounds with item 4. It is common to the whole TPROXY family and is not
-   special-cased.
+1. **LOCAL_OUT is locally generated traffic.** Packets forwarded for
+   tethered clients (`NF_INET_FORWARD`) never hit this hook. Hotspot
+   capture is a second identity, not an extension of sk_uid, and is out of
+   this RC.
+2. **Late control packets.** A TIME_WAIT ACK or abortive RST after the
+   socket has been destroyed may carry no full socket and no UID, and goes
+   `NF_ACCEPT`. No tuple tombstone is kept.
+3. **A wedged event loop is undetectable.** If the process is alive and
+   the listener socket still exists but the event loop has stopped, this
+   data plane cannot tell, and new flows are captured and stall. There is
+   **no** heartbeat, periodic probe or watchdog packet. A closed listener
+   is visible as `GET_STATUS` `miss_listener` on the next stolen packet
+   that cannot assign; an internal failure with no traffic at all is not.
+4. **Both legs are counted.** AOSP's per-UID and per-interface accounting
+   sees the app's original leg, and sing-box's root outbound is a second
+   leg. Flux does not falsify TrafficStats to cancel this out, so per-UID
+   figures in Settings do not equal bytes on the physical link.
+5. **`[interfaces]` is not a capture gate.** The unique path does not
+   consult `skb->dev`. A listed or unlisted physical name does not admit
+   or exclude a locally generated packet. Interface policy in `status` is
+   leftover language until rc.5 batch 4b states the live semantics. The
+   superseded **clsact churn window** (netd deleting `clsact`, rtnetlink
+   debounce before re-attach) is **gone for capture**; leftover `flx_`
+   filters are still deleted on cold start, which is cleanup not capture.
+6. **Proxied traffic loses the app's DSCP marking.** Stolen packets never
+   reach physical egress classifiers (`dscpPolicy` at pref 5,
+   `DscpPolicyTracker.java:50-51`). sing-box's **outbound leg** still
+   passes through them, but that is a root socket and cannot carry the
+   per-UID DSCP policy the app requested through `ConnectivityManager`.
+   **Net effect: app-level QoS marking is lost for proxied traffic.**
+7. **conntrack counts twice.** The worker calls `skb_scrub_packet()`,
+   which calls `nf_reset_ct()`, so every proxied flow is re-established
+   when it re-enters the stack on loopback and netfilter sees it twice.
+   This compounds with item 4. It is common to the TPROXY family and is
+   not special-cased.
 
 ### 2.2.4 What unselected traffic actually costs
 
 Unselected traffic is **not** untouched, and saying so to users was wrong.
 
-The real cost per packet is one TC invocation, identity helpers
-(`bpf_sk_fullsock`, `bpf_get_socket_uid`), one frozen control snapshot so
-the live PolicyEpoch bank is named, and one `uid_policy_{0|1}` HASH miss,
-followed immediately by `TC_ACT_UNSPEC`. It performs no packet parsing,
-enters no userspace, and changes nothing about the Android classifiers that
-run after it. `uid_policy` is two HASH maps selected by a constant if/else;
-it is not `ARRAY_OF_MAPS`.
+The real cost per packet is one `NF_INET_LOCAL_OUT` invocation, `sk_uid`,
+and a binary search miss on the sorted UID table, followed immediately by
+`NF_ACCEPT`. It performs no packet parsing, does not take the steal
+queue, and changes nothing about Android's remaining LOCAL_OUT / routing
+path.
 
 So the honest user-facing sentence is "not taken over, does not enter the
-proxy". The sentence "the kernel program never even looks at it" is false, and
-§14.1 budgets the cost that sentence would deny.
+proxy". The sentence "the kernel program never even looks at it" is false.
+The superseded TC floor (identity helpers + HASH miss + `TC_ACT_UNSPEC`)
+is not the live cost.
 
 ## 2.3 Self-capture is unconstructible, not mitigated
 
@@ -816,34 +804,35 @@ self-exclusion mechanism: `clone/bpf2socks/connect_prog.c:226-237` compares
 **Flux needs none of them, because the policy is an allowlist rather than a
 blocklist.** The argument:
 
-1. `uid_policy` is a HASH containing **only selected app UIDs**. Step E1 of §7.3
-   is "miss ⇒ `TC_ACT_UNSPEC`", not "hit an exclusion entry ⇒ let it through".
+1. The UID table contains **only selected app UIDs**. A miss is
+   `NF_ACCEPT`, not "hit an exclusion entry ⇒ let it through".
 2. §1.4 refuses `appId` 0. sing-box runs as root, uid 0, so it is
    **structurally incapable of appearing in the table** — no spelling of any
-   entry composes to it.
-3. `bpf_get_socket_uid()` returns `overflowuid` (65534) when there is no
-   `skb->sk`, which is also absent from the table ⇒ `TC_ACT_UNSPEC`. **A failure
-   to resolve the UID therefore means no capture, not a wrong capture.** A
-   blocklist inverts this: there, a failed resolution means "matched no exclusion"
-   and the packet *is* captured, which is what creates the loop.
+   entry composes to it. fluxd MUST never list uid 0 in `SET_UIDS`.
+3. Missing `skb->sk` or overflow uid is also absent from the table ⇒
+   `NF_ACCEPT`. **A failure to resolve the UID therefore means no capture,
+   not a wrong capture.** A blocklist inverts this: there, a failed
+   resolution means "matched no exclusion" and the packet *is* captured,
+   which is what creates the loop.
 4. The engine's three kinds of outbound traffic, individually:
    - **upstream proxy connections** (sing-box to the remote server): a root
-     socket on physical-interface egress, uid 0 ⇒ miss ⇒ Direct;
-   - **upstream DNS**: the same, uid 0 ⇒ miss ⇒ Direct — this is also why §1.3.1
-     can capture the app's system DNS without swallowing the engine's;
-   - **UDP write-back** (return traffic on an accepted connection): destined for
-     the app's local address, so output routing selects `lo` and it **never
-     reaches any physical interface's TC egress**.
-5. A packet delivered by `bpf_sk_assign` leaves the data plane on entering the
-   engine, and what the engine opens afterwards is a **new socket** covered by
-   item 4. There is no path from redirect or assign back to egress.
+     socket, uid 0 ⇒ miss ⇒ Direct;
+   - **upstream DNS**: the same, uid 0 ⇒ miss ⇒ Direct — this is also why
+     §1.3.1 can capture the app's system DNS without swallowing the engine's;
+   - **UDP write-back** (return traffic on an accepted connection): destined
+     for the app's local address; the engine uid is still 0, so even if the
+     packet hits LOCAL_OUT it misses the table.
+5. A packet delivered by `nf_tproxy` leaves the data plane on entering the
+   engine, and what the engine opens afterwards is a **new socket** covered
+   by item 4. There is no path from steal or assign back onto a selected
+   UID.
 
 **Self-capture is not "mitigated"; it cannot be constructed.** Flux therefore has
 no engine-specific mark, no GID bypass and no upstream-destination CIDR
 exception. Adding any of them would add hot-path cost and configuration surface
 against a threat that does not exist.
 
-**One invariant carries the whole argument:** `uid_policy` MUST never contain
+**One invariant carries the whole argument:** `SET_UIDS` MUST never contain
 uid 0 (enforced by the parser, §11.2), and the engine MUST never run as a
 selected app's UID (fixed root, §13.3). Breaking either one is what would open
 the loop. A platform uid other than 0 — 1000 or 2000, say — is not part of this
@@ -1177,7 +1166,7 @@ Flux-rs/
 │   │       ├── ssid.rs            # [ssid] verdict, no SSID bytes on the wire
 │   │       └── version.rs         # SemVer to versionCode and artifact name
 │   └── fluxd/                     # the Linux/Android runtime: one product binary
-│       ├── build.rs               # compiles bpf/flux.bpf.c; generates C map placeholders
+│       ├── build.rs               # leftover: compiles bpf/flux.bpf.c until rc.5 batch 6
 │       └── src/
 │           ├── main.rs            # CLI dispatch
 │           ├── layout.rs          # directories, permissions, single-instance lock
@@ -1185,10 +1174,10 @@ Flux-rs/
 │           ├── reactor.rs         # epoll adapter: Stimulus in, Commands out
 │           ├── watch.rs           # inotify WatchSet: parent dirs, rebuild on replace
 │           ├── packages.rs        # reads and parses /data/system/packages.list
-│           ├── netlink/           # rtnetlink codecs; SOCK_DIAG ProbeReady
-│           ├── bpf/               # minimal loader: syscalls, BTF blob, relocation, maps, ringbuf
-│           ├── dataplane.rs       # object lifecycle, control leaf publication, admission
-│           ├── dataplane/attachment.rs  # clsact attach, liveness, identity (TCX insert)
+│           ├── netlink/           # rtnetlink codecs; SOCK_DIAG ProbeReady; leftover delete
+│           ├── bpf/               # leftover loader until batch 6; not the unique capture path
+│           ├── dataplane.rs       # kmod load, SET_UIDS / SET_LISTENERS / SET_BYPASS, leftover cleanup
+│           ├── dataplane/attachment.rs  # leftover flxrs*/flx_ identity delete; no create/attach
 │           ├── engine.rs          # config write-out, check, spawn, §9.4 transaction
 │           ├── subscription.rs    # fetch worker + schedule/pending coordinator
 │           ├── configuration.rs   # path I/O over flux-core parsers
@@ -1212,17 +1201,15 @@ dataplane, engine, subscription, configuration, install, logger}`,
 with no reverse edge back to `reactor`. The top-level Phase lives in
 `flux-core::runtime`; the reactor is the epoll adapter that turns events into
 Stimulus, asks `plan` for Commands, and executes them. Domain FSMs (engine generation, control sessions,
-subscription schedule, clsact attach) sit in their owning modules. The
+subscription schedule, leftover identity delete) sit in their owning modules. The
 subscription worker owns only its request and transport. There is no mutable
 global coordination state.
 
-**TCX is not a second attach implementation in this revision.** The clsact
-attach, liveness probe and identity predicate live in
-`fluxd/src/dataplane/attachment.rs`. A later 6.6+ TCX path replaces that
-module's internals — `BPF_F_BEFORE`, fall back to clsact if the kernel rejects
-the anchor, never append-only TCX — without a `trait Attach` while only one
-adapter exists, and without changing the four BPF programs or the map set
-(§12.5.1, §22.2.1).
+**Capture is the GKI-line `LOCAL_OUT` module, not clsact and not TCX.**
+`attachment.rs` still owns leftover `flxrs*` / `flx_` identity delete so an
+rc.3 ZIP upgrade does not leave a second dataplane. TCX remains deferred
+(§22.2.1) and MUST NOT be introduced as a capture fallback. There is no
+`trait Attach`.
 
 **One boundary inherited from the previous repository.** The old over-design
 review found that writing raw rtnetlink messages directly in the daemon — the
@@ -1233,12 +1220,14 @@ that finding; it only moved the boundary from a crate to a module:
 **Raw netlink message construction, sequence numbers, ACK and timeout handling
 belong inside `fluxd/src/netlink/` and nowhere else. Raw `bpf(2)` belongs inside
 `fluxd/src/bpf/` and nowhere else.** `reactor` and `dataplane` see typed
-operations — `create_veth`, `add_rule`, `attach_filter`, `publish_control` — and
-never an `nlmsghdr`.
+operations — `load_module`, `set_uids`, `set_listeners`, `set_bypass`,
+`delete_link` by leftover identity — and never an `nlmsghdr`. The hot path
+MUST NOT call `create_veth`, `add_rule`, or `attach_filter`; those remain
+`cfg(test)` leftover codecs until the unused BPF embed is removed.
 
 The test is not module count but what a caller must know. A module is deep when
-its interface is much smaller than the knowledge it holds; `attach_filter` is
-deep because the caller needs to know nothing about netlink framing, and a
+its interface is much smaller than the knowledge it holds; `load_module` is
+deep because the caller needs to know nothing about `finit_module` framing, and a
 `Capture` trait with one implementation is shallow because it adds a name
 without removing anything a caller must understand (PHIL-1).
 
@@ -1246,10 +1235,17 @@ without removing anything a caller must understand (PHIL-1).
 
 # Part 6: The BPF ABI
 
-`bpf/include/flux_abi.h` is the only source of truth. `flux-core/src/abi.rs` is a
-hand-written mirror and MUST carry tests asserting every `size_of` and field
-offset against it, with `cargo xtask abi-check` having clang compute the C side
-in CI. **Changing any layout MUST change `FLUX_ABI_MAGIC` in the same commit.**
+**Leftover until rc.5 batch 6.** Unique capture is `kmod/fluxrs.h` plus
+`GET_STATUS` / `SET_UIDS` / `SET_LISTENERS` / `SET_BYPASS`. This map set is
+still the source of truth for leftover program/filter identity (`FLUX_ABI_MAGIC`)
+so an rc.3 ZIP's `flx_` objects can be recognised and deleted. It is not the
+live classification contract.
+
+`bpf/include/flux_abi.h` is the only source of truth **for that leftover
+identity**. `flux-core/src/abi.rs` is a hand-written mirror and MUST carry
+tests asserting every `size_of` and field offset against it, with
+`cargo xtask abi-check` having clang compute the C side in CI. **Changing any
+layout MUST change `FLUX_ABI_MAGIC` in the same commit.**
 
 ## 6.1 The map set — 17 named kernel objects, plus one spare leaf
 
@@ -1428,9 +1424,36 @@ switch of §9.4 increments it.
 
 # Part 7: Data-plane algorithms
 
+The live algorithm is `fluxrs_local_out` in `kmod/fluxrs_hook.c` (default
+`FLUXRS_STAGE=6`):
+
+```
+H0  if live == 0                                          -> NF_ACCEPT
+H1  sk = skb->sk; if !sk or overflowuid                   -> NF_ACCEPT
+    uid = sk_uid; binary search SET_UIDS; if miss         -> NF_ACCEPT
+         /* unselected floor: no L3 parse */
+H2  if reserved / self-addr / SET_BYPASS hit              -> NF_ACCEPT
+H3  if listeners unset or proto not TCP/UDP v4/v6         -> NF_ACCEPT
+H4  selected_seen++; if steal queue full                  -> NF_ACCEPT
+         /* selected leak; MUST become a counted class, rc.5 batch 4 */
+    else enqueue;                                         -> NF_STOLEN
+W   worker (process context, MUST NOT run on LOCAL_OUT):
+    linearize → skb_gso_reset → checksum_help → skb_scrub_packet
+    loopback local dst → nf_tproxy assign → ip_local_deliver / ip6_input
+    IPv6 TCP: IP6CB.nhoff = offsetof(ipv6hdr, nexthdr)
+    assign/deliver fail → kfree_skb; miss_listener++
+```
+
+§7.1–§7.5 below are the **superseded** TC/veth algorithms. They remain so
+leftover `flx_*` program names and miss reasons can still be recognised. MUST
+NOT load them as capture.
+
 ## 7.1 Constraints common to every program
 
-- Four entry points: `flx_cap_l2` and `flx_cap_l3` on egress, `flx_in` on
+**Superseded as a live loader contract.** Unique capture is the LKM above.
+The four BPF entry points remain leftover identity only.
+
+- Four leftover entry points: `flx_cap_l2` and `flx_cap_l3` on egress, `flx_in` on
   ingress, and `flx_verify` for liveness (§8.5.4). They share
   `static __always_inline` helpers, so the logic exists once.
 - Forbidden: tail calls, a BPF-to-BPF call graph, perf events, BPF timers,
@@ -1487,6 +1510,10 @@ decoder remains `parse_pkt`; this table is not a second parser.
 Legal GSO, IPv4 options, and TCP retransmits are not in this table; they stay on the Phase 6 happy path.
 
 ## 7.3 The egress algorithm (`flx_cap_l2` / `flx_cap_l3`)
+
+**Superseded as live capture (C13).** Unique classification is H0–H4 in the
+Part 7 opening. E0–E5 remain the leftover `flx_cap_*` identity so cold start
+can still dump and delete those filters. MUST NOT attach them.
 
 ```
 E0  if skb->protocol ∉ {ETH_P_IP, ETH_P_IPV6}            -> UNSPEC
@@ -1571,6 +1598,11 @@ MUST NOT split GSO to make the counter more precise.
 
 ## 7.4 `listener_alive()` and fault notification
 
+**Superseded as live liveness.** Unique path assigns with in-kernel
+`nf_tproxy` in the steal worker. A closed listener is `GET_STATUS`
+`miss_listener`, not a BPF ringbuf `fault_latch`. The synthetic-tuple
+`bpf_sk_lookup_*` guard below is leftover.
+
 ```
 listener_alive(c, family, proto):
     tuple = { saddr = c->probe_remote_{v4,v6}, sport = c->probe_remote_port,
@@ -1616,6 +1648,10 @@ guard that fails for reasons no log will explain.
 - The contract is **"no steady-state event storm"**, not exactly-once delivery.
 
 ## 7.5 The ingress algorithm, `flx_in` on `flxrs1`
+
+**Superseded as live handoff.** Unique path does not redirect onto a veth.
+`nf_tproxy` plus loopback local dst plus `ip_local_deliver` / `ip6_input`
+replace `bpf_sk_assign` on `flxrs1`. I0–I4 remain leftover identity.
 
 ```
 I0  c = ctrl(); if !c                                     -> SHOT
@@ -1762,43 +1798,56 @@ usually does not point at the real cause.
 
 ## 7.6 How UID policy sticks to a flow
 
-`uid_policy` holds exactly two values:
+**Live (C13):** there is no SK_STORAGE decision on the app socket. The UID
+table is the whole of `SET_UIDS`, RCU-swapped as a sorted array. Unselect
+publishes the table without that UID, then fluxd sends `SOCK_DESTROY`
+(netlink `SOCK_DESTROY` type 21, never `ss -K`) for that UID's live TCP.
+An incomplete dump MUST destroy nothing (leak those sockets rather than
+reset one whose identity was not fully collected). uid 0, overflowuid,
+LISTEN, TIME_WAIT and CLOSE are not targeted. UDP is not destroyed. A later
+packet from an unselected UID is H1 miss ⇒ `NF_ACCEPT`.
+
+SK_STORAGE `SELECTED` / `DRAINING` below is **superseded leftover** of the
+TC path. Unique capture MUST NOT install `DRAINING` and MUST NOT keep a
+UID in the table merely to protect an old decision. The BPF maps that still
+encode those values are leftover identity until batch 6.
+
+`uid_policy` held exactly two values:
 
 - `FLUX_UID_SELECTED` — a new TCP flow with no decision may be judged DIRECT or CAPTURED, and UDP may be admitted.
 - `FLUX_UID_DRAINING` — an existing TCP decision continues to be honoured by its own mode and generation; a first SYN with no decision installs `DIRECT`; UDP goes direct.
 
-Deselecting an app changes its UID from `SELECTED` to `DRAINING`; it is **not deleted**. Selecting an app affects only flows that have no decision yet. A bypass change behaves the same way.
+Deselecting an app changed its UID from `SELECTED` to `DRAINING`; it was
+**not deleted**. Selecting an app affected only flows that had no decision yet.
 
-**C13 unique dataplane (LOCAL_OUT).** There is no SK_STORAGE decision on the
-app socket. Unselect publishes `SET_UIDS` without that UID, then
-`fluxd` sends `SOCK_DESTROY` (netlink type 21, never `ss -K`) for that UID's
-live TCP. An incomplete dump MUST destroy nothing (leak those sockets rather
-than reset one whose identity was not fully collected). uid 0, overflowuid,
-LISTEN, TIME_WAIT and CLOSE are not targeted. UDP is not destroyed.
+**Superseded invariant (TC path only):** within one boot, a UID entry that
+could ever have created a TCP decision MUST NOT be deleted from
+`uid_policy`; it may only remain `SELECTED` or `DRAINING`. Delete the
+entry instead, and packets belonging to an already-`CAPTURED` socket hit
+`UNSPEC` at step E1 and leak. Unique capture has no such sticky storage:
+removing the UID *is* the unselect, and `SOCK_DESTROY` tears the TCP that
+was already stolen.
 
-**Hard invariant: within one boot, a UID entry that could ever have created a
-TCP decision MUST NOT be deleted from `uid_policy`**; it may only remain
-`SELECTED` or `DRAINING`.
-
-This is what preserves the meaning of "UID miss ⇒ take the shortest Direct
-path". Delete the entry instead, and packets belonging to an already-`CAPTURED`
-socket hit `UNSPEC` at step E1 and **leak to the real destination** — the exact
-outcome §2.2.2 forbids. `DRAINING` entries disappear no later than the next
-reboot, and paying for them until then is the price of that guarantee.
-
-Ceilings: at most 4096 UID entries in total, of which at most 1024 are SELECTED. A candidate configuration that would exceed either is rejected, and the current policy stays in force.
+Ceilings: at most 1024 selected UIDs (`UID_SLOT_MAX` = `UID_SELECTED_MAX`).
+A candidate configuration that would exceed that is rejected, and the
+current policy stays in force. The old 4096-with-DRAINING ceiling applied
+to the never-delete map; it is not the live ioctl cap.
 
 Both numbers come from measurement rather than estimation: a real device held
 **429** apps in the `[10000, 19999]` range, so the original 512 and 128 made
-"proxy every third-party app" structurally impossible — and the never-delete
-invariant above means every change to the selection accumulates entries, so 429
-selected plus a few edits exceeds 512 (§1.6.3).
+"proxy every third-party app" structurally impossible.
 
 ---
 
 # Part 8: Network objects and ownership
 
 ## 8.1 A dedicated veth
+
+**Superseded as a live object (C13).** Unique dataplane MUST NOT create this
+pair. Cold start still identifies leftovers by the table below and deletes
+them (§8.7 step 2). An object with the same name whose alias does not match
+is still a conflict: stay Direct and report it. Never delete somebody
+else's object.
 
 | Property | Value |
 |---|---|
@@ -1816,6 +1865,11 @@ An object with the same name whose alias or layout does not match exactly is a *
 The 65535 MTU exists so that `is_skb_forwardable()` accepts any non-GSO skb; GSO skbs are exempt already.
 
 ## 8.2 Why `pkt_type` is corrected on ingress rather than writing a MAC on egress
+
+**Superseded with the veth (C13).** Unique handoff never crosses
+`eth_type_trans` on a Flux device: stolen skbs are delivered on loopback
+after `skb_scrub_packet`. The `PACKET_OTHERHOST` trap and D17 remain the
+reason leftover `flxrs1` ingress used `bpf_skb_change_type`.
 
 `veth_xmit → __dev_forward_skb → eth_type_trans()` re-derives `pkt_type` from the destination MAC. When that MAC is not `flxrs1->dev_addr` it becomes `PACKET_OTHERHOST`, and `ip_rcv()` drops `PACKET_OTHERHOST` outright. **Verified** — and note that the `PACKET_HOST` set earlier by `skb_scrub_packet()` is overwritten by the later `eth_type_trans()`, so it does not help.
 
@@ -1835,6 +1889,11 @@ The single cost: packets injected into `flxrs1` carry a zero or stale destinatio
 **Upstream precedent:** dae does the same thing on its veth peer ingress — `tproxy_dae0peer_ingress` in `control/kern/tproxy.c` calls `bpf_skb_change_type` — although it also writes the MAC on egress.
 
 ## 8.3 The RPDB rule and the route
+
+**Superseded as a live object (C13).** Unique dataplane MUST NOT add pref 100
+or table 20260. Cold start still deletes leftover rules and routes that
+match this identity (§8.7 step 2). Loopback local dst on the stolen skb
+replaces `iif flxrs1 lookup 20260`.
 
 One rule per family:
 
@@ -1859,6 +1918,12 @@ The rule matches **only** Flux's dedicated ingress and consumes no fwmark. An un
 `proto 202` is a self-assigned `rtm_protocol` marker used to identify our own routes exactly.
 
 ## 8.4 rp_filter: an implementation-level hole in the two earlier blueprints
+
+**Superseded as a live gate (C13).** Unique delivery is loopback local dst,
+so `flxrs1` `rp_filter` is not a startup check and `all.rp_filter` MUST NOT
+be written or used to refuse activation (§8.7 step 3). The analysis below
+still explains why leftover `flxrs1` needed `rp_filter=0` if that pair
+were ever recreated, which it MUST NOT be.
 
 **Verified:** `IN_DEV_RPFILTER(idev) = max(net.ipv4.conf.all.rp_filter, net.ipv4.conf.<dev>.rp_filter)` via `IN_DEV_MAXCONF`, while `IN_DEV_ACCEPT_LOCAL` is an **or** via `IN_DEV_ORCONF`. **The asymmetry is the whole problem**: a per-device `rp_filter` of 0 cannot override a global 1, but a per-device `accept_local` of 1 does take effect.
 
@@ -1917,6 +1982,11 @@ The fix was exactly `sysctl net.ipv4.conf.dae0peer.accept_local=1`. That raises 
 IPv6 has no rp_filter, so none of this arises there.
 
 ## 8.5 TC identity and the ownership predicate
+
+**Superseded as live capture attach (C13).** Unique path does not attach
+`flx_cap_*` or `flx_verify`. The predicate below remains the leftover
+identity: cold start dumps filters and deletes only the five-way match
+(§8.7 step 2). MUST NOT create `clsact` or attach these programs.
 
 | Position | chain | pref | protocol | handle | program |
 |---|---:|---|---|---:|---|
@@ -2277,6 +2347,11 @@ section rather than borrow it.
 
 ## 8.6 Interface admission
 
+**Superseded as a capture gate (C13).** Unique `LOCAL_OUT` does not consult
+`skb->dev`. `[interfaces]` does not admit or exclude locally generated
+packets (rc.5 batch 4b states the live `status` semantics). The list below
+is leftover language for which physical names used to receive `flx_cap_*`.
+
 Interfaces that might carry this host's output are collected from live
 rtnetlink link, address and route events. **Names are never hardcoded.**
 Excluded:
@@ -2365,6 +2440,13 @@ stop the engine. The `.ko` remains until `delete_module` or reboot. After an
 uninstall and a reboot, every non-persistent kernel object is gone on its own.
 
 ## 8.9 netlink messages, field by field
+
+**§8.9.1–§8.9.6 are leftover codecs (C13).** Unique dataplane MUST NOT send
+`RTM_NEWLINK` for `flxrs*`, MUST NOT add pref 100 / table 20260, MUST NOT
+create physical or veth `clsact`, and MUST NOT attach `flx_*` filters.
+The encodings remain so leftover delete and host tests match the same wire
+as the objects they remove. Live netlink on the unique path is
+`SOCK_DESTROY` (§7.6) plus SOCK_DIAG for engine sockets.
 
 §12.8 rules out shelling out to `ip` and `tc`, so these messages are encoded
 here. This section fixes the **exact fields** so that no implementer has to
@@ -2767,7 +2849,7 @@ There are exactly three top-level states:
 |---|---|
 | `Disabled` | the `disable` file is **present** or **unreadable** — the only switch, C9, §27.1. No engine is started and no data plane is created or activated. Unreadable is not enabled. |
 | `Inactive` | the `disable` file is **absent**, but Flux is starting or restarting, is blocked by a definite error, or is paused by the `[ssid]` dimension (§29.5). control `active == 0`. |
-| `Active` | control `active == 1`, **and at least one interface has passed the liveness verification of §8.5.4**. An `active` flag with no reachable capture interface is not Active; it is Inactive with a reason. |
+| `Active` | userspace `active == 1`, `/dev/fluxrs` open, `steal_ready`, and the engine's 4/4 sockets verified. Physical-interface `flx_verify` is **not** an Active gate. An `active` flag with the module missing or `steal_ready=0` is not Active; it is Inactive with a `lkm_*` reason. |
 
 An invalid hot candidate **keeps the current `Active` generation** and attaches the candidate error to it. It MUST NOT create a fourth persistent state — a state that exists only to describe a failed attempt is a state every transition afterwards has to account for. A daemon restart re-evaluates from the authority files alone.
 
@@ -2781,8 +2863,8 @@ a field there must not leave a contradictory pseudo-definition here (PHIL-4).
 |---|---|---|
 | `flux-core/config.rs`, `selector.rs`, `cidr.rs`, `policy_epoch.rs` | User configuration and package text become validated selections and prefix sets; a PolicyEpoch is one observable tuple | Pure computation; root appId is excluded; the configured modes, shared UIDs and hard capacities retain the semantics of §1.4 and §11.2; add-then-subtract is a named defect, not a commit protocol |
 | `flux-core/subscription.rs`, `engine_config.rs` | Typed node sources and available provider responses form one ordered pool, then combine with the user template | No I/O; provider cleanup never rewrites manual names; generation changes only permitted fields (§28.2); runtime completion owns the two listener tuples and default cache path (§9.1, §9.6) |
-| `fluxd/bpf/` | Owns loaded map/program FDs and the verified object identity | Kernel preflight precedes object creation; callers cannot bypass the LPM exclusion; control publication is one frozen-leaf pointer swap (§6.4, §12) |
-| `fluxd/dataplane/` | Owns observed topology, admitted interfaces, kernel identities and desired policy | Typed operations; capture drift remains local, core drift publishes inactive first, and deletion requires current identity evidence (§8, §26) |
+| `fluxd/bpf/` | Leftover map/program FDs for identity delete until batch 6 | Callers MUST NOT attach those programs as capture; kernel preflight for leftover dumps still uses the ABI identity (§6, §12) |
+| `fluxd/dataplane/` | Owns `/dev/fluxrs`, `SET_UIDS` / `SET_LISTENERS` / `SET_BYPASS`, leftover `flxrs*`/`flx_` delete | Typed operations; unique capture is kmod steal_ready, not physical TC; deletion of leftovers requires current identity evidence (§8.7, §26) |
 | `fluxd/engine.rs` | Owns an immutable candidate file and each child/pidfd | Check the exact file that will run, from the same working directory `run` uses; readiness is a preemptible ProbeReady; child exit is confirmed before a replacement starts (§9.4, §9.5) |
 | `fluxd/subscription.rs` | One immutable fetch batch/result and selection of pending or accepted source-addressed responses | At most one blocking worker; it cannot mutate reactor state, cache files or a generation. A matching pending response takes precedence over that source's disk cache; diagnostics and runtime use the same source/error rules (§28.6) |
 | `fluxd/reactor.rs` | Owns top-level state, pending events and engine transactions | Executes Planner Commands; `converge()` is an executor for activation and policy, not a second §26 table. Capture-side drift must not `PublishInactive` (§10.5, §26) |
@@ -2827,10 +2909,10 @@ One thread, one epoll. The sources:
 
 | Source | What it delivers |
 |---|---|
-| rtnetlink (`RTMGRP_LINK|IPV4_IFADDR|IPV6_IFADDR|IPV4_ROUTE|IPV6_ROUTE|IPV4_RULE|IPV6_RULE` plus TC) | interface admission; **capture-side drift** when netd deletes a qdisc or filter (§8.5.1); **core drift** of the veth, rule, route or ingress filter; self-address bypass updates. **The two kinds of drift are handled differently** — see §26 invariant 4 |
+| rtnetlink (`RTMGRP_LINK|IPV4_IFADDR|IPV6_IFADDR|IPV4_ROUTE|IPV6_ROUTE|IPV4_RULE|IPV6_RULE` plus TC) | leftover `flxrs*` / `flx_` identity delete; self-address bypass updates. **Capture no longer attaches on physical clsact**, so netd deleting `clsact` is not daily capture-side drift. Core leftover objects still fail closed if they reappear (§8.7 step 2, §26) |
 | inotify | the `disable` switch in the **module** directory (C9, §27.1.1); atomic replacement of `config/` and the files in it; `/data/system/packages.list` |
 | pidfd | sing-box exiting |
-| BPF ringbuf | deduplicated listener and assign faults |
+| BPF ringbuf | leftover; unique miss class is `GET_STATUS` (`selected_seen`, `stolen`, `miss_listener`), read when `status` asks, not an epoll source |
 | signalfd | `SIGTERM` and `SIGINT` to stop, `SIGHUP` to reload |
 | control socket | CLI requests |
 | `NETLINK_SOCK_DIAG` (non-blocking) | listener readiness while Waiting (`ProbeReady`) |
@@ -3200,6 +3282,10 @@ Issuing netlink and `bpf(2)` from `fluxd`'s own process sidesteps the `netutils_
 **Phase 0 MUST verify this separately on Magisk and on KernelSU.** Their policy paths differ — asteriskd carries two discovery implementations for exactly this reason — and "root implies the ability to load BPF" is an assumption, not a fact.
 
 ## 12.5 TC attach
+
+**Superseded as live attach (C13).** Unique dataplane MUST NOT create `clsact`
+or `RTM_NEWTFILTER` for `flx_*`. The encodings below remain leftover delete
+and host-test identity. TCX MUST NOT be introduced as a capture fallback.
 
 Through rtnetlink, never the `tc` binary:
 
@@ -4297,5 +4383,6 @@ worse than having none.
 ---
 
 - The language a document is written in, and the names of its fields, do not change what it binds.
-- ABI source of truth: `bpf/include/flux_abi.h`; data-plane skeleton: `bpf/flux.bpf.c`.
+- ABI source of truth for leftover BPF identity: `bpf/include/flux_abi.h`.
+  Live data-plane skeleton: `kmod/fluxrs_hook.c` and `kmod/fluxrs.h`.
 - For terminology, see `../README.md`.

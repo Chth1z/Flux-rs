@@ -26,8 +26,8 @@
 | 层 | 仍把 veth/TC 当现在的事 |
 |---|---|
 | 代码 | 批 2 已删创建路径（§0.6.53）。Phase 5/6 仍以 skip 当绿；BPF 嵌入仍在 |
-| 合同 | 蓝图 §7.3–§7.5、§8.1–§8.6、§8.5.4 `flx_verify` 仍是主文；C13 只是夹注。§7.6 `DRAINING`+SK_STORAGE 与 kmod `SET_UIDS`+`SOCK_DESTROY` 并存 |
-| 投影 | `guide/architecture.md` 整页还是 `flx_cap_*` → `flxrs0` → `flxrs1` |
+| 合同 | 批 3 已折（§0.6.54）：§2 / §7 开口 / §7.6 / §8 各节头 / §10.1 以 LOCAL_OUT 为主文；veth 算法标明 superseded。批 4 再拆 `miss_*` |
+| 投影 | 批 3 已折：`guide/architecture.md` 画 LOCAL_OUT；`introduction.md` 的 `status` 示例是 `kmod: seen/stolen/miss` |
 | 观察 | 已改（§0.6.52）：`status` 打印 kmod `seen`/`stolen`/`miss`；`stolen>0` 不再谎称 listener 不在 |
 
 这不是风格问题。PHIL-4：同一事实两个可写的家，下一个会话会按旧文把 veth 接回去。
@@ -102,7 +102,7 @@ BPF 分类器不再是数据面。产品二进制不再为一条走不到的路�
 | **0** | 本文；进度指向本文件 | 主题含完善、优化、本路更深探索。**不改运行中数据面** |
 | **1** | 观察只有一个家：`fluxd status` / hints 投影 kmod `GET_STATUS` | 已落地 §0.6.52。`stolen`/`selected_seen`/`miss_*` 不再冒充 BPF `assigned`/`admit` |
 | **2** | 删除创建 veth/物理 TC/RPDB 100/table 20260/`rp_filter` 启动门的代码。保留按身份清 leftover | 已落地 §0.6.53。`Manager` 热路径调不到 `create_veth`。`bpf_ready` 改为 `kmod_ready` |
-| **3** | 合同与投影折成现行通路。veth 算法条款标明 superseded，不删号 | 读者不必叠 C13 夹注。`guide/architecture.md` 画 LOCAL_OUT。`doc-check` 绿 |
+| **3** | 合同与投影折成现行通路。veth 算法条款标明 superseded，不删号 | 已落地 §0.6.54。读者不必叠 C13 夹注。`guide/architecture.md` 画 LOCAL_OUT。`doc-check` 绿 |
 | **4** | 钩子加深：失败原因、队列溢出可见、只编 stage 6、§7.6 只讲 `SET_UIDS`+`SOCK_DESTROY` | `miss_*` 分计数；队列满可见；设备上至少一次真实取消勾选的 `SOCK_DESTROY` 结果 |
 | **4b** | 本路探索：TX→RX 目录、出接口语义、选中路径分段成本、投递调度（仍禁止钩子内 deliver） | 目录进蓝图现行条款（或 `review-log` 证伪）。接口策略要么接到 UID 之后的 `skb->dev`，要么从现行产品语义删除。选中路径有分段数字或明确「噪声内不可分」。调度若不变，写明测过什么、为什么保持 `schedule_work` |
 | **5** | 设备套件对准唯一数据面 | Phase 3：无 `flxrs*`、有 `/dev/fluxrs`、`steal_ready`。Phase 5/6：SET_BYPASS、GSO、官方 origdst；删除 skip 当绿。Phase 7 不以「曾经有过 veth」为成功 |

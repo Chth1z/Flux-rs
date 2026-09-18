@@ -234,11 +234,13 @@ Human-readable output MUST include at least:
 - root manager/runtime mode;
 - engine PID, readiness of the 4 sockets, and effective file;
 - selected/draining/bypass/self-address counts;
-- one line per candidate interface: name, active/excluded, entry, actual pref, reachability, and stable reason;
 - when `[ssid]` has entries: whether Wi-Fi is connected and whether the dimension is pausing Flux, without the network's name (§29.5);
-- current counters, warnings, hints, and the first concrete error.
+- `GET_STATUS` counters (`selected_seen`, `stolen`, `miss_listener`) when the kmod is observed;
+- current warnings, hints, and the first concrete error.
 
-`Active` requires the engine generation to be committed, `control.active=1`, and at least one physical capture interface to be active. When the last active interface disappears, the top-level state becomes `Inactive`; if only part of the coverage is lost, it remains `Active` and explains the loss in per-interface status.
+Per-interface `flx_cap_*` / `pref` / `reachable` lines are leftover of the TC path. Unique capture does not attach on a physical name; `[interfaces]` is not a capture gate until rc.5 batch 4b states otherwise (§2.2.3(5)). Human-readable output MUST NOT require a physical `flx_verify` row to report `Active`.
+
+`Active` requires the engine generation to be committed, userspace `active=1`, `/dev/fluxrs` open, and `steal_ready`. When the module is missing or `steal_ready=0`, the top-level state is `Inactive` with a `lkm_*` reason. Losing a physical interface does **not** leave Active.
 
 In JSON, `ifaces[].pref` is the preference actually occupied by that interface's
 capture filter, selected per interface (§8.5.3). **It MUST NOT be cached as a

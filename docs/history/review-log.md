@@ -1015,3 +1015,11 @@ SM-S9180 / `5.15.211-Qkernel-g7a72da9438` / KernelSU 3.3.0。安装前生产为 
 **实测：** 删除创建路径与物理 TC attach/verify。`begin_attachment` 在模块已加载时 Complete。`bpf_ready`/`topology_ready` 并为 `kmod_ready`。`RouteNetlink::create_veth` 等创建原语仅 `cfg(test)`。leftover 仍按别名/`flx_`/pref 100/table 20260 删除。SM-S9180 换新 `fluxd` 后 `Active`、引擎 4/4、`kmod: seen 25, stolen 13, miss 0`；无 `flxrs*`。未 nsenter、未 `setenforce 0`。未改 `.ko`。Phase 5/6 仍 skip。产品二进制仍嵌入未走的 BPF 对象（批 6）。
 
 **处置：** 批 2 创建旧对象的能力已从热路径拿掉。下一批折合同与 `guide/architecture.md`。不实现 TCX。不回退 iptables。
+
+### 0.6.54 rc.5 批 3：合同与投影折成 LOCAL_OUT（2026-09-18）
+
+**原说法：** 运行中的包已经走 `LOCAL_OUT`，蓝图 §2 / §7.3–§7.5 / §8.1–§8.6 / §10.1 和 `guide/architecture.md` 仍把 TC egress → veth → `bpf_sk_assign` 写成现行。读者必须叠 C13 夹注才能读对。AUTH-7.2：就地改，不删号。
+
+**判定：** §2.1 路径改为 `LOCAL_OUT` + worker + `nf_tproxy` + loopback 本机 dst。§2.2 准入边界改为 `NF_STOLEN`；Direct 是 `NF_ACCEPT`；队列满今日仍 `NF_ACCEPT`（选中泄漏，批 4 计数）。§7 开口写 H0–H4 / W；E0–E5、`listener_alive`、`flx_in` 标明 superseded。§7.6 现行是 `SET_UIDS` + `SOCK_DESTROY`；SK_STORAGE `DRAINING` 是 leftover。§8.1–§8.6 / §8.9 / §12.5 标明 MUST NOT 创建，冷启动仍按身份删除。§10.1 / `interaction.md` `Active` 不再要 `flx_verify`。`failures.md` §23 停/崩溃与 BPF 启动行标明 leftover。`architecture.md` 重画 LOCAL_OUT；`introduction.md` 的 `status` 示例改为 `kmod` 行。未改 `.ko`，未重装设备。未做批 4 的 `miss_*` 拆分。
+
+**处置：** 读者不必再叠 C13 才能知道现行通路。下一批是钩子失败分类、队列可见、设备上 `SOCK_DESTROY`。不实现 TCX。不回退 iptables。

@@ -55,8 +55,8 @@ Flux 能连这一步一起代理。原理上有个不容易发现的细节：And
 设计里有一条硬规则：**宁可什么都不做，也不假装在工作。**
 
 - 如果某个环节不满足条件，它会停在"未激活"并**说清是哪一项不满足**，不会装作在跑。
-- 如果一切正常但某个网络（比如 Wi-Fi）上被手机厂商自己的功能占了位置，它会告诉你"蜂窝正常、Wi-Fi 不行、原因是这个"，而不是笼统地报错。
-- **准入前失败保持直连。** 新连接尚未被接管时，缺能力、缺 listener、接口不支持或快照无效都走原路。已经被接管的 TCP 若内部状态随后损坏，会丢包或重置，而不是悄悄泄漏到真实目的；这条边界必须明确。
+- **准入前失败保持直连。** `NF_STOLEN` 之前：未选中、旁路、模块未就绪或缺 listener，报文走原路。已经偷走的包若投递失败会丢掉，而不是悄悄泄漏到真实目的；这条边界必须明确。
+- 捕获挂在本机发出的 socket 上，不挂在某一张网卡的 TC 上，所以厂商占用物理口 clsact **不再**让"蜂窝在工作、Wi-Fi 不工作"。
 
 ### 状态会直接列出覆盖面
 
@@ -67,17 +67,14 @@ generation: 7
 manager:    KernelSU 12118 (lkm)
 engine:     running (pid 4821, 4/4 sockets verified)
             config run/sing-box.7.json
-policy:     3 selected, 0 draining, 12 bypass v4, 6 bypass v6, 4 self addresses
-interface:  rmnet_data0 active (flx_cap_l3, pref 2, reachable)
-interface:  wlan0 excluded (flx_cap_l2, pref 2, not reachable, tc_chain_shadowed)
-traffic:    tcp 41 captured / 190 direct, udp 388 captured; assigned 41 tcp / 388 udp
+policy:     apps blacklist (3 selected, 0 draining); cidr blacklist (12 v4, 6 v6); interfaces blacklist; 4 self addresses
+kmod:       seen 25, stolen 13, miss 0
 last error: none
-warning:    wlan0: tx increased while flx_verify did not; lower-pref filters: prog_semUidBPF_schedcls_egress_tsm_ether
 ```
 
-关键在最后三行：它区分了"蜂窝在工作"和"Wi-Fi 不工作，因为厂商程序把链终止了"，并且给出了占位者的名字。`reachable` 是实测结论——`flx_verify` 在真实发包窗口里收到了包；`not reachable` 表示网卡在发包而我们一个都没收到。
+`kmod` 三行数字来自内核 `GET_STATUS`：选中 UID 看见了多少包、偷走了多少、listener 赋失败多少。没有物理口 `flx_cap_*` / `flx_verify` 行——捕获不挂在网卡上。
 
-`fluxd check` 负责区分配置错误；`status` 负责报告当前设备与接口事实；`bugreport` 生成默认脱敏、默认不含 logcat 的诊断包。没有 `explain` 命令——先把 `status` 做到完整诚实，再谈解释器。
+`fluxd check` 负责区分配置错误；`status` 负责报告当前设备与捕获事实；`bugreport` 生成默认脱敏、默认不含 logcat 的诊断包。没有 `explain` 命令——先把 `status` 做到完整诚实，再谈解释器。
 
 ---
 

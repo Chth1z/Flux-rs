@@ -36,10 +36,10 @@ Every possible failure point specifies **how it is detected, what action is take
 | MTU 65535 is rejected | ACK from `RTM_NEWLINK` | **Superseded as a startup gate (C13).** Unique dataplane does not create veth. | `"veth_mtu_rejected"` |
 | RPDB priority 100 is occupied | `RTM_GETRULE` dump | **Superseded as a startup gate (C13).** Unique dataplane does not install pref 100. Leftover owned rules are deleted in §8.7 step 2. | `"rule_conflict:priority 100 occupied"` |
 | table 20260 contains an unknown route | `RTM_GETROUTE` dump where `rtm_protocol != 202` | **Superseded as a startup gate (C13).** Unique dataplane does not install table 20260. | `"route_table_conflict:20260"` |
-| BTF load fails | errno from `BPF_BTF_LOAD` | `Inactive` | `"btf_load:EINVAL"` |
-| SK_STORAGE map creation fails | errno from `BPF_MAP_CREATE` | `Inactive` | `"map_create:tcp_decision:EINVAL"` |
-| Program verifier rejects a program | errno from `BPF_PROG_LOAD` | `Inactive`; **write the first N lines of the verifier log to both the log and status** (§12.7 item 11) | `"prog_load:flx_cap_l2:EACCES"` + log summary |
-| SELinux denies BPF load/attach | `EPERM`/`EACCES` | `Inactive`; **do not inject sepolicy** (§1.3 non-goal) | `"bpf_denied:check root manager policy"` |
+| BTF load fails | errno from `BPF_BTF_LOAD` | **Superseded as unique-path startup (C13).** Unique capture does not `BPF_BTF_LOAD`. Token remains for leftover dumps. | `"btf_load:EINVAL"` |
+| SK_STORAGE map creation fails | errno from `BPF_MAP_CREATE` | **Superseded as unique-path startup (C13).** | `"map_create:tcp_decision:EINVAL"` |
+| Program verifier rejects a program | errno from `BPF_PROG_LOAD` | **Superseded as unique-path startup (C13).** Unique capture is the LKM; verifier log is leftover. | `"prog_load:flx_cap_l2:EACCES"` + log summary |
+| SELinux denies BPF load/attach | `EPERM`/`EACCES` | **Superseded as unique-path startup (C13).** Unique capture is `finit_module`, not `BPF_PROG_LOAD`. | `"bpf_denied:check root manager policy"` |
 | `packages.list` is unreadable | errno from `open` | Retain the current policy; on cold start, `Inactive` | `"packages_list_unreadable"` (`fluxd check` appends `: <errno>`) |
 | A configured package does not exist | Table lookup misses after parsing | Reject the entire candidate configuration; **do not apply it partially** | `"selector_invalid"` + detail identifying the entry |
 | A configured package runs as root (`appId` 0) | Composition refuses it (§1.4) | Same as above — and no spelling of the entry can work, so the detail says why rather than suggesting a fix | `"selector_invalid"` + detail identifying the entry |
@@ -57,56 +57,56 @@ Every possible failure point specifies **how it is detected, what action is take
 | The 4 sockets do not appear before the deadline | Timed-out SOCK_DIAG ProbeReady with backoff | Stop the candidate; `Inactive` | `"engine_not_ready:2/4 sockets"` |
 | SOCK_DIAG dump is incomplete (`NLMSG_DONE` missing, `NLM_F_DUMP_INTR`, truncated) | Completeness gate; retry until the readiness deadline | Do **not** treat as absent; disable and stop remain serviceable between datagrams | still Waiting, then `"engine_not_ready"` if the deadline expires |
 | Socket inode does not belong to the candidate pid | Cross-check `/proc/<pid>/fd` | Stop the candidate; `Inactive` | `"engine_socket_owner_mismatch"` |
-| `clsact` has a shared block | Dump contains `TCA_INGRESS_BLOCK`/`EGRESS_BLOCK`, or non-empty `TCA_OPTIONS` | **Exclude that interface**; continue with the others | That interface is `excluded(clsact_shared_block)` |
-| `clsact` dump carries an unknown or duplicated attribute | The allowlist parse of §8.5 fails | **Exclude that interface**; fail closed rather than adopt a qdisc Flux cannot fully read | That interface is `excluded(clsact_foreign)` |
-| No usable pref (1–3 are all occupied on `v4-*`) | Dump + §8.5.3 | Exclude that interface | `excluded(tc_no_usable_pref)` |
-| The acquired pref is shadowed by an earlier filter | §8.5.4 liveness verification: tx increases but `SAW_PACKET` does not | Exclude that interface and identify the shadowing filter | `excluded(tc_chain_shadowed)` |
-| No traffic during the liveness verification window | tx does not increase either | Retry with backoff; if there is still no traffic at the limit, permit activation and annotate it | `warn(tc_verify_no_traffic)` |
-| Flux filter reachability cannot be proven | Identity and relative-order checks plus positive `flx_verify` liveness verification | Exclude that interface. **MUST NOT exclude it merely because it is not the first dump entry** | tx increases while the probe does not: `excluded(tc_chain_shadowed)`; identity or preceding-snapshot drift: `excluded(identity_drift)` |
-| More than 64 candidate interfaces | Count | **Do not promote the entire new topology**; retain the current topology/Direct, and do not truncate by name | `"too_many_interfaces:71"` |
+| `clsact` has a shared block | Dump contains `TCA_INGRESS_BLOCK`/`EGRESS_BLOCK`, or non-empty `TCA_OPTIONS` | **Superseded as a capture gate (C13).** Unique path does not attach physical clsact. Leftover `flx_` identity delete still fail-closes on unreadable qdiscs. | That interface is `excluded(clsact_shared_block)` |
+| `clsact` dump carries an unknown or duplicated attribute | The allowlist parse of §8.5 fails | **Superseded as a capture gate (C13).** Same leftover-delete identity. | That interface is `excluded(clsact_foreign)` |
+| No usable pref (1–3 are all occupied on `v4-*`) | Dump + §8.5.3 | **Superseded as a capture gate (C13).** | `excluded(tc_no_usable_pref)` |
+| The acquired pref is shadowed by an earlier filter | §8.5.4 liveness verification: tx increases but `SAW_PACKET` does not | **Superseded as a capture gate (C13).** | `excluded(tc_chain_shadowed)` |
+| No traffic during the liveness verification window | tx does not increase either | **Superseded as a capture gate (C13).** | `warn(tc_verify_no_traffic)` |
+| Flux filter reachability cannot be proven | Identity and relative-order checks plus positive `flx_verify` liveness verification | **Superseded as an Active gate (C13).** Unique `Active` is kmod `steal_ready` + engine 4/4, not `flx_verify`. | tx increases while the probe does not: `excluded(tc_chain_shadowed)`; identity or preceding-snapshot drift: `excluded(identity_drift)` |
+| More than 64 candidate interfaces | Count | **Superseded as a topology cap (C13).** Unique capture has no per-iface candidate set. | `"too_many_interfaces:71"` |
 
 ## 23.2 Runtime: already active
 
 | Failure point | Detection | Action | Data-plane consequence |
 |---|---|---|---|
-| Engine process exits | pidfd is readable | publish `active=0` → restart with backoff → new generation | New flows are Direct (listener lookup miss); admitted TCP is dropped |
-| One engine listener closes while the process remains alive | `EGRESS_LISTENER` in BPF `fault_events` | publish `active=0` → restart the entire generation | Same as above. **This is the sole reason the fault ringbuf exists** |
+| Engine process exits | pidfd is readable | close listeners then clear UIDs / keep `live`; restart with backoff → new generation | New selected packets `NF_ACCEPT` until `SET_LISTENERS`; stolen in-flight skb are dropped in the worker |
+| One engine listener closes while the process remains alive | `GET_STATUS` `miss_listener` on the next stolen packet that cannot assign | publish userspace `active=0` → restart the entire generation | Same as above. BPF `fault_events` is leftover |
 | Engine event-loop livelock (listener and process both remain present) | **Undetectable** (§2.2.3(3)) | None | New flows continue to be captured and stall during this period. **Published residual risk** |
-| ingress `bpf_sk_assign` repeatedly fails | `counters[IN_DROP_ASSIGN] > 0` and `admit_* > 0` | `status` gives a **specific hypothesis**: "engine listener may have SO_REUSEPORT — kernels < 6.5 reject assign (§9.2)" | Admitted flows are dropped |
-| **netd deletes `clsact` from a physical interface** (which also deletes our egress filter) | `RTM_DELQDISC` / `RTM_DELTFILTER` | Exclude it as `netd_clsact_missing` and wait for netd to recreate it; after `RTM_NEWQDISC`, run admission again. Flux never creates physical `clsact`. While other active coverage remains, leave global `active` unchanged; if this was the last one, publish inactive per R091-10 | Capture-side drift; selected traffic on this interface is Direct during the window |
-| An owned **core** object (`flxrs0/1`, ingress filter, rule, local route) is deleted externally | rtnetlink event + on-demand dump | First publish `active=0`, then reconverge under the §8.5 predicates | New flows are Direct during convergence |
-| An unknown object occupies our identity | Dump comparison fails | Remain `Inactive` and report it; **do not overwrite or delete the object** | Direct |
-| Interface disappears | `RTM_DELLINK` | The kernel has also deleted its filter; remove it from the active set. If this was the last active capture interface, first publish `active=0` and enter `Inactive`; otherwise remain `Active` | Flows on that interface return to the Android path (R091-10) |
-| Interface appears | `RTM_NEWLINK` + admission | Attach after debounce; if zero coverage previously caused `Inactive`, publish `active=1` again after the admission + readiness loop closes | Direct during the window (R091-10) |
+| ingress `bpf_sk_assign` repeatedly fails | leftover BPF `IN_DROP_ASSIGN` | **Superseded (C13).** Unique assign is `nf_tproxy`; failure is `miss_listener` / drop after steal | Admitted flows are dropped |
+| **netd deletes `clsact` from a physical interface** | `RTM_DELQDISC` / `RTM_DELTFILTER` | **Superseded as capture-side drift (C13).** Unique capture is not on physical clsact. Leftover `flx_` filters are still deleted by identity on cold start | No unique-path Direct window |
+| An owned leftover **core** object (`flxrs0/1`, ingress filter, pref-100 rule, table 20260) is deleted externally | rtnetlink event + on-demand dump | Unique path does not depend on those objects. If leftover cleanup sees a name match without the predicate, remain `Inactive` and report it | Direct only if cleanup conflicts; otherwise capture continues |
+| An unknown object occupies leftover identity | Dump comparison fails | Remain `Inactive` and report it; **do not overwrite or delete the object** | Direct |
+| Interface disappears | `RTM_DELLINK` | Self-addr bypass updates. Unique capture does not drop Active | LOCAL_OUT still classifies on sk_uid |
+| Interface appears | `RTM_NEWLINK` | Self-addr bypass updates. MUST NOT attach physical TC | No capture window |
 | Netlink socket overflows | `ENOBUFS` / `NLMSG_OVERRUN` | **Discard the batch and perform a complete new dump** (§10.4.1 item 2) | None (control-plane internal) |
-| Map update fails during a policy hot update | errno from `bpf_map_update_elem` | Keep the live epoch unchanged; record the error and **enqueue one complete convergence again**; do not unwind by mutating the live bank (§10.5) | New flows keep seeing the **complete old epoch**. A mixed epoch is a defect, not a benign window |
-| `publish_inactive` has no reserved control leaf | spare FD absent after freeze (or syscall failure on the swap) | `inactive_publish_failed`; do not report capturing; stop the engine; **do not `MAP_CREATE` on this path** | New flows should fail open once `active=0` is visible; if the swap itself failed, admitted TCP may still drop until a later successful inactive publish |
+| Map update fails during a policy hot update | errno from leftover `bpf_map_update_elem` | **Superseded as unique-path publish (C13).** Unique policy is `SET_BYPASS` then `SET_UIDS`. Keep the live ioctl tables unchanged on failure and enqueue one complete convergence | New flows keep seeing the complete old epoch |
+| `publish_inactive` has no reserved control leaf | leftover BPF spare FD | **Superseded (C13).** Unique inactive is clear UIDs / close semantics on `/dev/fluxrs`, not a frozen-leaf swap | New packets `NF_ACCEPT` once `live=0` or the UID table is empty |
 | The `disable` file metadata is neither success nor `NotFound` | `EIO` / `EACCES` / … | Treat as **Unreadable**: do not enable capture; `status` reports the path could not be observed (§11.1, §27.1.1) | Capture stays off. Not the same as "file absent" |
-| `uid_policy` exceeds 4096 or more than 1024 entries are simultaneously `SELECTED` | Count each separately | Reject the hot update and retain the current policy | No change |
+| `uid_policy` exceeds 4096 or more than 1024 entries are simultaneously `SELECTED` | Count each separately | Unique path cap is 1024 selected (`UID_SLOT_MAX`). The 4096 DRAINING ceiling is leftover. Reject the hot update and retain the current policy | No change |
 | Any bypass LPM exceeds 65536 | Count by address family; local addresses do not count toward the LPM | **Reject activation and report it**; do not silently discard entries | Direct |
 | Any self-address HASH exceeds 256 | Count exact addresses by address family | **Reject activation and report it**; do not silently discard entries | Direct |
 | Control socket receives a non-root request | `SO_PEERCRED.uid != 0` | Close the connection | Client EOF |
 | Control request exceeds 64 KiB | Read length | Close the connection | Same as above |
-| Decision storage allocation fails | Both calls to `bpf_sk_storage_get` return NULL | Current packet gets `TC_ACT_UNSPEC` (no stickiness) | This SYN goes Direct; later SYNs may be evaluated again (§2.2.1 final item) |
-| `flux_decision.magic` or `reserved` is corrupt | Validate on every read | `TC_ACT_SHOT` + `counters[DROP_CORRUPT]` | All later packets on this socket are dropped (no leak) |
-| Control snapshot ABI magic does not match | Validate on every `ctrl()` call | egress: admitted SHOT / unadmitted UNSPEC; ingress: SHOT | See §2.2 |
-| On a kernel < 6.5, assign targets a listener that has just been unhashed | **Undetectable** | None | One socket reference leaks. The §9.4 ordering narrows the window to the hundreds of microseconds between "engine crash → pidfd wakeup." **Known and accepted** (§9.2) |
+| Decision storage allocation fails | leftover `bpf_sk_storage_get` | **Superseded (C13).** Unique path has no SK_STORAGE on the app socket | This SYN would have gone Direct on the TC path |
+| `flux_decision.magic` or `reserved` is corrupt | leftover validate on every read | **Superseded (C13).** | All later packets on this socket were dropped on the TC path |
+| Control snapshot ABI magic does not match | leftover `ctrl()` | **Superseded (C13).** Unique gate is `live` plus ioctl tables | See §2.2 |
+| On a kernel < 6.5, assign targets a listener that has just been unhashed | leftover BPF assign window | **Superseded (C13).** Unique assign is `nf_tproxy` in process context | — |
 
 ## 23.3 Stop and crash
 
 | Scenario | Behavior | Residue |
 |---|---|---|
-| `fluxd stop` | publish `active=0` → `SIGTERM` engine → short deadline → `SIGKILL` → confirm via pidfd → exit normally (0) | veth/BPF/TC objects **remain** (deleted and recreated on the next start); service.sh does not restart after exit code 0 |
+| `fluxd stop` | clear UIDs / `live` semantics, `SIGTERM` engine → short deadline → `SIGKILL` → confirm via pidfd → exit normally (0) | `.ko` **remains**; leftover veth/TC deleted on the next start (§8.7 step 2). service.sh does not restart after exit code 0 |
 | Disable the module in the manager | The manager creates `/data/adb/modules/Flux-rs/disable`; inotify wakes the daemon, which then behaves as in the next row | Same as the next row; no reboot required |
-| `fluxd disable` | Create the same `disable`, publish `active=0`, and stop the engine; the daemon continues running and waiting for commands | Same as above; "disabled" does not mean network objects have been removed during the same boot |
+| `fluxd disable` | Create the same `disable`, clear UIDs, and stop the engine; the daemon continues running and waiting for commands | Same as above; "disabled" does not mean the `.ko` has been `delete_module`'d |
 | `SIGTERM` / `SIGINT` | Same as `stop` | Same as above |
-| The reactor receives `SIGKILL` | The kernel terminates the engine because of `PDEATHSIG=SIGKILL` → listener disappears → **new flows are Direct because listener lookup misses**; admitted TCP packets are dropped at ingress after redirect | TC filters + veth + rule + route all remain. **This is the critical fail-open path**: the remaining capture program cannot form a black hole because it first looks up the listener on every invocation |
-| The supervisor restarts the reactor (§13.2.2), after the 1/2/4/8/30 s backoff | §8.7 step 2 deletes every precisely owned residual object before rebuilding | None |
+| The reactor receives `SIGKILL` | `release` on `/dev/fluxrs` sets `live=0` before return; `PDEATHSIG=SIGKILL` kills the engine | New packets are Direct because `live=0`. Leftover `flxrs*` if any remain until next start. **This is the critical fail-open path** |
+| The supervisor restarts the reactor (§13.2.2), after the 1/2/4/8/30 s backoff | §8.7 step 2 deletes leftover owned objects; reopen `/dev/fluxrs` | None |
 | The supervisor itself is killed | Nothing changes for traffic: the reactor keeps running and keeps the lock, only unsupervised. A later `fluxd daemon` is rejected as a second instance | None |
 | Device reboots | All non-persistent kernel objects disappear naturally | None |
 | Module is uninstalled | `uninstall.sh` synchronously requests `fluxd stop`, then deletes only `/data/adb/flux-rs` | Kernel objects remain until reboot; **MUST NOT flush any system object** |
 
-**Invariant across the entire table**: `Inactive` proves only that `control.active=0` and new flows are no longer admitted; it does not prove that TC/veth/rule/route/map objects have been deleted. Before `status` reports "cleaned" or "no residue," it MUST have a **fresh actual enumeration** (TC dump, `RTM_GETRULE`, `RTM_GETROUTE`, `BPF_OBJ_GET_INFO_BY_FD`) proving that the objects are absent. If that cannot be proven, it MUST NOT make a cleanup claim and MUST include the first concrete error.
+**Invariant across the entire table**: `Inactive` proves only that new packets are no longer stolen (`live=0` or UIDs/listeners cleared); it does not prove that the `.ko` is gone, nor that leftover `flxrs*` have been deleted. Before `status` reports "cleaned" or "no residue," it MUST have a **fresh actual enumeration** proving those leftover identities are absent. If that cannot be proven, it MUST NOT make a cleanup claim and MUST include the first concrete error.
 
 ---
 
@@ -141,16 +141,9 @@ Every possible failure point specifies **how it is detected, what action is take
     "matched_entry": null              // 1-based position in the expanded list of the entry that caused a pause
   },                                   // The SSID itself never appears here (§29.5)
   "ifaces": [
-    { "name": "wlan0", "ifindex": 24, "arphrd": "ether",
-      "entry": "flx_cap_l2", "status": "active",
-      "prog_id": 118, "prog_tag": "a1b2c3d4e5f60718",
-      "pref": 2,                       // Preference actually occupied on this interface; selected per interface
-      "reachable": true },             // Verified by flx_verify; never means first in the dump
-    { "name": "rmnet_data0", "ifindex": 30, "arphrd": "rawip",
-      "entry": "flx_cap_l3", "status": "admitted",
-      "pref": 2, "…": null },          // reachable absent: liveness verification is not yet conclusive
-    { "name": "v4-rmnet_data0", "ifindex": 31, "arphrd": "none",
-      "status": "excluded", "reason": "clat_order_unverified" }
+    /* Leftover TC-path shape. Unique capture does not list physical
+       flx_cap_* / flx_verify rows; batch 4b states live [interfaces]
+       semantics. An empty array is honest when nothing leftover remains. */
   ],
   "counters": {                        // Unique path projects GET_STATUS; BPF slots stay 0
     "selected_seen": 20, "stolen": 18, "miss_listener": 2,
@@ -163,7 +156,7 @@ Every possible failure point specifies **how it is detected, what action is take
     "in_drop_no_listener": 0, "in_drop_assign": 0,
     "in_drop_parse": 0, "in_drop_snapshot": 0
   },
-  "sysctl": { "all.rp_filter": 0, "flxrs1.rp_filter": 0, "flxrs1.accept_local": 1 },
+  "sysctl": { },                       // leftover flxrs1 rp_filter is not a unique-path gate
   "warnings": [ /* See 24.3 */ ],
   "hints":    [ /* See 24.4 */ ],
   "last_error": null
