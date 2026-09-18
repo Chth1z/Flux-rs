@@ -1785,9 +1785,6 @@ impl Reactor {
             return;
         }
 
-        if let Some(policy) = candidate_policy.as_ref() {
-            self.dataplane.stage_interface_policy(&policy.desired);
-        }
         self.dataplane.converge(true);
         if let Some(error) = self.dataplane.status().error.clone() {
             self.logger
@@ -3357,9 +3354,6 @@ impl Reactor {
         let flux = self.flux_config_from_authority()?;
 
         let mut warnings = Vec::new();
-        if let Some(warning) = flux.interfaces_ignored_warning() {
-            warnings.push(warning.to_string());
-        }
         let selected_uids =
             if flux.apps_mode == flux_core::config::ListMode::Whitelist && flux.apps.is_empty() {
                 warnings.push("flux.toml selects no apps: nothing will be proxied".to_string());
@@ -3586,7 +3580,6 @@ impl Reactor {
             engine: engine_status,
             policy: self.dataplane.status().policy,
             ssid: self.ssid_status,
-            ifaces: self.dataplane.status().ifaces.clone(),
             counters,
             sysctl: self.dataplane.status().sysctl.clone(),
             warnings,

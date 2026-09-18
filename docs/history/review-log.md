@@ -1101,3 +1101,11 @@ SM-S9180 / `5.15.211-Qkernel-g7a72da9438` / KernelSU 3.3.0。安装前生产为 
 **实际：** 唯一数据面就绪是 kmod fd + `steal_ready`。等 TC 存活探针是在等永不发生的事件。
 
 **处置：** 删除 `attachment.rs`、`tc_verify_*`、Phase 6 TC 日志与 `begin_attachment`。leftover 身份删除迁到 `leftover.rs`。`start_phase6_attachment` 在 `kmod_ready` 时直接 `publish_active`。合同 §12.5.1 与模块树同步。不实现 TCX。不回退 iptables。
+
+### 0.6.64 rc.6 批 4：删除 `[interfaces]`；VPN 不叠加（2026-09-19）
+
+**原说法：** `[interfaces]` 仍解析并警告 `interfaces_ignored`；`status` 仍投影 `ifaces[]`；§3.5 按旧 TC「VPN TUN 上的原包」写。
+
+**实际：** 捕获身份是 UID。该表不执行。UID-only 偷包发生在系统 VPN TUN 之前。所有者锁定激进策略：出现即失败，无兼容键。
+
+**处置：** schema 去掉该表；解析失败点名「已删除，按 App UID 捕获」。出厂 `flux.toml` 无此表。`status` 去掉 `ifaces`。§2.2.3(5)、§3.5、§11.2、§27.2 就地改写。不买 `[uplink]`。不实现 TCX。不回退 iptables。

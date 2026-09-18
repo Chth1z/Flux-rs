@@ -136,40 +136,6 @@ impl Default for RootManagerStatus {
     }
 }
 
-/// Per-interface status (blueprint §24.1).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct IfaceStatus {
-    /// Interface name.
-    pub name: String,
-    /// Interface index.
-    pub ifindex: u32,
-    /// Link type, e.g. `ether` / `rawip` / `none`.
-    #[serde(skip_serializing_if = "Option::is_none", default)]
-    pub arphrd: Option<String>,
-    /// The capture entry attached, e.g. `flx_cap_l2`.
-    #[serde(skip_serializing_if = "Option::is_none", default)]
-    pub entry: Option<String>,
-    /// `active` / `excluded` / other stable status token (blueprint §24.2).
-    pub status: String,
-    /// The attached program's id, when active.
-    #[serde(skip_serializing_if = "Option::is_none", default)]
-    pub prog_id: Option<u32>,
-    /// The attached program's 8-byte tag, when active.
-    #[serde(skip_serializing_if = "Option::is_none", default)]
-    pub prog_tag: Option<String>,
-    /// The TC preference this interface's capture filter occupies. Chosen per
-    /// interface, so two interfaces on one device may differ (§8.5.3).
-    #[serde(skip_serializing_if = "Option::is_none", default)]
-    pub pref: Option<u16>,
-    /// Whether liveness verification established filter reachability. Absent
-    /// until reachability has actually been decided one way or the other.
-    #[serde(skip_serializing_if = "Option::is_none", default)]
-    pub reachable: Option<bool>,
-    /// A stable reason token when excluded (blueprint §24.2).
-    #[serde(skip_serializing_if = "Option::is_none", default)]
-    pub reason: Option<String>,
-}
-
 /// Privacy-preserving status for the conditional `[ssid]` dimension (§24.1).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SsidStatus {
@@ -278,8 +244,6 @@ pub struct Response {
     /// Conditional Wi-Fi activation status; null when `[ssid]` is empty.
     #[serde(default)]
     pub ssid: Option<SsidStatus>,
-    /// Per-interface status.
-    pub ifaces: Vec<IfaceStatus>,
     /// Summed data-plane counters.
     pub counters: Counters,
     /// Selected sysctl values, e.g. `all.rp_filter` (blueprint §24.1).
@@ -378,32 +342,6 @@ mod tests {
                 paused: false,
                 matched_entry: None,
             }),
-            ifaces: vec![
-                IfaceStatus {
-                    name: "wlan0".to_string(),
-                    ifindex: 24,
-                    arphrd: Some("ether".to_string()),
-                    entry: Some("flx_cap_l2".to_string()),
-                    status: "active".to_string(),
-                    prog_id: Some(118),
-                    prog_tag: Some("a1b2c3d4e5f60718".to_string()),
-                    pref: Some(2),
-                    reachable: Some(true),
-                    reason: None,
-                },
-                IfaceStatus {
-                    name: "v4-rmnet_data0".to_string(),
-                    ifindex: 31,
-                    arphrd: Some("none".to_string()),
-                    entry: None,
-                    status: "excluded".to_string(),
-                    prog_id: None,
-                    prog_tag: None,
-                    pref: None,
-                    reachable: None,
-                    reason: Some("clat_order_unverified".to_string()),
-                },
-            ],
             counters: Counters {
                 selected_seen: 41,
                 stolen: 38,
@@ -420,28 +358,6 @@ mod tests {
         assert!(!line.contains('\n'), "a frame must be a single line");
         let back: Response = from_line(&line).expect("deserialise");
         assert_eq!(response, back);
-    }
-
-    #[test]
-    fn reachable_preserves_all_three_wire_states() {
-        let absent: IfaceStatus = from_line(r#"{"name":"wlan0","ifindex":24,"status":"admitted"}"#)
-            .expect("decode absent reachability");
-        assert_eq!(absent.reachable, None);
-        assert!(!to_line(&absent).unwrap().contains("\"reachable\""));
-
-        let unreachable: IfaceStatus =
-            from_line(r#"{"name":"wlan0","ifindex":24,"status":"excluded","reachable":false}"#)
-                .expect("decode negative reachability");
-        assert_eq!(unreachable.reachable, Some(false));
-        assert!(to_line(&unreachable)
-            .unwrap()
-            .contains("\"reachable\":false"));
-
-        let reachable: IfaceStatus =
-            from_line(r#"{"name":"wlan0","ifindex":24,"status":"active","reachable":true}"#)
-                .expect("decode positive reachability");
-        assert_eq!(reachable.reachable, Some(true));
-        assert!(to_line(&reachable).unwrap().contains("\"reachable\":true"));
     }
 
     #[test]

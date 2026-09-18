@@ -61,10 +61,8 @@ pub fn describe_flux_error(e: &ConfigError) -> String {
         ConfigError::TooManyBypassV6(n) => format!("{n} IPv6 bypass prefixes exceed the limit"),
         ConfigError::DuplicateApp(app) => format!("app `{app}` is listed twice"),
         ConfigError::DuplicateBypass(prefix) => format!("CIDR `{prefix}` is listed twice"),
-        ConfigError::DuplicateInterface(name) => {
-            format!("interface `{name}` is listed twice")
-        }
         ConfigError::DuplicateSsid(_) => "an SSID entry is listed twice".to_string(),
+        ConfigError::RemovedTable { detail, .. } => detail.clone(),
         ConfigError::Selector(e) => describe_selector_error(e),
         ConfigError::Cidr(e) => describe_cidr_error(e),
         ConfigError::InvalidListPath(path) => {

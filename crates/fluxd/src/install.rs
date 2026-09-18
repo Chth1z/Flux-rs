@@ -503,7 +503,6 @@ mod tests {
                 },
                 policy: PolicyCounts::default(),
                 ssid: None,
-                ifaces: vec![],
                 counters: Counters::default(),
                 sysctl: Default::default(),
                 warnings: vec![],

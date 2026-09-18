@@ -426,11 +426,6 @@ mod tests {
                     status.engine.sockets_verified,
                     status.backoff_seconds,
                     status.last_error.clone(),
-                    status
-                        .ifaces
-                        .iter()
-                        .map(|iface| (iface.status.clone(), iface.reason.clone()))
-                        .collect::<Vec<_>>(),
                 ));
             }
             if Instant::now() >= deadline {

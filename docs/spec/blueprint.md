@@ -141,7 +141,9 @@ does not (`../governance.md` GOV-6.2).
 
 Hotspot, tethering, LAN ingress, bridging and forwarded traffic; inbound TCP
 server proxying; ICMP, ICMPv6, ESP and IPv6 jumbograms; nesting inside,
-taking over, or bypassing a VPN TUN; gateway, side-router, container and
+taking over, or bypassing a VPN TUN (selected apps' packets are stolen at
+`LOCAL_OUT` before they would enter that TUN; there is no switch to prefer
+the TUN); gateway, side-router, container and
 multi-netns deployments; nftables, iptables, a TPROXY-mark backend or any
 runtime backend selector; a TUN backend or a userspace TCP/IP stack; **any
 cgroup BPF attach**, including the child `SETSOCKOPT` and `POST_BIND` slots;
@@ -760,19 +762,19 @@ only (§8.1).
    sees the app's original leg, and sing-box's root outbound is a second
    leg. Flux does not falsify TrafficStats to cancel this out, so per-UID
    figures in Settings do not equal bytes on the physical link.
-5. **`[interfaces]` is not a capture gate.** Unique capture classifies on
+5. **`[interfaces]` is deleted.** Unique capture classifies on
    `sk_uid`, not on a physical name. At `NF_INET_LOCAL_OUT`,
    `nf_hook_state->out` is `skb_dst(skb)->dev` (the routed egress device);
    `skb->dev` is typically still unset until `ip_output` / `ip6_output`
    (**Verified**, Linux `net/ipv4/ip_output.c` `__ip_local_out` then
    `ip_output`). Filtering on `skb->dev` would therefore be the wrong
    identity. Flux does **not** filter on `state->out` either: the product
-   sentence is UID, not iface. `[interfaces]` remains in the schema so an
-   rc.3 file still parses. A non-empty list MUST warn
-   `interfaces_ignored` and MUST NOT change steal. Empty blacklist is the
-   shipped default and matches "do not filter". The superseded **clsact
-   churn window** is gone for capture; leftover `flx_` filters are still
-   deleted on cold start.
+   sentence is UID, not iface. A `flux.toml` that still contains
+   `[interfaces]` MUST fail to parse, naming the table and stating that
+   capture is by app UID. The table MUST NOT be a compatibility key, MUST
+   NOT move into `advanced.toml`, and MUST NOT change steal. The superseded
+   **clsact churn window** is gone for capture; leftover `flx_` filters are
+   still deleted on cold start.
 6. **Proxied traffic loses the app's DSCP marking.** Stolen packets never
    reach physical egress classifiers (`dscpPolicy` at pref 5,
    `DscpPolicyTracker.java:50-51`). sing-box's **outbound leg** still
@@ -889,7 +891,7 @@ not a larger default.
 
 **Interface identity** is `state->out`, not `skb->dev` (§2.2.3(5)). It is not
 consulted. `steal_in_dev` falling back to `skb->dev` / dst / `lo` is the
-`nf_tproxy` in-device for lookup, not `[interfaces]` policy.
+`nf_tproxy` in-device for lookup, not a per-interface policy table.
 
 ---
 
@@ -1042,16 +1044,19 @@ verification of §8.5.4, on this interface, and nowhere else.
 
 ## 3.5 VPN and TUN
 
-- When an app uses a VPN, its original packet is on the VPN TUN. Flux excludes
-  all generic TUN and TAP devices.
-- What appears on the physical interface afterwards is the VPN provider's outer
-  socket, usually no longer the original app's UID.
-- Always-on and lockdown VPNs remain Android's business. Flux offers no hidden
-  switch to "take precedence over the VPN".
-- If a VPN coming up migrates an established Flux TCP flow onto an excluded TUN,
-  that flow leaves the range over which Flux can enforce stickiness
-  (§2.2.3(1)). Flux does not attach a drop-only program to the VPN TUN to
-  compensate.
+- Unique capture steals a selected app's packet at `NF_INET_LOCAL_OUT` **before**
+  that packet would enter a system VPN TUN. The two do not compose: a selected
+  app does not ride the VPN. An app that must use the system VPN is removed from
+  `[apps]`. There is no "VPN first" switch.
+- Flux excludes generic TUN and TAP devices as leftover identities of the
+  previous dataplane. It does not attach to a VPN TUN.
+- What a VPN provider's own UID sends afterwards is that provider's outer
+  socket, usually no longer the original app's UID, and is classified on that
+  UID like any other app.
+- Always-on and lockdown VPNs remain Android's business.
+- Established TCP that later migrates onto a VPN TUN after unselect is out of
+  Flux's stickiness range; `SOCK_DESTROY` applies at unselect (§7.6). Flux does
+  not attach a drop-only program to the VPN TUN to compensate.
 
 ## 3.6 Explicit networks and outbound identity
 
@@ -2412,7 +2417,8 @@ section rather than borrow it.
 ## 8.6 Interface admission
 
 **Superseded as a capture gate (C13, §0.6.56).** Unique `LOCAL_OUT` does not consult
-`skb->dev` or `state->out` for `[interfaces]`. The table is leftover language.
+`skb->dev` or `state->out` for an interface-name list. `[interfaces]` is
+removed from the schema (§2.2.3(5)).
 
 Interfaces that might carry this host's output are collected from live
 rtnetlink link, address and route events. **Names are never hardcoded.**
@@ -3116,15 +3122,12 @@ list = []
 # whitelist = capture only the listed destinations
 mode = "blacklist"
 list = ["100.64.0.0/10", "@chnroute.txt"]
-
-[interfaces]
-# Parsed so rc.3 files still load. LOCAL_OUT does not capture by interface
-# name; a non-empty list is ignored and fluxd warns interfaces_ignored.
-mode = "blacklist"
-list = []
 ```
 
-§29.1 adds `[ssid]` as a fourth dimension in the same shape.
+A `[interfaces]` table MUST fail to parse, naming the table and stating that
+capture is by app UID (§2.2.3(5)). It is not a fourth dimension.
+
+§29.1 adds `[ssid]` as a third traffic-selection dimension in the same shape.
 
 Node inputs use `[nodes] sources` (§28.2.2), without a mode: sources contribute
 nodes rather than matching traffic. Remote subscriptions, inline sharing URIs
@@ -3895,7 +3898,7 @@ to meet it rather than to argue it is minor.
 | Timing problem | How it presents | Handling |
 |---|---|---|
 | `/data` not yet decrypted — FBE, user has not unlocked | `/data/adb/flux-rs` is reachable because `/data/adb` is device-encrypted, but **configuration in the credential-encrypted area would be unreadable** | The state root is fixed at `/data/adb/flux-rs`, in the DE area, so this cannot arise. Placing configuration under `/data/user/0/...` is **forbidden** |
-| Network not up yet | no candidate interface at all | Enter `Inactive` normally and wait for rtnetlink. **This is not an error**: `last_error` stays null and `ifaces` is an empty array |
+| Network not up yet | no default route yet | Enter `Inactive` normally and wait for rtnetlink. **This is not an error**: `last_error` stays null |
 | `packages.list` not yet written | may be absent very early on a first boot | Stay `Inactive` with the reason recorded; inotify watches its **parent directory**, because the file is replaced atomically and a watch on the file alone would miss the event |
 | `sys.boot_completed` not set | irrelevant here — §11.3 removed the dependency on binder and `cmd package` | Nothing to wait for. **This is D8's principal benefit**, and it is why no retry state machine exists for startup ordering |
 | SELinux still moving permissive to enforcing | a BPF load may succeed then fail, or the reverse | No special handling. A failure means `Inactive`, and the next rtnetlink or inotify event retries |
@@ -4313,10 +4316,11 @@ mode = "blacklist"        # blacklist = do not activate on a listed SSID
 list = ["MyHome", "@ssid.txt"]
 ```
 
-This is the fourth dimension to reuse the same allow/deny idiom of §11.2, with
-the same `@file` reference and the same meaning for an empty list. A user who
-has understood one of them has understood all four, which is the point of
-spending a fourth dimension on the same shape rather than inventing a switch.
+This is the third traffic-selection dimension to reuse the same allow/deny
+idiom of §11.2, with the same `@file` reference and the same meaning for an
+empty list. A user who has understood `[apps]` or `[cidr]` has understood
+this one, which is the point of spending a dimension on the same shape
+rather than inventing a switch.
 
 An entry matches a connected station interface's SSID **byte for byte**, the
 entry taken as UTF-8 — no wildcards, no case folding. A Wi-Fi name is an

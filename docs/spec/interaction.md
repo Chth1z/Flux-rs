@@ -96,7 +96,7 @@ Three implementation constraints: compare before writing and do not write when t
 
 **Everything under `config/` is yours; nothing under `run/` is.** This boundary is the entire configuration model:
 
-- `config/flux.toml`: which apps are selected, which destinations are Direct, and where nodes come from. `[interfaces]` is parsed and ignored as a capture gate (§2.2.3(5));
+- `config/flux.toml`: which apps are selected, which destinations are Direct, and where nodes come from. `[interfaces]` is not a key: its presence is a parse failure (§2.2.3(5));
 - `config/advanced.toml`: fetch, refinement, group matching and log retention (§11.2.4), with no duplicate fields or override order between files;
 - `config/template.json`: the sing-box configuration template—the DNS, routing rules, and selector skeleton. **This is what you edit**, not the file the engine actually runs;
 - `run/sing-box.<gen>.json`: generated from the template + raw subscription, one read-only file per generation, deleted when the generation changes.
@@ -238,31 +238,9 @@ Human-readable output MUST include at least:
 - `GET_STATUS` counters (`selected_seen`, `stolen`, `miss_listener`, `miss_queue`, `miss_prepare`, `miss_dst`) when the kmod is observed;
 - current warnings, hints, and the first concrete error.
 
-Per-interface `flx_cap_*` / `pref` / `reachable` lines are leftover of the TC path. Unique capture does not attach on a physical name; `[interfaces]` is **not** a capture gate (§2.2.3(5)). Human-readable output MUST NOT require a physical `flx_verify` row to report `Active`, and MUST NOT print `[interfaces]` mode as if it admitted packets.
+Unique capture does not attach on a physical name. Human-readable output MUST NOT print per-interface `flx_cap_*` / `pref` / `reachable` rows, and MUST NOT print an `[interfaces]` mode. A `flux.toml` that still contains `[interfaces]` fails to parse (§2.2.3(5)).
 
 `Active` requires the engine generation to be committed, userspace `active=1`, `/dev/fluxrs` open, and `steal_ready`. When the module is missing or `steal_ready=0`, the top-level state is `Inactive` with a `lkm_*` reason. Losing a physical interface does **not** leave Active.
-
-In JSON, `ifaces[].pref` is the preference actually occupied by that interface's
-capture filter, selected per interface (§8.5.3). **It MUST NOT be cached as a
-device-wide constant** — on one device cellular and Wi-Fi can differ.
-
-The field naming reachability is `reachable`, and it is **tri-state: absent is
-not `false`**.
-
-| Value | Meaning | Human-readable output |
-|---|---|---|
-| absent | No conclusion yet: `flx_verify` has no result, or the dump itself failed | `reachability unverified` |
-| `true` | Liveness verification saw a packet, or an existing owned filter passed the identity and preceding-snapshot review | `reachable` |
-| `false` | Definitively unreachable: chain shadowing, identity drift, or attach failure | `not reachable` |
-
-The distinction between absent and `false` is what keeps "the user was not online
-during the window" from being reported as "a vendor filter is shadowing us"
-(§8.5.4). Collapsing them would make the most common benign case
-indistinguishable from the failure the check exists to find.
-
-Human-readable output uses the reachability wording throughout and **MUST NOT
-contain "first applicable"** — dump position never established this, and the
-earlier field name asserted that it did.
 
 ### 27.3.4 Exit codes
 

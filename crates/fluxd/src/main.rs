@@ -217,9 +217,6 @@ fn dispatch(command: &str, rest: &[String]) -> ExitCode {
             };
             println!("wifi:       {wifi}");
         }
-        for iface in &response.ifaces {
-            println!("interface:  {}", describe_iface(iface));
-        }
         let counters = &response.counters;
         if counters.kmod_observed() {
             println!(
@@ -242,26 +239,6 @@ fn dispatch(command: &str, rest: &[String]) -> ExitCode {
         for hint in &response.hints {
             println!("hint:       {hint}");
         }
-    }
-
-    /// One line per candidate interface with tri-state reachability (§27.3.3).
-    fn describe_iface(iface: &flux_core::control_wire::IfaceStatus) -> String {
-        let mut detail = Vec::new();
-        if let Some(entry) = &iface.entry {
-            detail.push(entry.clone());
-        }
-        if let Some(pref) = iface.pref {
-            detail.push(format!("pref {pref}"));
-        }
-        match iface.reachable {
-            Some(true) => detail.push("reachable".to_string()),
-            Some(false) => detail.push("not reachable".to_string()),
-            None => detail.push("reachability unverified".to_string()),
-        }
-        if let Some(reason) = &iface.reason {
-            detail.push(reason.clone());
-        }
-        format!("{} {} ({})", iface.name, iface.status, detail.join(", "))
     }
 
     let layout = Layout::product();

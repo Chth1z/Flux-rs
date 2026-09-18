@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use flux_core::abi::{self, FaultKey, LpmV4Key, LpmV6Key};
 use flux_core::cidr::{Ipv4Cidr, Ipv6Cidr};
 use flux_core::config::ListMode;
-use flux_core::control_wire::{Counters, IfaceStatus, PolicyCounts};
+use flux_core::control_wire::{Counters, PolicyCounts};
 use flux_core::policy_epoch::{self, PolicyEpoch};
 
 use crate::bpf;
@@ -100,7 +100,6 @@ pub struct DataplaneStatus {
     pub active: bool,
     pub kmod_ready: bool,
     pub attachment_ready: bool,
-    pub ifaces: Vec<IfaceStatus>,
     pub sysctl: BTreeMap<String, i64>,
     pub policy: PolicyCounts,
     pub warnings: Vec<String>,
@@ -230,9 +229,6 @@ impl Manager {
         });
         Ok(self.default_route_ready)
     }
-
-    /// No-op: unique capture has no interface dimension.
-    pub fn stage_interface_policy(&mut self, _desired: &DesiredPolicy) {}
 
     pub fn fault_fd(&self) -> Option<RawFd> {
         None

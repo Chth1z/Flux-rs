@@ -27,12 +27,6 @@ list = []
 mode = "blacklist"
 list = []
 
-[interfaces]
-# 仍解析是为了兼容旧文件。LOCAL_OUT 不按网卡捕获；
-# 非空清单会被忽略，并警告 interfaces_ignored。
-mode = "blacklist"
-list = []
-
 [ssid]
 # 名字须与手机 Wi-Fi 设置里显示的名字逐字相同；没连 Wi-Fi 时此表不起作用。
 mode = "blacklist"

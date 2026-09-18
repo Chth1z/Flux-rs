@@ -90,9 +90,6 @@ fn check_flux_toml(layout: &Layout, report: &mut CheckReport) -> Option<FluxConf
             .push("flux.toml selects no apps: nothing will be proxied".to_string());
     }
     check_selectors(&config, report);
-    if let Some(warning) = config.interfaces_ignored_warning() {
-        report.warnings.push(warning.to_string());
-    }
     Some(config)
 }
 

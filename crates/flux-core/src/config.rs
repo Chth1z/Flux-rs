@@ -21,7 +21,7 @@ use crate::selector::{compose_uid, AppSelector, PackageIndex, SelectorError};
 /// Largest accepted flux.toml or referenced list file, in bytes (§11.2.3).
 pub const MAX_CONFIG_BYTES: usize = 256 * 1024;
 
-const TOP_LEVEL_KEYS: &[&str] = &["apps", "cidr", "interfaces", "ssid", "nodes"];
+const TOP_LEVEL_KEYS: &[&str] = &["apps", "cidr", "ssid", "nodes"];
 const DIMENSION_KEYS: &[&str] = &["mode", "list"];
 const FETCH_KEYS: &[&str] = &["interval", "timeout", "retries", "user_agent"];
 const REFINEMENT_KEYS: &[&str] = &["exclude_pattern", "rename", "strip_emoji", "max_tag_length"];
@@ -191,10 +191,15 @@ pub enum ConfigError {
     DuplicateApp(String),
     /// The same prefix appeared twice after canonicalisation.
     DuplicateBypass(String),
-    /// The same interface appeared twice.
-    DuplicateInterface(String),
     /// The same SSID appeared twice.
     DuplicateSsid(String),
+    /// A table the current schema deleted; the message names the replacement.
+    RemovedTable {
+        /// The deleted table name, without brackets.
+        name: String,
+        /// User-facing instruction naming capture identity.
+        detail: String,
+    },
     /// A selector could not be parsed or resolved.
     Selector(SelectorError),
     /// A CIDR could not be parsed.
@@ -254,12 +259,6 @@ pub struct FluxConfig {
     pub bypass_v4: Vec<Ipv4Cidr>,
     /// User IPv6 policy prefixes, excluding the fixed safety set.
     pub bypass_v6: Vec<Ipv6Cidr>,
-    /// Direction of the interface-name list. Parsed for upgrade compatibility;
-    /// unique capture does not use it as a gate (§2.2.3(5)).
-    pub interfaces_mode: ListMode,
-    /// Exact interface names. Empty is the shipped default. A non-empty list
-    /// is ignored at steal time and MUST be warned (§2.2.3(5)).
-    pub interfaces: Vec<String>,
     /// Direction of the conditional-activation SSID list (§29.1).
     pub ssid_mode: ListMode,
     /// Exact SSIDs compared byte-for-byte by the daemon (§29.1).
@@ -278,8 +277,6 @@ impl Default for FluxConfig {
             cidr_mode: ListMode::Blacklist,
             bypass_v4: Vec::new(),
             bypass_v6: Vec::new(),
-            interfaces_mode: ListMode::Blacklist,
-            interfaces: Vec::new(),
             ssid_mode: ListMode::Blacklist,
             ssids: Vec::new(),
             nodes: NodeConfig::default(),
@@ -289,18 +286,6 @@ impl Default for FluxConfig {
 }
 
 impl FluxConfig {
-    /// `[interfaces]` is not a LOCAL_OUT capture gate. A non-empty list is a
-    /// written policy the hook will not execute.
-    pub fn interfaces_ignored_warning(&self) -> Option<&'static str> {
-        if self.interfaces.is_empty() {
-            None
-        } else {
-            Some(
-                "interfaces_ignored: [interfaces] is not a capture gate on LOCAL_OUT; listed names do not admit or exclude packets",
-            )
-        }
-    }
-
     /// Parses a configuration that does not use @file references.
     pub fn parse(bytes: &[u8]) -> Result<Self, ConfigError> {
         Self::parse_with_list_files(bytes, |path| {
@@ -328,12 +313,11 @@ impl FluxConfig {
     ) -> Result<Self, ConfigError> {
         let value = parse_document(bytes)?;
         let table = value.as_table().expect("TOML document is a table");
+        reject_removed_tables(table)?;
         reject_unknown_keys(table, "", TOP_LEVEL_KEYS)?;
 
         let (apps_mode, raw_apps) = dimension(table, "apps", ListMode::Blacklist, &mut read_file)?;
         let (cidr_mode, raw_cidrs) = dimension(table, "cidr", ListMode::Blacklist, &mut read_file)?;
-        let (interfaces_mode, raw_interfaces) =
-            dimension(table, "interfaces", ListMode::Blacklist, &mut read_file)?;
         let (ssid_mode, raw_ssids) = dimension(table, "ssid", ListMode::Blacklist, &mut read_file)?;
         let (bypass_v4, bypass_v6) = parse_cidrs(&raw_cidrs)?;
 
@@ -345,10 +329,8 @@ impl FluxConfig {
             cidr_mode,
             bypass_v4,
             bypass_v6,
-            interfaces_mode,
-            interfaces: parse_interfaces(&raw_interfaces)?,
             ssid_mode,
-            ssids: deduplicate_strings(&raw_ssids, true)?,
+            ssids: deduplicate_strings(&raw_ssids)?,
             nodes,
             log,
         })
@@ -554,29 +536,25 @@ fn parse_cidrs(raw: &[String]) -> Result<(Vec<Ipv4Cidr>, Vec<Ipv6Cidr>), ConfigE
     Ok((v4, v6))
 }
 
-fn parse_interfaces(raw: &[String]) -> Result<Vec<String>, ConfigError> {
-    for name in raw {
-        if name.is_empty() || name.len() >= 16 || name.contains('/') || name.contains('\0') {
-            return Err(ConfigError::InvalidValue(format!(
-                "interface name '{name}' is not canonical"
-            )));
-        }
-    }
-    deduplicate_strings(raw, false)
-}
-
-fn deduplicate_strings(raw: &[String], ssid: bool) -> Result<Vec<String>, ConfigError> {
+fn deduplicate_strings(raw: &[String]) -> Result<Vec<String>, ConfigError> {
     let mut seen = BTreeSet::new();
     for entry in raw {
         if !seen.insert(entry.clone()) {
-            return Err(if ssid {
-                ConfigError::DuplicateSsid(entry.clone())
-            } else {
-                ConfigError::DuplicateInterface(entry.clone())
-            });
+            return Err(ConfigError::DuplicateSsid(entry.clone()));
         }
     }
     Ok(raw.to_vec())
+}
+
+fn reject_removed_tables(table: &toml::value::Table) -> Result<(), ConfigError> {
+    if table.contains_key("interfaces") {
+        return Err(ConfigError::RemovedTable {
+            name: "interfaces".to_string(),
+            detail: "[interfaces] was removed; capture is by app UID. Delete this table."
+                .to_string(),
+        });
+    }
+    Ok(())
 }
 
 /// Parses TOML without returning source lines or embedded credentials in errors.
@@ -1071,9 +1049,6 @@ list = ["0:com.example.browser"]
 [cidr]
 mode = "blacklist"
 list = ["192.0.2.0/24", "2001:db8:10::/48"]
-[interfaces]
-mode = "blacklist"
-list = ["tun0"]
 [ssid]
 mode = "whitelist"
 list = ["Office"]
@@ -1099,17 +1074,17 @@ max_tag_length = 48
         assert_eq!(config.apps[0].canonical(), "0:com.example.browser");
         assert_eq!(config.bypass_v4[0].to_string(), "192.0.2.0/24");
         assert_eq!(config.bypass_v6[0].to_string(), "2001:db8:10::/48");
-        assert_eq!(config.interfaces, ["tun0"]);
-        assert_eq!(
-            config.interfaces_ignored_warning(),
-            Some(
-                "interfaces_ignored: [interfaces] is not a capture gate on LOCAL_OUT; listed names do not admit or exclude packets"
-            )
-        );
-        assert_eq!(FluxConfig::default().interfaces_ignored_warning(), None);
         assert_eq!(config.ssid_mode, ListMode::Whitelist);
         assert_eq!(config.nodes.fetch.timeout, 5);
         assert_eq!(FluxConfig::parse(b"").unwrap(), FluxConfig::default());
+        assert_eq!(
+            FluxConfig::parse(b"[interfaces]\nlist = [\"tun0\"]\n").unwrap_err(),
+            ConfigError::RemovedTable {
+                name: "interfaces".to_string(),
+                detail: "[interfaces] was removed; capture is by app UID. Delete this table."
+                    .to_string(),
+            }
+        );
     }
 
     #[test]

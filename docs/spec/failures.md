@@ -140,11 +140,6 @@ Every possible failure point specifies **how it is detected, what action is take
     "paused": false,                   // The dimension is holding Flux Inactive (§29.5)
     "matched_entry": null              // 1-based position in the expanded list of the entry that caused a pause
   },                                   // The SSID itself never appears here (§29.5)
-  "ifaces": [
-    /* Leftover TC-path shape. Unique capture does not list physical
-       flx_cap_* / flx_verify rows; unique capture does not list physical
-       capture filters. [interfaces] is not a gate (§2.2.3(5)). */
-  ],
   "counters": {                        // GET_STATUS only; there is no BPF counter home
     "selected_seen": 20, "stolen": 18, "miss_listener": 2,
     "miss_queue": 0, "miss_prepare": 0, "miss_dst": 0
@@ -162,7 +157,7 @@ The presence of `/data/adb/modules/Flux-rs/disable` means the desired state is d
 
 ## 24.2 Error code naming rules
 
-`last_error` and `ifaces[].reason` MUST always use **stable identifiers** in `snake_case`, optionally followed by `:` and a concrete value. These two fields **MUST NOT** contain free text (free text belongs in `warnings`). The defined set is exactly the values present in the two §23 tables; any addition MUST update §23 at the same time.
+`last_error` MUST always use **stable identifiers** in `snake_case`, optionally followed by `:` and a concrete value. This field **MUST NOT** contain free text (free text belongs in `warnings`). The defined set is exactly the values present in the two §23 tables; any addition MUST update §23 at the same time.
 
 Four prefix classes support routing:
 
@@ -170,12 +165,10 @@ Four prefix classes support routing:
 |---|---|---|
 | `unsupported_*` | Device capability is insufficient; retrying is useless | `unsupported_page_size:16384` |
 | `*_conflict` | Another owner's object occupies the slot; manual intervention is required | `rule_conflict:priority 100 occupied` |
-| `*_failed` / `<syscall>:<errno>` | Operation failed and may be retryable | `prog_load:flx_cap_l2:EACCES` |
-| `excluded(<reason>)` | One interface is excluded while the others continue working | `excluded(tc_chain_shadowed)` |
+| `*_failed` / `<syscall>:<errno>` | Operation failed and may be retryable | `lkm_init:ENOENT` |
+| `flux_config_invalid` | The main file failed the live schema | detail names `[interfaces]` when that deleted table is present |
 
-`identity_drift` means the attachment identity, or a previously verified snapshot of the filters ahead of ours, no longer holds. It replaces the token `not_first_applicable`, whose name asserted something dump position never established. Human-facing text says "unreachable" or "reverification required", and **MUST NOT claim Flux has to be the first dump entry**.
-
-`ifaces[].reachable` is tri-state, and omission carries meaning: an absent field means no conclusion has been reached — `flx_verify` has no result yet, or the interface was never observed because of a condition such as `tc_dump_failed`; `true` means reachability was verified; `false` means it was definitively found unreachable through shadowing, identity drift or attach failure. **Absence MUST NOT be read as `false`**, because that would report "the user was not online during the window" as "a vendor filter is shadowing us" — the benign case and the failure the check exists to find.
+Unique capture has no `ifaces[]` array. Per-interface `reachable` / `pref` / `flx_verify` rows were the TC path and MUST NOT appear in `status`. `identity_drift` remains a leftover delete token for `flx_` filters, not a capture-gate reason.
 
 ## 24.3 Warnings that MUST be produced
 
