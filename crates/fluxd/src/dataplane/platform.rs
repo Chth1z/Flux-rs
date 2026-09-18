@@ -313,8 +313,9 @@ impl Manager {
                 .status()
                 .map_err(|error| DataplaneError::io("lkm_status", error))?;
             return Ok(Counters {
-                egress_listener_miss: status.miss_listener,
-                in_assign_tcp: status.stolen,
+                selected_seen: status.selected_seen,
+                stolen: status.stolen,
+                miss_listener: status.miss_listener,
                 ..Counters::default()
             });
         }
@@ -346,6 +347,7 @@ impl Manager {
             in_drop_assign: read(Counter::InDropAssign)?,
             in_drop_parse: read(Counter::InDropParse)?,
             in_drop_snapshot: read(Counter::InDropSnapshot)?,
+            ..Counters::default()
         })
     }
 }

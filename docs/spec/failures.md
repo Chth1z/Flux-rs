@@ -152,13 +152,14 @@ Every possible failure point specifies **how it is detected, what action is take
     { "name": "v4-rmnet_data0", "ifindex": 31, "arphrd": "none",
       "status": "excluded", "reason": "clat_order_unverified" }
   ],
-  "counters": {                        // Sum of the PERCPU_ARRAY from §6.1
-    "admit_tcp": 41, "direct_tcp": 190, "admit_udp": 388,
+  "counters": {                        // Unique path projects GET_STATUS; BPF slots stay 0
+    "selected_seen": 20, "stolen": 18, "miss_listener": 2,
+    "admit_tcp": 0, "direct_tcp": 0, "admit_udp": 0,
     "drop_inactive": 0, "drop_stale_gen": 0, "drop_handoff": 0,
     "drop_selected_fragment": 0, "drop_corrupt": 0, "decision_alloc_fail": 0,
-    "egress_listener_miss": 2,
-    "in_assign_tcp": 41, "in_assign_udp": 388,
-    "in_pass_established": 5120, "in_pass_fragment": 0,
+    "egress_listener_miss": 0,
+    "in_assign_tcp": 0, "in_assign_udp": 0,
+    "in_pass_established": 0, "in_pass_fragment": 0,
     "in_drop_no_listener": 0, "in_drop_assign": 0,
     "in_drop_parse": 0, "in_drop_snapshot": 0
   },
@@ -215,10 +216,13 @@ The opposite of zero observability is not "print more numbers"; it is to **perfo
 |---|---|
 | `admit_* > 0` and `in_drop_assign > 0` | `"assign is failing; if this is 100% the engine listener may have SO_REUSEPORT (kernels < 6.5 reject it)"` |
 | `admit_* > 0` and `in_drop_no_listener > 0` | `"packets reached LOCAL_OUT but no listener was found; engine may be restarting"` |
-| `egress_listener_miss > 0` and `admit_* == 0` | `"nothing is being captured because the engine listener is absent"` |
+| `miss_listener > 0` and `stolen == 0` and `selected_seen > 0` | `"selected packets missed the TPROXY listener; the engine may have been restarting"` |
+| `miss_listener > 0` and `stolen > 0` | `"some selected packets missed the TPROXY listener after others were handed off"` |
+| `egress_listener_miss > 0` and `admit_* == 0` and `stolen == 0` | `"nothing is being captured because the engine listener is absent"` |
 | `direct_tcp > 0` and `admit_tcp == 0` | `"selected UIDs are matching but every first SYN chose DIRECT; check the [cidr] mode and list, and active"` |
 | All counters are 0 and `state == Active` | `"no selected traffic observed; verify the app list resolves to the UIDs you expect"` |
 | `drop_selected_fragment > 0` | `"selected-app IP fragments with no TCP decision are dropped by design (§7.3); large DNS/QUIC payloads may fail"` |
+| `stolen > 0` | Capture is happening. **MUST NOT** produce the absent-listener or no-traffic hints |
 | `in_pass_established` is much greater than `in_assign_tcp` | Normal (one assign and many passes per connection). **Produce no hint**; this row exists only to prevent a false positive |
 
 ---

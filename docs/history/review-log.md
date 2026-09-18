@@ -999,3 +999,11 @@ SM-S9180 / `5.15.211-Qkernel-g7a72da9438` / KernelSU 3.3.0。安装前生产为 
 **原说法：** rc.5 只做完善（清遗留、按根因修）。本机 LOCAL_OUT 已是最短解，不再换捕获点。
 
 **判定：** 所有者要求本轮同时包含技术创新、优化和更深层次思考，仍锁在这条 TX→RX 通路上。创新合格形状写进 `plan/rc5.md` §2：TX→RX 不变量目录、出接口在 `skb->dev` 上的语义、选中路径分段成本、进程上下文投递调度；禁止钩子内 deliver、禁止 kmod DRAINING、禁止为热点挂 `FORWARD`。证伪进 `review-log`，未测百分比不进合同。增加批 4b。不实现 TCX。不回退 iptables。
+
+### 0.6.52 rc.5 批 1：`status` 投影 `GET_STATUS`（2026-09-18）
+
+**原说法：** `fluxd status` 把 kmod `stolen` 塞进 BPF `assigned tcp`，`admit_*=0` 时谎称 listener 不在。观察应只有一个家：`GET_STATUS` 的 `selected_seen` / `stolen` / `miss_listener`。
+
+**实测：** `Counters` 增加同名字段；kmod `counters()` 不再别名到 `in_assign_tcp` / `egress_listener_miss`。`stolen>0` 时不走「engine listener is absent」。宿主 `status_hints_follow_the_documented_counter_combinations` 锁住组合。SM-S9180 换新 `fluxd` 后 `Active`、引擎 4/4、`kmod: seen 43, stolen 20, miss 0`，无 `traffic: assigned` 行，无 listener-absent hint。未 nsenter、未 `setenforce 0`。未改 `.ko`。
+
+**处置：** 批 1 观察语言已切到 kmod。下一批删创建 veth / 物理 TC 的代码，保留 leftover 清理。不实现 TCX。不回退 iptables。

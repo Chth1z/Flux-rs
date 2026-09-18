@@ -28,7 +28,7 @@
 | 代码 | `dataplane::Manager` 仍含 `create_veth` / peer clsact / pref 100 / `validate_rp_filter` / `ensure_inactive_runtime`；`bpf_ready` 名不副实；Phase 5/6 以 skip 当绿 |
 | 合同 | 蓝图 §7.3–§7.5、§8.1–§8.6、§8.5.4 `flx_verify` 仍是主文；C13 只是夹注。§7.6 `DRAINING`+SK_STORAGE 与 kmod `SET_UIDS`+`SOCK_DESTROY` 并存 |
 | 投影 | `guide/architecture.md` 整页还是 `flx_cap_*` → `flxrs0` → `flxrs1` |
-| 观察 | `fluxd status` 把 kmod `stolen` 塞进 BPF `assigned tcp`，`admit_*=0` 时谎称 listener 不在（§0.6.48） |
+| 观察 | 已改（§0.6.52）：`status` 打印 kmod `seen`/`stolen`/`miss`；`stolen>0` 不再谎称 listener 不在 |
 
 这不是风格问题。PHIL-4：同一事实两个可写的家，下一个会话会按旧文把 veth 接回去。
 
@@ -100,7 +100,7 @@ BPF 分类器不再是数据面。产品二进制不再为一条走不到的路�
 | 顺序 | 做什么 | 退出条件 |
 |---|---|---|
 | **0** | 本文；进度指向本文件 | 主题含完善、优化、本路更深探索。**不改运行中数据面** |
-| **1** | 观察只有一个家：`fluxd status` / hints 投影 kmod `GET_STATUS` | `stolen`/`selected_seen`/`miss_*` 不再冒充 BPF `assigned`/`admit`。宿主测试锁住映射 |
+| **1** | 观察只有一个家：`fluxd status` / hints 投影 kmod `GET_STATUS` | 已落地 §0.6.52。`stolen`/`selected_seen`/`miss_*` 不再冒充 BPF `assigned`/`admit` |
 | **2** | 删除创建 veth/物理 TC/RPDB 100/table 20260/`rp_filter` 启动门的代码。保留按身份清 leftover | `Manager` 热路径调不到 `create_veth`。`bpf_ready` 改名或删除。Linux clippy 不靠死代码过关 |
 | **3** | 合同与投影折成现行通路。veth 算法条款标明 superseded，不删号 | 读者不必叠 C13 夹注。`guide/architecture.md` 画 LOCAL_OUT。`doc-check` 绿 |
 | **4** | 钩子加深：失败原因、队列溢出可见、只编 stage 6、§7.6 只讲 `SET_UIDS`+`SOCK_DESTROY` | `miss_*` 分计数；队列满可见；设备上至少一次真实取消勾选的 `SOCK_DESTROY` 结果 |

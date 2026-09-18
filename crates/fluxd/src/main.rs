@@ -227,14 +227,27 @@ fn dispatch(command: &str, rest: &[String]) -> ExitCode {
             println!("interface:  {}", describe_iface(iface));
         }
         let counters = &response.counters;
-        println!(
-            "traffic:    tcp {} captured / {} direct, udp {} captured; assigned {} tcp / {} udp",
-            counters.admit_tcp,
-            counters.direct_tcp,
-            counters.admit_udp,
-            counters.in_assign_tcp,
-            counters.in_assign_udp
-        );
+        if counters.kmod_observed() {
+            println!(
+                "kmod:       seen {}, stolen {}, miss {}",
+                counters.selected_seen, counters.stolen, counters.miss_listener
+            );
+        }
+        let bpf_traffic = counters.admit_tcp
+            + counters.direct_tcp
+            + counters.admit_udp
+            + counters.in_assign_tcp
+            + counters.in_assign_udp;
+        if bpf_traffic > 0 || !counters.kmod_observed() {
+            println!(
+                "traffic:    tcp {} captured / {} direct, udp {} captured; assigned {} tcp / {} udp",
+                counters.admit_tcp,
+                counters.direct_tcp,
+                counters.admit_udp,
+                counters.in_assign_tcp,
+                counters.in_assign_udp
+            );
+        }
         let dropped = counters.drop_inactive
             + counters.drop_stale_gen
             + counters.drop_handoff

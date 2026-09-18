@@ -43,7 +43,7 @@ use crate::watch::{WatchAction, WatchSet};
 use flux_core::abi::{FaultEvent, FaultKey, FaultReason};
 use flux_core::config::{FluxConfig, ListMode, NodeConfig};
 use flux_core::control_wire::{
-    Counters, EngineStatus, Request, Response, RootManagerStatus, SsidStatus, State,
+    counter_hints, Counters, EngineStatus, Request, Response, RootManagerStatus, SsidStatus, State,
 };
 use flux_core::engine_config::{self, MAX_ENGINE_CONFIG_BYTES};
 use flux_core::runtime::{
@@ -3855,45 +3855,6 @@ fn fault_key(event: &FaultEvent) -> Option<FaultKey> {
     })
 }
 
-fn counter_hints(state: State, counters: &Counters) -> Vec<String> {
-    let admitted = counters.admit_tcp.saturating_add(counters.admit_udp);
-    let mut hints = Vec::new();
-    if admitted > 0 && counters.in_drop_assign > 0 {
-        hints.push(
-            "assign is failing; if this is 100% the engine listener may have SO_REUSEPORT (kernels < 6.5 reject it)"
-                .to_string(),
-        );
-    }
-    if admitted > 0 && counters.in_drop_no_listener > 0 {
-        hints.push(
-            "packets reached LOCAL_OUT but no listener was found; engine may be restarting"
-                .to_string(),
-        );
-    }
-    if counters.egress_listener_miss > 0 && admitted == 0 {
-        hints.push("nothing is being captured because the engine listener is absent".to_string());
-    }
-    if counters.direct_tcp > 0 && counters.admit_tcp == 0 {
-        hints.push(
-            "selected UIDs are matching but every first SYN chose DIRECT; check the [cidr] mode and list, and active"
-                .to_string(),
-        );
-    }
-    if state == State::Active && *counters == Counters::default() {
-        hints.push(
-            "no selected traffic observed; verify the app list resolves to the UIDs you expect"
-                .to_string(),
-        );
-    }
-    if counters.drop_selected_fragment > 0 {
-        hints.push(
-            "selected-app IP fragments with no TCP decision are dropped by design (§7.3); large DNS/QUIC payloads may fail"
-                .to_string(),
-        );
-    }
-    hints
-}
-
 /// Whether a failed cold start should be retried on the backoff timer.
 /// Deterministic config/binary failures wait for a config event instead.
 fn is_retryable(e: &EngineError) -> bool {
@@ -4151,31 +4112,6 @@ mod tests {
             clean_manager_value(Some("x".repeat(65)), "unknown"),
             "unknown"
         );
-    }
-
-    #[test]
-    fn status_hints_follow_the_documented_counter_combinations() {
-        let counters = Counters {
-            admit_tcp: 1,
-            in_drop_assign: 1,
-            in_drop_no_listener: 1,
-            drop_selected_fragment: 1,
-            ..Counters::default()
-        };
-        let hints = counter_hints(State::Active, &counters);
-        assert!(hints
-            .iter()
-            .any(|hint| hint.starts_with("assign is failing")));
-        assert!(hints
-            .iter()
-            .any(|hint| hint.starts_with("packets reached LOCAL_OUT")));
-        assert!(hints
-            .iter()
-            .any(|hint| hint.starts_with("selected-app IP fragments")));
-
-        let empty = counter_hints(State::Active, &Counters::default());
-        assert_eq!(empty.len(), 1);
-        assert!(empty[0].starts_with("no selected traffic observed"));
     }
 
     #[test]
