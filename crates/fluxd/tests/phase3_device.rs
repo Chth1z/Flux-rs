@@ -95,6 +95,11 @@ fn assert_ready(manager: &dataplane::Manager) {
         std::path::Path::new("/dev/fluxrs").exists(),
         "/dev/fluxrs missing after converge"
     );
+    let kmod = manager
+        .kmod_status_for_test()
+        .expect("GET_STATUS while holding /dev/fluxrs");
+    assert_eq!(kmod.live, 1, "control fd is held but live=0");
+    assert_eq!(kmod.steal_ready, 1, "nf_tproxy symbols were not ready");
 }
 
 fn assert_complete() {

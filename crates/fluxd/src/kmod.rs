@@ -12,6 +12,7 @@ use std::net::{Ipv4Addr, Ipv6Addr};
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use flux_core::gki_line::{self, GkiLine};
 use flux_core::kmod_uapi;
@@ -243,17 +244,22 @@ pub fn load_from_dir(kmod_dir: &Path, release: &str) -> Result<LoadedModule, Loa
         .ok_or_else(|| LoadError::UnknownRelease(release.to_string()))?;
     let name = pick_name(kmod_dir, line)?;
     let path = kmod_dir.join(name);
-    match finit_module(&path) {
-        Ok(()) => {}
-        Err(error) if error.raw_os_error() == Some(libc::EEXIST) => {}
+    let inserted = match finit_module(&path) {
+        Ok(()) => true,
+        Err(error) if error.raw_os_error() == Some(libc::EEXIST) => false,
         Err(error) => {
             return Err(LoadError::Finit { path, error });
         }
-    }
-    match open_ctl() {
+    };
+    match open_ctl_after_load() {
         Ok(ctl) => Ok(LoadedModule { _ctl: ctl }),
         Err(error) => {
-            let _ = delete_module();
+            // Unload only the insertion we just made. EEXIST plus EBUSY means
+            // another holder already has the exclusive node; deleting would
+            // yank the module out from under it.
+            if inserted {
+                let _ = delete_module();
+            }
             Err(LoadError::Control(error))
         }
     }
@@ -304,6 +310,24 @@ fn open_ctl() -> io::Result<OwnedFd> {
         .custom_flags(libc::O_CLOEXEC)
         .open(CTL_PATH)?;
     Ok(OwnedFd::from(file))
+}
+
+/// `misc_register` has returned inside `finit_module`, but a rapid
+/// `delete_module` + reload can leave a window where `/dev/fluxrs` is not
+/// yet visible. Retry ENOENT only; EBUSY/EACCES are real conflicts.
+fn open_ctl_after_load() -> io::Result<OwnedFd> {
+    let deadline = Instant::now() + Duration::from_secs(1);
+    loop {
+        match open_ctl() {
+            Ok(ctl) => return Ok(ctl),
+            Err(error)
+                if error.raw_os_error() == Some(libc::ENOENT) && Instant::now() < deadline =>
+            {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(error) => return Err(error),
+        }
+    }
 }
 
 fn delete_module() -> io::Result<()> {

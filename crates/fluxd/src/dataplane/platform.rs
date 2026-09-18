@@ -348,6 +348,21 @@ impl Manager {
         self.cleanup_owned().map_err(|error| error.to_string())
     }
 
+    /// `GET_STATUS` while the test holds `/dev/fluxrs`. Unique-path suites
+    /// read `steal_ready` / `selected_seen` here, not BPF `Counter`.
+    pub fn kmod_status_for_test(&self) -> Result<flux_core::kmod_uapi::Status, DataplaneError> {
+        self.kmod
+            .as_ref()
+            .ok_or_else(|| {
+                DataplaneError::new(
+                    "lkm_not_loaded",
+                    "LOCAL_OUT module is not holding /dev/fluxrs",
+                )
+            })?
+            .status()
+            .map_err(|error| DataplaneError::io("lkm_status", error))
+    }
+
     pub fn publish_test_active(&mut self, uid: u32) -> Result<(), DataplaneError> {
         let mut control = self.last_control.ok_or_else(|| {
             DataplaneError::new("control_missing", "inactive test control was not published")
@@ -807,6 +822,10 @@ impl Manager {
 
     /// The sole Phase 6 commit point. The LOCAL_OUT module must already hold
     /// `/dev/fluxrs` with `steal_ready` before userspace `active=1`.
+    ///
+    /// `publish_inactive` `CLEAR_UIDS` so the switch window is Direct.
+    /// Arming steal without `SET_UIDS` would leave every selected app Direct
+    /// after a generation change (Phase 7 post-reload connect timeout).
     pub fn publish_active(&mut self) -> Result<(), DataplaneError> {
         if self.test_bypass {
             return Ok(());
@@ -820,6 +839,16 @@ impl Manager {
         let mut control = self.last_control.ok_or_else(|| {
             DataplaneError::new("control_missing", "inactive generation was not published")
         })?;
+        if let Some(kmod) = self.kmod.as_ref() {
+            let selected: Vec<u32> = self
+                .uid_modes
+                .iter()
+                .filter(|(_, mode)| **mode == abi::UidMode::Selected as u8)
+                .map(|(uid, _)| *uid)
+                .collect();
+            kmod.set_uids(&selected)
+                .map_err(|error| DataplaneError::io("lkm_set_uids", error))?;
+        }
         control.active = 1;
         let counts = self.policy_counts();
         control.selected_count = counts.selected;

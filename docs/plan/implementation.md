@@ -19,7 +19,7 @@
 | rc.2 主题 3：attach 模块 | 已落地 | `crates/fluxd/src/dataplane/attachment.rs`；MAP_SPECS 生成 C 占位 |
 | 1.0.0-rc.3 | 已命名工作区版本 | 批 0–7 见 `docs/plan/rc3.md`；设备 Phase 4–6 见 §0.6.27 |
 | 1.0.0-rc.4 | 批 0–6b 通过并在 SM-S9180 全日用安装；批 7 工作区命名未做 | `docs/plan/rc4.md`；§0.6.32–0.6.49。S6 为本机 dst 投递。日用路径已切到唯一 LOCAL_OUT（§0.6.48） |
-| 1.0.0-rc.5 | 批 0–4b 落地。合同已折 LOCAL_OUT（§0.6.54）；`miss_*` 分计数（§0.6.55）；TX→RX 目录与 `[interfaces]` 非捕获门（§0.6.56） | `docs/plan/rc5.md` |
+| 1.0.0-rc.5 | 批 0–5 落地。合同已折 LOCAL_OUT（§0.6.54）；`miss_*` 分计数（§0.6.55）；TX→RX 目录与 `[interfaces]` 非捕获门（§0.6.56）；设备套件在 SM-S9180 对准唯一数据面（§0.6.57） | `docs/plan/rc5.md` |
 | 发布剩余 | **尚未具备正式发布结论** | §20 验收见 §17.0.3；签在 rc.5 之后 |
 | rc.3 主题 | 批 0–7 已落地（合同、TrustedSnapshot、开关三态、WatchSet、ProbeReady、PolicyEpoch 双 bank、Planner Commands、EngineSpec cwd、CLI 退出码、订阅批次预算、typed map、l3_end 解析、fragment 计数名、freeze 清单、诊断 canary）；批 8 可选、未做 | `docs/plan/rc3.md` |
 

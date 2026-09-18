@@ -656,9 +656,11 @@ a selected app's socket
         ├─ live=0 / listeners unset / UID miss / bypass hit -> NF_ACCEPT (Android's own path)
         └─ selected -> NF_STOLEN (the app socket remains the sender)
  └─(2) process-context worker (MUST NOT deliver on the LOCAL_OUT stack, §0.6.34)
+        if GSO: skb_gso_segment (each datagram/MSS), else the skb
         linearize → skb_gso_reset → checksum_help → skb_scrub_packet
         loopback local dst → nf_tproxy assign → ip_local_deliver / ip6_input
         IPv6 TCP: IP6CB.nhoff = offsetof(ipv6hdr, nexthdr) (§0.6.42)
+        IPv4: IPCB zeroed (TX cb / SKB_GSO_CB is not IPCB)
  └─(3) the official sing-box TProxy inbound (flux-in-v4/v6) accepts or recvmsgs, original destination intact
         - TCP destination = the accepted socket's LocalAddr()
         - UDP destination = the IP(V6)_RECVORIGDSTADDR cmsg
@@ -722,7 +724,8 @@ its live TCP (§7.6). A later packet from that UID is a UID miss ⇒ Direct.
 - the hook returned `NF_STOLEN` — **this is the admission boundary**. From
   here the skb MUST be delivered to the TPROXY listener or `kfree_skb`.
   Putting it back on the app socket's original destination is forbidden;
-- linearize, `skb_gso_reset`, `skb_checksum_help`, `skb_scrub_packet`,
+- linearize, `skb_gso_segment` (GSO superframes), `skb_gso_reset`,
+  `skb_checksum_help`, `skb_scrub_packet`,
   loopback local-dst attach, `nf_tproxy` assign, or
   `ip_local_deliver` / `ip6_input` fails in the worker;
 - a TCP final ACK or data reaching the local stack with no request or
@@ -858,8 +861,9 @@ stages share that noise plus userspace TPROXY. Do not advertise a percentage
 
 | Kind | What the worker does | Evidence | Failure counter |
 |---|---|---|---|
-| TSO/GSO superframe | `skb_linearize` then `skb_gso_reset` then `skb_checksum_help` | Measured §0.6.48: linearize without reset → `skb_warn_bad_offload` | `miss_prepare` |
-| UFO / other `gso_size` | same reset; no extra branch | Inferred from GSO; `skb_gso_reset` clears the lot | `miss_prepare` |
+| UDP GSO (`UDP_SEGMENT`) / TCP TSO superframe | `skb_gso_segment` then each segment: linearize, `skb_gso_reset`, `skb_checksum_help` | Phase 6: four 256-byte UDP datagrams, not one 1024-byte jumbo. `skb_gso_reset` alone coalesced UDP | `miss_prepare` |
+| leftover `gso_size` after linearize | `skb_gso_reset` then `skb_checksum_help` | Measured §0.6.48: linearize without reset → `skb_warn_bad_offload` | `miss_prepare` |
+| UFO / other `gso_size` | same split-or-reset | Inferred from GSO | `miss_prepare` |
 | `CHECKSUM_PARTIAL` | `skb_checksum_help` after reset | Same path as GSO | `miss_prepare` |
 | Linearize fail (non-linear skb that will not flatten) | drop | Inferred; not separately measured | `miss_prepare` |
 | IPv6 TCP `skb->cb` | `memset(IP6CB)` + `nhoff = offsetof(ipv6hdr, nexthdr)` | Measured §0.6.42: without nhoff, IPv6 TCP never reached `tcp_v6_rcv` | (no extra counter; deliver miss is silent if nhoff wrong — that class is closed) |
@@ -1485,9 +1489,11 @@ H4  selected_seen++; if steal queue full
          miss_queue++;                                    -> NF_DROP
     else enqueue;                                         -> NF_STOLEN
 W   worker (process context, MUST NOT run on LOCAL_OUT):
+    GSO superframe → skb_gso_segment (UDP datagrams / TCP MSS)
     linearize → skb_gso_reset → checksum_help → skb_scrub_packet
     loopback local dst → nf_tproxy assign → ip_local_deliver / ip6_input
     IPv6 TCP: IP6CB.nhoff = offsetof(ipv6hdr, nexthdr)
+    IPv4: memset IPCB
     lookup/transparent fail → kfree_skb; miss_listener++
     prepare fail → kfree_skb; miss_prepare++
     dst fail → kfree_skb; miss_dst++
@@ -2434,6 +2440,9 @@ control snapshot that already exists stays at `active=0`:
 3. Load the GKI-line `fluxrs.ko` with `finit_module` from the module `kmod/`
    directory (`fluxrs-androidN-X.Y*.ko`). Open `/dev/fluxrs` exclusively
    (`live=1`). `EEXIST` from `finit_module` is success if the node opens.
+   After a rapid unload/reload the node may lag `misc_register`; retry
+   `ENOENT` for a bounded wait, then `lkm_control`. Do not
+   `delete_module` on `EBUSY` after `EEXIST` — that fd is another holder.
    Failure is Direct with a `lkm_*` token. MUST NOT create veth, attach
    physical TC, or write `all.rp_filter`. `all.rp_filter` is not a startup gate.
 4. `GET_STATUS`: `steal_ready` MUST be 1 (`nf_tproxy_*` resolved at runtime).
@@ -2455,9 +2464,11 @@ control snapshot that already exists stays at `active=0`:
    UIDs still `NF_ACCEPT` (`listeners_set` is false).
 9. Attachment is Complete once the module is loaded with `steal_ready`. There
    is no physical-interface TC attach and no `flx_verify` liveness window.
-10. Userspace `active=1`. The hook steals when `live`, UIDs and listeners are
-    set; this commit is the reactor's Phase 6 flag, not a BPF `control_root`
-    swap.
+10. Userspace `active=1` **and** `SET_UIDS` of the last selected set. The
+    hook steals when `live`, UIDs and listeners are set; this commit is
+    the reactor's Phase 6 flag, not a BPF `control_root` swap.
+    `publish_inactive` `CLEAR_UIDS` for the switch window. A later
+    `publish_active` that does not restore UIDs leaves selected apps Direct.
 
 **Userspace `active` is 0 throughout steps 1 to 9.** The hook MUST NOT steal
 before step 8. Closing `/dev/fluxrs` (including `SIGKILL`) sets `live=0`
@@ -2465,7 +2476,8 @@ before release returns.
 
 Normal shutdown reverses only the first half: clear UIDs / publish userspace
 `active=0`, then stop the engine. The module stays resident; the next start
-opens the node again.
+opens the node again. A generation switch uses the same freeze, then
+`SET_LISTENERS` for the new child and `SET_UIDS` again in `publish_active`.
 
 ## 8.8 What a crash leaves behind
 
@@ -3713,7 +3725,7 @@ stages are catalogued in §2.4; per-stage nanoseconds are not resolved.
 |---|---|
 | Unselected UID — the overwhelming majority of traffic | LOCAL_OUT: `live`, `sk_fullsock`, `sk_uid`, binary search miss, `NF_ACCEPT`. **No packet parsing, no CIDR** (§2.2.4) |
 | Selected, bypass / reserved / self-addr | the above plus L3 parse of destination, `NF_ACCEPT`. Still no steal |
-| Selected, stolen | UID hit, L3, proto, enqueue, `schedule_work`; worker: linearize, `skb_gso_reset`, checksum, scrub, loopback dst, `nf_tproxy` lookup, assign, `ip_local_deliver` / `ip6_input` (§2.4) |
+| Selected, stolen | UID hit, L3, proto, enqueue, `schedule_work`; worker: GSO `skb_gso_segment`, linearize, `skb_gso_reset`, checksum, scrub, loopback dst, `nf_tproxy` lookup, assign, `ip_local_deliver` / `ip6_input` (§2.4) |
 | Queue full | `miss_queue++`, `NF_DROP`. No WAN leak |
 | Worker miss | `kfree_skb` plus `miss_listener` / `miss_prepare` / `miss_dst` |
 
@@ -3747,7 +3759,12 @@ The evidence is static path counts, algorithmic complexity, allocation lifetimes
 - `cargo test -p flux-core`, which **MUST run on a Windows host**. That constraint is what keeps the pure logic free of libc and syscalls (§5). The §26 table lives in `runtime.rs` as `plan` / `step` on this crate.
 - BPF: compiles clean under `-Wall -Wextra -Werror`, and a real `BPF_PROG_LOAD` passes the verifier on the Linux CI runner.
 
-  **Passing on a newer kernel does not mean passing on 5.15.** CI runs `ubuntu-latest`, whose kernel is far newer than the baseline, so this gate proves only that the programs hold under some modern verifier. **The baseline verifier evidence comes from the device**: the Phase 3-8 device suites load the same programs on SM-S9180 running 5.15.211, and that is the first-hand result for 5.15. The CI gate exists to fail early, not to be the verdict; both must pass (GOV-4.1).
+  **Passing on a newer kernel does not mean passing on 5.15.** Unique capture
+  is the GKI-line `.ko`; Phase 3/5/6/7 on SM-S9180 prove `/dev/fluxrs`,
+  `steal_ready`, `SET_BYPASS`, origdst and GSO via `GET_STATUS`. Leftover BPF
+  still has a Phase 4 `BPF_PROG_LOAD` on 5.15 until that embed is removed.
+  Linux CI's verifier job is an early filter, not the unique-path verdict
+  (GOV-4.1).
 
 - CI and release share `.github/workflows/verify.yml` through `workflow_call`. A release is not a shorter subset of CI: it needs the Windows host-safe job, the BPF verifier / ABI / BTF jobs, `cargo-deny`, and shellcheck / `module_lifecycle_test.sh` before it packages. Development CI may follow current stables; a tagged release passes the freeze list's NDK revision and bpftool tag into that same workflow (§13.5).
 - Shell: CI runs `shellcheck --shell=sh --severity=warning` over `module/*.sh`. **The target runtime is BusyBox `ash` and shellcheck is not `ash`**, so it checks portability rather than what the target interpreter accepts. Scripts under `tools/**` are outside that scope and are executed by hand on a development host or a device.

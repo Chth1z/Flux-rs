@@ -68,7 +68,7 @@ shellcheck --shell=sh --severity=warning module/*.sh
 sh tools/phase8/module_lifecycle_test.sh
 ```
 
-`cargo test --workspace` 里 `daemon_e2e` 与 `engine_lifecycle` 会真的起一个 `fluxd daemon`（测试二进制自己冒充 sing-box），跑完应无残留：`pgrep -a fluxd` 为空。Phase 3–7 的测试二进制在这里只会打印 `skipped`。
+`cargo test --workspace` 里 `daemon_e2e` 与 `engine_lifecycle` 会真的起一个 `fluxd daemon`（测试二进制自己冒充 sing-box），跑完应无残留：`pgrep -a fluxd` 为空。未设 `FLUX_PHASE{3..7}_DEVICE_TEST=1` 时 Phase 3–7 只打印 `skipped`。
 
 BPF 与打包：
 
@@ -88,7 +88,7 @@ cargo xtask verify-package   # 两次干净交叉构建，字节一致才算过�
 - 设备须 root（Magisk / KernelSU / APatch），内核 ≥ 5.15，arm64。全部实测结论目前来自一台 SM-S9180 / 5.15.211 / KernelSU；**第二台不同 SoC、不同 OEM 的设备是最缺的验证资源**（GOV-2.2）。
 - Windows 侧装 platform-tools，`adb devices` 能看到设备；shell 命令用 `adb shell su -c '...'`。
 - 装卸模块、重启、开关 VPN 都是改所有者日用机的持久状态，**先取得授权**（GOV-1.2）。
-- Phase 3–7 套件用 `FLUX_PHASE{3..7}_DEVICE_TEST=1` 门控。Phase 3 在 unique dataplane 上断言 **不得** 创建 `flxrs0/1`、pref 100 或 table 20260；与运行中的实例仍冲突：先 `fluxd disable`，跑完看每个套件末尾的残留检查为空，再 `fluxd enable`。
+- Phase 3–7 套件用 `FLUX_PHASE{3..7}_DEVICE_TEST=1` 门控，测的是唯一 `LOCAL_OUT` 路径。与运行中的实例冲突：先 `fluxd disable`。Phase 3：无 `flxrs*` / pref 100 / table 20260，有 `/dev/fluxrs` 且 `steal_ready`。Phase 5：`SET_BYPASS` 四分组。Phase 6：origdst、UDP GSO、官方 sing-box。Phase 7：世代恢复与 SIGKILL 后 Direct（`GET_STATUS`），不以 leftover veth 缺席当成功。跑完残留检查为空，再 `fluxd enable`。`tools/phase0/device-phase-suites.sh` 按这个顺序执行。
 - 完整回归步骤见 `../plan/device-regression-0.9.5.md`。
 
 ## `scratch/`

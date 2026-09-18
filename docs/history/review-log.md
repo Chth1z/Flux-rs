@@ -1039,3 +1039,17 @@ SM-S9180 / `5.15.211-Qkernel-g7a72da9438` / KernelSU 3.3.0。安装前生产为 
 **判定：** 目录进蓝图 §2.4（GSO 复位、`CHECKSUM_PARTIAL`、`IP6CB.nhoff`、分片、封装、禁止钩子内 deliver）。在 `NF_INET_LOCAL_OUT`，`state->out` 才是路由后的出接口，`skb->dev` 通常尚未设置（`__ip_local_out` / `ip_output`）。按 `skb->dev` 过滤会滤错身份。产品句是 UID 不是网卡，因此不在 `state->out` 上过滤。`[interfaces]` 仍解析；非空清单警告 `interfaces_ignored`，不改变 steal。`status` 人读行不再打印 interfaces mode；`module.prop` RUNNING 不再拼物理口名。未选中地板已测，选中各段 ns 与 sendto 噪声不可分（§14.3）。保持 `schedule_work`：S5 证伪的是空 dst，不是 workqueue。未改 `.ko`。未 nsenter、未 `setenforce 0`。
 
 **处置：** 4b 退出条件已写进合同。下一批是设备套件对准唯一数据面（Phase 5/6 禁止 skip 当绿）。不实现 TCX。不回退 iptables。
+
+### 0.6.57 rc.5 批 5：设备套件对准 LOCAL_OUT（2026-09-18）
+
+**原说法：** Phase 5/6 在 `FLUX_PHASE*_DEVICE_TEST=1` 时仍打印 skip 并当作绿。套件描述的是已删除的 TC/veth/RAWIP 对象。Phase 7 把 leftover `flxrs*` 缺席当成成功。
+
+**判定：** skip 当绿是假门禁。SM-S9180 / KernelSU 上 `device-phase-suites.sh` 跑通 Phase 3/5/6/7（先 disable 产品 fluxd，结束 trap 拉回）：Phase 3 kill-9 恢复且无 `flxrs*`；Phase 5 `SET_BYPASS` 四分组 `seen 0→1 / 1→1 / 1→1 / 1→2`；Phase 6 IPv4 origdst + UDP GSO 四段 256 字节 + 官方 sing-box origdst（uid 2000 对 `2001:db8:0:2::77` 为 `ENETUNREACH`，IPv6 origdst 跳过并打印，不是整套 skip）；Phase 7 origdst、世代隔离、SIGKILL 后 `GET_STATUS` Direct、backoff 恢复。未 nsenter、未 `setenforce 0`。
+
+套件还证伪了三条会把「绿」写成假的根因，并改了产品路径：
+
+1. `finit_module` 成功后立刻 `open /dev/fluxrs` 得 `ENOENT`，随后 `delete_module`。快速卸载再装时 devtmpfs 滞后。现对 `ENOENT` 有界重试；`EEXIST`+`EBUSY` 不再卸别人的模块。
+2. `linearize` + `skb_gso_reset` 让 checksum 过关，但 UDP `UDP_SEGMENT` 变成一个巨包。worker 先 `skb_gso_segment`（GKI `__skb_gso_segment`），再按数据报投递。IPv4 投递前清 `IPCB`。
+3. `publish_inactive` `CLEAR_UIDS` 后，`publish_active` 只翻 userspace `active`。世代切换后选中 App Direct。`publish_active` 再 `SET_UIDS` 上一份清单。
+
+**处置：** 批 5 退出条件已在设备上兑现。下一批是产品不再嵌入走不到的 BPF 分类器。不实现 TCX。不回退 iptables。

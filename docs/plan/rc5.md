@@ -25,7 +25,7 @@
 
 | 层 | 仍把 veth/TC 当现在的事 |
 |---|---|
-| 代码 | 批 2 已删创建路径（§0.6.53）。Phase 5/6 仍以 skip 当绿；BPF 嵌入仍在 |
+| 代码 | 批 2 已删创建路径（§0.6.53）。批 5 已把 Phase 3/5/6/7 对准 LOCAL_OUT。BPF 嵌入仍在（批 6） |
 | 合同 | 批 3–4b 已折：LOCAL_OUT 主文、`miss_*`、§2.4 TX→RX、`[interfaces]` 非捕获门 |
 | 投影 | `architecture.md` 画 LOCAL_OUT；`status` 不再把 interfaces mode 写成捕获策略 |
 | 观察 | 已改（§0.6.52）：`status` 打印 kmod `seen`/`stolen`/`miss`；`stolen>0` 不再谎称 listener 不在 |
@@ -58,7 +58,7 @@
 | `nf_tproxy` 每包 lookup 能否更便宜？ | listener 已在 ioctl 里；ESTABLISHED 查找是否可少做、引用如何放。要对照内核 TPROXY 的所有权，不能自己缓存一个会 stale 的 `struct sock *` | 把 listener sock 存成模块全局裸指针当快路径 |
 | 未选中 UID 表：二分是否仍是地板？ | 1024 项二分已为 ABI 上限服务。只有测量证明热点在未选中路径，才考虑更短的结构 | 为「看起来更快」改回开寻址或加 LRU |
 
-GSO 复位（`linearize` 之后 `skb_gso_reset` 再 `checksum_help`，§0.6.48）已经是不变量，不是探索项。探索的是**同一目录里还没写上的行**。
+GSO 复位（`linearize` 之后 `skb_gso_reset` 再 `checksum_help`，§0.6.48）挡住了 `skb_warn_bad_offload`。UDP `UDP_SEGMENT` 还要把超级帧拆成原来的数据报（`skb_gso_segment`），不能只复位。探索的是**同一目录里还没写上的行**。
 
 ### 2.3 优化怎么才算优化
 
@@ -86,10 +86,12 @@ BPF 分类器不再是数据面。产品二进制不再为一条走不到的路�
 |---|---|---|---|
 | `status` 说没在捕获 | 改文案 | 观察语言仍是 BPF `Counter`，kmod 被塞进旧槽 | `GET_STATUS` 原样投影；禁止用 `admit==0` 推断 listener |
 | TSO 大包丢 | 对 GSO 特判 drop | `linearize` 不清 `gso_size`，`checksum_help` 拒绝 | 已修：复位是 TX→RX 不变量（§0.6.48） |
+| UDP GSO 合成巨包 | 测试改成收一个 1024 字节 | `skb_gso_reset` 丢掉分段；QUIC/TPROXY 要的是原来的数据报 | 批 5：worker `skb_gso_segment` 后再投递 |
+| reload 后选中 App Direct | 加大 connect 超时 | `publish_inactive` `CLEAR_UIDS`，`publish_active` 只翻 userspace `active` | 批 5：`publish_active` 再 `SET_UIDS` |
 | 取消勾选后半截流量直连 | 在 kmod 做 DRAINING | 不偷之后旧 TCP 仍发往原目的 | 讲清 §7.6；`SOCK_DESTROY` 失败必须可见；不完整 dump 仍一张都不拆 |
 | 队列满时选中包「有时直连」 | 加大队列 | `STEAL_QMAX` 时曾 `NF_ACCEPT`，选中流量静默漏到 WAN | 批 4：`miss_queue` + `NF_DROP`（PHIL-6） |
 | `miss_listener` 一个桶 | 再加日志 | checksum / 无 listener / dst / 非 transparent 混在一起 | ioctl 拆原因，或至少分计数 |
-| Phase 5/6 绿 | 继续 skip | 套件描述的是已删除的 TC 对象 | 换成 ioctl / origdst / GSO / 无 veth |
+| Phase 5/6 绿 | 继续 skip | 套件描述的是已删除的 TC 对象 | 批 5：ioctl / origdst / GSO / 无 veth；禁止 skip 当绿 |
 | `disable` 后仍有 fluxd | 再杀一次 | 开关文件与进程生命周期不是同一事实 | 查 `service.sh` / 监督进程；不要用心跳巡检（PHIL-3） |
 | **status** 仍显示 interfaces 策略 | 在 UI 里删掉这行 | 旧数据面按出接口 attach；kmod 未执行 | 批 4b：`[interfaces]` 不是捕获门；非空清单 `interfaces_ignored`；不在 `skb->dev` 上过滤（LOCAL_OUT 时它还不是出接口） |
 
@@ -105,7 +107,7 @@ BPF 分类器不再是数据面。产品二进制不再为一条走不到的路�
 | **3** | 合同与投影折成现行通路。veth 算法条款标明 superseded，不删号 | 已落地 §0.6.54。读者不必叠 C13 夹注。`guide/architecture.md` 画 LOCAL_OUT。`doc-check` 绿 |
 | **4** | 钩子加深：失败原因、队列溢出可见、只编 stage 6、§7.6 只讲 `SET_UIDS`+`SOCK_DESTROY` | 已落地 §0.6.55。`miss_listener` / `miss_queue` / `miss_prepare` / `miss_dst` 分计数；队列满 `NF_DROP`；设备上取消勾选 `sock_destroy: destroyed=2 gone=0` |
 | **4b** | 本路探索：TX→RX 目录、出接口语义、选中路径分段成本、投递调度（仍禁止钩子内 deliver） | 已落地 §0.6.56。目录为蓝图 §2.4。`[interfaces]` 从捕获语义删除（非空则 `interfaces_ignored`）。选中分段 ns 噪声内不可分。保持 `schedule_work` |
-| **5** | 设备套件对准唯一数据面 | Phase 3：无 `flxrs*`、有 `/dev/fluxrs`、`steal_ready`。Phase 5/6：SET_BYPASS、GSO、官方 origdst；删除 skip 当绿。Phase 7 不以「曾经有过 veth」为成功 |
+| **5** | 设备套件对准唯一数据面 | 已落地 §0.6.57。SM-S9180 `PHASE_SUITES_OK`。Phase 3：无 `flxrs*`、`steal_ready`。Phase 5：`SET_BYPASS` 四分组。Phase 6：IPv4 origdst + UDP GSO 四段 + 官方引擎（uid 2000 IPv6 `ENETUNREACH` 打印跳过）。Phase 7：origdst、世代隔离、SIGKILL Direct。根因：`ENOENT` 重试、UDP `skb_gso_segment`、`publish_active` `SET_UIDS` |
 | **6** | 产品不再嵌入走不到的 BPF 分类器 | `FLUX_BUILD_BPF` 不再是日用前提。仅服务 `bpf_redirect(flxrs0)` 的字段不出现在现行 control 快照 |
 | **7** | 工作区命名 `1.0.0-rc.5` | `Cargo.toml` / `module.prop` 同源。不在本批改数据面 |
 

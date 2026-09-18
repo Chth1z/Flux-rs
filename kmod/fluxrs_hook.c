@@ -45,6 +45,7 @@
 #include <linux/workqueue.h>
 #include <linux/tcp.h>
 #include <linux/netdevice.h>
+#include <linux/err.h>
 #include <net/dst.h>
 #include <net/ip.h>
 #include <net/ipv6.h>
@@ -52,7 +53,6 @@
 #endif
 
 #if FLUXRS_STAGE >= 6
-#include <linux/err.h>
 #include <net/route.h>
 #include <net/ip6_route.h>
 #endif
@@ -362,9 +362,9 @@ static bool fluxrs_prepare_rx(struct sk_buff *skb)
 	if (skb_linearize(skb))
 		return false;
 	/*
-	 * TX TSO/GSO keeps gso_size after linearize. skb_checksum_help
-	 * then hits skb_warn_bad_offload and returns -EINVAL, so bulk
-	 * data of selected apps was dropped as miss_listener.
+	 * Superframes are split in fluxrs_steal_gso first. A leftover
+	 * gso_size after linearize still makes skb_checksum_help hit
+	 * skb_warn_bad_offload (§0.6.48), so reset stays.
 	 */
 	skb_gso_reset(skb);
 	skb_scrub_packet(skb, false);
@@ -433,6 +433,40 @@ static bool fluxrs_attach_local_dst(struct sk_buff *skb, u8 family)
 #endif
 #endif /* stage >= 4 */
 
+#if FLUXRS_STAGE >= 4
+static void FLUXRS_CFI_WRAP fluxrs_steal_one(struct sk_buff *skb);
+
+/*
+ * UDP_SEGMENT / TSO arrive as one TX superframe. linearize + gso_reset
+ * made checksum_help succeed (§0.6.48) but delivered one jumbo UDP
+ * datagram. TPROXY and QUIC need the original datagrams. Split in the
+ * worker, then steal each segment. features=0 forces software segment.
+ */
+static void FLUXRS_CFI_WRAP fluxrs_steal_gso(struct sk_buff *orig)
+{
+	struct sk_buff *segs, *next;
+
+	segs = skb_gso_segment(orig, 0);
+	if (IS_ERR_OR_NULL(segs)) {
+		atomic64_inc(&miss_prepare);
+		fluxrs_drop(orig);
+		return;
+	}
+	consume_skb(orig);
+	while (segs) {
+		next = segs->next;
+		segs->next = NULL;
+		if (unlikely(skb_is_gso(segs))) {
+			atomic64_inc(&miss_prepare);
+			fluxrs_drop(segs);
+		} else {
+			fluxrs_steal_one(segs);
+		}
+		segs = next;
+	}
+}
+#endif
+
 static void FLUXRS_CFI_WRAP fluxrs_steal_one(struct sk_buff *skb)
 {
 #if FLUXRS_STAGE >= 3
@@ -445,6 +479,12 @@ static void FLUXRS_CFI_WRAP fluxrs_steal_one(struct sk_buff *skb)
 		fluxrs_drop(skb);
 		return;
 	}
+#if FLUXRS_STAGE >= 4
+	if (skb_is_gso(skb)) {
+		fluxrs_steal_gso(skb);
+		return;
+	}
+#endif
 #if FLUXRS_STAGE == 2
 	atomic64_inc(&stolen);
 	fluxrs_drop(skb);
@@ -508,6 +548,8 @@ static void FLUXRS_CFI_WRAP fluxrs_steal_one(struct sk_buff *skb)
 	 * this; we skip it, so IPv6 TCP SYNs never reached tcp_v6_rcv
 	 * (UDP IPv6 already had nhoff from ip6_xmit).
 	 */
+	if (family == NFPROTO_IPV4)
+		memset(IPCB(skb), 0, sizeof(*IPCB(skb)));
 	if (family == NFPROTO_IPV6) {
 		memset(IP6CB(skb), 0, sizeof(*IP6CB(skb)));
 		IP6CB(skb)->iif = skb->skb_iif;

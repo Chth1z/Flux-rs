@@ -1,11 +1,12 @@
-//! Phase 7 root-device acceptance: fault coalescing, generation recovery and
-//! crash backoff through the production daemon/reactor.
+//! Phase 7 root-device acceptance: generation recovery and crash backoff
+//! through the production daemon/reactor on the unique LOCAL_OUT path.
 //!
-//! Blast radius while `FLUX_PHASE7_DEVICE_TEST=1` is set: creates the exact
-//! Flux veth/RPDB/TC/BPF objects, starts a private daemon plus engine child,
-//! and sends TEST-NET traffic from sockets owned by one installed app UID.
-//! Cleanup always restarts the daemon in Disabled state so its exact ownership
-//! predicates remove only Flux objects, then removes the private runtime tree.
+//! Blast radius while `FLUX_PHASE7_DEVICE_TEST=1` is set: starts a private
+//! daemon plus engine child, loads `fluxrs.ko`, and sends TEST-NET traffic
+//! from sockets owned by one installed app UID. Success is origdst plus
+//! SIGKILL Direct via `GET_STATUS`. Missing leftover `flxrs*` is a cleanup
+//! check, not the pass criterion. Cleanup restarts the daemon Disabled so
+//! leftover identities are deleted, then removes the private runtime tree.
 
 #[cfg(target_os = "android")]
 #[path = "common/fake_engine.rs"]
@@ -28,7 +29,6 @@ fn main() {
 
 #[cfg(target_os = "android")]
 mod tests {
-    use std::ffi::CString;
     use std::fs;
     use std::io::{self, Read, Write};
     use std::net::{Ipv4Addr, TcpListener, TcpStream};
@@ -44,7 +44,6 @@ mod tests {
 
     const DESTINATION: Ipv4Addr = Ipv4Addr::new(203, 0, 113, 77);
     const DESTINATION_PORT: u16 = 46_007;
-    const FAULT_BURST: usize = 128;
     const DIRECT_TCP_PROBES: usize = 8;
     const DIRECT_UDP_PROBES: usize = 32;
 
@@ -62,13 +61,8 @@ mod tests {
         );
         let (package, uid) = network_app();
         let run_id = std::process::id();
+        add_lo_route();
 
-        fault_generation_scenario(
-            &fluxd,
-            &package,
-            uid,
-            PathBuf::from(format!("/data/local/tmp/flux-phase7-fault-{run_id}")),
-        );
         official_generation_scenario(
             &fluxd,
             &official_engine,
@@ -79,59 +73,11 @@ mod tests {
         assert!(
             !Path::new("/sys/class/net/flxrs0").exists()
                 && !Path::new("/sys/class/net/flxrs1").exists(),
-            "Phase 7 cleanup left a Flux veth"
+            "Phase 7 leftover cleanup left a Flux veth"
         );
         println!(
-            "phase7 device test: PASS (fault O(1), inactive-before-restart, stale-flow isolation, SIGKILL Direct, backoff recovery)"
+            "phase7 device test: PASS (origdst, inactive-before-restart, stale-flow isolation, SIGKILL Direct via GET_STATUS, backoff recovery)"
         );
-    }
-
-    fn fault_generation_scenario(fluxd: &Path, package: &str, uid: u32, root: PathBuf) {
-        prepare_layout(
-            &root,
-            package,
-            &serde_json::json!({
-                "outbounds": [ { "type": "direct", "tag": "direct" } ]
-            }),
-        );
-        let fake_engine = std::env::current_exe().expect("current Phase 7 test binary");
-        let mut daemon = DeviceDaemon::start(
-            fluxd.to_path_buf(),
-            root,
-            fake_engine,
-            Some((Ipv4Addr::LOCALHOST, "::1")),
-        );
-        let active = wait_status(&daemon, Duration::from_secs(60), |status| {
-            status.state == State::Active && status.engine.sockets_verified == 4
-        });
-        let generation = active.generation;
-        let iface = active_iface(&active);
-
-        send_udp_fault_burst(&iface, uid, FAULT_BURST).expect("send fault burst");
-        let inactive = wait_status(&daemon, Duration::from_secs(5), |status| {
-            status.state == State::Inactive && status.generation == generation
-        });
-        assert_eq!(
-            inactive.backoff_seconds, 0,
-            "BPF faults restart immediately"
-        );
-        let recovered = wait_status(&daemon, Duration::from_secs(60), |status| {
-            status.state == State::Active && status.generation > generation
-        });
-        assert!(recovered.generation > generation);
-
-        let log = fs::read_to_string(daemon.root.join("fluxd.log")).expect("read fault log");
-        let needle = format!(
-            "BPF fault: generation={generation} family=4 protocol={} reason=1",
-            libc::IPPROTO_UDP
-        );
-        assert_eq!(
-            log.lines().filter(|line| line.contains(&needle)).count(),
-            1,
-            "one fault key must emit one event, not one event per packet"
-        );
-        daemon.stop_and_cleanup();
-        println!("phase7 current-generation fault: PASS (one event, fresh generation)");
     }
 
     fn official_generation_scenario(
@@ -169,12 +115,30 @@ mod tests {
         let active = wait_status(&daemon, Duration::from_secs(60), |status| {
             status.state == State::Active && status.engine.sockets_verified == 4
         });
-        let iface = active_iface(&active);
 
-        let mut old_client = connect_selected(&iface, uid, Duration::from_secs(8))
+        let mut old_client = connect_selected(uid, Duration::from_secs(8))
             .expect("connect captured pre-switch flow");
         let mut old_server = accept_until(&listener, Duration::from_secs(8));
         round_trip(&mut old_client, &mut old_server, b"old-generation");
+
+        let engine_path = daemon.root.join("config/template.json");
+        let mut user: serde_json::Value = serde_json::from_str(
+            &fs::read_to_string(&engine_path).expect("read Phase 7 engine template"),
+        )
+        .expect("parse Phase 7 engine template");
+        // Identical generated bytes skip EngineCandidateSwitch (idempotent
+        // reload). Change the template so a new generation is required.
+        user["log"] = serde_json::json!({ "level": "error", "timestamp": false });
+        if let Some(rules) = user["route"]["rules"].as_array_mut() {
+            rules.insert(
+                rules.len().saturating_sub(1),
+                serde_json::json!({
+                    "ip_cidr": ["192.0.2.1/32"],
+                    "action": "reject"
+                }),
+            );
+        }
+        fs::write(&engine_path, user.to_string()).expect("rewrite engine template for reload");
 
         let before_reload = active.generation;
         daemon.command(&["reload"]).expect("reload generation");
@@ -203,8 +167,8 @@ mod tests {
             "old established data reached the new generation"
         );
 
-        let mut new_client = connect_selected(&iface, uid, Duration::from_secs(8))
-            .expect("connect post-switch flow");
+        let mut new_client =
+            connect_selected(uid, Duration::from_secs(8)).expect("connect post-switch flow");
         let mut new_server = accept_until(&listener, Duration::from_secs(8));
         round_trip(&mut new_client, &mut new_server, b"new-generation");
 
@@ -218,21 +182,22 @@ mod tests {
         });
         assert_eq!(backoff.backoff_seconds, 1);
 
+        let seen_before_kill = before_kill.counters.selected_seen;
+        let stolen_before_kill = before_kill.counters.stolen;
         let mut tcp_probes = Vec::new();
         for _ in 0..DIRECT_TCP_PROBES {
-            tcp_probes.push(start_tcp_probe(&iface, uid).expect("start direct TCP probe"));
+            tcp_probes.push(start_tcp_probe(uid).expect("start direct TCP probe"));
         }
-        send_udp_burst(&iface, uid, DIRECT_UDP_PROBES).expect("send direct UDP probes");
-        let direct = wait_status(&daemon, Duration::from_secs(2), |status| {
-            status.counters.direct_tcp >= before_kill.counters.direct_tcp + DIRECT_TCP_PROBES as u64
-        });
+        send_udp_burst(uid, DIRECT_UDP_PROBES).expect("send direct UDP probes");
+        std::thread::sleep(Duration::from_millis(200));
+        let direct = daemon.status().expect("status after Direct probes");
         assert_eq!(
-            direct.counters.admit_tcp, before_kill.counters.admit_tcp,
-            "a post-SIGKILL TCP probe was admitted"
+            direct.counters.selected_seen, seen_before_kill,
+            "a post-SIGKILL probe was still classified selected"
         );
         assert_eq!(
-            direct.counters.admit_udp, before_kill.counters.admit_udp,
-            "a post-SIGKILL UDP probe was admitted"
+            direct.counters.stolen, stolen_before_kill,
+            "a post-SIGKILL probe was stolen"
         );
         drop(tcp_probes);
 
@@ -241,7 +206,7 @@ mod tests {
         });
         assert_eq!(recovered.backoff_seconds, 0);
         let mut recovered_client =
-            connect_selected(&iface, uid, Duration::from_secs(8)).expect("connect recovered flow");
+            connect_selected(uid, Duration::from_secs(8)).expect("connect recovered flow");
         let mut recovered_server = accept_until(&listener, Duration::from_secs(8));
         round_trip(&mut recovered_client, &mut recovered_server, b"recovered");
 
@@ -419,6 +384,27 @@ mod tests {
             fs::set_permissions(path, fs::Permissions::from_mode(0o600))
                 .expect("set private config mode");
         }
+        copy_product_kmod(root);
+    }
+
+    fn copy_product_kmod(root: &Path) {
+        let src_dir = Path::new("/data/adb/modules/Flux-rs/kmod");
+        let dst_dir = root.join("kmod");
+        fs::create_dir_all(&dst_dir).expect("create private kmod dir");
+        let mut copied = 0usize;
+        let entries = fs::read_dir(src_dir).expect("read product kmod dir");
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let name_str = name.to_string_lossy();
+            if name_str.starts_with("fluxrs-") && name_str.ends_with(".ko") {
+                fs::copy(entry.path(), dst_dir.join(&name)).expect("copy GKI-line ko");
+                copied += 1;
+            }
+        }
+        assert!(
+            copied > 0,
+            "Phase 7 needs fluxrs-*.ko under /data/adb/modules/Flux-rs/kmod"
+        );
     }
 
     fn wait_status(
@@ -464,13 +450,16 @@ mod tests {
         }
     }
 
-    fn active_iface(status: &Response) -> String {
-        status
-            .ifaces
-            .iter()
-            .find(|iface| iface.status == "active")
-            .map(|iface| iface.name.clone())
-            .expect("Phase 7 needs one active capture interface")
+    fn add_lo_route() {
+        let output = Command::new("ip")
+            .args(["route", "add", "203.0.113.77/32", "dev", "lo"])
+            .output()
+            .expect("ip route add");
+        let err = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success() || err.contains("File exists") || err.contains("exists"),
+            "TEST-NET lo route: {err}"
+        );
     }
 
     fn network_app() -> (String, u32) {
@@ -501,9 +490,9 @@ mod tests {
         candidates.swap_remove(index)
     }
 
-    fn connect_selected(iface: &str, uid: u32, timeout: Duration) -> io::Result<TcpStream> {
+    fn connect_selected(uid: u32, timeout: Duration) -> io::Result<TcpStream> {
         let fd = socket(libc::SOCK_STREAM | libc::SOCK_NONBLOCK)?;
-        prepare_owned_socket(fd.as_raw_fd(), iface, uid)?;
+        prepare_owned_socket(fd.as_raw_fd(), uid)?;
         let destination = sockaddr(DESTINATION, DESTINATION_PORT);
         // SAFETY: valid socket and sockaddr with its exact length.
         let result = unsafe {
@@ -554,9 +543,9 @@ mod tests {
         Ok(stream)
     }
 
-    fn start_tcp_probe(iface: &str, uid: u32) -> io::Result<OwnedFd> {
+    fn start_tcp_probe(uid: u32) -> io::Result<OwnedFd> {
         let fd = socket(libc::SOCK_STREAM | libc::SOCK_NONBLOCK)?;
-        prepare_owned_socket(fd.as_raw_fd(), iface, uid)?;
+        prepare_owned_socket(fd.as_raw_fd(), uid)?;
         let destination = sockaddr(DESTINATION, DESTINATION_PORT);
         // SAFETY: valid socket and sockaddr with its exact length.
         let result = unsafe {
@@ -578,22 +567,13 @@ mod tests {
         Ok(fd)
     }
 
-    fn send_udp_burst(iface: &str, uid: u32, count: usize) -> io::Result<()> {
-        send_udp_packets(iface, uid, count, false)
+    fn send_udp_burst(uid: u32, count: usize) -> io::Result<()> {
+        send_udp_packets(uid, count)
     }
 
-    fn send_udp_fault_burst(iface: &str, uid: u32, count: usize) -> io::Result<()> {
-        send_udp_packets(iface, uid, count, true)
-    }
-
-    fn send_udp_packets(
-        iface: &str,
-        uid: u32,
-        count: usize,
-        accept_tc_drop: bool,
-    ) -> io::Result<()> {
+    fn send_udp_packets(uid: u32, count: usize) -> io::Result<()> {
         let fd = socket(libc::SOCK_DGRAM)?;
-        prepare_owned_socket(fd.as_raw_fd(), iface, uid)?;
+        prepare_owned_socket(fd.as_raw_fd(), uid)?;
         let destination = sockaddr(DESTINATION, DESTINATION_PORT);
         for sequence in 0..count {
             let payload = (sequence as u64).to_ne_bytes();
@@ -609,10 +589,7 @@ mod tests {
                 )
             };
             if sent < 0 {
-                let error = io::Error::last_os_error();
-                if !accept_tc_drop || error.raw_os_error() != Some(libc::EPERM) {
-                    return Err(error);
-                }
+                return Err(io::Error::last_os_error());
             }
         }
         Ok(())
@@ -628,22 +605,7 @@ mod tests {
         Ok(unsafe { OwnedFd::from_raw_fd(fd) })
     }
 
-    fn prepare_owned_socket(fd: RawFd, iface: &str, uid: u32) -> io::Result<()> {
-        let iface = CString::new(iface)
-            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "NUL in interface"))?;
-        // SAFETY: valid socket and NUL-terminated interface name.
-        if unsafe {
-            libc::setsockopt(
-                fd,
-                libc::SOL_SOCKET,
-                libc::SO_BINDTODEVICE,
-                iface.as_ptr().cast(),
-                iface.as_bytes_with_nul().len() as libc::socklen_t,
-            )
-        } != 0
-        {
-            return Err(io::Error::last_os_error());
-        }
+    fn prepare_owned_socket(fd: RawFd, uid: u32) -> io::Result<()> {
         // SAFETY: valid socket; changing the socket inode owner is the same
         // Android test mechanism already used by the Phase 6 acceptance test.
         if unsafe { libc::fchown(fd, uid, u32::MAX) } != 0 {

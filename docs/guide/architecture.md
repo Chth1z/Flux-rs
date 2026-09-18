@@ -19,8 +19,8 @@
 │   选中 ────────────────────────────────► NF_STOLEN            │
 └───────────────────────────┬──────────────────────────────────┘
                             │ workqueue（离开 LOCAL_OUT 栈）
-                            │ linearize → skb_gso_reset → checksum
-                            │ scrub → loopback 本机 dst → nf_tproxy
+                            │ GSO → skb_gso_segment；linearize → skb_gso_reset
+                            │ checksum → scrub → loopback 本机 dst → nf_tproxy
 ┌───────────────────────────▼──────────────────────────────────┐
 │ ip_local_deliver / ip6_input                                  │
 │   TCP SYN / UDP ─► 赋给官方 TPROXY listener                   │

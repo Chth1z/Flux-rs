@@ -25,7 +25,7 @@ Every possible failure point specifies **how it is detected, what action is take
 | Module vermagic and `uname -r` map to different GKI lines | `modinfo::relate` | `fluxd check` fails; load is still `finit_module` | `"lkm_vermagic:<vermagic> kernel:<uname -r>"` |
 | Module vermagic differs but the GKI line matches | `modinfo::relate` | **Warning only.** `finit_module` remains the gate (§0.6.32) | `"lkm_vermagic:<vermagic> kernel:<uname -r> (same GKI line; finit_module is the gate)"` |
 | `finit_module` fails (not `EEXIST`) | errno | `Inactive`; **MUST NOT** create veth or attach TC. Detail includes vermagic and `uname -r` when they can be read | `"lkm_finit:<errno>"` |
-| `/dev/fluxrs` will not open | errno (`EACCES` / `EBUSY` / …) | `Inactive`; drop any partial load | `"lkm_control"` |
+| `/dev/fluxrs` will not open | errno (`EACCES` / `EBUSY` / …). `ENOENT` is retried for a bounded wait after `finit_module` (devtmpfs lag after rapid unload/reload) | `Inactive`; if this process inserted the module, `delete_module`. Do not unload on `EBUSY` after `EEXIST` | `"lkm_control"` |
 | Reading or listing the `.ko` fails before the syscall | errno | `Inactive` | `"lkm_io"` |
 | `nf_tproxy_*` unresolved (`steal_ready=0`) | `GET_STATUS` | drop the fd; `Inactive` | `"lkm_tproxy_symbol"` |
 | `/dev/fluxrs` is not held when policy or listeners must be published | `kmod` fd absent | keep `active=0`; do not steal | `"lkm_not_loaded"` |
