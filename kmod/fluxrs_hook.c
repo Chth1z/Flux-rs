@@ -350,6 +350,12 @@ static bool fluxrs_prepare_rx(struct sk_buff *skb)
 {
 	if (skb_linearize(skb))
 		return false;
+	/*
+	 * TX TSO/GSO keeps gso_size after linearize. skb_checksum_help
+	 * then hits skb_warn_bad_offload and returns -EINVAL, so bulk
+	 * data of selected apps was dropped as miss_listener.
+	 */
+	skb_gso_reset(skb);
 	skb_scrub_packet(skb, false);
 	if (skb->ip_summed == CHECKSUM_PARTIAL && skb_checksum_help(skb))
 		return false;

@@ -961,3 +961,29 @@ SM-S9180 / `5.15.211-Qkernel-g7a72da9438` / KernelSU 3.3.0。安装前生产为 
 **实测（宿主）：** `fluxrs_uids` 变为 4100 字节，`SET_UIDS=0x50044602`。UID 表改为排序后二分，避免 1024 项开寻址放不下。`SET_BYPASS` 头 20 字节，后接前缀与本机地址；内核按 prefixlen 分桶二分做最长匹配，RCU 换表。`apply_policy` 先 `SET_BYPASS` 再 `SET_UIDS`，后者失败则把旁路表写回上一 epoch。`policy_capacity:kmod_uids` 不再作为现行 token。钩子仍硬编码 `FIXED_BYPASS_*` 与 ABI listener。未在设备上重编或重装 `.ko`（驻留 fluxd 仍握 `/dev/fluxrs`，不 disable）。Phase 5/6 的 TC 套件仍跳过。
 
 **处置：** 唯一数据面的 UID/CIDR 合同缺口已在树里补上。产品 `.ko` 需 DDK 按本批头文件重编后才带 `SET_BYPASS`。下一批是工作区命名 `1.0.0-rc.4`。不实现 TCX。不回退 iptables。
+
+### 0.6.47 rc.4 批 6b：SM-S9180 上 `SET_BYPASS` 四分组通过（2026-09-18）
+
+**原说法：** 新 `.ko` 的 `SET_UIDS`（1024）与 `SET_BYPASS` 在设备上应按 `cidr_mode` 决定是否进入 `selected_seen`；未选中仍不解析目的。失败则 Direct，不回退 veth。
+
+**实测：** SM-S9180 / `5.15.211-Qkernel` / KernelSU。模块目录已有 `disable`，但残留两个 `fluxd daemon`（未持有 `/dev/fluxrs`）。为独占控制节点杀掉它们，未改 `disable`、未 nsenter、未 `setenforce 0`。DDK `android13-5.15` 编出 stage 6 / NOCFI 1，`ksud insmod` 成功，`nf_tproxy` 运行期解析。uid 2000 UDP 到 `203.0.113.1:9`（lo /32）：空 blacklist `seen 0→1`；blacklist `203.0.113.0/24` 命中 `1→1`；whitelist 仅 `8.8.8.8/32` `1→1`；whitelist `203.0.113.0/24` `1→2`。`BYPASS_OK`。`rmmod` 干净。未跑官方 TPROXY origdst（`stolen` 因无 listener 仍为 0，`miss_listener` 随两次捕获增加）。未把 `.ko` 装进 Magisk 模块目录，未交叉编译新 `fluxd`。
+
+**处置：** 新 UAPI 在这台 5.15 上能装、能按 CIDR 决定捕获。日用路径仍要新 `fluxd` + 模块 `kmod/` 里的这份 `.ko`。不实现 TCX。不回退 iptables。
+
+### 0.6.48 rc.4：日用机全量安装；TX GSO 在 `checksum_help` 上丢包（2026-09-18）
+
+**原说法：** 新 `fluxd` 与 stage-6 `.ko` 装进 KernelSU 模块目录并启动 daemon 后，勾选 App 的原包应进官方 TPROXY。
+
+**实测：** SM-S9180 / `5.15.211-Qkernel` / KernelSU。去掉 `disable`，`bin/fluxd` 换成带 `SET_BYPASS` 的交叉编译，`kmod/fluxrs-android13-5.15.ko` 放入模块目录，`setsid fluxd daemon`。`check: ok`；`Active`；引擎 4/4 套接字；日志 `steal armed`；无 `flxrs*` veth。`GET_STATUS.stolen` 被现状映射成 `status` 的 `assigned tcp`（`admit_*=0`），所以会误报 `engine listener is absent`——计数是 kmod 的 `stolen`/`miss_listener`，不是 BPF。
+
+第一份产品 `.ko` 在 worker 里 `skb_checksum_help` → `skb_warn_bad_offload`（`net/core/dev.c:3285`）。`skb_linearize` 不清 `gso_size`；TSO 大包 `checksum_help` 返回 `-EINVAL`，按 `miss_listener` 丢掉。握手类小包仍能 `stolen`。
+
+补上 `linearize` 之后 `skb_gso_reset` 再 `checksum_help`，DDK 重编装上。新模块后 `stolen` 从 10 升到 42 且 `miss=0`；`dmesg` 里最后一次 `skb_warn_bad_offload` 仍是旧模块（uptime 12733s，当时 17641s）。模板 `log.level` 为 `error`，本代 `sing-box` stdout 没有 `inbound/tproxy` 行（与 9 月 6 日 INFO 日志不同），不能用引擎日志当手交证据。未 nsenter、未 `setenforce 0`。未改工作区版本号。
+
+**处置：** 日用路径已切到唯一 LOCAL_OUT。GSO 复位留在 `fluxrs_prepare_rx`。`status` 的 kmod 计数映射仍会骗人，下一步再改 userspace。不实现 TCX。不回退 iptables。
+
+### 0.6.49 rc.4 收口：唯一数据面日用已通；命名批不做（2026-09-18）
+
+**原说法：** 批 7 是工作区命名 `1.0.0-rc.4` 与候选设备回归。
+
+**判定：** 所有者确认本阶段完成并提交。即将开启 rc.5，暂定为在 LOCAL_OUT 唯一数据面基础上继续完善（含 `status` 计数映射等）。本提交不改工作区版本号。不实现 TCX。不回退 iptables。

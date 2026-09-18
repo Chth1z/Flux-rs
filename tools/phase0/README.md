@@ -45,6 +45,8 @@ them when the thing under them changes:
 | `observe.sh` | everything about an unfamiliar device | first thing on any new device |
 | `local-out-floor-run.sh` | rc.4 batch 2 — LOCAL_OUT uid+hash miss vs TC E1 sendto cost | changing `kmod/fluxrs_hook.c` unselected path |
 | `local-out-stage-run.sh` | rc.4 batch 3 — compile-gated `FLUXRS_STAGE`. S2–S4 passed; S5 without dst panicked; S6 UDP+TCP origdst dual-stack on official TPROXY (0.6.36–0.6.42). Default build is stage 6 / NOCFI=1. Do not insmod stage 5. | changing `kmod/fluxrs_hook.c` selected path |
+| `local-out-bypass-run.sh` | rc.4 batch 6b — `SET_BYPASS` four-way on selected_seen (0.6.47) | changing `kmod/fluxrs_bypass.c` or SET_BYPASS UAPI |
+| `device-gso-prove.sh` | rc.4 — TX GSO must steal without `skb_warn_bad_offload` (0.6.48) | changing `fluxrs_prepare_rx` |
 
 ### How to run one
 

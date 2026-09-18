@@ -166,7 +166,7 @@ impl LoadedModule {
         let fd = self._ctl.as_raw_fd();
         loop {
             // SAFETY: fd is the exclusive /dev/fluxrs; CLEAR_UIDS takes no arg.
-            let result = unsafe { libc::ioctl(fd, kmod_uapi::CLEAR_UIDS as libc::c_ulong) };
+            let result = unsafe { libc::ioctl(fd, kmod_uapi::CLEAR_UIDS as _) };
             if result == 0 {
                 return Ok(());
             }
@@ -188,8 +188,9 @@ impl LoadedModule {
 fn ioctl<T>(fd: std::os::fd::RawFd, req: u32, arg: &mut T) -> io::Result<()> {
     loop {
         // SAFETY: fd is /dev/fluxrs; req is a fluxrs ioctl; arg matches the
-        // kernel struct size encoded in req.
-        let result = unsafe { libc::ioctl(fd, req as libc::c_ulong, arg as *mut T) };
+        // kernel struct size encoded in req. The request integer is c_int on
+        // Android and c_ulong on Linux; `as _` is the portable conversion.
+        let result = unsafe { libc::ioctl(fd, req as _, arg as *mut T) };
         if result == 0 {
             return Ok(());
         }
@@ -204,7 +205,7 @@ fn ioctl_bytes(fd: std::os::fd::RawFd, req: u32, arg: &mut [u8]) -> io::Result<(
     loop {
         // SAFETY: fd is /dev/fluxrs; req is SET_BYPASS; arg is the packed
         // header-plus-arrays buffer the kernel copy_from_user reads.
-        let result = unsafe { libc::ioctl(fd, req as libc::c_ulong, arg.as_mut_ptr()) };
+        let result = unsafe { libc::ioctl(fd, req as _, arg.as_mut_ptr()) };
         if result == 0 {
             return Ok(());
         }
