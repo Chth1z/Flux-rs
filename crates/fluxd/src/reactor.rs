@@ -3,15 +3,14 @@
 //! Implements blueprint §10.1, §10.4 and §26: event
 //! sources are signalfd, inotify, the control socket, child pidfds, child
 //! output pipes and one-shot timerfds (config debounce, crash backoff,
-//! engine-transaction deadlines and TC liveness). rtnetlink and the BPF fault
-//! ring buffer are included. **There is no
+//! and engine-transaction deadlines). rtnetlink is included. **There is no
 //! periodic polling anywhere** — that is a hard product constraint, not a
 //! preference; both timers here are one-shot and armed only by an event.
 //! Domain FSMs live in `engine`, `control` and `subscription`. This file turns
 //! epoll into Stimulus, asks the Planner for Commands, and executes them.
 //!
 //! Phase 6 publishes `active=1` only after policy preparation, four verified
-//! engine sockets and positively verified ingress/egress TC attachment.
+//! engine sockets and a live LOCAL_OUT module (`steal_ready`).
 //!
 //! Convergence is non-reentrant by construction: the loop is single-threaded,
 //! while each engine transaction advances one fd/timer event at a time. Later
@@ -75,7 +74,6 @@ const TOK_TX_OUT: u64 = 11;
 const TOK_CHECK_PIDFD: u64 = 12;
 const TOK_CHECK_OUT: u64 = 13;
 const TOK_RTNETLINK: u64 = 14;
-const TOK_TC_VERIFY: u64 = 15;
 const TOK_SUBSCRIPTION_RESULT: u64 = 17;
 const TOK_SUBSCRIPTION_TIMER: u64 = 18;
 const TOK_NL80211: u64 = 19;
@@ -83,11 +81,10 @@ const TOK_SOCK_DIAG: u64 = 20;
 const TOK_CONTROL_CONN_BASE: u64 = 1_024;
 
 const CONTROL_TIMEOUT: Duration = Duration::from_secs(2);
-/// Bound a mutating request below the CLI's 30-second socket timeout. TC
-/// liveness is intentionally sequential and can exceed any small fixed budget
-/// on multi-interface devices; at this deadline the daemon returns an honest
-/// intermediate status instead of letting the client mistake a live daemon
-/// for a missing one.
+/// Bound a mutating request below the CLI's 30-second socket timeout. Module
+/// load plus leftover cleanup can exceed any small fixed budget; at this
+/// deadline the daemon returns an honest intermediate status instead of
+/// letting the client mistake a live daemon for a missing one.
 const CONTROL_CONVERGE_TIMEOUT: Duration = Duration::from_secs(20);
 const CONTROL_SUBSCRIBE_TIMEOUT: Duration = Duration::from_secs(120);
 const MAX_CONTROL_CONNECTIONS: usize = 32;
@@ -121,7 +118,6 @@ struct Reactor {
     backoff_timer: OwnedFd,
     control_timer: OwnedFd,
     engine_timer: OwnedFd,
-    tc_verify_timer: OwnedFd,
     subscription_timer: OwnedFd,
     subscription_worker: crate::subscription::Worker,
     server: ControlServer,
@@ -130,7 +126,7 @@ struct Reactor {
     next_control_token: u64,
     engine: Option<EngineChild>,
     engine_transaction: Option<EngineTransaction>,
-    /// A socket-ready child waiting for the Phase 6 TC/control commit point.
+    /// A socket-ready child waiting for the Phase 6 active commit.
     activation_role: Option<WaitRole>,
     /// SOCK_DIAG ProbeReady while Waiting. Dropped on promote, fail, or cancel.
     diag_probe: Option<ProbeReady>,
@@ -238,7 +234,6 @@ impl Reactor {
         let backoff_timer = make_timerfd()?;
         let control_timer = make_timerfd()?;
         let engine_timer = make_timerfd()?;
-        let tc_verify_timer = make_timerfd()?;
         let subscription_timer = make_timerfd()?;
         let subscription_worker = crate::subscription::Worker::new()?;
         let server = ControlServer::bind(&layout.control_socket())?;
@@ -281,7 +276,6 @@ impl Reactor {
         epoll_add(&epoll, backoff_timer.as_raw_fd(), TOK_BACKOFF)?;
         epoll_add(&epoll, control_timer.as_raw_fd(), TOK_CONTROL_TIMEOUT)?;
         epoll_add(&epoll, engine_timer.as_raw_fd(), TOK_ENGINE_TIMER)?;
-        epoll_add(&epoll, tc_verify_timer.as_raw_fd(), TOK_TC_VERIFY)?;
         epoll_add(&epoll, dataplane.event_fd(), TOK_RTNETLINK)?;
         epoll_add(
             &epoll,
@@ -305,7 +299,6 @@ impl Reactor {
             backoff_timer,
             control_timer,
             engine_timer,
-            tc_verify_timer,
             subscription_timer,
             subscription_worker,
             server,
@@ -422,7 +415,6 @@ impl Reactor {
                     TOK_RTNETLINK => self.handle_rtnetlink(),
                     TOK_NL80211 => self.handle_nl80211(),
                     TOK_SOCK_DIAG => self.handle_sock_diag(),
-                    TOK_TC_VERIFY => self.handle_tc_verify(),
                     TOK_SUBSCRIPTION_RESULT => self.handle_subscription_result(),
                     TOK_SUBSCRIPTION_TIMER => {
                         drain_timer(&self.subscription_timer);
@@ -640,12 +632,7 @@ impl Reactor {
             self.logger
                 .log(&format!("cannot freeze capture during shutdown: {error}"));
         }
-        disarm_timer(&self.tc_verify_timer);
         disarm_timer(&self.subscription_timer);
-        if let Err(error) = self.dataplane.cancel_attachment() {
-            self.logger
-                .log(&format!("cannot cancel TC verification: {error}"));
-        }
         self.engine_cancel_requested = true;
         self.cancel_engine_work();
     }
@@ -1323,35 +1310,6 @@ impl Reactor {
         drop(transport);
     }
 
-    fn handle_tc_verify(&mut self) {
-        drain_timer(&self.tc_verify_timer);
-        self.logger.log("TC liveness verification timer fired");
-        match self.dataplane.advance_attachment() {
-            Ok(crate::dataplane::AttachmentProgress::Complete) => {
-                if !self.capture_interface_ready() {
-                    self.logger
-                        .log("no usable capture interface; waiting for rtnetlink change");
-                    return;
-                }
-                if self.activation_role.is_some() || !self.dataplane.status().active {
-                    self.finish_phase6_activation();
-                } else {
-                    self.logger.log(
-                        "Phase 6 TC attachment maintenance and liveness verification complete",
-                    );
-                }
-                self.run_queued_convergence();
-            }
-            Err(error) => {
-                if self.activation_role.is_some() || !self.dataplane.status().active {
-                    self.fail_phase6_activation("TC liveness verification", error);
-                } else {
-                    self.record_dataplane_error("TC liveness verification", error);
-                }
-            }
-        }
-    }
-
     fn handle_engine_exit(&mut self) {
         let phase = self.planner.phase;
         let (model, commands) = plan(self.planner, Stimulus::EngineExited);
@@ -1370,11 +1328,6 @@ impl Reactor {
                 self.logger
                     .log(&format!("cannot freeze capture after engine exit: {error}"));
             }
-        }
-        disarm_timer(&self.tc_verify_timer);
-        if let Err(error) = self.dataplane.cancel_attachment() {
-            self.logger
-                .log(&format!("cannot cancel TC verification: {error}"));
         }
         let Some(mut child) = self.engine.take() else {
             self.planner.phase = self.phase();
@@ -1493,27 +1446,12 @@ impl Reactor {
                 return;
             }
         }
-        match self.dataplane.begin_attachment() {
-            Ok(crate::dataplane::AttachmentProgress::Complete) => {
-                disarm_timer(&self.tc_verify_timer);
-                if !self.capture_interface_ready() {
-                    self.logger
-                        .log("no usable capture interface; waiting for rtnetlink change");
-                    return;
-                }
-                if activating || !self.dataplane.status().active {
-                    self.finish_phase6_activation();
-                } else {
-                    self.logger.log("Phase 6 TC maintenance complete");
-                }
-            }
-            Err(error) => {
-                if activating || !self.dataplane.status().active {
-                    self.fail_phase6_activation("TC attachment", error);
-                } else {
-                    self.record_dataplane_error("TC attachment maintenance", error);
-                }
-            }
+        if !self.dataplane.status().kmod_ready {
+            self.logger.log("LOCAL_OUT module not ready; waiting");
+            return;
+        }
+        if activating || !self.dataplane.status().active {
+            self.finish_phase6_activation();
         }
     }
 
@@ -1620,12 +1558,6 @@ impl Reactor {
     }
 
     fn record_dataplane_error(&mut self, operation: &str, error: crate::dataplane::DataplaneError) {
-        disarm_timer(&self.tc_verify_timer);
-        if let Err(cancel_error) = self.dataplane.cancel_attachment() {
-            self.logger.log(&format!(
-                "cannot cancel TC verification after {operation} failure: {cancel_error}"
-            ));
-        }
         self.logger.log(&format!("{operation} failed: {error}"));
         self.last_error = Some(error.code);
         self.last_error_detail = Some(error.detail);
@@ -1679,22 +1611,6 @@ impl Reactor {
                 self.last_error = Some(error.token());
                 return;
             }
-        }
-
-        // Installing or verifying our own TC filters emits rtnetlink events.
-        // Restarting an in-flight verification for those events creates a
-        // self-sustaining debounce loop. Preserve a pure topology change and
-        // reconcile it as soon as the bounded attachment run completes. A
-        // reload or config change still supersedes the attachment immediately.
-        if self.topology_changed
-            && self.dataplane.attachment_in_progress()
-            && !self.reload_requested
-            && !self.policy_changed
-            && !self.engine_config_changed
-        {
-            self.logger
-                .log("rtnetlink change deferred until TC verification completes");
-            return;
         }
 
         let refresh_self_addresses = self.topology_changed;
@@ -1869,11 +1785,6 @@ impl Reactor {
             return;
         }
 
-        disarm_timer(&self.tc_verify_timer);
-        if let Err(error) = self.dataplane.cancel_attachment() {
-            self.record_dataplane_error("TC verification cancellation", error);
-            return;
-        }
         if let Some(policy) = candidate_policy.as_ref() {
             self.dataplane.stage_interface_policy(&policy.desired);
         }
@@ -2003,11 +1914,6 @@ impl Reactor {
     /// pause (§29.5). It freezes capture, stops all engine work, and preserves
     /// a complete authority-file recomputation for the next activation.
     fn deactivate_runtime(&mut self) {
-        disarm_timer(&self.tc_verify_timer);
-        if let Err(error) = self.dataplane.cancel_attachment() {
-            self.logger
-                .log(&format!("cannot cancel TC verification: {error}"));
-        }
         self.dataplane.converge(false);
         self.engine_cancel_requested = true;
         self.cancel_engine_work();
@@ -3341,10 +3247,6 @@ impl Reactor {
         remaining
             .as_secs()
             .saturating_add(u64::from(remaining.subsec_nanos() != 0))
-    }
-
-    fn capture_interface_ready(&self) -> bool {
-        self.dataplane.status().attachment_ready
     }
 
     fn register_new_transaction_child(&self, child: &EngineChild) -> io::Result<()> {

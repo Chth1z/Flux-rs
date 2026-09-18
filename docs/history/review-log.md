@@ -1093,3 +1093,11 @@ SM-S9180 / `5.15.211-Qkernel-g7a72da9438` / KernelSU 3.3.0。安装前生产为 
 **实际：** 唯一数据面计数是 `GET_STATUS`。混住恒零槽会让 JSON 假装还有第二条观察。fault ring 在产品路径上永不投递。
 
 **处置：** `Counters` 只投影 `selected_seen` / `stolen` / `miss_*`。每个 miss 一句 hint，禁止跨字段推断。拆 `TOK_BPF_RING`。`DesiredPolicy` 去掉未执行的 interfaces 字段。合同 §24.1 / §24.4 同步。不实现 TCX。不回退 iptables。
+
+### 0.6.63 rc.6 批 2：reactor 去掉 TC 附着状态机（2026-09-19）
+
+**原说法：** reactor 仍有 `tc_verify_timer` 与恒 `Complete` 的 `begin_attachment`；dataplane 对 reactor 暴露附着进度。
+
+**实际：** 唯一数据面就绪是 kmod fd + `steal_ready`。等 TC 存活探针是在等永不发生的事件。
+
+**处置：** 删除 `attachment.rs`、`tc_verify_*`、Phase 6 TC 日志与 `begin_attachment`。leftover 身份删除迁到 `leftover.rs`。`start_phase6_attachment` 在 `kmod_ready` 时直接 `publish_active`。合同 §12.5.1 与模块树同步。不实现 TCX。不回退 iptables。

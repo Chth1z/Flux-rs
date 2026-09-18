@@ -1229,7 +1229,7 @@ Flux-rs/
 │           ├── netlink/           # rtnetlink codecs; SOCK_DIAG ProbeReady; leftover delete
 │           ├── bpf/               # leftover bpf(2) identity for flx_ delete; not capture
 │           ├── dataplane.rs       # kmod load, SET_UIDS / SET_LISTENERS / SET_BYPASS, leftover cleanup
-│           ├── dataplane/attachment.rs  # leftover flxrs*/flx_ identity delete; no create/attach
+│           ├── dataplane/leftover.rs    # leftover flxrs*/flx_ identity delete; no create/attach
 │           ├── engine.rs          # config write-out, check, spawn, §9.4 transaction
 │           ├── subscription.rs    # fetch worker + schedule/pending coordinator
 │           ├── configuration.rs   # path I/O over flux-core parsers
@@ -1258,7 +1258,7 @@ subscription worker owns only its request and transport. There is no mutable
 global coordination state.
 
 **Capture is the GKI-line `LOCAL_OUT` module, not clsact and not TCX.**
-`attachment.rs` still owns leftover `flxrs*` / `flx_` identity delete so an
+`leftover.rs` still owns leftover `flxrs*` / `flx_` identity delete so an
 rc.3 ZIP upgrade does not leave a second dataplane. TCX remains deferred
 (§22.2.1) and MUST NOT be introduced as a capture fallback. There is no
 `trait Attach`.
@@ -3365,14 +3365,15 @@ Through rtnetlink, never the `tc` binary:
 
 ### 12.5.1 Attach module; TCX insert point
 
-Userspace attach, pref selection, `flx_verify` liveness and the identity
-predicate live in `crates/fluxd/src/dataplane/attachment.rs`. The manager
-(`dataplane::Manager`) still exposes `begin_attachment`, `advance_attachment`,
-`detach_identity` and cleanup; callers do not see netlink framing.
+Userspace leftover identity (prove a dump match, then delete) lives in
+`crates/fluxd/src/dataplane/leftover.rs`. Unique capture does not attach
+`clsact`. The manager exposes load / publish / arm / disarm / status;
+callers do not see netlink framing, and there is no `begin_attachment`
+state machine.
 
-This revision implements **only the clsact path**, which remains the 5.15
-baseline and is not a fallback. TCX (6.6+) is still the highest-priority
-deferred attach upgrade (§22.2.1). When it is implemented it MUST:
+This revision does **not** attach clsact. TCX (6.6+) remains deferred
+(§22.2.1) and MUST NOT be introduced as a capture fallback. When it is
+implemented it MUST:
 
 1. Probe with `BPF_LINK_CREATE` for `BPF_TCX_INGRESS` / `BPF_TCX_EGRESS`, never
    by parsing `uname -r` (§16.3.5).

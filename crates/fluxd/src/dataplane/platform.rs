@@ -54,11 +54,6 @@ impl Default for DesiredPolicy {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum AttachmentProgress {
-    Complete,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DataplaneError {
     pub code: String,
@@ -164,7 +159,7 @@ struct OwnedFilter {
     lower_filters: Vec<Filter>,
 }
 
-mod attachment;
+mod leftover;
 
 type SelfAddressSelection = (BTreeSet<[u8; 4]>, BTreeSet<[u8; 16]>, bool);
 
@@ -304,6 +299,8 @@ impl Manager {
     pub fn converge(&mut self, enabled: bool) {
         if self.test_bypass {
             self.status = DataplaneStatus {
+                kmod_ready: true,
+                attachment_ready: true,
                 policy: self.status.policy,
                 warnings: vec![
                     "no data plane: debug-only daemon integration-test bypass".to_string()

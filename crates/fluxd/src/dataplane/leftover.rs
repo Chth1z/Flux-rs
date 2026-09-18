@@ -1,10 +1,7 @@
-//! LOCAL_OUT attachment seam (blueprint §8.7 steps 8-9) plus leftover clsact
-//! cleanup.
+//! Leftover clsact identity: prove ownership from a kernel dump, then delete.
 //!
-//! The unique dataplane returns `Complete` once `fluxrs.ko` is loaded. It does
-//! not create veth, pref 100, table 20260, or physical TC. The helpers below
-//! recognise leftover `flx_` filters from the previous dataplane so a cold
-//! start can delete them.
+//! Unique capture does not attach TC. Cold start still deletes leftover `flx_`
+//! filters from the previous dataplane (§8.5, PHIL-5).
 
 use flux_core::abi;
 
@@ -12,42 +9,11 @@ use crate::bpf;
 use crate::netlink::{self, Filter, FilterIdentity, NetworkSnapshot, RouteNetlink};
 
 use super::{
-    expected_stale_filter, tc_filter_conflict, AttachmentProgress, DataplaneError, Manager,
-    OwnedFilter, HOST_NAME, PEER_NAME,
+    expected_stale_filter, tc_filter_conflict, DataplaneError, Manager, OwnedFilter, HOST_NAME,
+    PEER_NAME,
 };
 
 impl Manager {
-    /// Starts §8.7 steps 8-9. The unique LOCAL_OUT path is Complete as soon as
-    /// the module is loaded. The reactor still calls this seam; it never
-    /// sleeps waiting for a TC probe.
-    pub fn begin_attachment(&mut self) -> Result<AttachmentProgress, DataplaneError> {
-        if self.test_bypass {
-            self.status.attachment_ready = true;
-            return Ok(AttachmentProgress::Complete);
-        }
-        if self.kmod.is_some() && self.status.kmod_ready {
-            self.status.attachment_ready = true;
-            return Ok(AttachmentProgress::Complete);
-        }
-        Err(DataplaneError::new(
-            "dataplane_not_ready",
-            "LOCAL_OUT module must be loaded before activation",
-        ))
-    }
-
-    pub fn attachment_in_progress(&self) -> bool {
-        false
-    }
-
-    pub fn advance_attachment(&mut self) -> Result<AttachmentProgress, DataplaneError> {
-        Ok(AttachmentProgress::Complete)
-    }
-
-    pub fn cancel_attachment(&mut self) -> Result<(), DataplaneError> {
-        self.status.attachment_ready = false;
-        Ok(())
-    }
-
     /// Deletes one recorded filter, if there is still one of ours to delete.
     ///
     /// A record the dump no longer backs is not a failure. §8.5.1: netd deletes

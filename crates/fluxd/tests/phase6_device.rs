@@ -962,11 +962,11 @@ fn fchown(fd: RawFd, uid: u32) -> io::Result<()> {
 }
 
 fn drive_liveness(manager: &mut dataplane::Manager) {
-    let progress = manager
-        .begin_attachment()
-        .expect("begin LOCAL_OUT attachment");
-    assert_eq!(progress, dataplane::AttachmentProgress::Complete);
-    assert!(manager.status().attachment_ready);
+    assert!(manager.status().kmod_ready, "LOCAL_OUT module is not ready");
+    assert!(
+        manager.status().attachment_ready,
+        "LOCAL_OUT steal is not ready"
+    );
 }
 
 fn kmod_seen(manager: &dataplane::Manager) -> u64 {
