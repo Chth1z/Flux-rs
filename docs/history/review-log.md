@@ -1053,3 +1053,11 @@ SM-S9180 / `5.15.211-Qkernel-g7a72da9438` / KernelSU 3.3.0。安装前生产为 
 3. `publish_inactive` `CLEAR_UIDS` 后，`publish_active` 只翻 userspace `active`。世代切换后选中 App Direct。`publish_active` 再 `SET_UIDS` 上一份清单。
 
 **处置：** 批 5 退出条件已在设备上兑现。下一批是产品不再嵌入走不到的 BPF 分类器。不实现 TCX。不回退 iptables。
+
+### 0.6.58 rc.5 批 6：产品不再嵌入 BPF 分类器（2026-09-18）
+
+**原说法：** 日用 `fluxd` 仍 `include_bytes!` 编译好的 TC 分类器；`FLUX_BUILD_BPF=1` 是交叉构建和 `package` 的前提。`last_control` 仍是带 `flxrs0_ifindex` 的 `abi::Control`。`fluxd check` 对空对象做 `BPF_PROG_LOAD` 并当成能力门。
+
+**判定：** 唯一数据面从不加载该 ELF。嵌入它是第二条可走的路。现行快照是 `SET_LISTENERS` / `SET_UIDS` / `SET_BYPASS`，redirect 目标不属于这条路。`fluxd/bpf/` 仍用 `bpf(2)` 认 leftover `flx_` 的 id/tag。`FLUX_BUILD_BPF=1` 只服务 leftover 分类器的 CI 与 Phase 4。
+
+**处置：** 产品与 `package` 不再编、不再嵌 `flux.bpf.o`。`LiveControl` 不含 ifindex。`check` 只核对 `.ko` 与引擎。SM-S9180 无嵌入分类器的 `fluxd` 仍 `PHASE_SUITES_OK`，日用 Active，`stolen` 上升。下一批是工作区命名 `1.0.0-rc.5`。不实现 TCX。不回退 iptables。

@@ -1933,7 +1933,7 @@ impl Reactor {
         if let Some(policy) = candidate_policy.as_ref() {
             self.dataplane.stage_interface_policy(&policy.desired);
         }
-        self.dataplane.converge_with_bpf(true, crate::BPF_OBJECT);
+        self.dataplane.converge(true);
         if let Some(error) = self.dataplane.status().error.clone() {
             disarm_timer(&self.tc_verify_timer);
             if let Err(cancel_error) = self.dataplane.cancel_attachment() {

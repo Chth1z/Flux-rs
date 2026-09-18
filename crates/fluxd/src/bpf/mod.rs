@@ -1,11 +1,9 @@
-//! Minimal BPF loader: the only daemon module allowed to call `bpf(2)`.
+//! Leftover BPF syscalls: the only daemon module allowed to call `bpf(2)`.
 //!
-//! Blueprint §12 deliberately forbids libbpf, libelf, aya and pinning. The
-//! product embeds one ELF object and this module performs the small subset it
-//! needs: strict ELF64 parsing, symbol-name map relocations, explicit
-//! map creations from MAP_SPECS, a hand-built BTF load and four `SCHED_CLS` program loads.
-//! Phase 4 stops there: nothing in this module attaches a program or changes
-//! packet flow.
+//! Unique capture does not load a classifier. This module still queries
+//! program id/tag so leftover `flx_` filters can be recognised and deleted
+//! (§8.5, §8.7). `FLUX_BUILD_BPF=1` compiles the historical object for CI
+//! and Phase 4; the product binary does not embed it.
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
 mod btf;
@@ -477,6 +475,11 @@ fn error_name(error: &std::io::Error) -> String {
 mod tests {
     use super::*;
 
+    #[cfg(flux_embed_bpf)]
+    const EMBEDDED_OBJECT: &[u8] = include_bytes!(env!("FLUX_BPF_OBJECT"));
+    #[cfg(not(flux_embed_bpf))]
+    const EMBEDDED_OBJECT: &[u8] = &[];
+
     #[test]
     fn affected_kernels_are_rejected_before_object_parsing_or_syscalls() {
         for release in ["6.6", "6.6-android99", "6.6.0-android15", "6.6.46-gki"] {
@@ -511,10 +514,10 @@ mod tests {
 
     #[test]
     fn embedded_artifact_matches_abi_programs_and_map_bindings() {
-        if crate::BPF_OBJECT.is_empty() {
+        if EMBEDDED_OBJECT.is_empty() {
             return;
         }
-        let object = object::Object::parse(crate::BPF_OBJECT).unwrap();
+        let object = object::Object::parse(EMBEDDED_OBJECT).unwrap();
         assert_eq!(object.abi_magic(), FLUX_ABI_MAGIC);
         for (name, section) in PROG_SECTIONS {
             let mut referenced_maps = std::collections::BTreeSet::new();
@@ -536,10 +539,10 @@ mod tests {
 
     #[test]
     fn abi_mismatch_is_rejected_before_any_kernel_object_is_created() {
-        if crate::BPF_OBJECT.is_empty() {
+        if EMBEDDED_OBJECT.is_empty() {
             return;
         }
-        let error = Runtime::load_on_kernel(crate::BPF_OBJECT, FLUX_ABI_MAGIC ^ 1, "5.15.211")
+        let error = Runtime::load_on_kernel(EMBEDDED_OBJECT, FLUX_ABI_MAGIC ^ 1, "5.15.211")
             .err()
             .expect("mismatched ABI must fail");
         assert_eq!(error.code, "abi_magic_mismatch");

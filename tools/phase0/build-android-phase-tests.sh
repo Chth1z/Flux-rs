@@ -6,14 +6,6 @@ export ANDROID_NDK_HOME="${ANDROID_NDK_HOME:-$HOME/Android/Sdk/ndk/27.3.13750724
 NDK_BIN="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-/tmp/flux-android}"
 export PATH="$HOME/.cargo/bin:$NDK_BIN:$PATH"
-export FLUX_BUILD_BPF=1
-if [[ -z "${CLANG:-}" ]]; then
-  if [[ -x /usr/bin/clang ]]; then
-    export CLANG=/usr/bin/clang
-  else
-    export CLANG=$(command -v clang)
-  fi
-fi
 export RUSTFLAGS="-C link-arg=-Wl,-z,max-page-size=16384 -C link-arg=-Wl,-z,common-page-size=16384"
 cd "$ROOT"
 rustup target add aarch64-linux-android >/dev/null

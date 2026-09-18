@@ -1,12 +1,9 @@
-//! Compiles `bpf/flux.bpf.c` into the object embedded in the daemon.
+//! Optionally compiles `bpf/flux.bpf.c` for leftover-classifier CI.
 //!
-//! Blueprint D10: we do not link libbpf, libelf or zlib. clang emits the
-//! object, `include_bytes!` embeds it, and `src/bpf/` loads it with raw
-//! `bpf(2)` calls and a hand-built BTF blob.
-//!
-//! BPF compilation is opt-in via `FLUX_BUILD_BPF=1` so that `cargo build`,
-//! `cargo test` and `cargo clippy` work on a machine without a bpf-capable
-//! clang. Release packaging sets it and `xtask` verifies the object is present.
+//! Unique capture is `fluxrs.ko`. The product binary does not embed the TC
+//! classifier. `FLUX_BUILD_BPF=1` is only for the verifier / ABI / Phase 4
+//! jobs that still parse that object. Daily `cargo build`, Android fluxd,
+//! and `cargo xtask package` leave it unset.
 
 use std::path::PathBuf;
 use std::process::Command;
@@ -36,20 +33,18 @@ fn main() {
     println!("cargo:rerun-if-env-changed=FLUX_BUILD_BPF");
     println!("cargo:rerun-if-env-changed=FLUX_COMMIT");
     println!("cargo:rustc-env=FLUX_BPF_OBJECT={}", object.display());
+    println!("cargo:rustc-check-cfg=cfg(flux_embed_bpf)");
 
     fs::write(&maps_header, map_table::emit_c_header()).expect("write generated BPF map header");
 
     if env::var_os("FLUX_BUILD_BPF").is_none() {
-        // Emit an empty object so `include_bytes!` still resolves. The loader
-        // refuses to run against a zero-length object, so this can never be
-        // mistaken for a working build at runtime.
+        // Phase 4 still `include_bytes!` this path. An empty file is not a
+        // classifier; the unique dataplane does not load it.
         fs::write(&object, b"").expect("write placeholder bpf object");
-        println!(
-            "cargo:warning=FLUX_BUILD_BPF unset: embedding an empty BPF object. \
-             This build cannot attach a data plane."
-        );
         return;
     }
+
+    println!("cargo:rustc-cfg=flux_embed_bpf");
 
     let clang = env::var("CLANG").unwrap_or_else(|_| "clang".to_string());
     let prefix_map = format!("{}=.", repo_root.display());

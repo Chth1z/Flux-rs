@@ -9,8 +9,9 @@
   previous repository and requires no earlier document.
 - Live data-plane skeleton: `kmod/fluxrs_hook.c` and `kmod/fluxrs.h`. The BPF
   header `bpf/include/flux_abi.h` (`FLUX_ABI_MAGIC`) remains the source of
-  truth for leftover map/program identity until that embed is removed; it is
-  not the unique capture path.
+  truth for leftover map/program identity so an rc.3 ZIP's `flx_` objects can
+  be recognised and deleted. It is not the unique capture path, and the
+  product `fluxd` does not embed `flux.bpf.o`.
 - Section numbers are global and never reused. `§N → file` mapping and the
   identifier rules are in `../index.md`; current progress is in
   `../plan/implementation.md`, never here.
@@ -1217,7 +1218,7 @@ Flux-rs/
 │   │       ├── ssid.rs            # [ssid] verdict, no SSID bytes on the wire
 │   │       └── version.rs         # SemVer to versionCode and artifact name
 │   └── fluxd/                     # the Linux/Android runtime: one product binary
-│       ├── build.rs               # leftover: compiles bpf/flux.bpf.c until rc.5 batch 6
+│       ├── build.rs               # leftover: compiles bpf/flux.bpf.c only under FLUX_BUILD_BPF=1
 │       └── src/
 │           ├── main.rs            # CLI dispatch
 │           ├── layout.rs          # directories, permissions, single-instance lock
@@ -1226,7 +1227,7 @@ Flux-rs/
 │           ├── watch.rs           # inotify WatchSet: parent dirs, rebuild on replace
 │           ├── packages.rs        # reads and parses /data/system/packages.list
 │           ├── netlink/           # rtnetlink codecs; SOCK_DIAG ProbeReady; leftover delete
-│           ├── bpf/               # leftover loader until batch 6; not the unique capture path
+│           ├── bpf/               # leftover bpf(2) identity for flx_ delete; not capture
 │           ├── dataplane.rs       # kmod load, SET_UIDS / SET_LISTENERS / SET_BYPASS, leftover cleanup
 │           ├── dataplane/attachment.rs  # leftover flxrs*/flx_ identity delete; no create/attach
 │           ├── engine.rs          # config write-out, check, spawn, §9.4 transaction
@@ -1274,7 +1275,8 @@ belong inside `fluxd/src/netlink/` and nowhere else. Raw `bpf(2)` belongs inside
 operations — `load_module`, `set_uids`, `set_listeners`, `set_bypass`,
 `delete_link` by leftover identity — and never an `nlmsghdr`. The hot path
 MUST NOT call `create_veth`, `add_rule`, or `attach_filter`; those remain
-`cfg(test)` leftover codecs until the unused BPF embed is removed.
+`cfg(test)` leftover codecs. The unique path does not embed or load a TC
+classifier.
 
 The test is not module count but what a caller must know. A module is deep when
 its interface is much smaller than the knowledge it holds; `load_module` is
@@ -1286,11 +1288,12 @@ without removing anything a caller must understand (PHIL-1).
 
 # Part 6: The BPF ABI
 
-**Leftover until rc.5 batch 6.** Unique capture is `kmod/fluxrs.h` plus
-`GET_STATUS` / `SET_UIDS` / `SET_LISTENERS` / `SET_BYPASS`. This map set is
-still the source of truth for leftover program/filter identity (`FLUX_ABI_MAGIC`)
-so an rc.3 ZIP's `flx_` objects can be recognised and deleted. It is not the
-live classification contract.
+**Superseded as the live classification contract (C13).** Unique capture is
+`kmod/fluxrs.h` plus `GET_STATUS` / `SET_UIDS` / `SET_LISTENERS` / `SET_BYPASS`.
+This map set remains the source of truth for leftover program/filter identity
+(`FLUX_ABI_MAGIC`) so an rc.3 ZIP's `flx_` objects can be recognised and
+deleted. Product `fluxd` does not embed `flux.bpf.o`. `FLUX_BUILD_BPF=1` is
+the leftover-classifier CI job, not a daily or packaging prerequisite.
 
 `bpf/include/flux_abi.h` is the only source of truth **for that leftover
 identity**. `flux-core/src/abi.rs` is a hand-written mirror and MUST carry
@@ -1403,10 +1406,15 @@ capacity eviction to race with.
 
 ## 6.3 `flux_control`, an immutable snapshot
 
-Fields are in `bpf/include/flux_abi.h`. What matters here:
+Fields are in `bpf/include/flux_abi.h`. **This leaf is leftover classifier ABI.**
+Unique capture's live snapshot is userspace `LiveControl` plus `SET_LISTENERS` /
+`SET_UIDS` / `SET_BYPASS`. It MUST NOT carry `flxrs0_ifindex` or
+`flxrs1_ifindex`: those exist only for `bpf_redirect(flxrs0)`.
+
+What the leftover leaf still encodes:
 
 - `abi_magic`, `generation`, `active`;
-- `flxrs0_ifindex`, the redirect target, and `flxrs1_ifindex`;
+- `flxrs0_ifindex`, the redirect target, and `flxrs1_ifindex` (**not** unique-path control);
 - **no MAC field** (D17). Egress rewrites no Ethernet header, and ingress covers
   the `PACKET_OTHERHOST` that `eth_type_trans()` derives by calling
   `bpf_skb_change_type(skb, PACKET_HOST)`;
@@ -1865,7 +1873,8 @@ packet from an unselected UID is H1 miss ⇒ `NF_ACCEPT`.
 SK_STORAGE `SELECTED` / `DRAINING` below is **superseded leftover** of the
 TC path. Unique capture MUST NOT install `DRAINING` and MUST NOT keep a
 UID in the table merely to protect an old decision. The BPF maps that still
-encode those values are leftover identity until batch 6.
+encode those values are leftover identity; they are not published as the live
+control snapshot.
 
 `uid_policy` held exactly two values:
 
@@ -2922,7 +2931,7 @@ a field there must not leave a contradictory pseudo-definition here (PHIL-4).
 |---|---|---|
 | `flux-core/config.rs`, `selector.rs`, `cidr.rs`, `policy_epoch.rs` | User configuration and package text become validated selections and prefix sets; a PolicyEpoch is one observable tuple | Pure computation; root appId is excluded; the configured modes, shared UIDs and hard capacities retain the semantics of §1.4 and §11.2; add-then-subtract is a named defect, not a commit protocol |
 | `flux-core/subscription.rs`, `engine_config.rs` | Typed node sources and available provider responses form one ordered pool, then combine with the user template | No I/O; provider cleanup never rewrites manual names; generation changes only permitted fields (§28.2); runtime completion owns the two listener tuples and default cache path (§9.1, §9.6) |
-| `fluxd/bpf/` | Leftover map/program FDs for identity delete until batch 6 | Callers MUST NOT attach those programs as capture; kernel preflight for leftover dumps still uses the ABI identity (§6, §12) |
+| `fluxd/bpf/` | Leftover `bpf(2)` for `flx_` program id/tag identity | Callers MUST NOT attach those programs as capture; product does not embed the classifier; kernel preflight for leftover dumps still uses the ABI identity (§6, §12) |
 | `fluxd/dataplane/` | Owns `/dev/fluxrs`, `SET_UIDS` / `SET_LISTENERS` / `SET_BYPASS`, leftover `flxrs*`/`flx_` delete | Typed operations; unique capture is kmod steal_ready, not physical TC; deletion of leftovers requires current identity evidence (§8.7, §26) |
 | `fluxd/engine.rs` | Owns an immutable candidate file and each child/pidfd | Check the exact file that will run, from the same working directory `run` uses; readiness is a preemptible ProbeReady; child exit is confirmed before a replacement starts (§9.4, §9.5) |
 | `fluxd/subscription.rs` | One immutable fetch batch/result and selection of pending or accepted source-addressed responses | At most one blocking worker; it cannot mutate reactor state, cache files or a generation. A matching pending response takes precedence over that source's disk cache; diagnostics and runtime use the same source/error rules (§28.6) |
@@ -3265,8 +3274,8 @@ clang -target bpf -O2 -g -Wall -Wextra -Werror \
 
 - `-g` is required: it produces the `.BTF` section, which is used **only** to cross-check the hand-written BTF blob (§12.3), never loaded.
 - No `vmlinux.h`, no access to private kernel structs, no CO-RE relocation. Only the `linux/bpf.h` UAPI and fixed helper prototypes.
-- The object is embedded with `include_bytes!(concat!(env!("OUT_DIR"), "/flux.bpf.o"))`. The shipped module contains **one** `fluxd` binary and no loose `.o` file.
-- CI compiles the real embedded object and tests its ABI, program sections and map references through the loader. Exact instruction counts are compiler output, not ABI. Package reproducibility is checked under the same toolchain (§13.4); the current workflow installs the runner's distro clang and does not pin a separate clang version or compare a standalone object hash.
+- The leftover classifier object is compiled only when `FLUX_BUILD_BPF=1`. The shipped module contains **one** `fluxd` binary, the GKI-line `.ko`, and no loose `.o` file. Product `fluxd` MUST NOT `include_bytes!` `flux.bpf.o`.
+- CI still compiles that leftover object and tests its ABI, program sections and map references through the loader. Exact instruction counts are compiler output, not ABI. Package reproducibility does **not** require a host BPF clang; `cargo xtask package` cross-builds `fluxd` with the NDK linker only. The current verifier workflow installs the runner's distro clang and does not pin a separate clang version or compare a standalone object hash.
 
 ## 12.2 Map creation
 
@@ -3664,7 +3673,7 @@ receives a new version. **No second version file is maintained** (PHIL-4).
 `cargo xtask package` is the only packaging entry point, locally and in CI:
 
 1. Start from an empty staging directory.
-2. Resolve dependencies without repository version pins. Rust follows `stable`; Cargo dependency requirements are open and its local `Cargo.lock` is generated, not committed. `cargo update` refreshes an existing development resolution. Use the configured NDK and a host LLVM/clang with the BPF backend, targeting `aarch64-linux-android` API 31. Keep the resolved dependencies and tools unchanged within a reproducibility run. `fluxd` carries `-Wl,-z,max-page-size=16384 -Wl,-z,common-page-size=16384`, and every `PT_LOAD` is then statically checked for `p_align >= 0x4000`. It is dynamically linked against Bionic so `getaddrinfo` reaches netd. The ZIP ships one `fluxd` file and does not bundle a libc. Remap the workspace path to `/flux-rs`; embed no wall-clock value.
+2. Resolve dependencies without repository version pins. Rust follows `stable`; Cargo dependency requirements are open and its local `Cargo.lock` is generated, not committed. `cargo update` refreshes an existing development resolution. Use the configured NDK targeting `aarch64-linux-android` API 31. Host LLVM/clang with the BPF backend is the leftover-classifier CI job (`FLUX_BUILD_BPF=1`), not a packaging input. Keep the resolved dependencies and tools unchanged within a reproducibility run. `fluxd` carries `-Wl,-z,max-page-size=16384 -Wl,-z,common-page-size=16384`, and every `PT_LOAD` is then statically checked for `p_align >= 0x4000`. It is dynamically linked against Bionic so `getaddrinfo` reaches netd. The ZIP ships one `fluxd` file and does not bundle a libc. Remap the workspace path to `/flux-rs`; embed no wall-clock value.
 3. Obtain the official engine resolved in §9.7, verify its archive and measure its ELF load alignment. Check the generated default template with the host binary from that same resolved release. Generate `build-info.toml` from these actual inputs; derive the dependency inventory from the local Cargo resolution.
 4. Generate `module.prop`.
 5. Copy files by the allowlist, normalising line endings to LF and fixing modes.
@@ -3762,7 +3771,8 @@ The evidence is static path counts, algorithmic complexity, allocation lifetimes
   **Passing on a newer kernel does not mean passing on 5.15.** Unique capture
   is the GKI-line `.ko`; Phase 3/5/6/7 on SM-S9180 prove `/dev/fluxrs`,
   `steal_ready`, `SET_BYPASS`, origdst and GSO via `GET_STATUS`. Leftover BPF
-  still has a Phase 4 `BPF_PROG_LOAD` on 5.15 until that embed is removed.
+  still has a Phase 4 `BPF_PROG_LOAD` on 5.15 when `FLUX_BUILD_BPF=1`; that
+  object is not in the product binary.
   Linux CI's verifier job is an early filter, not the unique-path verdict
   (GOV-4.1).
 

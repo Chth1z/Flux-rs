@@ -401,9 +401,13 @@ pub struct Decision {
 
 // ---------------------------------------------------------------- control leaf
 
-/// Immutable control snapshot. Written once, `BPF_MAP_FREEZE`d, then published
-/// by a single `bpf_map_update_elem` on `control_root` (map-in-map pointer swap
-/// under RCU).
+/// Leftover classifier snapshot. Unique capture does not publish this leaf.
+///
+/// Written once, `BPF_MAP_FREEZE`d, then published by a single
+/// `bpf_map_update_elem` on `control_root` (map-in-map pointer swap under RCU)
+/// when the leftover object is loaded in CI. Product `fluxd` does not embed
+/// that object. `flxrs0_ifindex` is the `bpf_redirect()` target, not unique-path
+/// control.
 ///
 /// A BPF invocation must look `control_root` up exactly once and hold the
 /// returned inner pointer for the rest of the invocation, so it can only ever

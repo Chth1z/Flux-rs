@@ -6,15 +6,13 @@ use std::net::{Ipv4Addr, Ipv6Addr};
 use std::os::fd::{AsRawFd, RawFd};
 use std::path::{Path, PathBuf};
 
-#[cfg(test)]
-use flux_core::abi::UidStats;
-use flux_core::abi::{self, Control, Counter, FaultKey, LpmV4Key, LpmV6Key};
+use flux_core::abi::{self, FaultKey, LpmV4Key, LpmV6Key};
 use flux_core::cidr::{Ipv4Cidr, Ipv6Cidr};
 use flux_core::config::ListMode;
 use flux_core::control_wire::{Counters, IfaceStatus, PolicyCounts};
 use flux_core::policy_epoch::{self, PolicyEpoch};
 
-use crate::bpf::{self, RingBuffer, Runtime};
+use crate::bpf;
 use crate::netlink::{
     self, DrainResult, EventSocket, Filter, FilterIdentity, NetworkSnapshot, RouteNetlink,
 };
@@ -98,10 +96,6 @@ impl DataplaneError {
         }
         Self::new(error.code, detail)
     }
-
-    fn map_op(stage: &'static str, error: io::Error) -> Self {
-        Self::bpf(bpf::LoadError::maps(stage, error))
-    }
 }
 
 impl std::fmt::Display for DataplaneError {
@@ -127,9 +121,7 @@ pub struct Manager {
     events: EventSocket,
     test_bypass: bool,
     reconciled_once: bool,
-    runtime: Option<Runtime>,
-    fault_ring: Option<RingBuffer>,
-    last_control: Option<Control>,
+    last_control: Option<LiveControl>,
     attached: Vec<OwnedFilter>,
     apps_mode: ListMode,
     cidr_mode: ListMode,
@@ -152,38 +144,30 @@ pub struct Manager {
     status: DataplaneStatus,
 }
 
+/// Userspace generation snapshot for the unique LOCAL_OUT path.
+///
+/// This is not `abi::Control`. That struct still encodes `flxrs0_ifindex` /
+/// `flxrs1_ifindex` for leftover classifier identity; unique capture publishes
+/// listeners through `SET_LISTENERS` and never a redirect ifindex.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)]
+struct LiveControl {
+    active: u32,
+    generation: u64,
+    listen_port_v4: u16,
+    listen_port_v6: u16,
+    cidr_mode: u16,
+    selected_count: u32,
+    draining_count: u32,
+    bypass_v4_count: u32,
+    bypass_v6_count: u32,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct OwnedFilter {
     ifname: String,
     identity: FilterIdentity,
     lower_filters: Vec<Filter>,
-}
-
-#[derive(Clone, Copy)]
-/// Input to `attach_filter_for_test`; constructed only by the device tests
-/// that include this module, never by this crate's own unit tests.
-#[cfg(test)]
-#[allow(dead_code)]
-pub struct TestFilterSpec<'a> {
-    pub ifname: &'a str,
-    pub ifindex: u32,
-    pub parent: u32,
-    pub handle: u32,
-    pub priority: u16,
-    pub protocol: u16,
-    pub program_name: &'a str,
-}
-
-#[cfg(test)]
-#[allow(dead_code)]
-struct FilterSlot<'a> {
-    ifname: &'a str,
-    ifindex: u32,
-    parent: u32,
-    handle: u32,
-    priority: u16,
-    protocol: u16,
-    program_name: &'a str,
 }
 
 mod attachment;
@@ -206,8 +190,6 @@ impl Manager {
                 && std::env::var_os("FLUX_TEST_SKIP_DATAPLANE").as_deref()
                     == Some(std::ffi::OsStr::new("1")),
             reconciled_once: false,
-            runtime: None,
-            fault_ring: None,
             last_control: None,
             attached: Vec::new(),
             apps_mode: ListMode::Whitelist,
@@ -264,7 +246,7 @@ impl Manager {
 
     /// Stages the interface dimension before topology admission runs.
     ///
-    /// This mutates no kernel object. `converge_with_bpf` consumes the staged
+    /// This mutates no kernel object. `converge` consumes the staged
     /// predicate, and `apply_policy` commits the complete policy dimensions.
     pub fn stage_interface_policy(&mut self, desired: &DesiredPolicy) {
         self.interfaces_mode = desired.interfaces_mode;
@@ -273,16 +255,11 @@ impl Manager {
     }
 
     pub fn fault_fd(&self) -> Option<RawFd> {
-        self.fault_ring.as_ref().map(AsRawFd::as_raw_fd)
+        None
     }
 
     pub fn drain_faults(&mut self) -> Result<Vec<abi::FaultEvent>, DataplaneError> {
-        match self.fault_ring.as_mut() {
-            Some(ring) => ring
-                .drain_faults()
-                .map_err(|error| DataplaneError::io("ringbuf_drain", error)),
-            None => Ok(Vec::new()),
-        }
+        Ok(Vec::new())
     }
 
     pub fn counters(&self) -> Result<Counters, DataplaneError> {
@@ -300,36 +277,7 @@ impl Manager {
                 ..Counters::default()
             });
         }
-        let Some(runtime) = self.runtime.as_ref() else {
-            return Ok(Counters::default());
-        };
-        let read = |counter| {
-            runtime
-                .maps()
-                .counter_sum(counter)
-                .map_err(|error| DataplaneError::map_op("counter_read", error))
-        };
-        Ok(Counters {
-            admit_tcp: read(Counter::AdmitTcp)?,
-            direct_tcp: read(Counter::DirectTcp)?,
-            admit_udp: read(Counter::AdmitUdp)?,
-            drop_inactive: read(Counter::DropInactive)?,
-            drop_stale_gen: read(Counter::DropStaleGen)?,
-            drop_handoff: read(Counter::DropHandoff)?,
-            drop_selected_fragment: read(Counter::DropSelectedFragment)?,
-            drop_corrupt: read(Counter::DropCorrupt)?,
-            decision_alloc_fail: read(Counter::DecisionAllocFail)?,
-            egress_listener_miss: read(Counter::EgressListenerMiss)?,
-            in_assign_tcp: read(Counter::InAssignTcp)?,
-            in_assign_udp: read(Counter::InAssignUdp)?,
-            in_pass_established: read(Counter::InPassEstablished)?,
-            in_pass_fragment: read(Counter::InPassFragment)?,
-            in_drop_no_listener: read(Counter::InDropNoListener)?,
-            in_drop_assign: read(Counter::InDropAssign)?,
-            in_drop_parse: read(Counter::InDropParse)?,
-            in_drop_snapshot: read(Counter::InDropSnapshot)?,
-            ..Counters::default()
-        })
+        Ok(Counters::default())
     }
 }
 
@@ -362,109 +310,13 @@ impl Manager {
             .status()
             .map_err(|error| DataplaneError::io("lkm_status", error))
     }
-
-    pub fn publish_test_active(&mut self, uid: u32) -> Result<(), DataplaneError> {
-        let mut control = self.last_control.ok_or_else(|| {
-            DataplaneError::new("control_missing", "inactive test control was not published")
-        })?;
-        let runtime = self.runtime.as_mut().ok_or_else(|| {
-            DataplaneError::new("bpf_runtime_missing", "test runtime was not loaded")
-        })?;
-        runtime
-            .maps()
-            .update_uid_mode(control.policy_bank & 1, uid, abi::UidMode::Selected as u8)
-            .map_err(|error| DataplaneError::map_op("uid_policy_update", error))?;
-        control.active = 1;
-        runtime
-            .maps_mut()
-            .publish_control(&control)
-            .map_err(|error| DataplaneError::map_op("control_publish", error))?;
-        self.last_control = Some(control);
-        Ok(())
-    }
-
-    pub fn publish_test_inactive(&mut self) -> Result<(), DataplaneError> {
-        let mut control = self.last_control.ok_or_else(|| {
-            DataplaneError::new("control_missing", "test control was not published")
-        })?;
-        if control.active == 0 {
-            return Ok(());
-        }
-        control.active = 0;
-        self.runtime
-            .as_mut()
-            .ok_or_else(|| {
-                DataplaneError::new("bpf_runtime_missing", "test runtime was not loaded")
-            })?
-            .maps_mut()
-            .publish_control(&control)
-            .map_err(|error| DataplaneError::map_op("control_publish", error))?;
-        self.last_control = Some(control);
-        Ok(())
-    }
-
-    pub fn attach_filter_for_test(
-        &mut self,
-        spec: TestFilterSpec<'_>,
-    ) -> Result<(), DataplaneError> {
-        self.attach_exact(FilterSlot {
-            ifname: spec.ifname,
-            ifindex: spec.ifindex,
-            parent: spec.parent,
-            handle: spec.handle,
-            priority: spec.priority,
-            protocol: spec.protocol,
-            program_name: spec.program_name,
-        })?;
-        Ok(())
-    }
-
-    pub fn detach_filter_for_test(
-        &mut self,
-        ifname: &str,
-        parent: u32,
-        handle: u32,
-    ) -> Result<(), DataplaneError> {
-        self.detach_recorded(ifname, parent, handle)
-    }
-
-    pub fn counter_for_test(&self, counter: Counter) -> Result<u64, DataplaneError> {
-        self.runtime
-            .as_ref()
-            .ok_or_else(|| {
-                DataplaneError::new("bpf_runtime_missing", "test runtime was not loaded")
-            })?
-            .maps()
-            .counter_sum(counter)
-            .map_err(|error| DataplaneError::map_op("counter_read", error))
-    }
-
-    pub fn uid_stats_for_test(&self, uid: u32) -> Result<UidStats, DataplaneError> {
-        self.runtime
-            .as_ref()
-            .ok_or_else(|| {
-                DataplaneError::new("bpf_runtime_missing", "test runtime was not loaded")
-            })?
-            .maps()
-            .uid_stats_sum(uid)
-            .map_err(|error| DataplaneError::map_op("uid_stats_read", error))
-    }
 }
 
 impl Manager {
-    /// Phase 3-only compatibility seam used by its device lifecycle test.
-    pub fn converge(&mut self, enabled: bool) {
-        self.converge_inner(enabled, None);
-    }
-
-    /// Reconciles §8.7 steps 2-5: leftover veth cleanup, then `fluxrs.ko`.
+    /// Reconciles leftover veth cleanup, then `fluxrs.ko`.
     /// `enabled=false` still performs the one cold-start stale-object cleanup,
     /// but loads nothing.
-    pub fn converge_with_bpf(&mut self, enabled: bool, object: &[u8]) {
-        self.converge_inner(enabled, Some(object));
-    }
-
-    fn converge_inner(&mut self, enabled: bool, object: Option<&[u8]>) {
+    pub fn converge(&mut self, enabled: bool) {
         if self.test_bypass {
             self.status = DataplaneStatus {
                 policy: self.status.policy,
@@ -515,12 +367,6 @@ impl Manager {
         next.kmod_ready = true;
         next.attachment_ready = self.kmod.is_some();
         next.sysctl = read_status_sysctls();
-        if object.is_none() {
-            next.warnings.push(
-                "phase-3 network seam is the LOCAL_OUT module; no BPF object was requested"
-                    .to_string(),
-            );
-        }
         self.status = next;
     }
 
@@ -552,7 +398,7 @@ impl Manager {
             ));
         }
         if self.last_control.is_none() {
-            self.last_control = Some(inactive_control(0, 0, 1, 0, 0)?);
+            self.last_control = Some(inactive_control(1, 0, 0));
         }
         Ok(())
     }
@@ -701,123 +547,14 @@ impl Manager {
         epoch
     }
 
-    #[allow(dead_code)]
-    fn write_policy_bank(&mut self, bank: u8, epoch: &PolicyEpoch) -> Result<(), DataplaneError> {
-        let maps = self.maps_mut()?;
-        for uid in &epoch.selected {
-            maps.update_uid_mode(bank, *uid, abi::UidMode::Selected as u8)
-                .map_err(|error| DataplaneError::map_op("uid_policy_update", error))?;
-        }
-        for uid in &epoch.draining {
-            maps.update_uid_mode(bank, *uid, abi::UidMode::Draining as u8)
-                .map_err(|error| DataplaneError::map_op("uid_policy_update", error))?;
-        }
-        for uid in maps
-            .uid_keys(bank)
-            .map_err(|error| DataplaneError::map_op("uid_policy_keys", error))?
-        {
-            if !epoch.selected.contains(&uid) && !epoch.draining.contains(&uid) {
-                maps.delete_uid_mode(bank, uid)
-                    .map_err(|error| DataplaneError::map_op("uid_policy_delete", error))?;
-            }
-        }
-
-        for (cidr, tag) in &epoch.bypass_v4 {
-            maps.update_bypass_v4(bank, &cidr.to_lpm_key(), *tag)
-                .map_err(|error| DataplaneError::map_op("bypass_v4_update", error))?;
-        }
-        let desired_v4: BTreeSet<LpmV4Key> = epoch
-            .bypass_v4
-            .keys()
-            .map(|cidr| cidr.to_lpm_key())
-            .collect();
-        for key in maps
-            .bypass_v4_keys(bank)
-            .map_err(|error| DataplaneError::map_op("bypass_v4_keys", error))?
-        {
-            if !desired_v4.contains(&key) {
-                maps.delete_bypass_v4(bank, &key)
-                    .map_err(|error| DataplaneError::map_op("bypass_v4_delete", error))?;
-            }
-        }
-
-        for (cidr, tag) in &epoch.bypass_v6 {
-            maps.update_bypass_v6(bank, &cidr.to_lpm_key(), *tag)
-                .map_err(|error| DataplaneError::map_op("bypass_v6_update", error))?;
-        }
-        let desired_v6: BTreeSet<LpmV6Key> = epoch
-            .bypass_v6
-            .keys()
-            .map(|cidr| cidr.to_lpm_key())
-            .collect();
-        for key in maps
-            .bypass_v6_keys(bank)
-            .map_err(|error| DataplaneError::map_op("bypass_v6_keys", error))?
-        {
-            if !desired_v6.contains(&key) {
-                maps.delete_bypass_v6(bank, &key)
-                    .map_err(|error| DataplaneError::map_op("bypass_v6_delete", error))?;
-            }
-        }
-
-        let desired_self_v4: BTreeSet<[u8; 4]> = epoch
-            .self_v4
-            .iter()
-            .copied()
-            .map(|addr| addr.octets())
-            .collect();
-        for address in &desired_self_v4 {
-            maps.update_self_v4(bank, address)
-                .map_err(|error| DataplaneError::map_op("self_addr_v4_update", error))?;
-        }
-        for address in maps
-            .self_v4_keys(bank)
-            .map_err(|error| DataplaneError::map_op("self_addr_v4_keys", error))?
-        {
-            if !desired_self_v4.contains(&address) {
-                maps.delete_self_v4(bank, &address)
-                    .map_err(|error| DataplaneError::map_op("self_addr_v4_delete", error))?;
-            }
-        }
-
-        let desired_self_v6: BTreeSet<[u8; 16]> = epoch
-            .self_v6
-            .iter()
-            .copied()
-            .map(|addr| addr.octets())
-            .collect();
-        for address in &desired_self_v6 {
-            maps.update_self_v6(bank, address)
-                .map_err(|error| DataplaneError::map_op("self_addr_v6_update", error))?;
-        }
-        for address in maps
-            .self_v6_keys(bank)
-            .map_err(|error| DataplaneError::map_op("self_addr_v6_keys", error))?
-        {
-            if !desired_self_v6.contains(&address) {
-                maps.delete_self_v6(bank, &address)
-                    .map_err(|error| DataplaneError::map_op("self_addr_v6_delete", error))?;
-            }
-        }
+    pub fn clear_fault_latch(&self) -> Result<(), DataplaneError> {
+        let _ = self;
         Ok(())
     }
 
-    pub fn clear_fault_latch(&self) -> Result<(), DataplaneError> {
-        if self.test_bypass || self.runtime.is_none() {
-            return Ok(());
-        }
-        self.maps()?
-            .clear_fault_latch()
-            .map_err(|error| DataplaneError::map_op("fault_latch_clear", error))
-    }
-
     pub fn delete_fault_latch(&self, key: &FaultKey) -> Result<(), DataplaneError> {
-        if self.test_bypass || self.runtime.is_none() {
-            return Ok(());
-        }
-        self.maps()?
-            .delete_fault_latch(key)
-            .map_err(|error| DataplaneError::map_op("fault_latch_delete", error))
+        let _ = (self, key);
+        Ok(())
     }
 
     /// The sole Phase 6 commit point. The LOCAL_OUT module must already hold
@@ -878,28 +615,6 @@ impl Manager {
         }
         self.status.active = false;
         Ok(())
-    }
-
-    fn runtime_ref(&self) -> Result<&Runtime, DataplaneError> {
-        self.runtime.as_ref().ok_or_else(|| {
-            DataplaneError::new("bpf_runtime_missing", "Phase 6 runtime has not been loaded")
-        })
-    }
-
-    fn runtime_mut(&mut self) -> Result<&mut Runtime, DataplaneError> {
-        self.runtime.as_mut().ok_or_else(|| {
-            DataplaneError::new("bpf_runtime_missing", "Phase 6 runtime has not been loaded")
-        })
-    }
-
-    #[allow(dead_code)]
-    fn maps(&self) -> Result<&crate::bpf::MapSet, DataplaneError> {
-        Ok(self.runtime_ref()?.maps())
-    }
-
-    #[allow(dead_code)]
-    fn maps_mut(&mut self) -> Result<&mut crate::bpf::MapSet, DataplaneError> {
-        Ok(self.runtime_mut()?.maps_mut())
     }
 
     fn policy_counts(&self) -> PolicyCounts {
@@ -1000,11 +715,8 @@ impl Manager {
         if self.test_bypass {
             return Ok(());
         }
-        let mut control = inactive_control(0, 0, generation, port_v4, port_v6)?;
+        let mut control = inactive_control(generation, port_v4, port_v6);
         control.cidr_mode = cidr_mode_value(self.cidr_mode);
-        if let Some(last) = self.last_control {
-            control.policy_bank = last.policy_bank & 1;
-        }
         let counts = self.policy_counts();
         control.selected_count = counts.selected;
         control.draining_count = counts.draining;
@@ -1444,50 +1156,18 @@ fn lpm_v6_to_cidr(key: LpmV6Key) -> Ipv6Cidr {
     .unwrap_or_else(|_| Ipv6Cidr::from_octets([0; 16], 0).expect("::/0 is canonical"))
 }
 
-fn inactive_control(
-    host_ifindex: u32,
-    peer_ifindex: u32,
-    generation: u64,
-    port_v4: u16,
-    port_v6: u16,
-) -> Result<Control, DataplaneError> {
-    let listen_v4 = abi::LISTEN_V4_STR
-        .parse::<Ipv4Addr>()
-        .map_err(|error| DataplaneError::new("control_address_invalid", error.to_string()))?
-        .octets();
-    let listen_v6 = abi::LISTEN_V6_STR
-        .parse::<Ipv6Addr>()
-        .map_err(|error| DataplaneError::new("control_address_invalid", error.to_string()))?
-        .octets();
-    let probe_remote_v4 = abi::PROBE_REMOTE_V4_STR
-        .parse::<Ipv4Addr>()
-        .map_err(|error| DataplaneError::new("control_address_invalid", error.to_string()))?
-        .octets();
-    let probe_remote_v6 = abi::PROBE_REMOTE_V6_STR
-        .parse::<Ipv6Addr>()
-        .map_err(|error| DataplaneError::new("control_address_invalid", error.to_string()))?
-        .octets();
-    Ok(Control {
-        abi_magic: abi::FLUX_ABI_MAGIC,
+fn inactive_control(generation: u64, port_v4: u16, port_v6: u16) -> LiveControl {
+    LiveControl {
         active: 0,
         generation: generation.max(1),
-        flxrs0_ifindex: host_ifindex,
-        flxrs1_ifindex: peer_ifindex,
-        listen_port_v4: port_v4.to_be(),
-        listen_port_v6: port_v6.to_be(),
-        listen_v4,
-        probe_remote_v4,
-        probe_remote_port: abi::PROBE_REMOTE_PORT.to_be(),
+        listen_port_v4: port_v4,
+        listen_port_v6: port_v6,
         cidr_mode: abi::CidrMode::Blacklist as u16,
-        listen_v6,
-        probe_remote_v6,
         selected_count: 0,
         draining_count: 0,
         bypass_v4_count: 0,
         bypass_v6_count: 0,
-        policy_bank: 0,
-        pad1: [0; 7],
-    })
+    }
 }
 
 fn default_kmod_dir() -> PathBuf {

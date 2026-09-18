@@ -8,8 +8,8 @@
 //!    ELF binaries and check the generated template with its host asset.
 //!    Everyday `package` / `verify-package` resolve `/releases/latest`.
 //!    `release` consumes `dist/freeze/` instead (§13.5).
-//! 3. Cross-build `fluxd` (`aarch64-linux-android`, embedded BPF object,
-//!    16 KiB max-page-size link flags) and require `p_align >= 0x4000`.
+//! 3. Cross-build `fluxd` (`aarch64-linux-android`, 16 KiB max-page-size
+//!    link flags; no embedded TC classifier) and require `p_align >= 0x4000`.
 //! 4. Stage the §13.1 allowlist — never "everything except" — with LF line
 //!    endings and fixed modes, then the GKI-line `kmod/fluxrs-android*.ko`
 //!    files in sorted name order.
@@ -273,10 +273,6 @@ fn prepare_inputs_from(root: &Path, release: engine_release::Release) -> Result<
 }
 
 fn build_tools() -> Result<toml::Value, String> {
-    let clang = std::env::var_os("CLANG")
-        .map(PathBuf::from)
-        .or_else(find_system_clang)
-        .ok_or("no host clang found; set CLANG")?;
     let linker = find_in_path("aarch64-linux-android31-clang")
         .or_else(|| ndk_bin_dir().map(|bin| bin.join("aarch64-linux-android31-clang")))
         .ok_or("no Android API 31 clang found; configure ANDROID_NDK_HOME or PATH")?;
@@ -312,7 +308,6 @@ fn build_tools() -> Result<toml::Value, String> {
     Ok(toml::Value::Table(toml::Table::from_iter([
         ("rustc".into(), version(Path::new("rustc"))?),
         ("cargo".into(), version(Path::new(&util::cargo()))?),
-        ("clang".into(), version(&clang)?),
         ("android_clang".into(), version(&linker)?),
         ("ndk".into(), revision.to_string().into()),
         ("android_api".into(), 31i64.into()),
@@ -321,8 +316,9 @@ fn build_tools() -> Result<toml::Value, String> {
 
 // ------------------------------------------------------------------- fluxd
 
-/// Cross-build `fluxd` with the embedded BPF object and the 16 KiB page-size
-/// link flags, then enforce `p_align >= 0x4000` on every LOAD segment.
+/// Cross-build `fluxd` with the 16 KiB page-size link flags, then enforce
+/// `p_align >= 0x4000` on every LOAD segment. Unique capture is the GKI-line
+/// `.ko`; this build does not compile or embed the leftover TC classifier.
 fn build_fluxd(root: &Path, target: &Path) -> Result<PathBuf, String> {
     let provenance = git_provenance(root)?;
     let mut cmd = Command::new(util::cargo());
@@ -337,7 +333,6 @@ fn build_fluxd(root: &Path, target: &Path) -> Result<PathBuf, String> {
         ])
         .arg("--target-dir")
         .arg(target)
-        .env("FLUX_BUILD_BPF", "1")
         .env("FLUX_COMMIT", &provenance)
         // RUSTFLAGS replaces the [target.aarch64-linux-android] rustflags from
         // .cargo/config.toml. crt-static is intentionally absent: a fully
@@ -354,17 +349,6 @@ fn build_fluxd(root: &Path, target: &Path) -> Result<PathBuf, String> {
             ),
         );
 
-    // The BPF object needs a clang that can see the host's kernel headers.
-    // With the NDK toolchain on PATH (typical in CI), bare `clang` resolves to
-    // the NDK compiler, which has no host sysroot and fails on <linux/bpf.h> —
-    // so pin CLANG for the build script to a non-NDK clang explicitly.
-    if std::env::var_os("CLANG").is_none() {
-        let clang = find_system_clang().ok_or(
-            "no clang outside the NDK toolchain found on PATH; install clang or set CLANG",
-        )?;
-        cmd.env("CLANG", clang);
-    }
-
     const LINKER: &str = "aarch64-linux-android31-clang";
     if find_in_path(LINKER).is_none() {
         let ndk_bin = ndk_bin_dir().ok_or_else(|| {
@@ -379,9 +363,7 @@ fn build_fluxd(root: &Path, target: &Path) -> Result<PathBuf, String> {
         cmd.env("PATH", joined);
     }
 
-    println!(
-        "package: cross-building fluxd (aarch64-linux-android, BPF object embedded, commit {provenance})"
-    );
+    println!("package: cross-building fluxd (aarch64-linux-android, commit {provenance})");
     util::run(&mut cmd, "fluxd cross build")?;
 
     let fluxd = target.join("aarch64-linux-android/release/fluxd");
@@ -447,26 +429,6 @@ fn git_provenance_from_tree(root: &Path) -> Result<String, String> {
 fn valid_provenance(value: &str) -> bool {
     let commit = value.strip_suffix("-dirty").unwrap_or(value);
     (7..=64).contains(&commit.len()) && commit.bytes().all(|byte| byte.is_ascii_hexdigit())
-}
-
-/// The first `clang` on PATH that is not part of an NDK toolchain. NDK bin
-/// directories are recognised by the Android-target driver they contain.
-fn find_system_clang() -> Option<PathBuf> {
-    let path = std::env::var_os("PATH")?;
-    let ndk_home = std::env::var_os("ANDROID_NDK_HOME").map(PathBuf::from);
-    for dir in std::env::split_paths(&path) {
-        if ndk_home.as_ref().is_some_and(|ndk| dir.starts_with(ndk))
-            || dir.join("aarch64-linux-android31-clang").is_file()
-        {
-            continue;
-        }
-        for candidate in [dir.join("clang"), dir.join("clang.exe")] {
-            if candidate.is_file() {
-                return Some(candidate);
-            }
-        }
-    }
-    None
 }
 
 fn find_in_path(name: &str) -> Option<PathBuf> {

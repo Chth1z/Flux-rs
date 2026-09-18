@@ -70,12 +70,13 @@ sh tools/phase8/module_lifecycle_test.sh
 
 `cargo test --workspace` 里 `daemon_e2e` 与 `engine_lifecycle` 会真的起一个 `fluxd daemon`（测试二进制自己冒充 sing-box），跑完应无残留：`pgrep -a fluxd` 为空。未设 `FLUX_PHASE{3..7}_DEVICE_TEST=1` 时 Phase 3–7 只打印 `skipped`。
 
-BPF 与打包：
+BPF 与 leftover 分类器 CI（不是日用/`package` 前提）：
 
 ```sh
 export FLUX_BUILD_BPF=1
 cargo xtask abi-check        # clang 的 offset 对照 abi.rs 镜像
 cargo xtask btf-check        # 手写 BTF 对照 clang 的 .BTF
+cargo test -p fluxd --bin fluxd bpf::
 cargo xtask template-check   # 官方 sing-box 校验默认模板
 cargo xtask freeze           # 写出 dist/freeze/；发行重建只消费这份清单
 cargo xtask verify-package   # 两次干净交叉构建，字节一致才算过；产物在 dist/

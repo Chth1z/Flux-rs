@@ -25,7 +25,7 @@
 
 | 层 | 仍把 veth/TC 当现在的事 |
 |---|---|
-| 代码 | 批 2 已删创建路径（§0.6.53）。批 5 已把 Phase 3/5/6/7 对准 LOCAL_OUT。BPF 嵌入仍在（批 6） |
+| 代码 | 批 2 已删创建路径（§0.6.53）。批 5 已把 Phase 3/5/6/7 对准 LOCAL_OUT。批 6 产品不再嵌入 BPF 分类器 |
 | 合同 | 批 3–4b 已折：LOCAL_OUT 主文、`miss_*`、§2.4 TX→RX、`[interfaces]` 非捕获门 |
 | 投影 | `architecture.md` 画 LOCAL_OUT；`status` 不再把 interfaces mode 写成捕获策略 |
 | 观察 | 已改（§0.6.52）：`status` 打印 kmod `seen`/`stolen`/`miss`；`stolen>0` 不再谎称 listener 不在 |
@@ -108,7 +108,7 @@ BPF 分类器不再是数据面。产品二进制不再为一条走不到的路�
 | **4** | 钩子加深：失败原因、队列溢出可见、只编 stage 6、§7.6 只讲 `SET_UIDS`+`SOCK_DESTROY` | 已落地 §0.6.55。`miss_listener` / `miss_queue` / `miss_prepare` / `miss_dst` 分计数；队列满 `NF_DROP`；设备上取消勾选 `sock_destroy: destroyed=2 gone=0` |
 | **4b** | 本路探索：TX→RX 目录、出接口语义、选中路径分段成本、投递调度（仍禁止钩子内 deliver） | 已落地 §0.6.56。目录为蓝图 §2.4。`[interfaces]` 从捕获语义删除（非空则 `interfaces_ignored`）。选中分段 ns 噪声内不可分。保持 `schedule_work` |
 | **5** | 设备套件对准唯一数据面 | 已落地 §0.6.57。SM-S9180 `PHASE_SUITES_OK`。Phase 3：无 `flxrs*`、`steal_ready`。Phase 5：`SET_BYPASS` 四分组。Phase 6：IPv4 origdst + UDP GSO 四段 + 官方引擎（uid 2000 IPv6 `ENETUNREACH` 打印跳过）。Phase 7：origdst、世代隔离、SIGKILL Direct。根因：`ENOENT` 重试、UDP `skb_gso_segment`、`publish_active` `SET_UIDS` |
-| **6** | 产品不再嵌入走不到的 BPF 分类器 | `FLUX_BUILD_BPF` 不再是日用前提。仅服务 `bpf_redirect(flxrs0)` 的字段不出现在现行 control 快照 |
+| **6** | 产品不再嵌入走不到的 BPF 分类器 | 已落地 §0.6.58。`FLUX_BUILD_BPF` 不是日用/`package` 前提。现行 `LiveControl` 不含 `flxrs0_ifindex`/`flxrs1_ifindex`。`fluxd check` 不再 `BPF_PROG_LOAD`。SM-S9180 `PHASE_SUITES_OK` |
 | **7** | 工作区命名 `1.0.0-rc.5` | `Cargo.toml` / `module.prop` 同源。不在本批改数据面 |
 
 ## 5 禁止（本 RC 最容易伪装成创新）

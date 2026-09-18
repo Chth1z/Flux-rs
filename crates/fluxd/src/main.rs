@@ -82,10 +82,6 @@ fn authority_file_exit(file_ok: bool, runtime_at_target: bool) -> (u8, bool) {
     }
 }
 
-/// Embedded data plane. Empty unless the build set `FLUX_BUILD_BPF=1`; the
-/// loader refuses a zero-length object rather than pretending to attach.
-const BPF_OBJECT: &[u8] = include_bytes!(env!("FLUX_BPF_OBJECT"));
-
 fn usage() -> &'static str {
     "\
 fluxd — transparent per-app proxying for rooted Android
@@ -119,11 +115,10 @@ fn main() -> ExitCode {
     match command {
         "version" => {
             println!(
-                "fluxd {} (ABI magic {:#010X}, commit {}, bpf object {} bytes)",
+                "fluxd {} (ABI magic {:#010X}, commit {})",
                 flux_core::VERSION,
                 flux_core::abi::FLUX_ABI_MAGIC,
                 option_env!("FLUX_COMMIT").unwrap_or("unknown"),
-                BPF_OBJECT.len(),
             );
             ExitCode::SUCCESS
         }

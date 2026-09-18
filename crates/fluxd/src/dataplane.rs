@@ -12,8 +12,5 @@
 #[path = "dataplane/platform.rs"]
 mod platform;
 
-#[cfg(all(test, any(target_os = "linux", target_os = "android")))]
-#[allow(unused_imports)]
-pub use platform::TestFilterSpec;
 #[cfg(any(target_os = "linux", target_os = "android"))]
 pub use platform::{AttachmentProgress, DataplaneError, DesiredPolicy, Manager};

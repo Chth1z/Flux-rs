@@ -190,11 +190,9 @@ enum flux_cidr_mode {
 	FLUX_CIDR_WHITELIST = 1,
 };
 
-/* Immutable snapshot. Written once, BPF_MAP_FREEZE'd, then published by a
- * single bpf_map_update_elem on control_root (map-in-map pointer swap under
- * RCU). A BPF invocation MUST look control_root up exactly once and hold the
- * returned inner pointer for the rest of the invocation, so it can only ever
- * observe a complete old or complete new snapshot.
+/* Leftover classifier snapshot. Unique capture does not publish this leaf;
+ * SET_LISTENERS / SET_UIDS / SET_BYPASS are the live control. flxrs0_ifindex
+ * exists only for bpf_redirect(flxrs0). Layout stays frozen (FLUX_ABI_MAGIC).
  *
  * size 96, align 8
  */

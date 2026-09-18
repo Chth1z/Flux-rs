@@ -21,7 +21,7 @@ WSL 里（有 NDK 27.3）：
 ```
 cd /mnt/d/Github/Flux-rs
 export ANDROID_NDK_HOME=$HOME/Android/Sdk/ndk/27.3.13750724
-FLUX_BUILD_BPF=1 cargo xtask package
+cargo xtask package
 ```
 
 `dist/Flux-rs-v0.9.0-arm64.zip`——版本号还是 0.9.0，这是对的，发布前才提升。记下 `SHA256SUMS`。
