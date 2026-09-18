@@ -219,8 +219,11 @@ fn ioctl_bytes(fd: std::os::fd::RawFd, req: u32, arg: &mut [u8]) -> io::Result<(
 
 /// `uname -r` as the kernel reports it.
 pub fn kernel_release() -> io::Result<String> {
-    // SAFETY: uname writes one fixed-size utsname; zeroing is valid.
-    let mut uts = unsafe { std::mem::zeroed::<libc::utsname>() };
+    let mut uts = unsafe {
+        // SAFETY: uname writes one fixed-size utsname; zeroing is valid.
+        std::mem::zeroed::<libc::utsname>()
+    };
+    // SAFETY: `uts` is a valid utsname buffer for the uname syscall.
     if unsafe { libc::uname(&mut uts) } != 0 {
         return Err(io::Error::last_os_error());
     }
@@ -231,6 +234,7 @@ pub fn kernel_release() -> io::Result<String> {
 }
 
 /// Best-effort `delete_module`. EBUSY/ENOENT are returned to the caller.
+#[cfg(test)]
 pub fn unload() -> io::Result<()> {
     delete_module()
 }
@@ -283,17 +287,10 @@ fn pick_name(kmod_dir: &Path, line: GkiLine) -> Result<String, LoadError> {
 fn finit_module(path: &Path) -> io::Result<()> {
     let file = File::open(path)?;
     let fd = file.as_raw_fd();
+    let params = c"";
     loop {
-        // SAFETY: fd is an open `.ko`; the empty param string is a valid
-        // NUL-terminated empty argv for finit_module; flags are 0.
-        let result = unsafe {
-            libc::syscall(
-                NR_FINIT_MODULE,
-                fd,
-                b"\0".as_ptr().cast::<libc::c_char>(),
-                0,
-            )
-        };
+        // SAFETY: fd is an open `.ko`; params is a valid empty C string; flags are 0.
+        let result = unsafe { libc::syscall(NR_FINIT_MODULE, fd, params.as_ptr(), 0) };
         if result == 0 {
             return Ok(());
         }

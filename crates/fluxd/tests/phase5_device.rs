@@ -73,9 +73,11 @@ fn main() {
     add_lo_route().expect("host route for TEST-NET via lo");
     cleanup.lo_route = true;
 
-    let mut desired = dataplane::DesiredPolicy::default();
-    desired.apps_mode = ListMode::Whitelist;
-    desired.cidr_mode = ListMode::Blacklist;
+    let mut desired = dataplane::DesiredPolicy {
+        apps_mode: ListMode::Whitelist,
+        cidr_mode: ListMode::Blacklist,
+        ..Default::default()
+    };
     desired.selected_uids.insert(PROBE_UID);
     manager
         .apply_policy(&desired)
@@ -163,10 +165,13 @@ fn send_as_uid(uid: u32) -> io::Result<()> {
         if uid != 0 && unsafe { libc::setuid(uid) } != 0 {
             process::exit(4);
         }
+        // SAFETY: a fresh datagram socket; SOCK_CLOEXEC so the fd cannot leak
+        // across a later exec in this child.
         let raw = unsafe { libc::socket(libc::AF_INET, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0) };
         if raw < 0 {
             process::exit(5);
         }
+        // SAFETY: `raw` is a newly created socket fd that this child owns.
         let socket = unsafe { UdpSocket::from_raw_fd(raw) };
         let dest = SocketAddrV4::new(DEST, DPORT);
         if socket.send_to(PAYLOAD, dest).is_err() {
@@ -226,7 +231,6 @@ fn assert_ready(manager: &dataplane::Manager) {
     let status = manager.status();
     assert!(status.error.is_none(), "topology error: {:?}", status.error);
     assert!(status.kmod_ready, "LOCAL_OUT module did not become ready");
-    assert!(status.attachment_ready, "LOCAL_OUT steal is not ready");
     let kmod = kmod_status(manager);
     assert_eq!(kmod.live, 1);
     assert_eq!(kmod.steal_ready, 1);

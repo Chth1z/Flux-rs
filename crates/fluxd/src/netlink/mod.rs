@@ -23,12 +23,6 @@ pub use route::{
     EventSocket, Filter, Link, NetworkSnapshot, Qdisc, Route, RouteNetlink, Rule, IFF_LOOPBACK,
     IFF_UP, TC_CLSACT_HANDLE, TC_H_CLSACT, TC_H_EGRESS,
 };
-// Phase 3 establishes the typed filter mutation seam. Its first runtime
-// consumer is the Phase 4/5 loader/attachment work, so these exports are
-// intentionally dormant in the current binary.
-#[cfg(all(test, any(target_os = "linux", target_os = "android")))]
-pub use route::TcAttach;
-#[allow(unused_imports)]
 #[cfg(any(target_os = "linux", target_os = "android"))]
 pub use route::{FilterIdentity, ETH_P_ALL, TC_H_INGRESS};
 #[cfg(any(target_os = "linux", target_os = "android"))]

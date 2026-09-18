@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "The Flux-rs runtime: eBPF loader, network objects, reactor and engine supervisor."
+description = "The Flux-rs runtime: kmod capture, leftover identity, reactor and engine supervisor."
 
 [[bin]]
 name = "fluxd"

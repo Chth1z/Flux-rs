@@ -3,10 +3,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io;
 use std::net::{Ipv4Addr, Ipv6Addr};
-use std::os::fd::{AsRawFd, RawFd};
+use std::os::fd::RawFd;
 use std::path::{Path, PathBuf};
 
-use flux_core::abi::{self, FaultKey, LpmV4Key, LpmV6Key};
+use flux_core::abi::{self, LpmV4Key, LpmV6Key};
 use flux_core::cidr::{Ipv4Cidr, Ipv6Cidr};
 use flux_core::config::ListMode;
 use flux_core::control_wire::{Counters, PolicyCounts};
@@ -99,7 +99,6 @@ impl std::fmt::Display for DataplaneError {
 pub struct DataplaneStatus {
     pub active: bool,
     pub kmod_ready: bool,
-    pub attachment_ready: bool,
     pub sysctl: BTreeMap<String, i64>,
     pub policy: PolicyCounts,
     pub warnings: Vec<String>,
@@ -132,23 +131,11 @@ pub struct Manager {
     status: DataplaneStatus,
 }
 
-/// Userspace generation snapshot for the unique LOCAL_OUT path.
-///
-/// This is not `abi::Control`. That struct still encodes `flxrs0_ifindex` /
-/// `flxrs1_ifindex` for leftover classifier identity; unique capture publishes
-/// listeners through `SET_LISTENERS` and never a redirect ifindex.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[allow(dead_code)]
+/// Userspace record that `SET_LISTENERS` has been issued for a generation
+/// and whether steal is currently armed (`publish_active`).
+#[derive(Clone, Copy)]
 struct LiveControl {
-    active: u32,
-    generation: u64,
-    listen_port_v4: u16,
-    listen_port_v6: u16,
-    cidr_mode: u16,
-    selected_count: u32,
-    draining_count: u32,
-    bypass_v4_count: u32,
-    bypass_v6_count: u32,
+    active: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -230,14 +217,6 @@ impl Manager {
         Ok(self.default_route_ready)
     }
 
-    pub fn fault_fd(&self) -> Option<RawFd> {
-        None
-    }
-
-    pub fn drain_faults(&mut self) -> Result<Vec<abi::FaultEvent>, DataplaneError> {
-        Ok(Vec::new())
-    }
-
     pub fn counters(&self) -> Result<Counters, DataplaneError> {
         if let Some(kmod) = self.kmod.as_ref() {
             let status = kmod
@@ -250,7 +229,6 @@ impl Manager {
                 miss_queue: status.miss_queue,
                 miss_prepare: status.miss_prepare,
                 miss_dst: status.miss_dst,
-                ..Counters::default()
             });
         }
         Ok(Counters::default())
@@ -296,7 +274,6 @@ impl Manager {
         if self.test_bypass {
             self.status = DataplaneStatus {
                 kmod_ready: true,
-                attachment_ready: true,
                 policy: self.status.policy,
                 warnings: vec![
                     "no data plane: debug-only daemon integration-test bypass".to_string()
@@ -343,14 +320,12 @@ impl Manager {
         }
 
         next.kmod_ready = true;
-        next.attachment_ready = self.kmod.is_some();
         next.sysctl = read_status_sysctls();
         self.status = next;
     }
 
     fn drop_kmod(&mut self) {
         self.kmod = None;
-        self.status.attachment_ready = false;
         self.status.kmod_ready = false;
     }
 
@@ -376,7 +351,7 @@ impl Manager {
             ));
         }
         if self.last_control.is_none() {
-            self.last_control = Some(inactive_control(1, 0, 0));
+            self.last_control = Some(LiveControl { active: false });
         }
         Ok(())
     }
@@ -466,14 +441,6 @@ impl Manager {
             }
         }
 
-        if let Some(last) = self.last_control.as_mut() {
-            last.selected_count = next.selected.len() as u32;
-            last.draining_count = next.draining.len() as u32;
-            last.bypass_v4_count = next.bypass_v4.len() as u32;
-            last.bypass_v6_count = next.bypass_v6.len() as u32;
-            last.cidr_mode = cidr_mode_value(desired.cidr_mode);
-        }
-
         self.uid_modes = uid_modes_from_epoch(&next);
         self.bypass_v4.clone_from(&desired.bypass_v4);
         self.bypass_v6.clone_from(&desired.bypass_v6);
@@ -522,16 +489,6 @@ impl Manager {
         epoch
     }
 
-    pub fn clear_fault_latch(&self) -> Result<(), DataplaneError> {
-        let _ = self;
-        Ok(())
-    }
-
-    pub fn delete_fault_latch(&self, key: &FaultKey) -> Result<(), DataplaneError> {
-        let _ = (self, key);
-        Ok(())
-    }
-
     /// The sole Phase 6 commit point. The LOCAL_OUT module must already hold
     /// `/dev/fluxrs` with `steal_ready` before userspace `active=1`.
     ///
@@ -542,7 +499,7 @@ impl Manager {
         if self.test_bypass {
             return Ok(());
         }
-        if !self.status.attachment_ready {
+        if !self.status.kmod_ready {
             return Err(DataplaneError::new(
                 "dataplane_not_ready",
                 "LOCAL_OUT module is not ready for activation",
@@ -561,12 +518,7 @@ impl Manager {
             kmod.set_uids(&selected)
                 .map_err(|error| DataplaneError::io("lkm_set_uids", error))?;
         }
-        control.active = 1;
-        let counts = self.policy_counts();
-        control.selected_count = counts.selected;
-        control.draining_count = counts.draining;
-        control.bypass_v4_count = counts.bypass_v4;
-        control.bypass_v6_count = counts.bypass_v6;
+        control.active = true;
         self.last_control = Some(control);
         self.status.active = true;
         Ok(())
@@ -580,8 +532,8 @@ impl Manager {
             self.status.active = false;
             return Ok(());
         };
-        if control.active != 0 {
-            control.active = 0;
+        if control.active {
+            control.active = false;
             self.last_control = Some(control);
         }
         if let Some(kmod) = self.kmod.as_ref() {
@@ -682,20 +634,13 @@ impl Manager {
 
     pub fn prepare_generation(
         &mut self,
-        generation: u64,
+        _generation: u64,
         port_v4: u16,
         port_v6: u16,
     ) -> Result<(), DataplaneError> {
         if self.test_bypass {
             return Ok(());
         }
-        let mut control = inactive_control(generation, port_v4, port_v6);
-        control.cidr_mode = cidr_mode_value(self.cidr_mode);
-        let counts = self.policy_counts();
-        control.selected_count = counts.selected;
-        control.draining_count = counts.draining;
-        control.bypass_v4_count = counts.bypass_v4;
-        control.bypass_v6_count = counts.bypass_v6;
         let listen_v4 = abi::LISTEN_V4_STR
             .parse::<Ipv4Addr>()
             .map_err(|error| DataplaneError::new("control_address_invalid", error.to_string()))?;
@@ -712,7 +657,7 @@ impl Manager {
             })?
             .set_listeners(listen_v4, port_v4, listen_v6, port_v6)
             .map_err(|error| DataplaneError::io("lkm_set_listeners", error))?;
-        self.last_control = Some(control);
+        self.last_control = Some(LiveControl { active: false });
         self.status.active = false;
         Ok(())
     }
@@ -1040,13 +985,6 @@ fn is_clat_link(link: &netlink::Link) -> bool {
     link.name.starts_with("v4-") && link.arphrd == 0xfffe && link.kind.as_deref() == Some("tun")
 }
 
-fn cidr_mode_value(mode: ListMode) -> u16 {
-    match mode {
-        ListMode::Blacklist => abi::CidrMode::Blacklist as u16,
-        ListMode::Whitelist => abi::CidrMode::Whitelist as u16,
-    }
-}
-
 fn kmod_set_bypass(
     kmod: &crate::kmod::LoadedModule,
     epoch: &PolicyEpoch,
@@ -1128,20 +1066,6 @@ fn lpm_v6_to_cidr(key: LpmV6Key) -> Ipv6Cidr {
         u8::try_from(key.prefixlen).unwrap_or(128).min(128),
     )
     .unwrap_or_else(|_| Ipv6Cidr::from_octets([0; 16], 0).expect("::/0 is canonical"))
-}
-
-fn inactive_control(generation: u64, port_v4: u16, port_v6: u16) -> LiveControl {
-    LiveControl {
-        active: 0,
-        generation: generation.max(1),
-        listen_port_v4: port_v4,
-        listen_port_v6: port_v6,
-        cidr_mode: abi::CidrMode::Blacklist as u16,
-        selected_count: 0,
-        draining_count: 0,
-        bypass_v4_count: 0,
-        bypass_v6_count: 0,
-    }
 }
 
 fn default_kmod_dir() -> PathBuf {

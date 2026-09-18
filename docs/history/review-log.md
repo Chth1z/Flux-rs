@@ -1117,3 +1117,11 @@ SM-S9180 / `5.15.211-Qkernel-g7a72da9438` / KernelSU 3.3.0。安装前生产为 
 **实际：** 唯一捕获不加载分类器。`bpf/` 只应按身份删 leftover `flx_`。活着的 UAPI 是 `kmod/fluxrs.h`。
 
 **处置：** 删 ELF/map/BTF/ringbuf 模块；`attached_program_owned` 保留。`abi-check` 同时核对 `fluxrs.h` ↔ `kmod_uapi` 与 leftover `flux_abi.h` ↔ `abi.rs`。CI 编译 leftover 对象供 verifier，不再跑 `bpf::` loader 测试。Phase 4 二进制只保证能编。不实现 TCX。不回退 iptables。
+
+### 0.6.66 rc.6 批 5：命名对齐；clippy 靠删除变绿（2026-09-19）
+
+**原说法：** `DataplaneStatus` 同时有 `kmod_ready` 与 `attachment_ready`；`bpf/sys.rs` 仍能 `BPF_MAP_CREATE` / `BPF_PROG_LOAD`；`CoreDrift` 注释写 `flxrs0`/`flxrs1`。
+
+**实际：** 唯一就绪是 `/dev/fluxrs` + `steal_ready`。产品路径不创建 map、不加载分类器。核心漂移是控制节点或 leftover 身份，不是 veth。
+
+**处置：** 去掉 `attachment_ready` 与 fault-ring 空方法；`sys.rs` 只留身份查询。`LiveControl` 只记 steal 是否武装。Linux clippy `-D warnings` 靠删除变绿，不加 `#[allow(dead_code)]`。不实现 TCX。不回退 iptables。

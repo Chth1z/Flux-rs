@@ -90,7 +90,6 @@ fn assert_ready(manager: &dataplane::Manager) {
     let status = manager.status();
     assert!(status.error.is_none(), "topology error: {:?}", status.error);
     assert!(status.kmod_ready, "LOCAL_OUT module did not become ready");
-    assert!(status.attachment_ready, "LOCAL_OUT steal is not ready");
     assert!(
         std::path::Path::new("/dev/fluxrs").exists(),
         "/dev/fluxrs missing after converge"

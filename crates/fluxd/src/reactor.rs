@@ -39,6 +39,7 @@ use crate::logger::Logger;
 use crate::netlink::sock_diag::{dump_retryable, ProbeReady, ProbeStep};
 use crate::supervisor::{BACKOFF_RESET_AFTER, BACKOFF_STEPS, LOCK_HELD_EXIT_CODE};
 use crate::watch::{WatchAction, WatchSet};
+#[cfg(test)]
 use flux_core::abi::{FaultEvent, FaultKey, FaultReason};
 use flux_core::config::{FluxConfig, ListMode, NodeConfig};
 use flux_core::control_wire::{
@@ -1441,10 +1442,6 @@ impl Reactor {
                 self.fail_phase6_activation("inactive control publication", error);
                 return;
             }
-            if let Err(error) = self.dataplane.clear_fault_latch() {
-                self.fail_phase6_activation("fault-latch reset", error);
-                return;
-            }
         }
         if !self.dataplane.status().kmod_ready {
             self.logger.log("LOCAL_OUT module not ready; waiting");
@@ -2362,7 +2359,8 @@ impl Reactor {
                 self.diag_probe = Some(probe);
                 self.park_waiting(child, role, deadline, backoff);
             }
-            Ok(ProbeStep::Pending { inodes, .. }) => {
+            Ok(ProbeStep::Pending { verified, inodes }) => {
+                child.sockets_verified = verified;
                 self.detach_diag_probe(probe);
                 match engine::verify_listener_inodes(&mut child, inodes) {
                     Ok(engine::Readiness::Ready) => self.promote_ready_child(child, role),
@@ -3511,12 +3509,7 @@ impl Reactor {
             }
             Presence::Absent => {
                 warnings.extend(self.dataplane.status().warnings.iter().cloned());
-                if state != State::Active && self.dataplane.status().attachment_ready {
-                    warnings.push(
-                    "traffic is NOT proxied yet: LOCAL_OUT is live but the Phase 6 active commit is pending"
-                        .to_string(),
-                    );
-                } else if state != State::Active && self.dataplane.status().kmod_ready {
+                if state != State::Active && self.dataplane.status().kmod_ready {
                     warnings.push(
                     "traffic is NOT proxied yet: the LOCAL_OUT module is loaded and waiting for the engine"
                         .to_string(),
@@ -3636,6 +3629,7 @@ fn clean_manager_value(value: Option<String>, fallback: &str) -> String {
         .unwrap_or_else(|| fallback.to_string())
 }
 
+#[cfg(test)]
 fn fault_key(event: &FaultEvent) -> Option<FaultKey> {
     let valid = event.generation != 0
         && matches!(event.family, 4 | 6)

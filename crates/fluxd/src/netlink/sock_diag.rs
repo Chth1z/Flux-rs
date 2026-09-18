@@ -163,6 +163,7 @@ impl ProbeReady {
 ///
 /// Bounded helper for tests and device checks. The reactor MUST drive
 /// [`ProbeReady`] from epoll instead of calling this.
+#[cfg(test)]
 pub fn find_inode(exp: &SocketExpectation) -> io::Result<Option<u32>> {
     let mut socket = RequestSocket::open_nonblocking(libc::NETLINK_SOCK_DIAG)?;
     let seq = socket.next_seq();

@@ -34,7 +34,9 @@ use flux_core::abi::{LISTEN_PORT_MAX, LISTEN_PORT_MIN, LISTEN_V4_STR, LISTEN_V6_
 use flux_core::engine_config::{EngineConfigError, EngineParams};
 
 use crate::layout::Layout;
-use crate::netlink::sock_diag::{pid_owns_inode, ProbeReady, ProbeStep, SocketExpectation};
+use crate::netlink::sock_diag::{pid_owns_inode, SocketExpectation};
+#[cfg(test)]
+use crate::netlink::sock_diag::{ProbeReady, ProbeStep};
 
 /// Grace period between `SIGTERM` and `SIGKILL` on a normal stop (§9.4 step 3).
 pub const TERMINATE_GRACE: Duration = Duration::from_secs(3);
@@ -198,6 +200,7 @@ impl EngineSpec {
 
     /// Check and run share this spec. Tests that only need `check` still pass
     /// a workdir so relative resources resolve the same way as production.
+    #[cfg(test)]
     pub fn for_binary(binary: PathBuf, workdir: PathBuf) -> Self {
         Self {
             binary,
@@ -935,6 +938,7 @@ pub fn verify_listener_inodes(
 /// One readiness pass for tests: identity, then a bounded ProbeReady.
 /// The reactor MUST NOT call this; it drives ProbeReady from epoll so a dump
 /// cannot block disable (§9.5).
+#[cfg(test)]
 pub fn probe_ready(child: &mut EngineChild, spec: &EngineSpec) -> Result<Readiness, EngineError> {
     if has_exited(&child.pidfd) {
         let exit = reap(child);
@@ -1031,7 +1035,6 @@ pub fn terminate(child: &EngineChild, grace: Duration) -> io::Result<String> {
 /// data plane exists), then terminate, then delete the generation file — it is
 /// a generated artifact and cold start regenerates it.
 #[cfg(test)]
-#[allow(dead_code)]
 pub fn stop_engine(child: &EngineChild) -> io::Result<String> {
     let effective = child.effective.clone();
     let exit = terminate(child, TERMINATE_GRACE)?;
@@ -1054,6 +1057,12 @@ mod tests {
             assert!(a >= LISTEN_PORT_MIN && b >= LISTEN_PORT_MIN);
             assert_ne!(a, b);
         }
+    }
+
+    #[test]
+    fn path_included_helpers_keep_the_same_signatures() {
+        let _: fn(&mut EngineChild, &EngineSpec) -> Result<Readiness, EngineError> = probe_ready;
+        let _: fn(&EngineChild) -> io::Result<String> = stop_engine;
     }
 
     #[test]

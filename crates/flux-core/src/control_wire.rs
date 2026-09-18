@@ -47,7 +47,7 @@ pub enum Request {
     /// Persist enabled and try to activate.
     Enable,
     /// Persist disabled, publish inactive, and stop the engine. It does not
-    /// promise synchronous TC/veth/rule/route/map teardown.
+    /// promise synchronous leftover teardown.
     Disable,
     /// Re-read configuration and converge.
     Reload,
@@ -380,7 +380,6 @@ mod tests {
             miss_queue: 1,
             miss_prepare: 3,
             miss_dst: 4,
-            ..Counters::default()
         })
         .expect("serialise");
         assert!(json.contains("\"selected_seen\":9"));

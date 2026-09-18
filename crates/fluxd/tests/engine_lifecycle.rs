@@ -35,6 +35,7 @@ mod layout;
 #[path = "../src/netlink"]
 mod netlink {
     pub mod sock_diag;
+    pub mod wire;
 }
 
 #[cfg(any(target_os = "linux", target_os = "android"))]

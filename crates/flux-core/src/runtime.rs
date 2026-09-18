@@ -20,9 +20,9 @@ pub enum Phase {
     Paused,
     /// Enabled, no committed generation, no in-flight activation.
     Inactive,
-    /// An engine candidate or Phase 6 attach is in flight.
+    /// An engine candidate is in flight (check / spawn / sock_diag).
     Activating,
-    /// Control `active=1` is committed and at least one capture interface is live.
+    /// Control steal is armed (`publish_active`) and `/dev/fluxrs` is live.
     Active,
 }
 
@@ -52,9 +52,9 @@ pub enum Stimulus {
     },
     /// An address on an admitted interface changed.
     AddressChange,
-    /// Physical `clsact` or our egress filter was deleted (§26 invariant 4).
+    /// Leftover physical `clsact` or `flx_` filter was deleted (§26 invariant 4).
     CaptureSideDrift,
-    /// `flxrs0`/`flxrs1`, ingress filter, rule or local route drifted.
+    /// `/dev/fluxrs` dropped, `steal_ready` went to 0, or leftover `flxrs*` identity drifted.
     CoreDrift,
     /// rtnetlink `ENOBUFS` or overrun.
     NetlinkOverrun,

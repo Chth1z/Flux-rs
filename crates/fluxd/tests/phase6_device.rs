@@ -129,9 +129,11 @@ fn run() {
     assert_ready(&manager);
     assert_no_veth_objects();
 
-    let mut desired = dataplane::DesiredPolicy::default();
-    desired.apps_mode = ListMode::Whitelist;
-    desired.cidr_mode = ListMode::Blacklist;
+    let mut desired = dataplane::DesiredPolicy {
+        apps_mode: ListMode::Whitelist,
+        cidr_mode: ListMode::Blacklist,
+        ..Default::default()
+    };
     desired.selected_uids.insert(PROBE_UID);
     let (fixed4, fixed6) = FluxConfig::fixed_bypass();
     desired.bypass_v4.extend(
@@ -963,10 +965,6 @@ fn fchown(fd: RawFd, uid: u32) -> io::Result<()> {
 
 fn drive_liveness(manager: &mut dataplane::Manager) {
     assert!(manager.status().kmod_ready, "LOCAL_OUT module is not ready");
-    assert!(
-        manager.status().attachment_ready,
-        "LOCAL_OUT steal is not ready"
-    );
 }
 
 fn kmod_seen(manager: &dataplane::Manager) -> u64 {
@@ -980,7 +978,6 @@ fn assert_ready(manager: &dataplane::Manager) {
     let status = manager.status();
     assert!(status.error.is_none(), "topology error: {:?}", status.error);
     assert!(status.kmod_ready);
-    assert!(status.attachment_ready);
     let kmod = manager.kmod_status_for_test().expect("GET_STATUS");
     assert_eq!(kmod.live, 1);
     assert_eq!(kmod.steal_ready, 1);
@@ -1014,7 +1011,7 @@ fn ip_route(args: &[&str]) -> io::Result<()> {
     if output.status.success()
         || err.contains("File exists")
         || err.contains("exists")
-        || (args.iter().any(|arg| *arg == "del")
+        || (args.contains(&"del")
             && (err.contains("No such process") || err.contains("No such file")))
     {
         Ok(())

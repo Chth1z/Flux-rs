@@ -515,7 +515,7 @@ fn drain(fd: RawFd) {
 #[cfg(test)]
 mod tests {
     use super::classify_io;
-    use std::io::{self, ErrorKind};
+    use std::io;
 
     #[test]
     fn pruning_keeps_inputs_and_unrelated_files_but_removes_interrupted_writes() {
