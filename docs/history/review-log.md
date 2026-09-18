@@ -1069,3 +1069,19 @@ SM-S9180 / `5.15.211-Qkernel-g7a72da9438` / KernelSU 3.3.0。安装前生产为 
 **实际：** `[workspace.package] version` 改为 `1.0.0-rc.5`；`versionCode` 仍由公式派生（`10000005`）。`module.prop` 由该源生成，不另维护。未创建 Git tag、未推送、未签署正式 `1.0.0`。未改数据面。
 
 **处置：** 蓝图页眉、`plan/implementation.md` §17.0、`plan/rc5.md` 身份表、README 与 CHANGELOG 同步到该版本。正式 1.0.0 的 §20 仍在 rc.5 之后。不实现 TCX。
+
+### 0.6.60 rc.6：架构收口立案（2026-09-19）
+
+**原说法：** rc.5 完成后直接走正式 1.0.0 签署门。`[interfaces]` 仍是四个同形维度之一。reactor / `bpf/` / `Counters` 的 TC·BPF 语言只是命名滞后。
+
+**实际：** 唯一数据面已是 LOCAL_OUT；所有者口中的分流器是进引擎之前的准入，不是 sing-box。`[interfaces]` 今日只警告不执行。SSID 结构上无法表达「只在 Wi-Fi 代理」。UID-only 偷包发生在系统 VPN TUN 之前，与旧 wlan-only TC 的叠加行为不同。reactor 仍有 `tc_verify_timer` 与恒 `Complete` 的 attachment；`Counters` 仍混住 kmod 六字段与 BPF 十八个恒零槽。
+
+**处置：** 计划为 `docs/plan/rc6.md`。不换捕获点。工程清理（观察收口、拆 attachment、`bpf/` 缩成 leftover、ABI 真相源迁到 `fluxrs.h`）属 GOV-1.1。三项产品取舍等 GOV-1.2：`[interfaces]` 降为兼容键（推荐）/ 是否买 userspace 上行类别 / VPN 不叠加写入边界。不把假开关搬进 `advanced.toml`。热点仍要先证伪 tether offload，本 RC 不写 `FORWARD`。正式 1.0.0 门改到 rc.6 清理之后。不实现 TCX。不回退 iptables。
+
+### 0.6.61 rc.6：GOV-1.2 锁定（2026-09-19）
+
+**原说法：** `[interfaces]` 推荐降为永久兼容键；上行类别本 RC 可不买；VPN 组合推荐写成边界。
+
+**实际：** 所有者当场选定激进策略：产品未发行，后续重大变革也不做配置兼容，以失败信息和文档通知。`[interfaces]` **删除**，出现即解析失败。上行类别本 RC 不买。VPN：选中 App 不进系统 TUN，无开关；使用者通常不叠 VPN，按推荐 ① 写入合同。无 ADB，全量实机测试放在 rc.6 完成之后。
+
+**处置：** `docs/plan/rc6.md` §1 改为已锁定。批次按删除该表、不买 `[uplink]`、就地改 §3.5 执行。不实现 TCX。不回退 iptables。
