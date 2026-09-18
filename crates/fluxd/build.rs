@@ -1,9 +1,9 @@
 //! Optionally compiles `bpf/flux.bpf.c` for leftover-classifier CI.
 //!
 //! Unique capture is `fluxrs.ko`. The product binary does not embed the TC
-//! classifier. `FLUX_BUILD_BPF=1` is only for the verifier / ABI / Phase 4
-//! jobs that still parse that object. Daily `cargo build`, Android fluxd,
-//! and `cargo xtask package` leave it unset.
+//! classifier. `FLUX_BUILD_BPF=1` is only for leftover-object CI (verifier /
+//! `btf-check`). Daily `cargo build`, Android fluxd, and `cargo xtask package`
+//! leave it unset.
 
 use std::path::PathBuf;
 use std::process::Command;
@@ -38,8 +38,8 @@ fn main() {
     fs::write(&maps_header, map_table::emit_c_header()).expect("write generated BPF map header");
 
     if env::var_os("FLUX_BUILD_BPF").is_none() {
-        // Phase 4 still `include_bytes!` this path. An empty file is not a
-        // classifier; the unique dataplane does not load it.
+        // Keep a placeholder so `FLUX_BPF_OBJECT` always names a path. Product
+        // `fluxd` does not embed or load this file.
         fs::write(&object, b"").expect("write placeholder bpf object");
         return;
     }

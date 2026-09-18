@@ -1,4 +1,4 @@
-//! Mechanical `#define` extraction from `bpf/include/flux_abi.h`.
+//! Mechanical `#define` extraction from `flux_abi.h` and `fluxrs.h`.
 //!
 //! Only two shapes matter: string defines (`#define NAME "value"`), whose
 //! values are compared byte-for-byte against the Rust mirror, and everything

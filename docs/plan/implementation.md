@@ -20,7 +20,7 @@
 | 1.0.0-rc.3 | 已命名工作区版本 | 批 0–7 见 `docs/plan/rc3.md`；设备 Phase 4–6 见 §0.6.27 |
 | 1.0.0-rc.4 | 批 0–6b 通过并在 SM-S9180 全日用安装；批 7 工作区命名未做 | `docs/plan/rc4.md`；§0.6.32–0.6.49。S6 为本机 dst 投递。日用路径已切到唯一 LOCAL_OUT（§0.6.48） |
 | 1.0.0-rc.5 | 批 0–7 落地。工作区版本 `1.0.0-rc.5`（`versionCode` 10000005）。合同已折 LOCAL_OUT（§0.6.54）；`miss_*` 分计数（§0.6.55）；TX→RX 目录与 `[interfaces]` 非捕获门（§0.6.56）；设备套件在 SM-S9180 对准唯一数据面（§0.6.57）；产品不再嵌入 BPF 分类器（§0.6.58）；命名 §0.6.59 | `docs/plan/rc5.md` |
-| 1.0.0-rc.6 | 计划已开。GOV-1.2 已锁（删 `[interfaces]`、不买 uplink、VPN 边界）。无 ADB，宿主门禁后集中实机 | `docs/plan/rc6.md`；立案 §0.6.60–0.6.61 |
+| 1.0.0-rc.6 | 计划已开。GOV-1.2 已锁。批 1/2/4 已落地；批 3 把 `bpf/` 收成 leftover 身份并把 GOV-4.2 迁到 `fluxrs.h`。无 ADB，宿主门禁后集中实机 | `docs/plan/rc6.md`；立案 §0.6.60–0.6.61；批 3 §0.6.65 |
 | 发布剩余 | **尚未具备正式发布结论** | §20 验收见 §17.0.3；签在 rc.6 清理之后 |
 | rc.3 主题 | 批 0–7 已落地（合同、TrustedSnapshot、开关三态、WatchSet、ProbeReady、PolicyEpoch 双 bank、Planner Commands、EngineSpec cwd、CLI 退出码、订阅批次预算、typed map、l3_end 解析、fragment 计数名、freeze 清单、诊断 canary）；批 8 可选、未做 | `docs/plan/rc3.md` |
 
@@ -91,7 +91,7 @@ PHIL-10：机制参数仍内部生成；不新增周期探测；世代只有一�
 3. **发现真实回归时，只为该不变量加一个聚焦测试**，不要顺手补一套。测试数量不是质量指标。
 4. **实测结果与蓝图冲突时**：按 GOV-3 的更正协议处理——把"原说法 / 实际 / 处置"写进 `../history/review-log.md`，并**就地改正 `../spec/blueprint.md`**（章节号不动，AUTH-7.2）；**不得静默偏离**。代码与当前合同不一致时，先改合同再改代码。
 5. **遇到 GOV-1.2 列出的决策**（改全局系统语义、产品能力边界变化、引入新依赖、放宽失败语义）：**停下，问所有者**，不要自行决定。
-6. **改 ABI 走 GOV-4.2**：`flux_abi.h` 是唯一真相源，`crates/flux-core/src/abi.rs` 是手工镜像，`FLUX_ABI_MAGIC` 必须 bump，`xtask abi-check` 必须通过。
+6. **改 ABI 走 GOV-4.2**：活着的数据面 `kmod/fluxrs.h` ↔ `kmod_uapi.rs`；leftover 身份仍是 `flux_abi.h` ↔ `abi.rs`（改 leftover 布局必须 bump `FLUX_ABI_MAGIC`）。`xtask abi-check` 必须通过。
 7. **设备测试遵守 GOV-2.3**：每个改设备状态的脚本都要有覆盖全部退出路径的 cleanup，并在结束时打印残留检查。
 8. **`../history/rejected-and-deferred.md` §19 里被拒绝的方案不得复活。** 卡住时正确的动作是问，不是去拿一个已被逐条否决的办法。每个阶段的"禁止"小节列的就是该阶段最容易复活的那几条。
 9. **禁止把失败掩盖过去。** GOV-5 点名的五种掩盖手段（token map、patch sing-box、加第二后端、加 heartbeat、放宽 fail-closed）在任何阶段都不允许。
@@ -167,7 +167,7 @@ PHIL-10：机制参数仍内部生成；不新增周期探测；世代只有一�
 
 1. **在 Windows 上** `cargo test -p flux-core` 全绿。这条是硬要求：`flux-core` 不得有任何 I/O 或平台依赖，否则后面所有逻辑就只能在设备上调。
 2. §15.2 的八个逻辑测试全部存在且通过。
-3. `cargo xtask abi-check` **真正实现并通过**：用 clang 算出 `flux_abi.h` 各结构的偏移，与 `abi.rs` 的镜像逐字段比对。CI 里那行 `continue-on-error: true` **已按本条删除**，workflow 中不再有任何 `continue-on-error`。
+3. `cargo xtask abi-check` **真正实现并通过**：用 clang 算出 `fluxrs.h` 与 leftover `flux_abi.h` 各结构的偏移，与 Rust 镜像逐字段比对。CI 里那行 `continue-on-error: true` **已按本条删除**，workflow 中不再有任何 `continue-on-error`。
 4. `cargo xtask verify-package` 在一次上游解析和同一工具链下完成两次 clean build，产出的 ZIP hash 一致（可复现构建）。
 5. `xtask` 根据官方发布元数据验证实际下载的 archive size 与 SHA-256，原样提取引擎，并在 `build-info.toml` 记录版本、源码提交、archive/binary 摘要与工具链。该记录不决定下次构建使用什么版本。早期固定资产的验证保留在 §16.10。
 6. `cargo xtask doc-check` 实现并接入 CI，至少覆盖以下机械检查：`docs/index.md` 的章节映射指向的文件确实存在且真有那个标题；`docs/**` 内部的相对链接可解析；**每个被引用的标识符（`§N`、`PHIL-N`、`GOV-N`、`AUTH-N`）真实存在，且蓝图之外的文档不占用 `§`**；`flux_abi.h` 的 `FLUX_SEC_*` 与 `abi.rs` 的 `SEC_*` 一字不差且都在实测可用集内（§16.8.2）；`../history/review-log.md` 的推翻编号连续且与蓝图声称的总数一致。

@@ -54,7 +54,7 @@ cargo xtask <TASK>
 
 TASKS:
     ci             fmt --check, clippy -D warnings, test, deny, doc-check
-    abi-check      clang-computed flux_abi.h layout vs the flux-core::abi mirror
+    abi-check      clang-computed fluxrs.h / flux_abi.h layouts vs the Rust mirrors
     btf-check      clang .BTF flux_decision layout vs the hand-written blob
     template-check latest official sing-box validates the shipped default template
     doc-check      the mechanical documentation checks (implementation.md \u{a7}17.4)

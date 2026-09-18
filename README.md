@@ -238,8 +238,9 @@ including upstream build scripts and dependency manifests.
 The implementation contract is `docs/spec/blueprint.md`, one document, complete
 on its own; **where it and the code disagree, the code is wrong.**
 `docs/guide/architecture.md` is the short engineering orientation. The
-data-plane ABI source of truth is `bpf/include/flux_abi.h`, mirrored and
-layout-tested in Rust.
+data-plane ABI source of truth is `kmod/fluxrs.h`, mirrored in
+`flux-core::kmod_uapi`. Leftover classifier identity remains
+`bpf/include/flux_abi.h` / `flux-core::abi`.
 
 Flux-rs is GPL-3.0-only. The unmodified sing-box binary is
 GPL-3.0-or-later; see `THIRD_PARTY_NOTICES.md` and the release's corresponding

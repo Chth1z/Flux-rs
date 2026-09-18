@@ -704,8 +704,8 @@ fn dependencies_md(root: &Path) -> Result<String, String> {
 
 // ---------------------------------------------------------------- build-bpf
 
-/// Compile the data plane object on its own, mirroring what `fluxd`'s build
-/// script does when `FLUX_BUILD_BPF=1`.
+/// Compile the leftover classifier object on its own, mirroring what
+/// `fluxd`'s build script does when `FLUX_BUILD_BPF=1`.
 pub fn build_bpf() -> Result<(), String> {
     let root = util::repo_root();
     let out = util::target_dir(&root)?.join("xtask/flux.bpf.o");

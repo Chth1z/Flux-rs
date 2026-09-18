@@ -1109,3 +1109,11 @@ SM-S9180 / `5.15.211-Qkernel-g7a72da9438` / KernelSU 3.3.0。安装前生产为 
 **实际：** 捕获身份是 UID。该表不执行。UID-only 偷包发生在系统 VPN TUN 之前。所有者锁定激进策略：出现即失败，无兼容键。
 
 **处置：** schema 去掉该表；解析失败点名「已删除，按 App UID 捕获」。出厂 `flux.toml` 无此表。`status` 去掉 `ifaces`。§2.2.3(5)、§3.5、§11.2、§27.2 就地改写。不买 `[uplink]`。不实现 TCX。不回退 iptables。
+
+### 0.6.65 rc.6 批 3：`bpf/` 缩成 leftover；GOV-4.2 迁到 `fluxrs.h`（2026-09-19）
+
+**原说法：** 产品 `fluxd` 仍带 ELF 解析、`BPF_MAP_CREATE`、手写 BTF、ringbuf 加载器；`abi-check` 只核对 `flux_abi.h`；CI `bpf::` 测嵌入对象的 loader 合同。
+
+**实际：** 唯一捕获不加载分类器。`bpf/` 只应按身份删 leftover `flx_`。活着的 UAPI 是 `kmod/fluxrs.h`。
+
+**处置：** 删 ELF/map/BTF/ringbuf 模块；`attached_program_owned` 保留。`abi-check` 同时核对 `fluxrs.h` ↔ `kmod_uapi` 与 leftover `flux_abi.h` ↔ `abi.rs`。CI 编译 leftover 对象供 verifier，不再跑 `bpf::` loader 测试。Phase 4 二进制只保证能编。不实现 TCX。不回退 iptables。

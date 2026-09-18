@@ -1,6 +1,7 @@
-//! Canonical BPF map parameters. `maps.rs` creates the kernel objects from
-//! this table; `build.rs` emits C placeholders so clang sees the same sizes
-//! and names. Do not hand-edit a second copy in `bpf/flux.bpf.c`.
+//! Canonical leftover-classifier map parameters. `build.rs` emits C
+//! placeholders so clang sees the same sizes and names when
+//! `FLUX_BUILD_BPF=1`. Unique capture does not `BPF_MAP_CREATE` from this
+//! table.
 
 use std::mem::size_of;
 
@@ -198,8 +199,8 @@ fn emit_fields(spec: &MapSpec) -> String {
     fields
 }
 
-/// C placeholders compiled into the BPF object. Symbol names are the reloc
-/// keys; the loader still creates maps from [`MAP_SPECS`].
+/// C placeholders compiled into the leftover BPF object. Symbol names are the
+/// reloc keys. Unique capture does not `BPF_MAP_CREATE` from [`MAP_SPECS`].
 ///
 /// Called from `fluxd/build.rs` via `#[path]`; the daemon binary never
 /// emits headers, so the helper is dead in that crate graph.

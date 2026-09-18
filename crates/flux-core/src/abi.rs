@@ -1,12 +1,11 @@
-//! Rust mirror of `bpf/include/flux_abi.h`.
+//! Rust mirror of leftover-classifier identity in `bpf/include/flux_abi.h`.
 //!
-//! `bpf/include/flux_abi.h` is the ONLY source of truth. This module is a hand
-//! written mirror, and the tests at the bottom assert `size_of`, `align_of` and
-//! every field offset against the values documented in the header. Blueprint §6
-//! requires those assertions to exist; CI additionally has clang print the C
-//! offsets and compares them against this file.
+//! Live capture UAPI is `kmod/fluxrs.h` / [`crate::kmod_uapi`]. This module
+//! mirrors map/program names so an rc.3 ZIP's `flx_` objects can be recognised
+//! and deleted. The tests at the bottom assert `size_of`, `align_of` and every
+//! field offset; `cargo xtask abi-check` has clang compute both C headers.
 //!
-//! Changing any layout REQUIRES bumping [`FLUX_ABI_MAGIC`] on both sides.
+//! Changing leftover layout REQUIRES bumping [`FLUX_ABI_MAGIC`] on both sides.
 //!
 //! Byte-order rule inherited from the header: fields documented `be` are network
 //! byte order because they are compared against packet bytes directly. Every

@@ -5,8 +5,10 @@
 #include <linux/types.h>
 #include <linux/ioctl.h>
 #include <linux/in6.h>
+#ifndef FLUXRS_UAPI_ONLY
 #include <linux/skbuff.h>
 #include <net/netfilter/nf_tproxy.h>
+#endif
 
 #define FLUXRS_IOCTL_MAGIC 'F'
 
@@ -80,6 +82,7 @@ struct fluxrs_pfx6 {
 #define FLUXRS_GET_STATUS _IOR(FLUXRS_IOCTL_MAGIC, 4, struct fluxrs_status)
 #define FLUXRS_SET_BYPASS _IOW(FLUXRS_IOCTL_MAGIC, 5, struct fluxrs_bypass)
 
+#ifndef FLUXRS_UAPI_ONLY
 typedef struct sock *(*fluxrs_get_sock_v4_t)(struct net *net, struct sk_buff *skb,
 					     const u8 protocol, const __be32 saddr,
 					     const __be32 daddr, const __be16 sport,
@@ -134,5 +137,6 @@ void fluxrs_bypass_exit(void);
 
 int fluxrs_ctl_register(void);
 void fluxrs_ctl_unregister(void);
+#endif /* FLUXRS_UAPI_ONLY */
 
 #endif

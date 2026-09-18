@@ -73,10 +73,9 @@ sh tools/phase8/module_lifecycle_test.sh
 BPF 与 leftover 分类器 CI（不是日用/`package` 前提）：
 
 ```sh
-export FLUX_BUILD_BPF=1
-cargo xtask abi-check        # clang 的 offset 对照 abi.rs 镜像
-cargo xtask btf-check        # 手写 BTF 对照 clang 的 .BTF
-cargo test -p fluxd --bin fluxd bpf::
+cargo xtask abi-check        # clang 核对 fluxrs.h 与 leftover flux_abi.h
+cargo xtask btf-check        # 手写 BTF 对照 clang 的 .BTF（需 FLUX_BUILD_BPF 的 clang）
+FLUX_BUILD_BPF=1 cargo build -p fluxd --bin fluxd   # 编译 leftover 分类器对象，供 verifier
 cargo xtask template-check   # 官方 sing-box 校验默认模板
 cargo xtask freeze           # 写出 dist/freeze/；发行重建只消费这份清单
 cargo xtask verify-package   # 两次干净交叉构建，字节一致才算过；产物在 dist/

@@ -1,8 +1,12 @@
-//! `cargo xtask abi-check` — the CI cross-check demanded by blueprint §6.
+//! `cargo xtask abi-check` — the CI cross-check demanded by blueprint §6
+//! and GOV-4.2.
 //!
-//! `bpf/include/flux_abi.h` is the only source of truth and
-//! `crates/flux-core/src/abi.rs` mirrors it by hand. This task makes the two
-//! unable to drift silently:
+//! Two pairs, both clang-checked:
+//!
+//! * Live capture UAPI: `kmod/fluxrs.h` ↔ `flux-core::kmod_uapi`.
+//! * Leftover classifier identity: `bpf/include/flux_abi.h` ↔ `flux-core::abi`.
+//!
+//! For each pair:
 //!
 //! 1. Every struct's `sizeof` / `_Alignof` / per-field `offsetof` is asserted
 //!    by **clang** against the values the Rust compiler produced for the
@@ -10,22 +14,25 @@
 //!    `_Static_assert`s, compiled with `-fsyntax-only` for both the `bpf` and
 //!    the `aarch64-unknown-linux-gnu` targets — nothing runs, so the check
 //!    works on any host.
-//! 2. Every numeric `#define` and enum member is asserted the same way, so
-//!    expression-valued constants (`FLUX_MAX_PULL_BYTES`) are evaluated by the
-//!    C preprocessor and compiler, not re-parsed here.
-//! 3. String defines (map/program/section names, listener addresses) are
-//!    extracted textually and compared byte-for-byte.
-//! 4. The set of `FLUX_*` define names in the header must equal the set this
-//!    task knows, both ways, so a constant added on one side only is an error
+//! 2. Every numeric `#define` and leftover enum member is asserted the same
+//!    way, so expression-valued constants (`FLUX_MAX_PULL_BYTES`, ioctl
+//!    `_IOW` encodings) are evaluated by the C preprocessor and compiler,
+//!    not re-parsed here.
+//! 3. Leftover string defines (map/program/section names, listener addresses)
+//!    are extracted textually and compared byte-for-byte.
+//! 4. The set of define names in each header must equal the set this task
+//!    knows, both ways, so a constant added on one side only is an error
 //!    even before its value can disagree.
 //!
-//! The header includes only `<linux/types.h>`, which is stubbed with the
-//! fixed-width typedefs it guarantees, so the check does not depend on kernel
-//! headers being installed (or on the host being Linux at all).
+//! Kernel headers are stubbed (`linux/types.h`, and for the kmod header
+//! `linux/in6.h` / `linux/ioctl.h`), so the check does not depend on them
+//! being installed (or on the host being Linux at all). `fluxrs.h` is
+//! compiled under `FLUXRS_UAPI_ONLY` so ioctl structs are visible without
+//! `skbuff.h` / `nf_tproxy.h`.
 
 use crate::{cdefs, util};
 use core::mem::{align_of, offset_of, size_of};
-use flux_core::abi;
+use flux_core::{abi, kmod_uapi};
 use std::process::Command;
 
 struct Field {
@@ -99,6 +106,56 @@ fn struct_specs() -> Vec<StructSpec> {
             abi::FaultEvent,
             [generation, family, protocol, reason, pad0, seq, pad1]
         ),
+    ]
+}
+
+fn kmod_struct_specs() -> Vec<StructSpec> {
+    vec![
+        struct_spec!(
+            "fluxrs_listeners",
+            kmod_uapi::Listeners,
+            [v4_addr, v4_port, pad0, v6_addr, v6_port, pad1]
+        ),
+        struct_spec!("fluxrs_uids", kmod_uapi::Uids, [count, uids]),
+        struct_spec!(
+            "fluxrs_status",
+            kmod_uapi::Status,
+            [
+                live,
+                steal_ready,
+                selected_seen,
+                stolen,
+                miss_listener,
+                miss_queue,
+                miss_prepare,
+                miss_dst
+            ]
+        ),
+        struct_spec!(
+            "fluxrs_bypass",
+            kmod_uapi::Bypass,
+            [cidr_mode, v4_count, v6_count, self4_count, self6_count]
+        ),
+        struct_spec!("fluxrs_pfx4", kmod_uapi::Pfx4, [addr, prefixlen, tag, pad]),
+        struct_spec!("fluxrs_pfx6", kmod_uapi::Pfx6, [addr, prefixlen, tag, pad]),
+    ]
+}
+
+fn kmod_numeric_defines() -> Vec<(&'static str, u64)> {
+    vec![
+        ("FLUXRS_IOCTL_MAGIC", u64::from(kmod_uapi::MAGIC)),
+        ("FLUXRS_UID_SLOT_MAX", kmod_uapi::UID_SLOT_MAX as u64),
+        ("FLUXRS_LPM_MAX", kmod_uapi::LPM_MAX as u64),
+        ("FLUXRS_SELF_MAX", kmod_uapi::SELF_MAX as u64),
+        ("FLUXRS_CIDR_BLACKLIST", abi::CidrMode::Blacklist as u64),
+        ("FLUXRS_CIDR_WHITELIST", abi::CidrMode::Whitelist as u64),
+        ("FLUXRS_BYPASS_RESERVED", abi::BypassTag::Reserved as u64),
+        ("FLUXRS_BYPASS_POLICY", abi::BypassTag::Policy as u64),
+        ("FLUXRS_SET_LISTENERS", u64::from(kmod_uapi::SET_LISTENERS)),
+        ("FLUXRS_SET_UIDS", u64::from(kmod_uapi::SET_UIDS)),
+        ("FLUXRS_CLEAR_UIDS", u64::from(kmod_uapi::CLEAR_UIDS)),
+        ("FLUXRS_GET_STATUS", u64::from(kmod_uapi::GET_STATUS)),
+        ("FLUXRS_SET_BYPASS", u64::from(kmod_uapi::SET_BYPASS)),
     ]
 }
 
@@ -260,7 +317,7 @@ fn string_defines() -> Vec<(&'static str, &'static str)> {
 /// device userspace that shares these structs with it.
 const TARGETS: [&str; 2] = ["bpf", "aarch64-unknown-linux-gnu"];
 
-/// The `<linux/types.h>` subset the header uses. `linux/types.h` guarantees
+/// The `<linux/types.h>` subset the headers use. `linux/types.h` guarantees
 /// exactly these widths, so stubbing it changes nothing about layout while
 /// freeing the check from installed kernel headers.
 const LINUX_TYPES_STUB: &str = "\
@@ -274,10 +331,73 @@ typedef signed char __s8;
 typedef short __s16;
 typedef int __s32;
 typedef long long __s64;
+typedef __u16 __be16;
+typedef __u32 __be32;
 #endif
 ";
 
-fn generate_c(structs: &[StructSpec]) -> String {
+/// `struct in6_addr` as Linux UAPI lays it out (16 bytes, align 4).
+const LINUX_IN6_STUB: &str = "\
+#ifndef _XTASK_LINUX_IN6_STUB_H
+#define _XTASK_LINUX_IN6_STUB_H
+struct in6_addr {
+    union {
+        __u8 u6_addr8[16];
+        __be16 u6_addr16[8];
+        __be32 u6_addr32[4];
+    } in6_u;
+};
+#endif
+";
+
+/// `asm-generic/ioctl.h` encoding (`_IOC_WRITE=1`, 14-bit size).
+const LINUX_IOCTL_STUB: &str = "\
+#ifndef _XTASK_LINUX_IOCTL_STUB_H
+#define _XTASK_LINUX_IOCTL_STUB_H
+#define _IOC_NRBITS 8
+#define _IOC_TYPEBITS 8
+#define _IOC_SIZEBITS 14
+#define _IOC_DIRBITS 2
+#define _IOC_NRSHIFT 0
+#define _IOC_TYPESHIFT (_IOC_NRSHIFT + _IOC_NRBITS)
+#define _IOC_SIZESHIFT (_IOC_TYPESHIFT + _IOC_TYPEBITS)
+#define _IOC_DIRSHIFT (_IOC_SIZESHIFT + _IOC_SIZEBITS)
+#define _IOC_NONE 0U
+#define _IOC_WRITE 1U
+#define _IOC_READ 2U
+#define _IOC(dir, type, nr, size) \\
+    (((dir) << _IOC_DIRSHIFT) | ((type) << _IOC_TYPESHIFT) | \\
+     ((nr) << _IOC_NRSHIFT) | ((size) << _IOC_SIZESHIFT))
+#define _IO(type, nr) _IOC(_IOC_NONE, (type), (nr), 0)
+#define _IOR(type, nr, size) _IOC(_IOC_READ, (type), (nr), sizeof(size))
+#define _IOW(type, nr, size) _IOC(_IOC_WRITE, (type), (nr), sizeof(size))
+#endif
+";
+
+fn emit_struct_asserts(c: &mut String, structs: &[StructSpec], mirror: &str) {
+    for spec in structs {
+        let name = spec.c_name;
+        c.push_str(&format!(
+            "_Static_assert(sizeof(struct {name}) == {}u, \"sizeof(struct {name}) differs from {mirror}\");\n",
+            spec.size
+        ));
+        c.push_str(&format!(
+            "_Static_assert(_Alignof(struct {name}) == {}u, \"_Alignof(struct {name}) differs from {mirror}\");\n",
+            spec.align
+        ));
+        for field in &spec.fields {
+            c.push_str(&format!(
+                "_Static_assert(__builtin_offsetof(struct {name}, {field}) == {offset}u, \
+                 \"offsetof({name}, {field}) differs from {mirror}\");\n",
+                field = field.name,
+                offset = field.offset
+            ));
+        }
+        c.push('\n');
+    }
+}
+
+fn generate_leftover_c(structs: &[StructSpec]) -> String {
     let mut c = String::from(
         "/* Generated by `cargo xtask abi-check`. Every expected value on the\n\
           * right-hand side was produced by the Rust compiler from the mirror in\n\
@@ -285,95 +405,43 @@ fn generate_c(structs: &[StructSpec]) -> String {
           * bpf/include/flux_abi.h. Do not edit. */\n\
          #include \"flux_abi.h\"\n\n",
     );
-    for spec in structs {
-        let name = spec.c_name;
-        c.push_str(&format!(
-            "_Static_assert(sizeof(struct {name}) == {}u, \"sizeof(struct {name}) differs from the abi.rs mirror\");\n",
-            spec.size
-        ));
-        c.push_str(&format!(
-            "_Static_assert(_Alignof(struct {name}) == {}u, \"_Alignof(struct {name}) differs from the abi.rs mirror\");\n",
-            spec.align
-        ));
-        for field in &spec.fields {
-            c.push_str(&format!(
-                "_Static_assert(__builtin_offsetof(struct {name}, {field}) == {offset}u, \
-                 \"offsetof({name}, {field}) differs from the abi.rs mirror\");\n",
-                field = field.name,
-                offset = field.offset
-            ));
-        }
-        c.push('\n');
-    }
+    emit_struct_asserts(&mut c, structs, "the abi.rs mirror");
     for (name, value) in numeric_defines().iter().chain(enum_members().iter()) {
         c.push_str(&format!(
-            "_Static_assert(({name}) == {value}ULL, \"{name} differs from the abi.rs mirror\");\n"
+            "_Static_assert((unsigned long long)({name}) == {value}ULL, \"{name} differs from the abi.rs mirror\");\n"
         ));
     }
     c
 }
 
-pub fn run() -> Result<(), String> {
-    let root = util::repo_root();
-    let header_path = root.join("bpf/include/flux_abi.h");
-    let header = util::read_text(&header_path)?;
-    let defines = cdefs::parse_defines(&header);
-    let mut failures: Vec<String> = Vec::new();
-
-    // --- name-set equality: the header defines exactly what the mirror knows.
-    let known: std::collections::BTreeSet<&str> = numeric_defines()
-        .iter()
-        .map(|(n, _)| *n)
-        .chain(string_defines().iter().map(|(n, _)| *n))
-        .chain(std::iter::once("FLUX_ABI_H")) // include guard
-        .collect();
-    let in_header: std::collections::BTreeSet<&str> =
-        defines.iter().map(|d| d.name.as_str()).collect();
-    for name in in_header.difference(&known) {
-        failures.push(format!(
-            "flux_abi.h defines `{name}` but the abi.rs mirror (via xtask) does not know it"
+fn generate_kmod_c(structs: &[StructSpec]) -> String {
+    let mut c = String::from(
+        "/* Generated by `cargo xtask abi-check`. Every expected value on the\n\
+          * right-hand side was produced by the Rust compiler from the mirror in\n\
+          * crates/flux-core/src/kmod_uapi.rs; clang computes the left-hand side\n\
+          * from kmod/fluxrs.h under FLUXRS_UAPI_ONLY. Do not edit. */\n\
+         #define FLUXRS_UAPI_ONLY\n\
+         #include \"fluxrs.h\"\n\n",
+    );
+    emit_struct_asserts(&mut c, structs, "the kmod_uapi.rs mirror");
+    for (name, value) in kmod_numeric_defines() {
+        c.push_str(&format!(
+            "_Static_assert((unsigned long long)({name}) == {value}ULL, \"{name} differs from the kmod_uapi.rs mirror\");\n"
         ));
     }
-    for name in known.difference(&in_header) {
-        failures.push(format!(
-            "the abi.rs mirror expects `{name}` but flux_abi.h does not define it"
-        ));
-    }
+    c
+}
 
-    // --- string values, byte for byte.
-    let mut strings_checked = 0usize;
-    for (name, expected) in string_defines() {
-        let Some(def) = defines.iter().find(|d| d.name == name) else {
-            continue; // already reported by the set check
-        };
-        match &def.string_value {
-            Some(actual) if actual == expected => strings_checked += 1,
-            Some(actual) => failures.push(format!(
-                "{}:{}: {name} is \"{actual}\" in the header but \"{expected}\" in abi.rs",
-                header_path.display(),
-                def.line
-            )),
-            None => failures.push(format!(
-                "{}:{}: {name} is not a string define but abi.rs mirrors it as \"{expected}\"",
-                header_path.display(),
-                def.line
-            )),
-        }
-    }
-
-    // --- sizes, alignments, offsets and numeric values, computed by clang.
-    let structs = struct_specs();
-    let work = crate::util::target_dir(&root)?.join("xtask/abi-check");
-    util::write_bytes(
-        &work.join("include/linux/types.h"),
-        LINUX_TYPES_STUB.as_bytes(),
-    )?;
-    let c_path = work.join("abi_check.c");
-    util::write_bytes(&c_path, generate_c(&structs).as_bytes())?;
-
-    let clang = util::clang();
+fn clang_fsyntax_only(
+    clang: &str,
+    c_path: &std::path::Path,
+    includes: &[std::path::PathBuf],
+    failures: &mut Vec<String>,
+    label: &str,
+) {
     for target in TARGETS {
-        let output = Command::new(&clang)
+        let mut command = Command::new(clang);
+        command
             .arg("-x")
             .arg("c")
             .arg("-std=c11")
@@ -382,36 +450,150 @@ pub fn run() -> Result<(), String> {
             .arg("-Wall")
             .arg("-Wextra")
             .arg("-Werror")
-            .arg(format!("--target={target}"))
-            .arg("-I")
-            .arg(work.join("include"))
-            .arg("-I")
-            .arg(root.join("bpf/include"))
-            .arg(&c_path)
-            .output()
-            .map_err(|e| format!("failed to run `{clang}`: {e}"))?;
+            .arg(format!("--target={target}"));
+        for include in includes {
+            command.arg("-I").arg(include);
+        }
+        command.arg(c_path);
+        let output = match command.output() {
+            Ok(output) => output,
+            Err(error) => {
+                failures.push(format!("failed to run `{clang}`: {error}"));
+                return;
+            }
+        };
         if !output.status.success() {
             failures.push(format!(
-                "clang ({target}) rejected the generated assertions:\n{}",
+                "clang ({target}) rejected {label} assertions:\n{}",
                 String::from_utf8_lossy(&output.stderr)
             ));
         }
     }
+}
+
+fn check_define_set(
+    header_label: &str,
+    in_header: &std::collections::BTreeSet<&str>,
+    known: &std::collections::BTreeSet<&str>,
+    failures: &mut Vec<String>,
+) {
+    for name in in_header.difference(known) {
+        failures.push(format!(
+            "{header_label} defines `{name}` but the Rust mirror (via xtask) does not know it"
+        ));
+    }
+    for name in known.difference(in_header) {
+        failures.push(format!(
+            "the Rust mirror expects `{name}` but {header_label} does not define it"
+        ));
+    }
+}
+
+pub fn run() -> Result<(), String> {
+    let root = util::repo_root();
+    let leftover_path = root.join("bpf/include/flux_abi.h");
+    let leftover_header = util::read_text(&leftover_path)?;
+    let leftover_defines = cdefs::parse_defines(&leftover_header);
+    let kmod_path = root.join("kmod/fluxrs.h");
+    let kmod_header = util::read_text(&kmod_path)?;
+    let kmod_defines = cdefs::parse_defines(&kmod_header);
+    let mut failures: Vec<String> = Vec::new();
+
+    let leftover_known: std::collections::BTreeSet<&str> = numeric_defines()
+        .iter()
+        .map(|(n, _)| *n)
+        .chain(string_defines().iter().map(|(n, _)| *n))
+        .chain(std::iter::once("FLUX_ABI_H"))
+        .collect();
+    let leftover_in_header: std::collections::BTreeSet<&str> =
+        leftover_defines.iter().map(|d| d.name.as_str()).collect();
+    check_define_set(
+        "flux_abi.h",
+        &leftover_in_header,
+        &leftover_known,
+        &mut failures,
+    );
+
+    let kmod_known: std::collections::BTreeSet<&str> = kmod_numeric_defines()
+        .iter()
+        .map(|(n, _)| *n)
+        .chain(std::iter::once("FLUXRS_H"))
+        .collect();
+    let kmod_in_header: std::collections::BTreeSet<&str> =
+        kmod_defines.iter().map(|d| d.name.as_str()).collect();
+    check_define_set("fluxrs.h", &kmod_in_header, &kmod_known, &mut failures);
+
+    let mut strings_checked = 0usize;
+    for (name, expected) in string_defines() {
+        let Some(def) = leftover_defines.iter().find(|d| d.name == name) else {
+            continue;
+        };
+        match &def.string_value {
+            Some(actual) if actual == expected => strings_checked += 1,
+            Some(actual) => failures.push(format!(
+                "{}:{}: {name} is \"{actual}\" in the header but \"{expected}\" in abi.rs",
+                leftover_path.display(),
+                def.line
+            )),
+            None => failures.push(format!(
+                "{}:{}: {name} is not a string define but abi.rs mirrors it as \"{expected}\"",
+                leftover_path.display(),
+                def.line
+            )),
+        }
+    }
+
+    let leftover_structs = struct_specs();
+    let kmod_structs = kmod_struct_specs();
+    let work = crate::util::target_dir(&root)?.join("xtask/abi-check");
+    util::write_bytes(
+        &work.join("include/linux/types.h"),
+        LINUX_TYPES_STUB.as_bytes(),
+    )?;
+    util::write_bytes(&work.join("include/linux/in6.h"), LINUX_IN6_STUB.as_bytes())?;
+    util::write_bytes(
+        &work.join("include/linux/ioctl.h"),
+        LINUX_IOCTL_STUB.as_bytes(),
+    )?;
+    let leftover_c = work.join("leftover_abi_check.c");
+    util::write_bytes(
+        &leftover_c,
+        generate_leftover_c(&leftover_structs).as_bytes(),
+    )?;
+    let kmod_c = work.join("kmod_abi_check.c");
+    util::write_bytes(&kmod_c, generate_kmod_c(&kmod_structs).as_bytes())?;
+
+    let clang = util::clang();
+    clang_fsyntax_only(
+        &clang,
+        &leftover_c,
+        &[work.join("include"), root.join("bpf/include")],
+        &mut failures,
+        "leftover flux_abi.h",
+    );
+    clang_fsyntax_only(
+        &clang,
+        &kmod_c,
+        &[work.join("include"), root.join("kmod")],
+        &mut failures,
+        "live fluxrs.h",
+    );
 
     if !failures.is_empty() {
         for failure in &failures {
             eprintln!("abi-check: {failure}");
         }
         return Err(format!(
-            "{} mismatch(es) between flux_abi.h and abi.rs",
+            "{} mismatch(es) between C headers and Rust mirrors",
             failures.len()
         ));
     }
 
-    let field_count: usize = structs.iter().map(|s| s.fields.len()).sum();
-    for spec in &structs {
+    let leftover_fields: usize = leftover_structs.iter().map(|s| s.fields.len()).sum();
+    let kmod_fields: usize = kmod_structs.iter().map(|s| s.fields.len()).sum();
+    for spec in leftover_structs.iter().chain(kmod_structs.iter()) {
         println!(
-            "abi-check: struct {:<18} size {:>3}  align {}  {:>2} field offsets OK",
+            "abi-check: struct {:<18} size {:>4}  align {}  {:>2} field offsets OK",
             spec.c_name,
             spec.size,
             spec.align,
@@ -419,12 +601,15 @@ pub fn run() -> Result<(), String> {
         );
     }
     println!(
-        "abi-check: OK — {} structs / {} field offsets, {} numeric defines, {} enum members, \
-         {strings_checked} string defines; clang targets: {}",
-        structs.len(),
-        field_count,
+        "abi-check: OK — leftover {} structs / {} fields, {} numeric, {} enums, \
+         {strings_checked} strings; live {} structs / {} fields, {} numeric; clang targets: {}",
+        leftover_structs.len(),
+        leftover_fields,
         numeric_defines().len(),
         enum_members().len(),
+        kmod_structs.len(),
+        kmod_fields,
+        kmod_numeric_defines().len(),
         TARGETS.join(", ")
     );
     Ok(())

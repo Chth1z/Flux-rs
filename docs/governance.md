@@ -118,11 +118,13 @@ Android-only Phase 3–8 suite 按对应 env flag/脚本在设备上执行，且
 
 ### GOV-4.2 改了 ABI 之后
 
-`bpf/include/flux_abi.h` 是唯一真相源，`crates/flux-core/src/abi.rs` 是手写镜像。改任何一边必须：
+活着的数据面 ABI：`kmod/fluxrs.h` 是唯一真相源，`crates/flux-core/src/kmod_uapi.rs` 是手写镜像。改任何一边必须：
 
 1. 同步另一边。
-2. 结构布局变了 → bump `FLUX_ABI_MAGIC`；只是加了纯用户态常量 → 不用 bump（头文件里有 scope note 说明界线）。
-3. `abi.rs` 的 offset 断言必须更新。分工是：**关系型不变量**（`Counter::MAX <= COUNTER_SLOTS`、ringbuf 页对齐、handle 互异）写成编译期 `const _: ()`，因为撑不住自身不变量的 ABI 不该编译通过；**具体的 size/offset** 由 `cargo xtask abi-check` 交给 clang 用 `_Static_assert` 逐条核对头文件与镜像，`abi.rs` 里另有单元测试守住镜像侧。真正的跨语言证据在 `abi-check`，不在 `abi.rs` 里。
+2. 结构布局或 ioctl 号变了 → 同步改镜像；没有独立 magic，ioctl 号就是契约。
+3. `cargo xtask abi-check` 必须用 clang 核对两边的 size/offset 与 ioctl 常量。`kmod_uapi.rs` 里另有单元测试守住镜像侧。真正的跨语言证据在 `abi-check`，不在镜像文件里。
+
+leftover 分类器身份仍以 `bpf/include/flux_abi.h` 为真相源，`crates/flux-core/src/abi.rs` 是手写镜像。改 leftover 布局必须 bump `FLUX_ABI_MAGIC`。`abi-check` 同时核对这一对。关系型不变量（`Counter::MAX <= COUNTER_SLOTS`、ringbuf 页对齐、handle 互异）仍写成 `abi.rs` 的编译期 `const _: ()`。
 
 ### GOV-4.3 提交实测结果之前
 

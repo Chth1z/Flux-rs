@@ -97,16 +97,15 @@ jobs:
 
       - uses: Swatinem/rust-cache@f0d9c3887740aee45f6153b24b3a6b815192ec16 # 2026-09-17
 
-      # Compile the real embedded object and exercise its loader contract.
-      # Kernel loading and attachment still require the verifier/device suites.
-      - name: Compile data plane and test embedded object
+      # Leftover TC object for the verifier / btf-check jobs. Unique capture
+      # is fluxrs.ko; product fluxd does not load this ELF.
+      - name: Compile leftover classifier object
         env:
           FLUX_BUILD_BPF: "1"
-        run: cargo test -p fluxd --bin fluxd bpf::
+        run: cargo build -p fluxd --bin fluxd
 
-      # flux_abi.h is the sole source of truth; flux-core/src/abi.rs mirrors it
-      # by hand. This compares clang's offsets against the Rust mirror so the
-      # two can never drift silently.
+      # Live UAPI is kmod/fluxrs.h (kmod_uapi.rs). Leftover identity remains
+      # flux_abi.h (abi.rs). clang computes both C sides.
       - name: ABI offset cross-check
         run: cargo xtask abi-check
 
@@ -144,12 +143,13 @@ jobs:
       # of them could be loaded at all. Compiling had not noticed, because
       # compiling never does. See docs/history/phase0.md section 16.8.
       #
-      # bpftool builds maps from the BTF declarations, whereas fluxd builds them
-      # explicitly in maps.rs (blueprint 12.2). So a pass here means the PROGRAM
-      # LOGIC verifies, not that the map parameters are right -- and the runner's
-      # kernel is x86_64 and newer than the arm64 5.15 baseline, so this
-      # supplements on-device verification rather than replacing it. A verifier
-      # rejection here is still real and worth failing the build over.
+      # bpftool builds maps from the BTF declarations. Unique fluxd does not
+      # BPF_MAP_CREATE; leftover C placeholders come from map_table.rs
+      # (blueprint 12.2). A pass here means leftover PROGRAM LOGIC still
+      # verifies. The runner's kernel is x86_64 and newer than the arm64 5.15
+      # baseline, so this supplements leftover-identity CI rather than
+      # replacing on-device unique-path tests. A verifier rejection here is
+      # still real and worth failing the build over.
       - name: Verifier gate
         run: |
           set -eu
@@ -176,14 +176,6 @@ jobs:
       - name: Set up NDK
         id: setup-ndk
         run: sh tools/ci/setup-ndk.sh
-
-      # verify-package embeds the BPF object, so this job needs the same BPF
-      # build inputs as the bpf job.
-      - name: Install clang and BPF headers
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y clang llvm libbpf-dev
-          sudo ln -sfn /usr/include/x86_64-linux-gnu/asm /usr/include/asm
 
       # GITHUB_PATH only takes effect in SUBSEQUENT steps, so appending to it
       # and invoking cargo in the same step left the NDK linker

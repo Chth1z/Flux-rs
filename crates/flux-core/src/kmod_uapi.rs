@@ -133,7 +133,9 @@ pub struct Pfx4 {
 }
 
 /// Packed like `struct fluxrs_pfx6`.
-#[repr(C)]
+///
+/// `align(4)` matches kernel `struct in6_addr` (union with `__be32`).
+#[repr(C, align(4))]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Pfx6 {
     /// Network address, network byte order.
@@ -221,6 +223,7 @@ mod tests {
         assert_eq!(core::mem::size_of::<Bypass>(), 20);
         assert_eq!(core::mem::size_of::<Pfx4>(), 8);
         assert_eq!(core::mem::size_of::<Pfx6>(), 20);
+        assert_eq!(core::mem::align_of::<Pfx6>(), 4);
         assert_eq!(SET_LISTENERS, 0x401C_4601);
         assert_eq!(SET_UIDS, 0x5004_4602);
         assert_eq!(CLEAR_UIDS, 0x0000_4603);

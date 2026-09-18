@@ -1204,7 +1204,14 @@ Flux-rs/
 ├── licenses/…
 ├── bpf/
 │   ├── flux.bpf.c                 # the only BPF source file
-│   └── include/flux_abi.h         # ABI source of truth, shared by C and Rust
+│   └── include/flux_abi.h         # leftover identity ABI; live UAPI is kmod/fluxrs.h
+├── kmod/
+│   ├── fluxrs.h                   # live ioctl UAPI (GOV-4.2)
+│   ├── fluxrs_hook.c              # NF_INET_LOCAL_OUT
+│   ├── fluxrs_bypass.c
+│   ├── fluxrs_ctl.c
+│   ├── fluxrs_sym.c
+│   └── fluxrs_main.c
 ├── crates/
 │   ├── flux-core/                 # pure logic: no libc, no syscalls, testable anywhere
 │   │   └── src/
@@ -1215,7 +1222,8 @@ Flux-rs/
 │   │       ├── policy_epoch.rs    # §10.5 epoch model and add-then-subtract counterexamples
 │   │       ├── snapshot.rs        # TrustedSnapshot + Presence (incomplete ≠ absent)
 │   │       ├── engine_config.rs   # template validation and generated-config assembly
-│   │       ├── abi.rs             # Rust mirror of flux_abi.h, with layout assertions
+│   │       ├── abi.rs             # leftover identity mirror of flux_abi.h
+│   │       ├── kmod_uapi.rs       # live ioctl mirror of kmod/fluxrs.h
 │   │       ├── control_wire.rs    # control protocol request/response types
 │   │       ├── runtime.rs         # §26 Phase / Stimulus / plan / CommittedView
 │   │       ├── subscription.rs    # URI/JSON parse, refine, assemble_nodes
@@ -1302,9 +1310,12 @@ the leftover-classifier CI job, not a daily or packaging prerequisite.
 
 `bpf/include/flux_abi.h` is the only source of truth **for that leftover
 identity**. `flux-core/src/abi.rs` is a hand-written mirror and MUST carry
-tests asserting every `size_of` and field offset against it, with
-`cargo xtask abi-check` having clang compute the C side in CI. **Changing any
-layout MUST change `FLUX_ABI_MAGIC` in the same commit.**
+tests asserting every `size_of` and field offset against it.
+`kmod/fluxrs.h` is the only source of truth **for the live ioctl UAPI**;
+`flux-core/src/kmod_uapi.rs` is its mirror. `cargo xtask abi-check` has
+clang compute both C headers in CI. **Changing leftover layout MUST change
+`FLUX_ABI_MAGIC` in the same commit.** Live ioctl numbers are the kmod
+contract; there is no second magic.
 
 ## 6.1 The map set — 17 named kernel objects, plus one spare leaf
 
@@ -3278,13 +3289,24 @@ clang -target bpf -O2 -g -Wall -Wextra -Werror \
 - `-g` is required: it produces the `.BTF` section, which is used **only** to cross-check the hand-written BTF blob (§12.3), never loaded.
 - No `vmlinux.h`, no access to private kernel structs, no CO-RE relocation. Only the `linux/bpf.h` UAPI and fixed helper prototypes.
 - The leftover classifier object is compiled only when `FLUX_BUILD_BPF=1`. The shipped module contains **one** `fluxd` binary, the GKI-line `.ko`, and no loose `.o` file. Product `fluxd` MUST NOT `include_bytes!` `flux.bpf.o`.
-- CI still compiles that leftover object and tests its ABI, program sections and map references through the loader. Exact instruction counts are compiler output, not ABI. Package reproducibility does **not** require a host BPF clang; `cargo xtask package` cross-builds `fluxd` with the NDK linker only. The current verifier workflow installs the runner's distro clang and does not pin a separate clang version or compare a standalone object hash.
+- CI still compiles that leftover object when `FLUX_BUILD_BPF=1` for
+  `btf-check` / verifier jobs. Product `fluxd` does not load it. Package
+  reproducibility does **not** require a host BPF clang; `cargo xtask package`
+  cross-builds `fluxd` with the NDK linker only. The current verifier workflow
+  installs the runner's distro clang and does not pin a separate clang version
+  or compare a standalone object hash.
 
 ## 12.2 Map creation
 
-**Maps are created explicitly from Rust and never inferred from the ELF.** `fluxd/src/bpf/maps.rs` holds a constant table describing every named map — the list and its order are `flux-core::abi::MAP_NAMES` — with `map_type`, `key_size`, `value_size`, `max_entries`, `map_flags` and `name`, and issues one `BPF_MAP_CREATE` each. The map definitions in the C file are therefore symbol placeholders, and the single source of truth for the parameters is Rust, with `flux_abi.h` constraining the value layouts. A spare unfrozen `control_leaf` is created at the same time and is not named in the ELF.
+**Maps are not created on the unique path.** Leftover classifier map
+parameters live in `fluxd/src/bpf/map_table.rs` so `FLUX_BUILD_BPF=1` can
+emit C placeholders that match `flux_abi.h`. Unique capture publishes
+policy through `SET_UIDS` / `SET_BYPASS` / `SET_LISTENERS`. The leftover
+`flx_` identity still compares map-name sets from `BPF_OBJ_GET_INFO_BY_FD`.
 
-The `control_leaf` inner map is created first, and its fd becomes the `inner_map_fd` used to create `control_root`.
+The leftover inner-map ordering (`control_leaf` fd as `inner_map_fd` for
+`control_root`) belongs to that CI object only. Unique `fluxd` does not
+`BPF_MAP_CREATE`.
 
 ## 12.3 The BTF that SK_STORAGE requires
 
@@ -3310,6 +3332,10 @@ types:
 Why not simply load clang's `.BTF`: it would work today, but 5.15's BTF validation is strict about unknown kinds, and a clang upgrade can introduce new ones such as `DECL_TAG`, `FLOAT` or `ENUM64` — sanitizing exactly this is why libbpf carries that code. Flux needs two type IDs, and hand-building a hundred-odd bytes is smaller and more stable than adopting a sanitizer. `cargo xtask btf-check` compares the hand-written blob against clang's `.BTF` in CI, so the two cannot drift apart silently.
 
 ## 12.4 Program loading and relocation
+
+**Product `fluxd` does not parse ELF or `BPF_PROG_LOAD`.** Unique capture
+is `fluxrs.ko`. The steps below remain the leftover-classifier CI path
+(`FLUX_BUILD_BPF=1`), not the unique dataplane.
 
 1. Parse the embedded ELF — the `object` crate, or roughly 200 lines by hand — taking the instruction bytes of `.text` and each `SEC("tc")` program section, the `.symtab`, and the matching `.rel<section>`.
 2. For each relocation landing on a `BPF_LD | BPF_DW | BPF_IMM` wide instruction, resolve the symbol name against the map table of §12.2 to obtain an fd, then set `insn.src_reg = BPF_PSEUDO_MAP_FD` and `insn.imm = map_fd`.
@@ -3791,7 +3817,7 @@ The evidence is static path counts, algorithmic complexity, allocation lifetimes
 2. IPv4 and IPv6 CIDR canonicalisation, fixed bypass injection with its `RESERVED` tag, LPM key encoding, ceilings.
 3. The template MUST NOT declare an inbound; the generated config injects exactly two tproxy inbounds and contains **none** of the removed or forbidden keys (§9.1).
 4. The shipped `etc/default-template.json` has the shape §27.2.3 requires — no inbound, no `clash_api` once parsed (the original's block ships commented out), a fakeip range clear of the fixed bypass — and **carries the `sniff` and `hijack-dns` route rules**; a missing `:53` handler produces a warning rather than an error. **The real `sing-box check` against that file is `cargo xtask template-check`, not this test**: a flux-core test cannot run the engine binary, and conflating the two overstates what the host suite proves.
-5. `size_of` and every field offset agree between `flux_abi.h` and the Rust mirror. **The cross-language comparison is `cargo xtask abi-check`, which has clang compute the C side**; this test guards the mirror.
+5. `size_of` and every field offset agree between leftover `flux_abi.h` and `abi.rs`, and between live `kmod/fluxrs.h` and `kmod_uapi`. **The cross-language comparison is `cargo xtask abi-check`, which has clang compute the C side**; this test guards the mirrors.
 6. The hand-written BTF blob's byte layout matches the struct definition, cross-checked against clang's `.BTF` by `cargo xtask btf-check`.
 7. Control protocol request and response round-trip.
 8. SemVer to `versionCode`, `module.prop` and the artifact name.
@@ -4471,5 +4497,6 @@ worse than having none.
 
 - The language a document is written in, and the names of its fields, do not change what it binds.
 - ABI source of truth for leftover BPF identity: `bpf/include/flux_abi.h`.
-  Live data-plane skeleton: `kmod/fluxrs_hook.c` and `kmod/fluxrs.h`.
+  Live ioctl UAPI: `kmod/fluxrs.h` (`flux-core::kmod_uapi`).
+- Live data-plane skeleton: `kmod/fluxrs_hook.c` and `kmod/fluxrs.h`.
 - For terminology, see `../README.md`.
