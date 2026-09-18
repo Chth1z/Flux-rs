@@ -27,9 +27,8 @@ pub enum State {
     /// Enabled but control is inactive, e.g. starting up or blocked by an
     /// error. This does not by itself prove that no owned objects exist.
     Inactive,
-    /// The engine generation is committed (`control active == 1`) and at least
-    /// one physical capture interface is active; per-interface status describes
-    /// the rest of the coverage.
+    /// The engine generation is committed and `/dev/fluxrs` is live with
+    /// `steal_ready` and listeners published.
     Active,
 }
 
@@ -82,8 +81,6 @@ pub struct PolicyCounts {
     pub apps_mode: ListMode,
     /// Destination CIDR list direction currently in force (§27.2.2).
     pub cidr_mode: ListMode,
-    /// Interface list direction currently in force (§27.2.2).
-    pub interfaces_mode: ListMode,
     /// Selected UIDs.
     pub selected: u32,
     /// Draining UIDs.
@@ -103,7 +100,6 @@ impl Default for PolicyCounts {
         Self {
             apps_mode: ListMode::Whitelist,
             cidr_mode: ListMode::Blacklist,
-            interfaces_mode: ListMode::Blacklist,
             selected: 0,
             draining: 0,
             bypass_v4: 0,
@@ -188,10 +184,8 @@ pub struct SsidStatus {
 
 /// Data-plane counters projected into `status` (blueprint §24.1).
 ///
-/// Unique dataplane fields (`selected_seen`, `stolen`, `miss_*`) are
-/// `GET_STATUS` from `/dev/fluxrs`. The remaining fields are the BPF
-/// `counters` slots (§6.1) and stay zero while the LOCAL_OUT module is the
-/// live path. Do not alias kmod totals onto BPF names.
+/// These fields are `GET_STATUS` from `/dev/fluxrs`. There is no BPF
+/// counter home.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Counters {
@@ -202,50 +196,11 @@ pub struct Counters {
     /// Selected packets whose TPROXY lookup missed or was not transparent.
     pub miss_listener: u64,
     /// Selected packets dropped because the steal queue was full (`NF_DROP`).
-    #[serde(default)]
     pub miss_queue: u64,
     /// Selected packets dropped while linearizing or checksumming the TX skb.
-    #[serde(default)]
     pub miss_prepare: u64,
     /// Selected packets dropped attaching loopback local dst.
-    #[serde(default)]
     pub miss_dst: u64,
-    /// First SYN installed CAPTURED.
-    pub admit_tcp: u64,
-    /// First SYN installed DIRECT.
-    pub direct_tcp: u64,
-    /// Datagram admitted.
-    pub admit_udp: u64,
-    /// Captured socket seen while inactive.
-    pub drop_inactive: u64,
-    /// Captured socket seen with an old generation.
-    pub drop_stale_gen: u64,
-    /// Ethernet write or change_head failed.
-    pub drop_handoff: u64,
-    /// Selected and active IP fragment with no TCP decision. L4 is not proven.
-    pub drop_selected_fragment: u64,
-    /// Decision magic or reserved bytes were bad.
-    pub drop_corrupt: u64,
-    /// Storage create and re-read both failed.
-    pub decision_alloc_fail: u64,
-    /// Egress could not find a live listener.
-    pub egress_listener_miss: u64,
-    /// Ingress assigned a TCP listener.
-    pub in_assign_tcp: u64,
-    /// Ingress assigned a UDP socket.
-    pub in_assign_udp: u64,
-    /// Ingress passed an established TCP packet to the normal lookup.
-    pub in_pass_established: u64,
-    /// Ingress passed a fragment to the normal lookup.
-    pub in_pass_fragment: u64,
-    /// Ingress found no listener.
-    pub in_drop_no_listener: u64,
-    /// Ingress assign failed.
-    pub in_drop_assign: u64,
-    /// Ingress could not parse the packet.
-    pub in_drop_parse: u64,
-    /// Ingress saw an invalid control snapshot.
-    pub in_drop_snapshot: u64,
 }
 
 impl Counters {
@@ -260,30 +215,13 @@ impl Counters {
     }
 }
 
-/// First-layer hypotheses from counter combinations (blueprint §24.4).
+/// One sentence per `GET_STATUS` miss class (blueprint §24.4).
+/// Combinations of counters MUST NOT be used to infer a second cause.
 pub fn counter_hints(state: State, counters: &Counters) -> Vec<String> {
-    let admitted = counters.admit_tcp.saturating_add(counters.admit_udp);
     let mut hints = Vec::new();
-    if admitted > 0 && counters.in_drop_assign > 0 {
-        hints.push(
-            "assign is failing; if this is 100% the engine listener may have SO_REUSEPORT (kernels < 6.5 reject it)"
-                .to_string(),
-        );
-    }
-    if admitted > 0 && counters.in_drop_no_listener > 0 {
-        hints.push(
-            "packets reached LOCAL_OUT but no listener was found; engine may be restarting"
-                .to_string(),
-        );
-    }
-    if counters.miss_listener > 0 && counters.stolen == 0 && counters.selected_seen > 0 {
+    if counters.miss_listener > 0 {
         hints.push(
             "selected packets missed the TPROXY listener; the engine may have been restarting"
-                .to_string(),
-        );
-    } else if counters.miss_listener > 0 && counters.stolen > 0 {
-        hints.push(
-            "some selected packets missed the TPROXY listener after others were handed off"
                 .to_string(),
         );
     }
@@ -304,24 +242,9 @@ pub fn counter_hints(state: State, counters: &Counters) -> Vec<String> {
             "selected packets were dropped attaching loopback local dst before deliver".to_string(),
         );
     }
-    if counters.egress_listener_miss > 0 && admitted == 0 && counters.stolen == 0 {
-        hints.push("nothing is being captured because the engine listener is absent".to_string());
-    }
-    if counters.direct_tcp > 0 && counters.admit_tcp == 0 {
-        hints.push(
-            "selected UIDs are matching but every first SYN chose DIRECT; check the [cidr] mode and list, and active"
-                .to_string(),
-        );
-    }
     if state == State::Active && *counters == Counters::default() {
         hints.push(
             "no selected traffic observed; verify the app list resolves to the UIDs you expect"
-                .to_string(),
-        );
-    }
-    if counters.drop_selected_fragment > 0 {
-        hints.push(
-            "selected-app IP fragments with no TCP decision are dropped by design (§7.3); large DNS/QUIC payloads may fail"
                 .to_string(),
         );
     }
@@ -444,7 +367,6 @@ mod tests {
             policy: PolicyCounts {
                 apps_mode: ListMode::Whitelist,
                 cidr_mode: ListMode::Blacklist,
-                interfaces_mode: ListMode::Blacklist,
                 selected: 3,
                 draining: 1,
                 bypass_v4: 12,
@@ -483,13 +405,9 @@ mod tests {
                 },
             ],
             counters: Counters {
-                admit_tcp: 41,
-                direct_tcp: 190,
-                admit_udp: 388,
-                egress_listener_miss: 2,
-                in_assign_tcp: 41,
-                in_assign_udp: 388,
-                in_pass_established: 5120,
+                selected_seen: 41,
+                stolen: 38,
+                miss_listener: 2,
                 ..Counters::default()
             },
             sysctl,
@@ -528,28 +446,13 @@ mod tests {
 
     #[test]
     fn counters_default_to_zero_when_absent() {
-        // Forward compatibility: a partial counters object still decodes.
-        let counters: Counters = from_line(r#"{"admit_tcp":5}"#).expect("partial decode");
-        assert_eq!(counters.admit_tcp, 5);
-        assert_eq!(counters.in_drop_assign, 0);
-        assert_eq!(counters.drop_selected_fragment, 0);
+        let counters: Counters = from_line(r#"{"stolen":5}"#).expect("partial decode");
+        assert_eq!(counters.stolen, 5);
         assert_eq!(counters.selected_seen, 0);
-        assert_eq!(counters.stolen, 0);
         assert_eq!(counters.miss_listener, 0);
         assert_eq!(counters.miss_queue, 0);
         assert_eq!(counters.miss_prepare, 0);
         assert_eq!(counters.miss_dst, 0);
-    }
-
-    #[test]
-    fn fragment_counter_json_key_is_drop_selected_fragment() {
-        let json = to_line(&Counters {
-            drop_selected_fragment: 3,
-            ..Counters::default()
-        })
-        .expect("serialise");
-        assert!(json.contains("\"drop_selected_fragment\":3"));
-        assert!(!json.contains("drop_udp_frag"));
     }
 
     #[test]
@@ -574,25 +477,7 @@ mod tests {
     }
 
     #[test]
-    fn status_hints_follow_the_documented_counter_combinations() {
-        let counters = Counters {
-            admit_tcp: 1,
-            in_drop_assign: 1,
-            in_drop_no_listener: 1,
-            drop_selected_fragment: 1,
-            ..Counters::default()
-        };
-        let hints = counter_hints(State::Active, &counters);
-        assert!(hints
-            .iter()
-            .any(|hint| hint.starts_with("assign is failing")));
-        assert!(hints
-            .iter()
-            .any(|hint| hint.starts_with("packets reached LOCAL_OUT")));
-        assert!(hints
-            .iter()
-            .any(|hint| hint.starts_with("selected-app IP fragments")));
-
+    fn status_hints_are_one_sentence_per_miss_class() {
         let empty = counter_hints(State::Active, &Counters::default());
         assert_eq!(empty.len(), 1);
         assert!(empty[0].starts_with("no selected traffic observed"));
@@ -607,32 +492,13 @@ mod tests {
         assert!(
             !kmod_hints
                 .iter()
-                .any(|hint| hint.contains("listener is absent")),
-            "{kmod_hints:?}"
-        );
-        assert!(
-            !kmod_hints
-                .iter()
                 .any(|hint| hint.contains("no selected traffic")),
             "{kmod_hints:?}"
         );
         assert!(kmod_hints
             .iter()
             .any(|hint| hint.contains("missed the TPROXY listener")));
-
-        let kmod_miss_only = Counters {
-            selected_seen: 4,
-            stolen: 0,
-            miss_listener: 4,
-            ..Counters::default()
-        };
-        let miss_hints = counter_hints(State::Active, &kmod_miss_only);
-        assert!(miss_hints
-            .iter()
-            .any(|hint| hint.starts_with("selected packets missed the TPROXY listener")));
-        assert!(!miss_hints
-            .iter()
-            .any(|hint| hint.contains("nothing is being captured")));
+        assert_eq!(kmod_hints.len(), 1);
 
         let queue = counter_hints(
             State::Active,

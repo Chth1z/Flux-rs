@@ -76,7 +76,6 @@ const TOK_CHECK_PIDFD: u64 = 12;
 const TOK_CHECK_OUT: u64 = 13;
 const TOK_RTNETLINK: u64 = 14;
 const TOK_TC_VERIFY: u64 = 15;
-const TOK_BPF_RING: u64 = 16;
 const TOK_SUBSCRIPTION_RESULT: u64 = 17;
 const TOK_SUBSCRIPTION_TIMER: u64 = 18;
 const TOK_NL80211: u64 = 19;
@@ -424,7 +423,6 @@ impl Reactor {
                     TOK_NL80211 => self.handle_nl80211(),
                     TOK_SOCK_DIAG => self.handle_sock_diag(),
                     TOK_TC_VERIFY => self.handle_tc_verify(),
-                    TOK_BPF_RING => self.handle_bpf_faults(),
                     TOK_SUBSCRIPTION_RESULT => self.handle_subscription_result(),
                     TOK_SUBSCRIPTION_TIMER => {
                         drain_timer(&self.subscription_timer);
@@ -1354,49 +1352,6 @@ impl Reactor {
         }
     }
 
-    fn handle_bpf_faults(&mut self) {
-        match self.dataplane.drain_faults() {
-            Ok(events) => {
-                for event in events {
-                    self.logger.log(&format!(
-                        "BPF fault: generation={} family={} protocol={} reason={} seq={}",
-                        event.generation, event.family, event.protocol, event.reason, event.seq
-                    ));
-
-                    let Some(key) = fault_key(&event) else {
-                        self.logger.log("ignoring malformed BPF fault record");
-                        continue;
-                    };
-                    let is_current = self.generations.fault_is_current(
-                        event.generation,
-                        self.engine.as_ref().map(|child| child.params.generation),
-                    ) && self.dataplane.status().active
-                        && !self.layout.disabled()
-                        && !self.shutdown_requested;
-                    if !is_current {
-                        self.apply_stimulus(Stimulus::StaleOrDuplicateFault, "stale BPF fault");
-                        if let Err(error) = self.dataplane.delete_fault_latch(&key) {
-                            self.logger
-                                .log(&format!("cannot clear ignored BPF fault latch: {error}"));
-                        }
-                        self.logger.log(&format!(
-                            "ignored stale/repeated BPF fault for generation {}",
-                            event.generation
-                        ));
-                        continue;
-                    }
-
-                    self.logger.log(&format!(
-                        "generation {} faulted; capture frozen before engine restart",
-                        event.generation
-                    ));
-                    self.apply_stimulus(Stimulus::CurrentGenerationFault, "BPF fault");
-                }
-            }
-            Err(error) => self.record_dataplane_error("BPF fault ring", error),
-        }
-    }
-
     fn handle_engine_exit(&mut self) {
         let phase = self.planner.phase;
         let (model, commands) = plan(self.planner, Stimulus::EngineExited);
@@ -1521,17 +1476,6 @@ impl Reactor {
         let line = String::from_utf8_lossy(&self.engine_line).into_owned();
         self.logger.log(&format!("engine[{pid}]: {line}"));
         self.engine_line.clear();
-    }
-
-    fn register_bpf_ring(&mut self) -> io::Result<()> {
-        let Some(fd) = self.dataplane.fault_fd() else {
-            return Ok(());
-        };
-        // A core-topology repair may replace the entire anonymous BPF runtime.
-        // The old fd is then removed from epoll by close, and Linux may reuse
-        // the same numeric fd for the new ring. MOD-or-ADD proves registration
-        // against the current open-file description every convergence.
-        epoll_retag(&self.epoll, fd, TOK_BPF_RING, libc::EPOLLIN as u32)
     }
 
     fn start_phase6_attachment(&mut self, params: engine_config::EngineParams) {
@@ -1935,11 +1879,6 @@ impl Reactor {
         }
         self.dataplane.converge(true);
         if let Some(error) = self.dataplane.status().error.clone() {
-            disarm_timer(&self.tc_verify_timer);
-            if let Err(cancel_error) = self.dataplane.cancel_attachment() {
-                self.logger
-                    .log(&format!("cannot cancel TC verification: {cancel_error}"));
-            }
             self.logger
                 .log(&format!("data-plane convergence blocked: {error}"));
             self.last_error = Some(error.code.clone());
@@ -1949,13 +1888,6 @@ impl Reactor {
                 self.engine_cancel_requested = true;
                 self.cancel_engine_work();
             }
-            return;
-        }
-        if let Err(error) = self.register_bpf_ring() {
-            self.last_error = Some("ringbuf_epoll_register_failed".to_string());
-            self.last_error_detail = Some(error.to_string());
-            self.logger
-                .log(&format!("cannot register BPF fault ring: {error}"));
             return;
         }
         if self.dataplane_error_active {
@@ -3609,8 +3541,6 @@ impl Reactor {
         let desired = crate::dataplane::DesiredPolicy {
             apps_mode: flux.apps_mode,
             cidr_mode: flux.cidr_mode,
-            interfaces_mode: flux.interfaces_mode,
-            interfaces: flux.interfaces.iter().cloned().collect(),
             selected_uids,
             bypass_v4,
             bypass_v6,

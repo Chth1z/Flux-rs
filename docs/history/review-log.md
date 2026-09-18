@@ -1085,3 +1085,11 @@ SM-S9180 / `5.15.211-Qkernel-g7a72da9438` / KernelSU 3.3.0。安装前生产为 
 **实际：** 所有者当场选定激进策略：产品未发行，后续重大变革也不做配置兼容，以失败信息和文档通知。`[interfaces]` **删除**，出现即解析失败。上行类别本 RC 不买。VPN：选中 App 不进系统 TUN，无开关；使用者通常不叠 VPN，按推荐 ① 写入合同。无 ADB，全量实机测试放在 rc.6 完成之后。
 
 **处置：** `docs/plan/rc6.md` §1 改为已锁定。批次按删除该表、不买 `[uplink]`、就地改 §3.5 执行。不实现 TCX。不回退 iptables。
+
+### 0.6.62 rc.6 批 1：观察收口到 `GET_STATUS`（2026-09-19）
+
+**原说法：** `Counters` 同时住 kmod 六字段和 BPF 十八个恒零槽；`counter_hints` 用 `admit_tcp+admit_udp` 猜 listener；reactor 等 BPF fault ring。
+
+**实际：** 唯一数据面计数是 `GET_STATUS`。混住恒零槽会让 JSON 假装还有第二条观察。fault ring 在产品路径上永不投递。
+
+**处置：** `Counters` 只投影 `selected_seen` / `stolen` / `miss_*`。每个 miss 一句 hint，禁止跨字段推断。拆 `TOK_BPF_RING`。`DesiredPolicy` 去掉未执行的 interfaces 字段。合同 §24.1 / §24.4 同步。不实现 TCX。不回退 iptables。

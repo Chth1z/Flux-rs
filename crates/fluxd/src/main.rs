@@ -232,35 +232,6 @@ fn dispatch(command: &str, rest: &[String]) -> ExitCode {
                 counters.miss_dst
             );
         }
-        let bpf_traffic = counters.admit_tcp
-            + counters.direct_tcp
-            + counters.admit_udp
-            + counters.in_assign_tcp
-            + counters.in_assign_udp;
-        if bpf_traffic > 0 || !counters.kmod_observed() {
-            println!(
-                "traffic:    tcp {} captured / {} direct, udp {} captured; assigned {} tcp / {} udp",
-                counters.admit_tcp,
-                counters.direct_tcp,
-                counters.admit_udp,
-                counters.in_assign_tcp,
-                counters.in_assign_udp
-            );
-        }
-        let dropped = counters.drop_inactive
-            + counters.drop_stale_gen
-            + counters.drop_handoff
-            + counters.drop_selected_fragment
-            + counters.drop_corrupt
-            + counters.in_drop_no_listener
-            + counters.in_drop_assign
-            + counters.in_drop_parse;
-        if dropped > 0 || counters.egress_listener_miss > 0 {
-            println!(
-                "drops:      {dropped} total, {} egress listener misses",
-                counters.egress_listener_miss
-            );
-        }
         match &response.last_error {
             Some(error) => println!("last error: {error}"),
             None => println!("last error: none"),

@@ -37,8 +37,6 @@ const IFA_F_STABLE_PRIVACY: u32 = 0x800;
 pub struct DesiredPolicy {
     pub apps_mode: ListMode,
     pub cidr_mode: ListMode,
-    pub interfaces_mode: ListMode,
-    pub interfaces: BTreeSet<String>,
     pub selected_uids: BTreeSet<u32>,
     pub bypass_v4: BTreeMap<LpmV4Key, abi::BypassTag>,
     pub bypass_v6: BTreeMap<LpmV6Key, abi::BypassTag>,
@@ -49,8 +47,6 @@ impl Default for DesiredPolicy {
         Self {
             apps_mode: ListMode::Whitelist,
             cidr_mode: ListMode::Blacklist,
-            interfaces_mode: ListMode::Blacklist,
-            interfaces: BTreeSet::new(),
             selected_uids: BTreeSet::new(),
             bypass_v4: BTreeMap::new(),
             bypass_v6: BTreeMap::new(),
@@ -125,8 +121,6 @@ pub struct Manager {
     attached: Vec<OwnedFilter>,
     apps_mode: ListMode,
     cidr_mode: ListMode,
-    interfaces_mode: ListMode,
-    interfaces: BTreeSet<String>,
     uid_modes: BTreeMap<u32, u8>,
     bypass_v4: BTreeMap<LpmV4Key, abi::BypassTag>,
     bypass_v6: BTreeMap<LpmV6Key, abi::BypassTag>,
@@ -194,8 +188,6 @@ impl Manager {
             attached: Vec::new(),
             apps_mode: ListMode::Whitelist,
             cidr_mode: ListMode::Blacklist,
-            interfaces_mode: ListMode::Blacklist,
-            interfaces: BTreeSet::new(),
             uid_modes: BTreeMap::new(),
             bypass_v4: BTreeMap::new(),
             bypass_v6: BTreeMap::new(),
@@ -244,15 +236,8 @@ impl Manager {
         Ok(self.default_route_ready)
     }
 
-    /// Stages the interface dimension before topology admission runs.
-    ///
-    /// This mutates no kernel object. `converge` consumes the staged
-    /// predicate, and `apply_policy` commits the complete policy dimensions.
-    pub fn stage_interface_policy(&mut self, desired: &DesiredPolicy) {
-        self.interfaces_mode = desired.interfaces_mode;
-        self.interfaces.clone_from(&desired.interfaces);
-        self.status.policy.interfaces_mode = desired.interfaces_mode;
-    }
+    /// No-op: unique capture has no interface dimension.
+    pub fn stage_interface_policy(&mut self, _desired: &DesiredPolicy) {}
 
     pub fn fault_fd(&self) -> Option<RawFd> {
         None
@@ -411,7 +396,6 @@ impl Manager {
             self.status.policy = PolicyCounts {
                 apps_mode: desired.apps_mode,
                 cidr_mode: desired.cidr_mode,
-                interfaces_mode: desired.interfaces_mode,
                 selected: desired.selected_uids.len() as u32,
                 bypass_v4: desired.bypass_v4.len() as u32,
                 bypass_v6: desired.bypass_v6.len() as u32,
@@ -504,8 +488,6 @@ impl Manager {
         self.self_v6 = desired_self_v6;
         self.apps_mode = desired.apps_mode;
         self.cidr_mode = desired.cidr_mode;
-        self.interfaces_mode = desired.interfaces_mode;
-        self.interfaces.clone_from(&desired.interfaces);
 
         self.status.policy = self.policy_counts();
         self.status
@@ -621,7 +603,6 @@ impl Manager {
         PolicyCounts {
             apps_mode: self.apps_mode,
             cidr_mode: self.cidr_mode,
-            interfaces_mode: self.interfaces_mode,
             selected: self
                 .uid_modes
                 .values()

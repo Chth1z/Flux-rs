@@ -145,17 +145,9 @@ Every possible failure point specifies **how it is detected, what action is take
        flx_cap_* / flx_verify rows; unique capture does not list physical
        capture filters. [interfaces] is not a gate (§2.2.3(5)). */
   ],
-  "counters": {                        // Unique path projects GET_STATUS; BPF slots stay 0
+  "counters": {                        // GET_STATUS only; there is no BPF counter home
     "selected_seen": 20, "stolen": 18, "miss_listener": 2,
-    "miss_queue": 0, "miss_prepare": 0, "miss_dst": 0,
-    "admit_tcp": 0, "direct_tcp": 0, "admit_udp": 0,
-    "drop_inactive": 0, "drop_stale_gen": 0, "drop_handoff": 0,
-    "drop_selected_fragment": 0, "drop_corrupt": 0, "decision_alloc_fail": 0,
-    "egress_listener_miss": 0,
-    "in_assign_tcp": 0, "in_assign_udp": 0,
-    "in_pass_established": 0, "in_pass_fragment": 0,
-    "in_drop_no_listener": 0, "in_drop_assign": 0,
-    "in_drop_parse": 0, "in_drop_snapshot": 0
+    "miss_queue": 0, "miss_prepare": 0, "miss_dst": 0
   },
   "sysctl": { },                       // leftover flxrs1 rp_filter is not a unique-path gate
   "warnings": [ /* See 24.3 */ ],
@@ -202,24 +194,18 @@ Four prefix classes support routing:
 | `[ssid]` has entries but `nl80211` is unavailable or the interface dump failed | `"ssid_unreadable: Wi-Fi state cannot be read; the [ssid] list is not applied"` (§29.5 — activation is not blocked) |
 | The `[ssid]` dimension is holding Flux inactive | `"ssid_paused: the connected Wi-Fi network is excluded by [ssid]; Flux resumes when it changes"` |
 
-## 24.4 Hints that MUST be produced: turning counter combinations into hypotheses
+## 24.4 Hints that MUST be produced: one sentence per `GET_STATUS` miss class
 
-The opposite of zero observability is not "print more numbers"; it is to **perform the first layer of reasoning for the user**:
+The opposite of zero observability is not "print more numbers"; it is to **name the miss class the kernel already counted**. Combinations of counters MUST NOT be used to infer a second cause. Each `miss_*` produces at most one sentence, independently of the others:
 
-| Counter combination | Hint |
+| Counter | Hint |
 |---|---|
-| `admit_* > 0` and `in_drop_assign > 0` | `"assign is failing; if this is 100% the engine listener may have SO_REUSEPORT (kernels < 6.5 reject it)"` |
-| `admit_* > 0` and `in_drop_no_listener > 0` | `"packets reached LOCAL_OUT but no listener was found; engine may be restarting"` |
-| `miss_listener > 0` and `stolen == 0` and `selected_seen > 0` | `"selected packets missed the TPROXY listener; the engine may have been restarting"` |
-| `miss_listener > 0` and `stolen > 0` | `"some selected packets missed the TPROXY listener after others were handed off"` |
+| `miss_listener > 0` | `"selected packets missed the TPROXY listener; the engine may have been restarting"` |
 | `miss_queue > 0` | `"selected packets were dropped because the steal queue was full; they did not leak to WAN"` |
 | `miss_prepare > 0` | `"selected packets were dropped preparing the TX skb for local deliver (linearize or checksum)"` |
 | `miss_dst > 0` | `"selected packets were dropped attaching loopback local dst before deliver"` |
-| `egress_listener_miss > 0` and `admit_* == 0` and `stolen == 0` | `"nothing is being captured because the engine listener is absent"` |
-| `direct_tcp > 0` and `admit_tcp == 0` | `"selected UIDs are matching but every first SYN chose DIRECT; check the [cidr] mode and list, and active"` |
 | All counters are 0 and `state == Active` | `"no selected traffic observed; verify the app list resolves to the UIDs you expect"` |
-| `drop_selected_fragment > 0` | `"selected-app IP fragments with no TCP decision are dropped by design (§7.3); large DNS/QUIC payloads may fail"` |
-| `stolen > 0` | Capture is happening. **MUST NOT** produce the absent-listener or no-traffic hints |
-| `in_pass_established` is much greater than `in_assign_tcp` | Normal (one assign and many passes per connection). **Produce no hint**; this row exists only to prevent a false positive |
+
+`stolen > 0` does not suppress a `miss_*` sentence: those classes can coexist on the same generation. The no-traffic sentence MUST NOT be produced when any `GET_STATUS` field is non-zero.
 
 ---
