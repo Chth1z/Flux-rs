@@ -254,9 +254,11 @@ pub struct FluxConfig {
     pub bypass_v4: Vec<Ipv4Cidr>,
     /// User IPv6 policy prefixes, excluding the fixed safety set.
     pub bypass_v6: Vec<Ipv6Cidr>,
-    /// Direction of the interface-name list.
+    /// Direction of the interface-name list. Parsed for upgrade compatibility;
+    /// unique capture does not use it as a gate (§2.2.3(5)).
     pub interfaces_mode: ListMode,
-    /// Exact interface names.
+    /// Exact interface names. Empty is the shipped default. A non-empty list
+    /// is ignored at steal time and MUST be warned (§2.2.3(5)).
     pub interfaces: Vec<String>,
     /// Direction of the conditional-activation SSID list (§29.1).
     pub ssid_mode: ListMode,
@@ -287,6 +289,18 @@ impl Default for FluxConfig {
 }
 
 impl FluxConfig {
+    /// `[interfaces]` is not a LOCAL_OUT capture gate. A non-empty list is a
+    /// written policy the hook will not execute.
+    pub fn interfaces_ignored_warning(&self) -> Option<&'static str> {
+        if self.interfaces.is_empty() {
+            None
+        } else {
+            Some(
+                "interfaces_ignored: [interfaces] is not a capture gate on LOCAL_OUT; listed names do not admit or exclude packets",
+            )
+        }
+    }
+
     /// Parses a configuration that does not use @file references.
     pub fn parse(bytes: &[u8]) -> Result<Self, ConfigError> {
         Self::parse_with_list_files(bytes, |path| {
@@ -1086,6 +1100,13 @@ max_tag_length = 48
         assert_eq!(config.bypass_v4[0].to_string(), "192.0.2.0/24");
         assert_eq!(config.bypass_v6[0].to_string(), "2001:db8:10::/48");
         assert_eq!(config.interfaces, ["tun0"]);
+        assert_eq!(
+            config.interfaces_ignored_warning(),
+            Some(
+                "interfaces_ignored: [interfaces] is not a capture gate on LOCAL_OUT; listed names do not admit or exclude packets"
+            )
+        );
+        assert_eq!(FluxConfig::default().interfaces_ignored_warning(), None);
         assert_eq!(config.ssid_mode, ListMode::Whitelist);
         assert_eq!(config.nodes.fetch.timeout, 5);
         assert_eq!(FluxConfig::parse(b"").unwrap(), FluxConfig::default());

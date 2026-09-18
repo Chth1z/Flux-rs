@@ -600,7 +600,6 @@ impl Reactor {
     /// The one-line status the manager shows. Built from committed in-memory
     /// state only — no BPF or netlink read — because it runs on every wakeup.
     fn module_prop_line(&self) -> String {
-        let dataplane = self.dataplane.status();
         let view = self.committed_view();
         let error = self.status_error();
         match view.display {
@@ -611,13 +610,6 @@ impl Reactor {
             DisplayKind::Starting => "🤔 [STARTING] 正在启动".into(),
             DisplayKind::Running => {
                 let child = self.engine.as_ref().expect("Running implies engine");
-                let ifaces = dataplane
-                    .ifaces
-                    .iter()
-                    .filter(|iface| iface.status == "active")
-                    .map(|iface| iface.name.as_str())
-                    .collect::<Vec<_>>()
-                    .join(", ");
                 let selection = self
                     .current_policy
                     .as_ref()
@@ -629,7 +621,7 @@ impl Reactor {
                         format!("{mode} · {list} {} 项", policy.flux.apps.len())
                     })
                     .unwrap_or_default();
-                let mut line = format!("🥰 [RUNNING] PID: {} · {selection} · {ifaces}", child.pid);
+                let mut line = format!("🥰 [RUNNING] PID: {} · {selection}", child.pid);
                 if let Some(error) = error {
                     line.push_str(&format!(" · 上次更新: {error}"));
                 }
@@ -3531,6 +3523,9 @@ impl Reactor {
         let flux = self.flux_config_from_authority()?;
 
         let mut warnings = Vec::new();
+        if let Some(warning) = flux.interfaces_ignored_warning() {
+            warnings.push(warning.to_string());
+        }
         let selected_uids =
             if flux.apps_mode == flux_core::config::ListMode::Whitelist && flux.apps.is_empty() {
                 warnings.push("flux.toml selects no apps: nothing will be proxied".to_string());

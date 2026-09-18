@@ -756,13 +756,19 @@ only (§8.1).
    sees the app's original leg, and sing-box's root outbound is a second
    leg. Flux does not falsify TrafficStats to cancel this out, so per-UID
    figures in Settings do not equal bytes on the physical link.
-5. **`[interfaces]` is not a capture gate.** The unique path does not
-   consult `skb->dev`. A listed or unlisted physical name does not admit
-   or exclude a locally generated packet. Interface policy in `status` is
-   leftover language until rc.5 batch 4b states the live semantics. The
-   superseded **clsact churn window** (netd deleting `clsact`, rtnetlink
-   debounce before re-attach) is **gone for capture**; leftover `flx_`
-   filters are still deleted on cold start, which is cleanup not capture.
+5. **`[interfaces]` is not a capture gate.** Unique capture classifies on
+   `sk_uid`, not on a physical name. At `NF_INET_LOCAL_OUT`,
+   `nf_hook_state->out` is `skb_dst(skb)->dev` (the routed egress device);
+   `skb->dev` is typically still unset until `ip_output` / `ip6_output`
+   (**Verified**, Linux `net/ipv4/ip_output.c` `__ip_local_out` then
+   `ip_output`). Filtering on `skb->dev` would therefore be the wrong
+   identity. Flux does **not** filter on `state->out` either: the product
+   sentence is UID, not iface. `[interfaces]` remains in the schema so an
+   rc.3 file still parses. A non-empty list MUST warn
+   `interfaces_ignored` and MUST NOT change steal. Empty blacklist is the
+   shipped default and matches "do not filter". The superseded **clsact
+   churn window** is gone for capture; leftover `flx_` filters are still
+   deleted on cold start.
 6. **Proxied traffic loses the app's DSCP marking.** Stolen packets never
    reach physical egress classifiers (`dscpPolicy` at pref 5,
    `DscpPolicyTracker.java:50-51`). sing-box's **outbound leg** still
@@ -839,6 +845,47 @@ the loop. A platform uid other than 0 — 1000 or 2000, say — is not part of t
 argument: it is not the engine, capturing it loops nothing, and §1.4 leaves that
 choice to the user with a warning.
 
+## 2.4 TX→RX invariants (unique path)
+
+A stolen skb is a TX frame that must become a locally delivered RX frame for
+the official TPROXY listener. The catalog is the live contract. A new packet
+kind is a new row here, not an unnamed `if` in the worker. Failure counters
+are `GET_STATUS` `miss_*` (§2.2). Per-stage nanoseconds are **not** resolved
+on SM-S9180: unselected sendto scatter is ~1.4 µs/pkt
+(`tools/phase0/results/2026-09-18-sm-s9180-local-out-floor.txt`); selected
+stages share that noise plus userspace TPROXY. Do not advertise a percentage
+(§14.3).
+
+| Kind | What the worker does | Evidence | Failure counter |
+|---|---|---|---|
+| TSO/GSO superframe | `skb_linearize` then `skb_gso_reset` then `skb_checksum_help` | Measured §0.6.48: linearize without reset → `skb_warn_bad_offload` | `miss_prepare` |
+| UFO / other `gso_size` | same reset; no extra branch | Inferred from GSO; `skb_gso_reset` clears the lot | `miss_prepare` |
+| `CHECKSUM_PARTIAL` | `skb_checksum_help` after reset | Same path as GSO | `miss_prepare` |
+| Linearize fail (non-linear skb that will not flatten) | drop | Inferred; not separately measured | `miss_prepare` |
+| IPv6 TCP `skb->cb` | `memset(IP6CB)` + `nhoff = offsetof(ipv6hdr, nexthdr)` | Measured §0.6.42: without nhoff, IPv6 TCP never reached `tcp_v6_rcv` | (no extra counter; deliver miss is silent if nhoff wrong — that class is closed) |
+| IPv6 extension headers | `ipv6_find_hdr` in `nf_tproxy` lookup | Lookup miss if L4 not found | `miss_listener` |
+| IPv4 fragment (protocol still TCP/UDP in the IP header) | may steal; L4 lookup often fails | Inferred from `iph->protocol` + `skb_header_pointer` | `miss_listener` or Direct if not stealable |
+| IPv6 fragment (`nexthdr == Fragment`) | `proto_stealable` is false → `NF_ACCEPT` | Inferred from H3 | none (Direct) |
+| GRE / ESP / other L4 | not stealable → `NF_ACCEPT` | H3 | none (Direct) |
+| UDP encapsulation (QUIC, WireGuard-over-UDP) | stolen as UDP if UID selected | Product sentence: selected app's datagrams | `miss_listener` if no UDP TPROXY |
+| Loopback local dst | `ip_route_output` / `ip6_route_output` onto `lo`, then `ip_local_deliver` / `ip6_input` | Measured §0.6.41; S5 without dst panicked §0.6.39 | `miss_dst` |
+| Deliver on the `LOCAL_OUT` stack | **MUST NOT** | Measured hang/reboot §0.6.34 / §0.6.39 | n/a |
+| Steal queue full | `NF_DROP` | §0.6.55 | `miss_queue` |
+| `nf_tproxy` lookup / not transparent | drop after steal | §0.6.36–§0.6.42 | `miss_listener` |
+
+**Scheduling.** The worker is `schedule_work` on `system_wq` (process context).
+S5 delivered with `local_bh_disable` inside that worker and panicked in
+`ip6_input` when dst was NULL; the fix was dst, not a different context.
+Moving deliver onto the `LOCAL_OUT` hook is forbidden. No alternative
+process-context queue (`kthread`, bound CPU `queue_work_on`) has been
+measured against `schedule_work`. Keep `schedule_work` until a selected-path
+stage clock shows otherwise. `STEAL_QMAX` stays 4096; overflow is `miss_queue`,
+not a larger default.
+
+**Interface identity** is `state->out`, not `skb->dev` (§2.2.3(5)). It is not
+consulted. `steal_in_dev` falling back to `skb->dev` / dst / `lo` is the
+`nf_tproxy` in-device for lookup, not `[interfaces]` policy.
+
 ---
 
 # Part 3: Android platform facts every implementer needs
@@ -855,8 +902,8 @@ three `local` / `main` / `default` rules.
 Flux therefore MUST NOT read or write a packet's fwmark, MUST NOT guess a "free"
 mark for itself, MUST NOT flush, reorder or reuse a netd rule, and MUST NOT
 assume that the `main` table or the current default route is the app's real
-network. Flux adds exactly one local-delivery rule, matched by the dedicated
-`iif flxrs1` (§8.4).
+network. Unique capture adds **no** RPDB rule. Pref 100 / table 20260 / `iif
+flxrs1` are leftover identities deleted on cold start (§8.7 step 2).
 
 ## 3.2 The root cgroup's SOCK_ADDR slots
 
@@ -2349,10 +2396,8 @@ section rather than borrow it.
 
 ## 8.6 Interface admission
 
-**Superseded as a capture gate (C13).** Unique `LOCAL_OUT` does not consult
-`skb->dev`. `[interfaces]` does not admit or exclude locally generated
-packets (rc.5 batch 4b states the live `status` semantics). The list below
-is leftover language for which physical names used to receive `flx_cap_*`.
+**Superseded as a capture gate (C13, §0.6.56).** Unique `LOCAL_OUT` does not consult
+`skb->dev` or `state->out` for `[interfaces]`. The table is leftover language.
 
 Interfaces that might carry this host's output are collected from live
 rtnetlink link, address and route events. **Names are never hardcoded.**
@@ -3052,7 +3097,8 @@ mode = "blacklist"
 list = ["100.64.0.0/10", "@chnroute.txt"]
 
 [interfaces]
-# blacklist with an empty list = take over every supported physical interface
+# Parsed so rc.3 files still load. LOCAL_OUT does not capture by interface
+# name; a non-empty list is ignored and fluxd warns interfaces_ignored.
 mode = "blacklist"
 list = []
 ```
@@ -3657,27 +3703,34 @@ has the inputs. It is not an everyday lockfile.
 
 ## 14.1 Static hot-path cost
 
+Live unique path. The TC/veth rows that used to fill this table are superseded
+(§7.3–§7.5). Unselected cost is **Measured** on SM-S9180
+(`tools/phase0/results/2026-09-18-sm-s9180-local-out-floor.txt`): sendto
+scatter ~1.4 µs/pkt; the LOCAL_OUT miss sits inside that noise. Selected
+stages are catalogued in §2.4; per-stage nanoseconds are not resolved.
+
 | Path | Work performed |
 |---|---|
-| Unselected UID — the overwhelming majority of traffic | LOCAL_OUT: `live`, `sk_fullsock`, `sk_uid`, binary search of the published UID table, `NF_ACCEPT`. **No packet parsing, no CIDR** (§2.2.4). UID classification and `cidr_mode` still form one PolicyEpoch: `SET_BYPASS` then `SET_UIDS` |
-| TCP holding a `DIRECT` decision | the above plus one SK_STORAGE lookup. The control snapshot is already held from E1 |
-| First SYN of a selected-but-direct TCP flow | the above plus one LPM lookup, one listener lookup, one storage create. Nothing is written afterwards |
-| First SYN of a captured TCP flow | the above plus `bpf_redirect` — zero writes on L2, two bytes on L3 — then on ingress one `change_type`, one control read, one listener lookup and `bpf_sk_assign` |
-| Captured TCP ingress, established or fragment | after `PACKET_HOST` and ethertype: a minimal L3/TCP-flag or fragment check, then `TC_ACT_OK`. **No `pull_headers`, no full parse, no assign** (§7.5 I1b) |
-| Captured TCP, steady state, L2 | `bpf_sk_fullsock`, one storage lookup, the E1 control snapshot (two map lookups) reused, one HASH hit, one `uid_stats` lookup (D23), `bpf_redirect`. **Zero packet writes, zero clone copies, zero parsing** |
-| Captured TCP, steady state, L3 or rmnet | the above plus `bpf_skb_change_head(14)` and a two-byte EtherType write |
-| Selected UDP, per datagram | UID lookup (after the same snapshot), bounded parse, one LPM lookup, one listener lookup, redirect; on ingress one `change_type`, one control read, one lookup and assign |
+| Unselected UID — the overwhelming majority of traffic | LOCAL_OUT: `live`, `sk_fullsock`, `sk_uid`, binary search miss, `NF_ACCEPT`. **No packet parsing, no CIDR** (§2.2.4) |
+| Selected, bypass / reserved / self-addr | the above plus L3 parse of destination, `NF_ACCEPT`. Still no steal |
+| Selected, stolen | UID hit, L3, proto, enqueue, `schedule_work`; worker: linearize, `skb_gso_reset`, checksum, scrub, loopback dst, `nf_tproxy` lookup, assign, `ip_local_deliver` / `ip6_input` (§2.4) |
+| Queue full | `miss_queue++`, `NF_DROP`. No WAN leak |
+| Worker miss | `kfree_skb` plus `miss_listener` / `miss_prepare` / `miss_dst` |
 
-Against the two earlier blueprints, the L2 steady state for a captured TCP flow lost: one socket hash lookup (D1), one sentinel lookup (D2), one 6-byte MAC comparison (D3), and one 12-byte `bpf_skb_store_bytes` together with the `skb_ensure_writable()` copy it forced on a cloned skb (D17) — and it parses no L3 or L4 at all, as a by-product of D6. **On that path Flux does not touch a single byte of the packet.**
+UID classification and `cidr_mode` still form one PolicyEpoch: `SET_BYPASS`
+then `SET_UIDS`. The superseded SK_STORAGE `DIRECT` / `CAPTURED` steady-state
+and `bpf_redirect` L2/L3 rows MUST NOT be read as live cost.
 
-`bpf_redirect()` transfers ownership of the skb to the veth rather than copying it and continuing along the original path. The kernel may still unshare or segment for a shared skb, insufficient headroom or GSO, and **this document does not claim absolute zero-copy** — a claim that would be false in exactly the cases hardest to observe.
+`NF_STOLEN` transfers ownership of the skb to the worker rather than copying
+it onto a veth. The kernel may still unshare or linearize, and **this document
+does not claim absolute zero-copy**.
 
 ## 14.2 Userspace budget
 
 - The reactor is single-threaded, with at most one blocking subscription worker and a steady-state target RSS of 8 MiB. **This is a target, not a measurement**, and must not be reported as one.
 - Without a configured subscription refresh there is no periodic idle action: an epoll wait, plus the supervisor process blocked in `sigwaitinfo` (§13.2.2). A configured refresh uses the one-shot deadline of §29.3.
 - Interface, package, configuration, child and fault events, control requests, and explicitly configured subscription deadlines/completions wake the control plane (§10.4).
-- Production carries no per-packet logging or telemetry. The one ringbuf wakes only on a deduplicated fault, and `counters` is read only when `status` asks.
+- Production carries no per-packet logging or telemetry. `GET_STATUS` counters are read only when `status` asks. The leftover BPF ringbuf is not an epoll source on the unique path.
 - sing-box's memory and CPU are dominated by the user's own configuration and MUST be reported separately. **`fluxd`'s small RSS MUST NOT be used to present the engine's cost as smaller than it is.**
 
 ## 14.3 What counts as evidence of efficiency

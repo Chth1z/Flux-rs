@@ -142,8 +142,8 @@ Every possible failure point specifies **how it is detected, what action is take
   },                                   // The SSID itself never appears here (§29.5)
   "ifaces": [
     /* Leftover TC-path shape. Unique capture does not list physical
-       flx_cap_* / flx_verify rows; batch 4b states live [interfaces]
-       semantics. An empty array is honest when nothing leftover remains. */
+       flx_cap_* / flx_verify rows; unique capture does not list physical
+       capture filters. [interfaces] is not a gate (§2.2.3(5)). */
   ],
   "counters": {                        // Unique path projects GET_STATUS; BPF slots stay 0
     "selected_seen": 20, "stolen": 18, "miss_listener": 2,

@@ -67,7 +67,7 @@ generation: 7
 manager:    KernelSU 12118 (lkm)
 engine:     running (pid 4821, 4/4 sockets verified)
             config run/sing-box.7.json
-policy:     apps blacklist (3 selected, 0 draining); cidr blacklist (12 v4, 6 v6); interfaces blacklist; 4 self addresses
+policy:     apps blacklist (3 selected, 0 draining); cidr blacklist (12 v4, 6 v6); 4 self addresses
 kmod:       seen 25, stolen 13, miss 0, queue 0, prepare 0, dst 0
 last error: none
 ```

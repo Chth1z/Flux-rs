@@ -28,7 +28,8 @@ mode = "blacklist"
 list = []
 
 [interfaces]
-# blacklist 且空清单表示自动接管所有受支持的物理上游接口。
+# 仍解析是为了兼容旧文件。LOCAL_OUT 不按网卡捕获；
+# 非空清单会被忽略，并警告 interfaces_ignored。
 mode = "blacklist"
 list = []
 

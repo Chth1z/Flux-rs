@@ -1031,3 +1031,11 @@ SM-S9180 / `5.15.211-Qkernel-g7a72da9438` / KernelSU 3.3.0。安装前生产为 
 **实测：** `GET_STATUS` 扩到 56 字节：`miss_listener` / `miss_queue` / `miss_prepare` / `miss_dst`。队列满 `miss_queue++` 后 `NF_DROP`。Makefile 默认 stage 6；非 6 须 `FLUXRS_ALLOW_STAGE_PROVE`。SM-S9180 换新 `.ko`+`fluxd`：`Active`、引擎 4/4、`kmod: seen 27, stolen 19, miss 0, queue 0, prepare 0, dst 0`，无 `flxrs*`。从 whitelist 暂时去掉一个已选 UID 再 `reload`：`sock_destroy: destroyed=2 gone=0`；随后名单复原，`18 selected, 0 draining`。未 nsenter、未 `setenforce 0`。未测人为灌满 `STEAL_QMAX`。Phase 5/6 仍 skip。
 
 **处置：** 钩子失败可按类计数。下一批 4b 是 TX→RX 目录、出接口语义、选中路径分段。不实现 TCX。不回退 iptables。
+
+### 0.6.56 rc.5 批 4b：TX→RX 目录；`[interfaces]` 不是捕获门（2026-09-18）
+
+**原说法：** 本路探索要把 TX→RX 不变量写成目录；`[interfaces]` 要么接到 UID 之后的 `skb->dev`，要么从产品语义删除；选中路径要有分段数字或明确噪声内不可分；调度若不变要写明原因。
+
+**判定：** 目录进蓝图 §2.4（GSO 复位、`CHECKSUM_PARTIAL`、`IP6CB.nhoff`、分片、封装、禁止钩子内 deliver）。在 `NF_INET_LOCAL_OUT`，`state->out` 才是路由后的出接口，`skb->dev` 通常尚未设置（`__ip_local_out` / `ip_output`）。按 `skb->dev` 过滤会滤错身份。产品句是 UID 不是网卡，因此不在 `state->out` 上过滤。`[interfaces]` 仍解析；非空清单警告 `interfaces_ignored`，不改变 steal。`status` 人读行不再打印 interfaces mode；`module.prop` RUNNING 不再拼物理口名。未选中地板已测，选中各段 ns 与 sendto 噪声不可分（§14.3）。保持 `schedule_work`：S5 证伪的是空 dst，不是 workqueue。未改 `.ko`。未 nsenter、未 `setenforce 0`。
+
+**处置：** 4b 退出条件已写进合同。下一批是设备套件对准唯一数据面（Phase 5/6 禁止 skip 当绿）。不实现 TCX。不回退 iptables。

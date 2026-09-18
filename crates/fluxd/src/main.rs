@@ -199,14 +199,13 @@ fn dispatch(command: &str, rest: &[String]) -> ExitCode {
             _ => println!("engine:     not running"),
         }
         println!(
-            "policy:     apps {} ({} selected, {} draining); cidr {} ({} v4, {} v6); interfaces {}; {} self addresses",
+            "policy:     apps {} ({} selected, {} draining); cidr {} ({} v4, {} v6); {} self addresses",
             response.policy.apps_mode.as_str(),
             response.policy.selected,
             response.policy.draining,
             response.policy.cidr_mode.as_str(),
             response.policy.bypass_v4,
             response.policy.bypass_v6,
-            response.policy.interfaces_mode.as_str(),
             response.policy.self_addresses
         );
         if let Some(ssid) = response.ssid {

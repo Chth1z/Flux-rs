@@ -26,8 +26,8 @@
 | 层 | 仍把 veth/TC 当现在的事 |
 |---|---|
 | 代码 | 批 2 已删创建路径（§0.6.53）。Phase 5/6 仍以 skip 当绿；BPF 嵌入仍在 |
-| 合同 | 批 3 已折（§0.6.54）。批 4 已拆 `miss_*`、队列 `NF_DROP`（§0.6.55） |
-| 投影 | 批 3 已折：`guide/architecture.md` 画 LOCAL_OUT；`introduction.md` 的 `status` 示例是 `kmod: seen/stolen/miss` |
+| 合同 | 批 3–4b 已折：LOCAL_OUT 主文、`miss_*`、§2.4 TX→RX、`[interfaces]` 非捕获门 |
+| 投影 | `architecture.md` 画 LOCAL_OUT；`status` 不再把 interfaces mode 写成捕获策略 |
 | 观察 | 已改（§0.6.52）：`status` 打印 kmod `seen`/`stolen`/`miss`；`stolen>0` 不再谎称 listener 不在 |
 
 这不是风格问题。PHIL-4：同一事实两个可写的家，下一个会话会按旧文把 veth 接回去。
@@ -52,7 +52,7 @@
 | 问 | 允许的答案形状 | 禁止的答案 |
 |---|---|---|
 | TX→RX 还缺哪些不变量？ | 目录：GSO/UFO、`CHECKSUM_PARTIAL`、encapsulation、IPv6 扩展头、`IP6CB.nhoff`、分片。每条有「做了什么 / 测了什么 / 失败时哪个计数」 | 再遇到一种包就加一个 `if` |
-| 出接口策略在 LOCAL_OUT 上是什么意思？ | 路由之后 `skb->dev` 若已是出接口，UID 命中后再认一次接口表——这是本路语义，不是把 TC attach 请回来 | 再挂物理口 clsact；或假装 `status` 里的 interfaces 仍在生效（当前 kmod **不看网卡**） |
+| 出接口策略在 LOCAL_OUT 上是什么意思？ | 已落地 §0.6.56：`state->out` 才是路由后出接口；`skb->dev` 在 `LOCAL_OUT` 通常未设。产品句是 UID，不按网卡过滤。`[interfaces]` 解析但不执行 | 再挂物理口 clsact；在 `skb->dev` 上过滤；假装 `status` 里的 interfaces 仍是捕获门 |
 | 选中路径的钱花在哪？ | 设备上拆：钩子、排队、`linearize`、checksum、`nf_tproxy` lookup、`ip_local_deliver`。对照的是本路各段，不是已删除的 veth | 把未选中地板的「噪声内更便宜」写成加速宣传 |
 | 排队能否更短，仍不在钩子里投递？ | 测量 `schedule_work` vs 其它**进程上下文**投递；队列满必须可见 | `local_bh_disable` 后在 `LOCAL_OUT` 里投递；无测量加大 `STEAL_QMAX` |
 | `nf_tproxy` 每包 lookup 能否更便宜？ | listener 已在 ioctl 里；ESTABLISHED 查找是否可少做、引用如何放。要对照内核 TPROXY 的所有权，不能自己缓存一个会 stale 的 `struct sock *` | 把 listener sock 存成模块全局裸指针当快路径 |
@@ -91,7 +91,7 @@ BPF 分类器不再是数据面。产品二进制不再为一条走不到的路�
 | `miss_listener` 一个桶 | 再加日志 | checksum / 无 listener / dst / 非 transparent 混在一起 | ioctl 拆原因，或至少分计数 |
 | Phase 5/6 绿 | 继续 skip | 套件描述的是已删除的 TC 对象 | 换成 ioctl / origdst / GSO / 无 veth |
 | `disable` 后仍有 fluxd | 再杀一次 | 开关文件与进程生命周期不是同一事实 | 查 `service.sh` / 监督进程；不要用心跳巡检（PHIL-3） |
-| `status` 仍显示 interfaces 策略 | 在 UI 里删掉这行 | 旧数据面按出接口 attach；kmod 未执行 | §2.2 那一行：定义 LOCAL_OUT 下的接口语义，或显式废止并改合同 |
+| **status** 仍显示 interfaces 策略 | 在 UI 里删掉这行 | 旧数据面按出接口 attach；kmod 未执行 | 批 4b：`[interfaces]` 不是捕获门；非空清单 `interfaces_ignored`；不在 `skb->dev` 上过滤（LOCAL_OUT 时它还不是出接口） |
 
 ## 4 批次
 
@@ -104,7 +104,7 @@ BPF 分类器不再是数据面。产品二进制不再为一条走不到的路�
 | **2** | 删除创建 veth/物理 TC/RPDB 100/table 20260/`rp_filter` 启动门的代码。保留按身份清 leftover | 已落地 §0.6.53。`Manager` 热路径调不到 `create_veth`。`bpf_ready` 改为 `kmod_ready` |
 | **3** | 合同与投影折成现行通路。veth 算法条款标明 superseded，不删号 | 已落地 §0.6.54。读者不必叠 C13 夹注。`guide/architecture.md` 画 LOCAL_OUT。`doc-check` 绿 |
 | **4** | 钩子加深：失败原因、队列溢出可见、只编 stage 6、§7.6 只讲 `SET_UIDS`+`SOCK_DESTROY` | 已落地 §0.6.55。`miss_listener` / `miss_queue` / `miss_prepare` / `miss_dst` 分计数；队列满 `NF_DROP`；设备上取消勾选 `sock_destroy: destroyed=2 gone=0` |
-| **4b** | 本路探索：TX→RX 目录、出接口语义、选中路径分段成本、投递调度（仍禁止钩子内 deliver） | 目录进蓝图现行条款（或 `review-log` 证伪）。接口策略要么接到 UID 之后的 `skb->dev`，要么从现行产品语义删除。选中路径有分段数字或明确「噪声内不可分」。调度若不变，写明测过什么、为什么保持 `schedule_work` |
+| **4b** | 本路探索：TX→RX 目录、出接口语义、选中路径分段成本、投递调度（仍禁止钩子内 deliver） | 已落地 §0.6.56。目录为蓝图 §2.4。`[interfaces]` 从捕获语义删除（非空则 `interfaces_ignored`）。选中分段 ns 噪声内不可分。保持 `schedule_work` |
 | **5** | 设备套件对准唯一数据面 | Phase 3：无 `flxrs*`、有 `/dev/fluxrs`、`steal_ready`。Phase 5/6：SET_BYPASS、GSO、官方 origdst；删除 skip 当绿。Phase 7 不以「曾经有过 veth」为成功 |
 | **6** | 产品不再嵌入走不到的 BPF 分类器 | `FLUX_BUILD_BPF` 不再是日用前提。仅服务 `bpf_redirect(flxrs0)` 的字段不出现在现行 control 快照 |
 | **7** | 工作区命名 `1.0.0-rc.5` | `Cargo.toml` / `module.prop` 同源。不在本批改数据面 |

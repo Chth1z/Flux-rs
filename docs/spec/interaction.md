@@ -39,14 +39,14 @@ There is no `action.sh`—the switch is the manager's own switch, so there is no
 In exchange, `fluxd` writes the current state to `description=` in `module.prop`, turning the manager's module list into a status panel:
 
 ```text
-description=Seamlessly redirect your network Flux.\n🥰 [RUNNING] PID: 1234 · 黑名单 · 排除清单 3 项 · wlan0
+description=Seamlessly redirect your network Flux.\n🥰 [RUNNING] PID: 1234 · 黑名单 · 排除清单 3 项
 ```
 
 `\n` is the literal two-character escape, which the manager renders as a line break; the first line is always the original description. That first line is written for the person reading a module list, not for a reviewer: it says what the module does for them and MUST NOT carry a positioning statement ("unmodified", "official", "eBPF") or overstate the failure semantics of §2.2. Rules:
 
 | State | Display |
 |---|---|
-| Active | `🥰 [RUNNING] PID: N · <app mode and list meaning> · <active interfaces>` |
+| Active | `🥰 [RUNNING] PID: N · <app mode and list meaning>` |
 | Inactive, with a concrete error | `🤯 [FAILED] <stable error token>` |
 | Inactive, converging | `🤔 [STARTING] 正在应用配置` |
 | Inactive, paused by `[ssid]` on the current Wi-Fi network (§29.5) | `😴 [PAUSED] 当前 Wi-Fi 不符合启用条件` — never the network's name |
@@ -96,7 +96,7 @@ Three implementation constraints: compare before writing and do not write when t
 
 **Everything under `config/` is yours; nothing under `run/` is.** This boundary is the entire configuration model:
 
-- `config/flux.toml`: which apps are selected, which destinations are Direct, which interfaces are used, and where nodes come from;
+- `config/flux.toml`: which apps are selected, which destinations are Direct, and where nodes come from. `[interfaces]` is parsed and ignored as a capture gate (§2.2.3(5));
 - `config/advanced.toml`: fetch, refinement, group matching and log retention (§11.2.4), with no duplicate fields or override order between files;
 - `config/template.json`: the sing-box configuration template—the DNS, routing rules, and selector skeleton. **This is what you edit**, not the file the engine actually runs;
 - `run/sing-box.<gen>.json`: generated from the template + raw subscription, one read-only file per generation, deleted when the generation changes.
@@ -238,7 +238,7 @@ Human-readable output MUST include at least:
 - `GET_STATUS` counters (`selected_seen`, `stolen`, `miss_listener`, `miss_queue`, `miss_prepare`, `miss_dst`) when the kmod is observed;
 - current warnings, hints, and the first concrete error.
 
-Per-interface `flx_cap_*` / `pref` / `reachable` lines are leftover of the TC path. Unique capture does not attach on a physical name; `[interfaces]` is not a capture gate until rc.5 batch 4b states otherwise (§2.2.3(5)). Human-readable output MUST NOT require a physical `flx_verify` row to report `Active`.
+Per-interface `flx_cap_*` / `pref` / `reachable` lines are leftover of the TC path. Unique capture does not attach on a physical name; `[interfaces]` is **not** a capture gate (§2.2.3(5)). Human-readable output MUST NOT require a physical `flx_verify` row to report `Active`, and MUST NOT print `[interfaces]` mode as if it admitted packets.
 
 `Active` requires the engine generation to be committed, userspace `active=1`, `/dev/fluxrs` open, and `steal_ready`. When the module is missing or `steal_ready=0`, the top-level state is `Inactive` with a `lkm_*` reason. Losing a physical interface does **not** leave Active.
 
