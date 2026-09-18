@@ -92,8 +92,14 @@ pub struct Status {
     pub selected_seen: u64,
     /// Packets the worker stole (or delivered, at stage 6).
     pub stolen: u64,
-    /// Selected packets that missed a transparent listener.
+    /// Selected packets whose TPROXY lookup missed or was not transparent.
     pub miss_listener: u64,
+    /// Selected packets dropped because the steal queue was full.
+    pub miss_queue: u64,
+    /// Selected packets dropped in linearize / GSO reset / checksum.
+    pub miss_prepare: u64,
+    /// Selected packets dropped attaching loopback local dst.
+    pub miss_dst: u64,
 }
 
 /// Packed like `struct fluxrs_bypass` (header only; arrays follow in the buffer).
@@ -211,14 +217,14 @@ mod tests {
         assert_eq!(core::mem::align_of::<Listeners>(), 4);
         assert_eq!(core::mem::size_of::<Uids>(), 4 + UID_SLOT_MAX * 4);
         assert_eq!(core::mem::size_of::<Uids>(), 4100);
-        assert_eq!(core::mem::size_of::<Status>(), 32);
+        assert_eq!(core::mem::size_of::<Status>(), 56);
         assert_eq!(core::mem::size_of::<Bypass>(), 20);
         assert_eq!(core::mem::size_of::<Pfx4>(), 8);
         assert_eq!(core::mem::size_of::<Pfx6>(), 20);
         assert_eq!(SET_LISTENERS, 0x401C_4601);
         assert_eq!(SET_UIDS, 0x5004_4602);
         assert_eq!(CLEAR_UIDS, 0x0000_4603);
-        assert_eq!(GET_STATUS, 0x8020_4604);
+        assert_eq!(GET_STATUS, 0x8038_4604);
         assert_eq!(SET_BYPASS, 0x4014_4605);
         assert_eq!(UID_SLOT_MAX, abi::UID_SELECTED_MAX as usize);
         assert_eq!(LPM_MAX, abi::LPM_MAX_ENTRIES as usize);

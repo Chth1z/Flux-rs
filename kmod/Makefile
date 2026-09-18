@@ -14,13 +14,15 @@
 ifneq ($(KERNELRELEASE),)
 obj-m := fluxrs.o
 fluxrs-y := fluxrs_main.o fluxrs_hook.o fluxrs_ctl.o fluxrs_sym.o fluxrs_bypass.o
-# 0=classify only. 2=STOLEN+kfree. 3=tproxy lookup+put.
-# 4=scrub+assign+kfree. 5=deliver without dst (panicked, do not insmod).
-# 6=attach loopback local dst, then deliver (product default).
-# FLUXRS_NOCFI=1: __nocfi on __symbol_get nf_tproxy paths (required on CFI GKI).
+# Product builds are STAGE 6 / NOCFI 1. S2–S5 exist only as falsification
+# steps (do not insmod stage 5). Override both FLUXRS_STAGE and
+# FLUXRS_ALLOW_STAGE_PROVE=1 together.
 FLUXRS_STAGE ?= 6
 FLUXRS_NOCFI ?= 1
 ccflags-y += -DFLUXRS_STAGE=$(FLUXRS_STAGE) -DFLUXRS_NOCFI=$(FLUXRS_NOCFI)
+ifneq ($(FLUXRS_STAGE),6)
+ccflags-y += -DFLUXRS_ALLOW_STAGE_PROVE=1
+endif
 else
 KERNEL_SRC ?= $(KDIR)
 ifeq ($(KERNEL_SRC),)

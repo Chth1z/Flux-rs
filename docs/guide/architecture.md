@@ -100,7 +100,7 @@ CLI 退出码把三件事拆开（`docs/spec/interaction.md` §27.3.4）：请�
 | 还没有 `NF_STOLEN`：未选中、旁路、`live=0`、无 listener ioctl | `NF_ACCEPT`——这条流 / 这个报文直连 |
 | 已经 `NF_STOLEN` | 必须投递给本机 TPROXY，或丢掉。禁止再从 App 的 socket 漏到原目的 |
 
-没有第三个产品选项。入场之后回落到真实目的地址会泄漏用户要求代理的流量。队列满时钩子目前仍 `NF_ACCEPT`（选中流量会静默漏到 WAN）——这是不可诊断失败，合同要求它可计数（§2.2，rc.5 批 4）。
+没有第三个产品选项。入场之后回落到真实目的地址会泄漏用户要求代理的流量。队列满时钩子 `NF_DROP` 并计入 `miss_queue`，选中流量不漏到 WAN。
 
 关闭 `/dev/fluxrs`（含 `SIGKILL` fluxd）把 `live` 清零，钩子回到 `NF_ACCEPT`。
 

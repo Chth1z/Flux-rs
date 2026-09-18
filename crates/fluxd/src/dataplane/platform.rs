@@ -294,6 +294,9 @@ impl Manager {
                 selected_seen: status.selected_seen,
                 stolen: status.stolen,
                 miss_listener: status.miss_listener,
+                miss_queue: status.miss_queue,
+                miss_prepare: status.miss_prepare,
+                miss_dst: status.miss_dst,
                 ..Counters::default()
             });
         }
@@ -605,7 +608,12 @@ impl Manager {
             .retain(|warning| !warning.starts_with("sock_destroy_"));
         if !dropped.is_empty() {
             match crate::netlink::sock_diag::destroy_tcp_for_uids(&dropped) {
-                Ok(_) => {}
+                Ok(report) => {
+                    self.status.warnings.push(format!(
+                        "sock_destroy: destroyed={} gone={}",
+                        report.destroyed, report.already_gone
+                    ));
+                }
                 Err(error) if crate::netlink::sock_diag::dump_retryable(&error) => {
                     self.status.warnings.push(
                         "sock_destroy_incomplete: live TCP of unselected UIDs was not reset"

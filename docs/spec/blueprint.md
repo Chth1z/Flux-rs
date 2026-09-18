@@ -684,8 +684,8 @@ has a boundary, and the boundary is **`NF_STOLEN`**.
 | Moment | Failure semantics |
 |---|---|
 | `live=0`, listeners unset, UID-table miss, reserved/self-addr/policy bypass hit | `NF_ACCEPT`, Direct along Android's own LOCAL_OUT path |
-| Steal queue full | **today** `NF_ACCEPT` (selected leak). MUST become a counted class (rc.5 batch 4); silent Direct after the user selected the UID is a contract hole, not a Direct success |
-| The hook has returned `NF_STOLEN` | worker linearize / checksum / `nf_tproxy` / local-dst / deliver failure MUST `kfree_skb`. Leaking to the real destination is forbidden |
+| Steal queue full | `NF_DROP` and `miss_queue++`. Selected traffic MUST NOT leak to WAN as silent Direct |
+| The hook has returned `NF_STOLEN` | worker linearize / checksum (`miss_prepare`) / `nf_tproxy` (`miss_listener`) / local-dst (`miss_dst`) / deliver failure MUST `kfree_skb`. Leaking to the real destination is forbidden |
 | The engine's listener still exists but its event loop is wedged | not detectable here; there is no heartbeat (§2.2.3(3)) |
 
 So `../guide/` may say "failures before steal stay direct". It MUST NOT say
@@ -728,9 +728,9 @@ its live TCP (§7.6). A later packet from that UID is a UID miss ⇒ Direct.
 - a TCP final ACK or data reaching the local stack with no request or
   established socket, which the kernel answers with RST or a drop.
 
-Queue-full `NF_ACCEPT` is **not** this class today. It is a selected packet
-that never entered, reported as Direct. rc.5 batch 4 MUST count it so it
-cannot hide inside `stolen` / `miss_listener`.
+Queue full is **not** Direct. The hook increments `miss_queue` and returns
+`NF_DROP` so a selected packet cannot leak to WAN as silent Direct. It is
+also not `NF_STOLEN`: the worker never sees it.
 
 The superseded TC/veth admission boundary (`CAPTURED` SK_STORAGE,
 `bpf_skb_change_head`, `bpf_redirect`, `bpf_sk_assign` on `flxrs1`) MUST
@@ -1434,14 +1434,16 @@ H1  sk = skb->sk; if !sk or overflowuid                   -> NF_ACCEPT
          /* unselected floor: no L3 parse */
 H2  if reserved / self-addr / SET_BYPASS hit              -> NF_ACCEPT
 H3  if listeners unset or proto not TCP/UDP v4/v6         -> NF_ACCEPT
-H4  selected_seen++; if steal queue full                  -> NF_ACCEPT
-         /* selected leak; MUST become a counted class, rc.5 batch 4 */
+H4  selected_seen++; if steal queue full
+         miss_queue++;                                    -> NF_DROP
     else enqueue;                                         -> NF_STOLEN
 W   worker (process context, MUST NOT run on LOCAL_OUT):
     linearize → skb_gso_reset → checksum_help → skb_scrub_packet
     loopback local dst → nf_tproxy assign → ip_local_deliver / ip6_input
     IPv6 TCP: IP6CB.nhoff = offsetof(ipv6hdr, nexthdr)
-    assign/deliver fail → kfree_skb; miss_listener++
+    lookup/transparent fail → kfree_skb; miss_listener++
+    prepare fail → kfree_skb; miss_prepare++
+    dst fail → kfree_skb; miss_dst++
 ```
 
 §7.1–§7.5 below are the **superseded** TC/veth algorithms. They remain so
@@ -2912,7 +2914,7 @@ One thread, one epoll. The sources:
 | rtnetlink (`RTMGRP_LINK|IPV4_IFADDR|IPV6_IFADDR|IPV4_ROUTE|IPV6_ROUTE|IPV4_RULE|IPV6_RULE` plus TC) | leftover `flxrs*` / `flx_` identity delete; self-address bypass updates. **Capture no longer attaches on physical clsact**, so netd deleting `clsact` is not daily capture-side drift. Core leftover objects still fail closed if they reappear (§8.7 step 2, §26) |
 | inotify | the `disable` switch in the **module** directory (C9, §27.1.1); atomic replacement of `config/` and the files in it; `/data/system/packages.list` |
 | pidfd | sing-box exiting |
-| BPF ringbuf | leftover; unique miss class is `GET_STATUS` (`selected_seen`, `stolen`, `miss_listener`), read when `status` asks, not an epoll source |
+| BPF ringbuf | leftover; unique miss class is `GET_STATUS` (`selected_seen`, `stolen`, `miss_*`), read when `status` asks, not an epoll source |
 | signalfd | `SIGTERM` and `SIGINT` to stop, `SIGHUP` to reload |
 | control socket | CLI requests |
 | `NETLINK_SOCK_DIAG` (non-blocking) | listener readiness while Waiting (`ProbeReady`) |

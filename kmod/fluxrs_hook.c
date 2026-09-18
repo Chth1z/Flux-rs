@@ -31,7 +31,12 @@
 #include "fluxrs.h"
 
 #ifndef FLUXRS_STAGE
-#define FLUXRS_STAGE 0
+#define FLUXRS_STAGE 6
+#endif
+#ifndef FLUXRS_ALLOW_STAGE_PROVE
+#if FLUXRS_STAGE != 6
+#error "product fluxrs.ko is FLUXRS_STAGE 6; set FLUXRS_ALLOW_STAGE_PROVE=1 only for a falsification build"
+#endif
 #endif
 
 #define FLUXRS_OVERFLOWUID 65534
@@ -62,6 +67,9 @@ static atomic_t live = ATOMIC_INIT(0);
 static atomic64_t selected_seen;
 static atomic64_t stolen;
 static atomic64_t miss_listener;
+static atomic64_t miss_queue;
+static atomic64_t miss_prepare;
+static atomic64_t miss_dst;
 
 static u32 uid_sorted[FLUXRS_UID_SLOT_MAX];
 static u32 uid_n;
@@ -160,6 +168,9 @@ void fluxrs_get_status(struct fluxrs_status *s)
 	s->selected_seen = atomic64_read(&selected_seen);
 	s->stolen = atomic64_read(&stolen);
 	s->miss_listener = atomic64_read(&miss_listener);
+	s->miss_queue = atomic64_read(&miss_queue);
+	s->miss_prepare = atomic64_read(&miss_prepare);
+	s->miss_dst = atomic64_read(&miss_dst);
 	(void)listeners_set;
 }
 
@@ -459,6 +470,7 @@ static void FLUXRS_CFI_WRAP fluxrs_steal_one(struct sk_buff *skb)
 		rcu_read_unlock();
 		break;
 	default:
+		atomic64_inc(&miss_prepare);
 		fluxrs_drop(skb);
 		return;
 	}
@@ -479,14 +491,14 @@ static void FLUXRS_CFI_WRAP fluxrs_steal_one(struct sk_buff *skb)
 #if FLUXRS_STAGE >= 4
 	if (!fluxrs_prepare_rx(skb)) {
 		fluxrs_put_lookup(sk);
-		atomic64_inc(&miss_listener);
+		atomic64_inc(&miss_prepare);
 		fluxrs_drop(skb);
 		return;
 	}
 #if FLUXRS_STAGE >= 6
 	if (!fluxrs_attach_local_dst(skb, family)) {
 		fluxrs_put_lookup(sk);
-		atomic64_inc(&miss_listener);
+		atomic64_inc(&miss_dst);
 		fluxrs_drop(skb);
 		return;
 	}
@@ -563,8 +575,10 @@ static unsigned int fluxrs_local_out(void *priv, struct sk_buff *skb,
 	if (!listeners_set || !fluxrs_sym_ready())
 		return NF_ACCEPT;
 #endif
-	if (skb_queue_len_lockless(&steal_q) >= FLUXRS_STEAL_QMAX)
-		return NF_ACCEPT;
+	if (skb_queue_len_lockless(&steal_q) >= FLUXRS_STEAL_QMAX) {
+		atomic64_inc(&miss_queue);
+		return NF_DROP;
+	}
 	skb_orphan(skb);
 	skb_queue_tail(&steal_q, skb);
 	schedule_work(&steal_work);
@@ -607,9 +621,12 @@ void fluxrs_hook_unregister(void)
 	skb_queue_purge(&steal_q);
 #endif
 	fluxrs_bypass_exit();
-	pr_info("fluxrs: stage=%d selected_seen=%llu stolen=%llu miss=%llu\n",
+	pr_info("fluxrs: stage=%d seen=%llu stolen=%llu miss=%llu queue=%llu prepare=%llu dst=%llu\n",
 		FLUXRS_STAGE,
 		(unsigned long long)atomic64_read(&selected_seen),
 		(unsigned long long)atomic64_read(&stolen),
-		(unsigned long long)atomic64_read(&miss_listener));
+		(unsigned long long)atomic64_read(&miss_listener),
+		(unsigned long long)atomic64_read(&miss_queue),
+		(unsigned long long)atomic64_read(&miss_prepare),
+		(unsigned long long)atomic64_read(&miss_dst));
 }

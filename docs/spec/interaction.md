@@ -235,7 +235,7 @@ Human-readable output MUST include at least:
 - engine PID, readiness of the 4 sockets, and effective file;
 - selected/draining/bypass/self-address counts;
 - when `[ssid]` has entries: whether Wi-Fi is connected and whether the dimension is pausing Flux, without the network's name (§29.5);
-- `GET_STATUS` counters (`selected_seen`, `stolen`, `miss_listener`) when the kmod is observed;
+- `GET_STATUS` counters (`selected_seen`, `stolen`, `miss_listener`, `miss_queue`, `miss_prepare`, `miss_dst`) when the kmod is observed;
 - current warnings, hints, and the first concrete error.
 
 Per-interface `flx_cap_*` / `pref` / `reachable` lines are leftover of the TC path. Unique capture does not attach on a physical name; `[interfaces]` is not a capture gate until rc.5 batch 4b states otherwise (§2.2.3(5)). Human-readable output MUST NOT require a physical `flx_verify` row to report `Active`.

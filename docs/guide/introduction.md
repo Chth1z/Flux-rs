@@ -68,11 +68,11 @@ manager:    KernelSU 12118 (lkm)
 engine:     running (pid 4821, 4/4 sockets verified)
             config run/sing-box.7.json
 policy:     apps blacklist (3 selected, 0 draining); cidr blacklist (12 v4, 6 v6); interfaces blacklist; 4 self addresses
-kmod:       seen 25, stolen 13, miss 0
+kmod:       seen 25, stolen 13, miss 0, queue 0, prepare 0, dst 0
 last error: none
 ```
 
-`kmod` 三行数字来自内核 `GET_STATUS`：选中 UID 看见了多少包、偷走了多少、listener 赋失败多少。没有物理口 `flx_cap_*` / `flx_verify` 行——捕获不挂在网卡上。
+`kmod` 一行数字来自内核 `GET_STATUS`：选中 UID 看见了多少包、偷走了多少、listener / 队列 / prepare / dst 各失败多少。没有物理口 `flx_cap_*` / `flx_verify` 行——捕获不挂在网卡上。
 
 `fluxd check` 负责区分配置错误；`status` 负责报告当前设备与捕获事实；`bugreport` 生成默认脱敏、默认不含 logcat 的诊断包。没有 `explain` 命令——先把 `status` 做到完整诚实，再谈解释器。
 

@@ -188,7 +188,7 @@ pub struct SsidStatus {
 
 /// Data-plane counters projected into `status` (blueprint §24.1).
 ///
-/// Unique dataplane fields (`selected_seen`, `stolen`, `miss_listener`) are
+/// Unique dataplane fields (`selected_seen`, `stolen`, `miss_*`) are
 /// `GET_STATUS` from `/dev/fluxrs`. The remaining fields are the BPF
 /// `counters` slots (§6.1) and stay zero while the LOCAL_OUT module is the
 /// live path. Do not alias kmod totals onto BPF names.
@@ -199,8 +199,17 @@ pub struct Counters {
     pub selected_seen: u64,
     /// Packets stolen and handed toward TPROXY (`GET_STATUS.stolen`).
     pub stolen: u64,
-    /// Selected packets that missed a transparent listener (`GET_STATUS.miss_listener`).
+    /// Selected packets whose TPROXY lookup missed or was not transparent.
     pub miss_listener: u64,
+    /// Selected packets dropped because the steal queue was full (`NF_DROP`).
+    #[serde(default)]
+    pub miss_queue: u64,
+    /// Selected packets dropped while linearizing or checksumming the TX skb.
+    #[serde(default)]
+    pub miss_prepare: u64,
+    /// Selected packets dropped attaching loopback local dst.
+    #[serde(default)]
+    pub miss_dst: u64,
     /// First SYN installed CAPTURED.
     pub admit_tcp: u64,
     /// First SYN installed DIRECT.
@@ -242,7 +251,12 @@ pub struct Counters {
 impl Counters {
     /// Any LOCAL_OUT module counter that means selected traffic was classified.
     pub fn kmod_observed(self) -> bool {
-        self.selected_seen > 0 || self.stolen > 0 || self.miss_listener > 0
+        self.selected_seen > 0
+            || self.stolen > 0
+            || self.miss_listener > 0
+            || self.miss_queue > 0
+            || self.miss_prepare > 0
+            || self.miss_dst > 0
     }
 }
 
@@ -271,6 +285,23 @@ pub fn counter_hints(state: State, counters: &Counters) -> Vec<String> {
         hints.push(
             "some selected packets missed the TPROXY listener after others were handed off"
                 .to_string(),
+        );
+    }
+    if counters.miss_queue > 0 {
+        hints.push(
+            "selected packets were dropped because the steal queue was full; they did not leak to WAN"
+                .to_string(),
+        );
+    }
+    if counters.miss_prepare > 0 {
+        hints.push(
+            "selected packets were dropped preparing the TX skb for local deliver (linearize or checksum)"
+                .to_string(),
+        );
+    }
+    if counters.miss_dst > 0 {
+        hints.push(
+            "selected packets were dropped attaching loopback local dst before deliver".to_string(),
         );
     }
     if counters.egress_listener_miss > 0 && admitted == 0 && counters.stolen == 0 {
@@ -505,6 +536,9 @@ mod tests {
         assert_eq!(counters.selected_seen, 0);
         assert_eq!(counters.stolen, 0);
         assert_eq!(counters.miss_listener, 0);
+        assert_eq!(counters.miss_queue, 0);
+        assert_eq!(counters.miss_prepare, 0);
+        assert_eq!(counters.miss_dst, 0);
     }
 
     #[test]
@@ -524,12 +558,18 @@ mod tests {
             selected_seen: 9,
             stolen: 7,
             miss_listener: 2,
+            miss_queue: 1,
+            miss_prepare: 3,
+            miss_dst: 4,
             ..Counters::default()
         })
         .expect("serialise");
         assert!(json.contains("\"selected_seen\":9"));
         assert!(json.contains("\"stolen\":7"));
         assert!(json.contains("\"miss_listener\":2"));
+        assert!(json.contains("\"miss_queue\":1"));
+        assert!(json.contains("\"miss_prepare\":3"));
+        assert!(json.contains("\"miss_dst\":4"));
         assert!(!json.contains("in_assign_tcp\":7"));
     }
 
@@ -593,5 +633,18 @@ mod tests {
         assert!(!miss_hints
             .iter()
             .any(|hint| hint.contains("nothing is being captured")));
+
+        let queue = counter_hints(
+            State::Active,
+            &Counters {
+                selected_seen: 8,
+                stolen: 7,
+                miss_queue: 1,
+                ..Counters::default()
+            },
+        );
+        assert!(queue
+            .iter()
+            .any(|hint| hint.contains("steal queue was full")));
     }
 }

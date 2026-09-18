@@ -229,8 +229,13 @@ fn dispatch(command: &str, rest: &[String]) -> ExitCode {
         let counters = &response.counters;
         if counters.kmod_observed() {
             println!(
-                "kmod:       seen {}, stolen {}, miss {}",
-                counters.selected_seen, counters.stolen, counters.miss_listener
+                "kmod:       seen {}, stolen {}, miss {}, queue {}, prepare {}, dst {}",
+                counters.selected_seen,
+                counters.stolen,
+                counters.miss_listener,
+                counters.miss_queue,
+                counters.miss_prepare,
+                counters.miss_dst
             );
         }
         let bpf_traffic = counters.admit_tcp

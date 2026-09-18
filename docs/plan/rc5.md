@@ -26,7 +26,7 @@
 | 层 | 仍把 veth/TC 当现在的事 |
 |---|---|
 | 代码 | 批 2 已删创建路径（§0.6.53）。Phase 5/6 仍以 skip 当绿；BPF 嵌入仍在 |
-| 合同 | 批 3 已折（§0.6.54）：§2 / §7 开口 / §7.6 / §8 各节头 / §10.1 以 LOCAL_OUT 为主文；veth 算法标明 superseded。批 4 再拆 `miss_*` |
+| 合同 | 批 3 已折（§0.6.54）。批 4 已拆 `miss_*`、队列 `NF_DROP`（§0.6.55） |
 | 投影 | 批 3 已折：`guide/architecture.md` 画 LOCAL_OUT；`introduction.md` 的 `status` 示例是 `kmod: seen/stolen/miss` |
 | 观察 | 已改（§0.6.52）：`status` 打印 kmod `seen`/`stolen`/`miss`；`stolen>0` 不再谎称 listener 不在 |
 
@@ -87,7 +87,7 @@ BPF 分类器不再是数据面。产品二进制不再为一条走不到的路�
 | `status` 说没在捕获 | 改文案 | 观察语言仍是 BPF `Counter`，kmod 被塞进旧槽 | `GET_STATUS` 原样投影；禁止用 `admit==0` 推断 listener |
 | TSO 大包丢 | 对 GSO 特判 drop | `linearize` 不清 `gso_size`，`checksum_help` 拒绝 | 已修：复位是 TX→RX 不变量（§0.6.48） |
 | 取消勾选后半截流量直连 | 在 kmod 做 DRAINING | 不偷之后旧 TCP 仍发往原目的 | 讲清 §7.6；`SOCK_DESTROY` 失败必须可见；不完整 dump 仍一张都不拆 |
-| 队列满时选中包「有时直连」 | 加大队列 | `STEAL_QMAX` 时 `NF_ACCEPT`，选中流量静默漏到 WAN | 计数 + `status`；漏到 WAN 对用户不可诊断（PHIL-6） |
+| 队列满时选中包「有时直连」 | 加大队列 | `STEAL_QMAX` 时曾 `NF_ACCEPT`，选中流量静默漏到 WAN | 批 4：`miss_queue` + `NF_DROP`（PHIL-6） |
 | `miss_listener` 一个桶 | 再加日志 | checksum / 无 listener / dst / 非 transparent 混在一起 | ioctl 拆原因，或至少分计数 |
 | Phase 5/6 绿 | 继续 skip | 套件描述的是已删除的 TC 对象 | 换成 ioctl / origdst / GSO / 无 veth |
 | `disable` 后仍有 fluxd | 再杀一次 | 开关文件与进程生命周期不是同一事实 | 查 `service.sh` / 监督进程；不要用心跳巡检（PHIL-3） |
@@ -103,7 +103,7 @@ BPF 分类器不再是数据面。产品二进制不再为一条走不到的路�
 | **1** | 观察只有一个家：`fluxd status` / hints 投影 kmod `GET_STATUS` | 已落地 §0.6.52。`stolen`/`selected_seen`/`miss_*` 不再冒充 BPF `assigned`/`admit` |
 | **2** | 删除创建 veth/物理 TC/RPDB 100/table 20260/`rp_filter` 启动门的代码。保留按身份清 leftover | 已落地 §0.6.53。`Manager` 热路径调不到 `create_veth`。`bpf_ready` 改为 `kmod_ready` |
 | **3** | 合同与投影折成现行通路。veth 算法条款标明 superseded，不删号 | 已落地 §0.6.54。读者不必叠 C13 夹注。`guide/architecture.md` 画 LOCAL_OUT。`doc-check` 绿 |
-| **4** | 钩子加深：失败原因、队列溢出可见、只编 stage 6、§7.6 只讲 `SET_UIDS`+`SOCK_DESTROY` | `miss_*` 分计数；队列满可见；设备上至少一次真实取消勾选的 `SOCK_DESTROY` 结果 |
+| **4** | 钩子加深：失败原因、队列溢出可见、只编 stage 6、§7.6 只讲 `SET_UIDS`+`SOCK_DESTROY` | 已落地 §0.6.55。`miss_listener` / `miss_queue` / `miss_prepare` / `miss_dst` 分计数；队列满 `NF_DROP`；设备上取消勾选 `sock_destroy: destroyed=2 gone=0` |
 | **4b** | 本路探索：TX→RX 目录、出接口语义、选中路径分段成本、投递调度（仍禁止钩子内 deliver） | 目录进蓝图现行条款（或 `review-log` 证伪）。接口策略要么接到 UID 之后的 `skb->dev`，要么从现行产品语义删除。选中路径有分段数字或明确「噪声内不可分」。调度若不变，写明测过什么、为什么保持 `schedule_work` |
 | **5** | 设备套件对准唯一数据面 | Phase 3：无 `flxrs*`、有 `/dev/fluxrs`、`steal_ready`。Phase 5/6：SET_BYPASS、GSO、官方 origdst；删除 skip 当绿。Phase 7 不以「曾经有过 veth」为成功 |
 | **6** | 产品不再嵌入走不到的 BPF 分类器 | `FLUX_BUILD_BPF` 不再是日用前提。仅服务 `bpf_redirect(flxrs0)` 的字段不出现在现行 control 快照 |
@@ -129,5 +129,5 @@ BPF 分类器不再是数据面。产品二进制不再为一条走不到的路�
 4. 不为 leftover fluxd 加轮询；查开关与监督进程的事件。
 5. 捕获是否发生只以 `GET_STATUS` + 钩子行为为准。选中成本只以本路分段为准。
 6. 删 leftover 仍按内核身份，不按「我们记得建过」。
-7. 队列满漏到 WAN 是不可诊断失败，必须可计数。
+7. 队列满对选中流量是 `NF_DROP` + `miss_queue`，禁止再 `NF_ACCEPT` 漏到 WAN。
 8. 不把 iptables TPROXY、dummy `netif_rx`、cgroup 快照、已删除的 veth 从参考实现搬回来。探索只组合仍存在的内核能力。

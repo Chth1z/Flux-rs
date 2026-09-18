@@ -147,6 +147,7 @@ Every possible failure point specifies **how it is detected, what action is take
   ],
   "counters": {                        // Unique path projects GET_STATUS; BPF slots stay 0
     "selected_seen": 20, "stolen": 18, "miss_listener": 2,
+    "miss_queue": 0, "miss_prepare": 0, "miss_dst": 0,
     "admit_tcp": 0, "direct_tcp": 0, "admit_udp": 0,
     "drop_inactive": 0, "drop_stale_gen": 0, "drop_handoff": 0,
     "drop_selected_fragment": 0, "drop_corrupt": 0, "decision_alloc_fail": 0,
@@ -211,6 +212,9 @@ The opposite of zero observability is not "print more numbers"; it is to **perfo
 | `admit_* > 0` and `in_drop_no_listener > 0` | `"packets reached LOCAL_OUT but no listener was found; engine may be restarting"` |
 | `miss_listener > 0` and `stolen == 0` and `selected_seen > 0` | `"selected packets missed the TPROXY listener; the engine may have been restarting"` |
 | `miss_listener > 0` and `stolen > 0` | `"some selected packets missed the TPROXY listener after others were handed off"` |
+| `miss_queue > 0` | `"selected packets were dropped because the steal queue was full; they did not leak to WAN"` |
+| `miss_prepare > 0` | `"selected packets were dropped preparing the TX skb for local deliver (linearize or checksum)"` |
+| `miss_dst > 0` | `"selected packets were dropped attaching loopback local dst before deliver"` |
 | `egress_listener_miss > 0` and `admit_* == 0` and `stolen == 0` | `"nothing is being captured because the engine listener is absent"` |
 | `direct_tcp > 0` and `admit_tcp == 0` | `"selected UIDs are matching but every first SYN chose DIRECT; check the [cidr] mode and list, and active"` |
 | All counters are 0 and `state == Active` | `"no selected traffic observed; verify the app list resolves to the UIDs you expect"` |

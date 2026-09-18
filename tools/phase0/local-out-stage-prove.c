@@ -35,6 +35,9 @@ struct fluxrs_status {
 	uint64_t selected_seen;
 	uint64_t stolen;
 	uint64_t miss_listener;
+	uint64_t miss_queue;
+	uint64_t miss_prepare;
+	uint64_t miss_dst;
 };
 
 #define FLUXRS_SET_LISTENERS \

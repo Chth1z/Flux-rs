@@ -42,6 +42,9 @@ struct fluxrs_status {
 	__u64 selected_seen;
 	__u64 stolen;
 	__u64 miss_listener;
+	__u64 miss_queue;
+	__u64 miss_prepare;
+	__u64 miss_dst;
 };
 
 /* Header of FLUXRS_SET_BYPASS. Packed immediately after, in the same

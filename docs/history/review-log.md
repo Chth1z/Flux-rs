@@ -1023,3 +1023,11 @@ SM-S9180 / `5.15.211-Qkernel-g7a72da9438` / KernelSU 3.3.0。安装前生产为 
 **判定：** §2.1 路径改为 `LOCAL_OUT` + worker + `nf_tproxy` + loopback 本机 dst。§2.2 准入边界改为 `NF_STOLEN`；Direct 是 `NF_ACCEPT`；队列满今日仍 `NF_ACCEPT`（选中泄漏，批 4 计数）。§7 开口写 H0–H4 / W；E0–E5、`listener_alive`、`flx_in` 标明 superseded。§7.6 现行是 `SET_UIDS` + `SOCK_DESTROY`；SK_STORAGE `DRAINING` 是 leftover。§8.1–§8.6 / §8.9 / §12.5 标明 MUST NOT 创建，冷启动仍按身份删除。§10.1 / `interaction.md` `Active` 不再要 `flx_verify`。`failures.md` §23 停/崩溃与 BPF 启动行标明 leftover。`architecture.md` 重画 LOCAL_OUT；`introduction.md` 的 `status` 示例改为 `kmod` 行。未改 `.ko`，未重装设备。未做批 4 的 `miss_*` 拆分。
 
 **处置：** 读者不必再叠 C13 才能知道现行通路。下一批是钩子失败分类、队列可见、设备上 `SOCK_DESTROY`。不实现 TCX。不回退 iptables。
+
+### 0.6.55 rc.5 批 4：`miss_*` 分计数、队列 `NF_DROP`、设备 `SOCK_DESTROY`（2026-09-18）
+
+**原说法：** `miss_listener` 一个桶混了 checksum / 无 listener / dst。队列满 `NF_ACCEPT` 让选中流量静默漏到 WAN。产品只承认 stage 6。取消勾选必须有可见的 `SOCK_DESTROY` 结果。
+
+**实测：** `GET_STATUS` 扩到 56 字节：`miss_listener` / `miss_queue` / `miss_prepare` / `miss_dst`。队列满 `miss_queue++` 后 `NF_DROP`。Makefile 默认 stage 6；非 6 须 `FLUXRS_ALLOW_STAGE_PROVE`。SM-S9180 换新 `.ko`+`fluxd`：`Active`、引擎 4/4、`kmod: seen 27, stolen 19, miss 0, queue 0, prepare 0, dst 0`，无 `flxrs*`。从 whitelist 暂时去掉一个已选 UID 再 `reload`：`sock_destroy: destroyed=2 gone=0`；随后名单复原，`18 selected, 0 draining`。未 nsenter、未 `setenforce 0`。未测人为灌满 `STEAL_QMAX`。Phase 5/6 仍 skip。
+
+**处置：** 钩子失败可按类计数。下一批 4b 是 TX→RX 目录、出接口语义、选中路径分段。不实现 TCX。不回退 iptables。
