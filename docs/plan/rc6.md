@@ -16,7 +16,7 @@
 |---|---|
 | 设计对照 | `docs/plan/rc5.md`（批 0–7 已落地；工作区 `1.0.0-rc.5`） |
 | 设计日期 | 2026-09-19 |
-| 工作区版本 | 本 RC **结束时**命名 `1.0.0-rc.6`（不与数据面清理混在同一提交） |
+| 工作区版本 | `1.0.0-rc.6` |
 | 正式 1.0.0 门 | 仍在本 RC **之后**。签署动作另请 GOV-1.2（设备安装 + 对外发布） |
 
 仍禁止：TUN、cgroup、打补丁的引擎、用户可见 `backend=`、iptables/fwmark、物理口 TC/TCX 复活、把两个捕获身份糊进一个钩子。失败仍是 Direct，不回退 veth。
@@ -98,7 +98,7 @@ Linux clippy 靠删死代码变绿，禁止 `#[allow(dead_code)]` 充绿。
 | **3** | `bpf/` 缩成 leftover；GOV-4.2 迁到 kmod UAPI | 产品编译路径无 ELF/map/BTF/ringbuf；leftover 仍按身份删；`abi-check` 对 `fluxrs.h` |
 | **4** | 删除 `[interfaces]`；`status` 去掉 `ifaces` 策略投影；§3.5 写成 VPN 不叠加 | 该表导致解析失败并点名；出厂模板无此表；`interfaces_ignored` 不存在 |
 | **5** | 命名与注释对齐；Linux clippy `-D warnings` 靠删除变绿 | CoreDrift / `capture_interface_ready` 等名与事实相符 |
-| **6** | 工作区命名 `1.0.0-rc.6` | 单独提交；不改数据面 |
+| **6** | 工作区命名 `1.0.0-rc.6` | 已落地 §0.6.67。`Cargo.toml` / 派生 `module.prop` 同源。未改数据面 |
 
 批 0 不改运行中数据面。
 

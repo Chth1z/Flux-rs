@@ -265,6 +265,13 @@ alternatives with reasons.
 The previous 385 commits are preserved in an offline bundle outside this
 repository and are not part of this history.
 
+## [1.0.0-rc.6] - 2026-09-19
+
+Named workspace version after architecture cleanup (`docs/plan/rc6.md` batches
+0–5). Derived `versionCode` is `10000006`. Not a signed 1.0.0; remaining
+publish gates are in `docs/plan/implementation.md` §17.0.3. User-visible notes
+for those batches remain under [Unreleased] until a signed release.
+
 ## [1.0.0-rc.5] - 2026-09-18
 
 Named workspace version after the LOCAL_OUT unique dataplane (`docs/plan/rc4.md`)

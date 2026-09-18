@@ -1125,3 +1125,11 @@ SM-S9180 / `5.15.211-Qkernel-g7a72da9438` / KernelSU 3.3.0。安装前生产为 
 **实际：** 唯一就绪是 `/dev/fluxrs` + `steal_ready`。产品路径不创建 map、不加载分类器。核心漂移是控制节点或 leftover 身份，不是 veth。
 
 **处置：** 去掉 `attachment_ready` 与 fault-ring 空方法；`sys.rs` 只留身份查询。`LiveControl` 只记 steal 是否武装。Linux clippy `-D warnings` 靠删除变绿，不加 `#[allow(dead_code)]`。不实现 TCX。不回退 iptables。
+
+### 0.6.67 rc.6 批 6：工作区命名 `1.0.0-rc.6`（2026-09-19）
+
+**原说法：** rc.6 批 6 还没把 workspace 从 `1.0.0-rc.5` 改名，因此没有可引用的 rc.6 版本身份。
+
+**实际：** `[workspace.package] version` 改为 `1.0.0-rc.6`；`versionCode` 仍由公式派生（`10000006`）。`module.prop` 由该源生成，不另维护。未创建 Git tag、未推送、未签署正式 `1.0.0`。未改数据面。
+
+**处置：** 蓝图页眉、`plan/implementation.md` §17.0、`plan/rc6.md` 身份表、README 与 CHANGELOG 同步到该版本。正式 1.0.0 的 §20 仍在远端 CI 与设备验收之后。不实现 TCX。
