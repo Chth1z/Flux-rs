@@ -320,34 +320,11 @@ fn run_host_rawip() {
 }
 
 fn drive_liveness(manager: &mut dataplane::Manager) {
-    let mut seen = BTreeSet::new();
-    let mut progress = manager.begin_attachment().expect("begin TC attachment");
-    while let dataplane::AttachmentProgress::Wait(delay) = progress {
-        let ifname = current_verify_iface(manager).expect("one verification filter is attached");
-        let before = manager
-            .counter_for_test(Counter::SawPacket)
-            .expect("read liveness baseline");
-        send_udp_bound(&ifname, b"phase5-liveness").expect("send interface liveness probe");
-        std::thread::sleep(delay);
-        progress = manager.advance_attachment().expect("advance TC attachment");
-        let after = manager
-            .counter_for_test(Counter::SawPacket)
-            .expect("read liveness result");
-        assert!(after > before, "flx_verify did not run on {ifname}");
-        seen.insert(ifname);
-    }
+    let progress = manager
+        .begin_attachment()
+        .expect("begin LOCAL_OUT attachment");
+    assert_eq!(progress, dataplane::AttachmentProgress::Complete);
     assert!(manager.status().attachment_ready);
-    let active = manager
-        .status()
-        .ifaces
-        .iter()
-        .filter(|iface| iface.status == "active")
-        .count();
-    assert_eq!(
-        seen.len(),
-        active,
-        "not every active interface was verified"
-    );
 }
 
 fn current_verify_iface(manager: &dataplane::Manager) -> Option<String> {

@@ -40,6 +40,7 @@ const IFLA_LINKINFO: u16 = 18;
 const IFLA_IFALIAS: u16 = 20;
 const IFLA_INFO_KIND: u16 = 1;
 const IFLA_INFO_DATA: u16 = 2;
+#[cfg(test)]
 const VETH_INFO_PEER: u16 = 1;
 
 const IFA_ADDRESS: u16 = 1;
@@ -69,6 +70,7 @@ const TCA_OPTIONS: u16 = 2;
 const TCA_CHAIN: u16 = 11;
 const TCA_INGRESS_BLOCK: u16 = 13;
 const TCA_EGRESS_BLOCK: u16 = 14;
+#[cfg(test)]
 const TCA_BPF_FD: u16 = 6;
 const TCA_BPF_NAME: u16 = 7;
 const TCA_BPF_FLAGS: u16 = 8;
@@ -233,6 +235,7 @@ impl FilterIdentity {
     }
 }
 
+#[cfg(test)]
 #[derive(Debug, Clone, Copy)]
 pub struct TcAttach<'a> {
     pub ifindex: u32,
@@ -401,6 +404,8 @@ impl RouteNetlink {
         })
     }
 
+    #[cfg(test)]
+    #[allow(dead_code)]
     pub fn create_veth(&mut self, host: &str, peer: &str, mtu: u32) -> io::Result<()> {
         let seq = self.socket.next_seq();
         let body = IfInfoMsg::default();
@@ -425,6 +430,8 @@ impl RouteNetlink {
         self.socket.ack(request.finish(), seq)
     }
 
+    #[cfg(test)]
+    #[allow(dead_code)]
     pub fn set_link_alias(&mut self, ifindex: u32, alias: &str) -> io::Result<()> {
         let body = IfInfoMsg {
             family: libc::AF_UNSPEC as u8,
@@ -436,6 +443,8 @@ impl RouteNetlink {
         })
     }
 
+    #[cfg(test)]
+    #[allow(dead_code)]
     pub fn set_link_up(&mut self, ifindex: u32) -> io::Result<()> {
         let body = IfInfoMsg {
             family: libc::AF_UNSPEC as u8,
@@ -456,6 +465,8 @@ impl RouteNetlink {
         self.mutate(RTM_DELLINK, as_bytes(&body))
     }
 
+    #[cfg(test)]
+    #[allow(dead_code)]
     pub fn add_local_route(
         &mut self,
         family: u8,
@@ -499,6 +510,8 @@ impl RouteNetlink {
         })
     }
 
+    #[cfg(test)]
+    #[allow(dead_code)]
     pub fn add_rule(&mut self, family: u8, priority: u32, table: u32, iif: &str) -> io::Result<()> {
         self.rule(RTM_NEWRULE, true, family, priority, table, iif)
     }
@@ -535,6 +548,8 @@ impl RouteNetlink {
         })
     }
 
+    #[cfg(test)]
+    #[allow(dead_code)]
     pub fn create_clsact(&mut self, ifindex: u32) -> io::Result<()> {
         let body = TcMsg {
             family: libc::AF_UNSPEC as u8,
@@ -548,6 +563,8 @@ impl RouteNetlink {
         })
     }
 
+    #[cfg(test)]
+    #[allow(dead_code)]
     pub fn attach_filter(&mut self, attach: TcAttach<'_>) -> io::Result<()> {
         let body = TcMsg {
             family: libc::AF_UNSPEC as u8,

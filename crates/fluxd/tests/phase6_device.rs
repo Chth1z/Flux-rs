@@ -1135,18 +1135,10 @@ fn udp_gso_smoke(listener: &UdpSocket, ifname: &str, destination: SocketAddr) {
 }
 
 fn drive_liveness(manager: &mut dataplane::Manager) {
-    let mut progress = manager.begin_attachment().expect("begin TC attachment");
-    while let dataplane::AttachmentProgress::Wait(delay) = progress {
-        let ifname = current_verify_iface(manager).expect("verification filter missing");
-        let before = manager.counter_for_test(Counter::SawPacket).unwrap();
-        let socket = UdpSocket::bind("0.0.0.0:0").expect("liveness socket");
-        bind_to_device(socket.as_raw_fd(), &ifname).expect("bind liveness interface");
-        let _ = socket.send_to(b"phase6-liveness", (V4_DEST, 49_999));
-        std::thread::sleep(delay);
-        progress = manager.advance_attachment().expect("advance TC attachment");
-        let after = manager.counter_for_test(Counter::SawPacket).unwrap();
-        assert!(after > before, "liveness probe did not run on {ifname}");
-    }
+    let progress = manager
+        .begin_attachment()
+        .expect("begin LOCAL_OUT attachment");
+    assert_eq!(progress, dataplane::AttachmentProgress::Complete);
     assert!(manager.status().attachment_ready);
 }
 

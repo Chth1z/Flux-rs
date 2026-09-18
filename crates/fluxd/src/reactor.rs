@@ -1337,13 +1337,6 @@ impl Reactor {
         drain_timer(&self.tc_verify_timer);
         self.logger.log("TC liveness verification timer fired");
         match self.dataplane.advance_attachment() {
-            Ok(crate::dataplane::AttachmentProgress::Wait(delay)) => {
-                self.logger.log(&format!(
-                    "TC liveness verification rearmed for {}ms",
-                    delay.as_millis()
-                ));
-                arm_timer(&self.tc_verify_timer, delay);
-            }
             Ok(crate::dataplane::AttachmentProgress::Complete) => {
                 if !self.capture_interface_ready() {
                     self.logger
@@ -1565,13 +1558,6 @@ impl Reactor {
             }
         }
         match self.dataplane.begin_attachment() {
-            Ok(crate::dataplane::AttachmentProgress::Wait(delay)) => {
-                self.logger.log(&format!(
-                    "TC liveness verification armed for {}ms",
-                    delay.as_millis()
-                ));
-                arm_timer(&self.tc_verify_timer, delay);
-            }
             Ok(crate::dataplane::AttachmentProgress::Complete) => {
                 disarm_timer(&self.tc_verify_timer);
                 if !self.capture_interface_ready() {
@@ -3709,14 +3695,9 @@ impl Reactor {
                     "traffic is NOT proxied yet: LOCAL_OUT is live but the Phase 6 active commit is pending"
                         .to_string(),
                     );
-                } else if state != State::Active && self.dataplane.status().bpf_ready {
+                } else if state != State::Active && self.dataplane.status().kmod_ready {
                     warnings.push(
                     "traffic is NOT proxied yet: the LOCAL_OUT module is loaded and waiting for the engine"
-                        .to_string(),
-                    );
-                } else if state != State::Active && self.dataplane.status().topology_ready {
-                    warnings.push(
-                    "traffic is NOT proxied yet: the LOCAL_OUT module is present but steal is idle"
                         .to_string(),
                     );
                 }

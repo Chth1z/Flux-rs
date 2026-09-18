@@ -72,8 +72,8 @@ fn main() {
     assert_eq!(libc::WTERMSIG(status), libc::SIGKILL);
     assert_complete();
 
-    // A fresh manager must identify, delete and deterministically recreate the
-    // crash leftovers before reporting the Phase 3 seam ready.
+    // A fresh manager must identify and delete crash leftovers, then load
+    // fluxrs.ko again. It must not recreate veth / pref 100 / table 20260.
     let mut recovered = dataplane::Manager::open().expect("open recovery manager");
     recovered.converge(true);
     assert_ready(&recovered);
@@ -89,11 +89,8 @@ fn main() {
 fn assert_ready(manager: &dataplane::Manager) {
     let status = manager.status();
     assert!(status.error.is_none(), "topology error: {:?}", status.error);
-    assert!(
-        status.topology_ready,
-        "LOCAL_OUT module did not become ready"
-    );
-    assert!(status.bpf_ready, "LOCAL_OUT steal is not ready");
+    assert!(status.kmod_ready, "LOCAL_OUT module did not become ready");
+    assert!(status.attachment_ready, "LOCAL_OUT steal is not ready");
     assert!(
         std::path::Path::new("/dev/fluxrs").exists(),
         "/dev/fluxrs missing after converge"

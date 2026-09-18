@@ -152,6 +152,7 @@ pub(crate) fn read_struct<T: Copy>(bytes: &[u8]) -> io::Result<T> {
 
 pub(crate) struct MessageBuilder {
     bytes: Vec<u8>,
+    #[cfg(test)]
     nested: Vec<usize>,
 }
 
@@ -169,6 +170,7 @@ impl MessageBuilder {
         bytes.extend_from_slice(payload);
         Self {
             bytes,
+            #[cfg(test)]
             nested: Vec::new(),
         }
     }
@@ -192,6 +194,7 @@ impl MessageBuilder {
         self.attr(kind, &bytes);
     }
 
+    #[cfg(test)]
     pub fn begin_nested(&mut self, kind: u16) {
         let start = self.bytes.len();
         self.bytes.extend_from_slice(&0u16.to_ne_bytes());
@@ -200,10 +203,12 @@ impl MessageBuilder {
         self.nested.push(start);
     }
 
+    #[cfg(test)]
     pub fn nested_payload(&mut self, payload: &[u8]) {
         self.bytes.extend_from_slice(payload);
     }
 
+    #[cfg(test)]
     pub fn end_nested(&mut self) {
         let start = self.nested.pop().expect("balanced nested attributes");
         let len = self.bytes.len() - start;
@@ -212,6 +217,7 @@ impl MessageBuilder {
     }
 
     pub fn finish(mut self) -> Vec<u8> {
+        #[cfg(test)]
         assert!(self.nested.is_empty(), "unclosed nested netlink attribute");
         let len = self.bytes.len() as u32;
         self.bytes[0..4].copy_from_slice(&len.to_ne_bytes());

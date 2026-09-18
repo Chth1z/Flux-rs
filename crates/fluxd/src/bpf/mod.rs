@@ -132,7 +132,9 @@ pub struct ProgramIdentity {
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
 struct ProgramHandle {
+    #[allow(dead_code)] // identity is read by leftover TC tests (rc.5 batch 6)
     fd: OwnedFd,
+    #[allow(dead_code)]
     identity: ProgramIdentity,
 }
 
@@ -141,6 +143,7 @@ struct ProgramHandle {
 #[cfg(any(target_os = "linux", target_os = "android"))]
 pub struct Runtime {
     maps: maps::MapSet,
+    #[allow(dead_code)] // programs stay loaded until batch 6 drops the embed
     programs: Vec<ProgramHandle>,
 }
 
@@ -268,6 +271,7 @@ impl Runtime {
             .map_err(|error| LoadError::syscall("ringbuf_mmap", None, error))
     }
 
+    #[allow(dead_code)] // leftover TC attach; unique path does not bind programs
     pub fn program_fd(&self, name: &str) -> Option<i32> {
         self.programs
             .iter()
@@ -275,6 +279,7 @@ impl Runtime {
             .map(|program| program.fd.as_raw_fd())
     }
 
+    #[allow(dead_code)]
     pub fn program_identity(&self, name: &str) -> Option<ProgramIdentity> {
         self.programs
             .iter()

@@ -26,8 +26,10 @@ pub use route::{
 // Phase 3 establishes the typed filter mutation seam. Its first runtime
 // consumer is the Phase 4/5 loader/attachment work, so these exports are
 // intentionally dormant in the current binary.
+#[cfg(all(test, any(target_os = "linux", target_os = "android")))]
+pub use route::TcAttach;
 #[allow(unused_imports)]
 #[cfg(any(target_os = "linux", target_os = "android"))]
-pub use route::{FilterIdentity, TcAttach, ETH_P_ALL, TC_H_INGRESS};
+pub use route::{FilterIdentity, ETH_P_ALL, TC_H_INGRESS};
 #[cfg(any(target_os = "linux", target_os = "android"))]
 pub use wire::DrainResult;

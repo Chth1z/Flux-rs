@@ -1007,3 +1007,11 @@ SM-S9180 / `5.15.211-Qkernel-g7a72da9438` / KernelSU 3.3.0。安装前生产为 
 **实测：** `Counters` 增加同名字段；kmod `counters()` 不再别名到 `in_assign_tcp` / `egress_listener_miss`。`stolen>0` 时不走「engine listener is absent」。宿主 `status_hints_follow_the_documented_counter_combinations` 锁住组合。SM-S9180 换新 `fluxd` 后 `Active`、引擎 4/4、`kmod: seen 43, stolen 20, miss 0`，无 `traffic: assigned` 行，无 listener-absent hint。未 nsenter、未 `setenforce 0`。未改 `.ko`。
 
 **处置：** 批 1 观察语言已切到 kmod。下一批删创建 veth / 物理 TC 的代码，保留 leftover 清理。不实现 TCX。不回退 iptables。
+
+### 0.6.53 rc.5 批 2：删除创建 veth/TC 的能力（2026-09-18）
+
+**原说法：** `Manager` 热路径仍含 `create_veth` / peer clsact / pref 100 / table 20260 / `validate_rp_filter` / `ensure_inactive_runtime`。`bpf_ready` 名不副实。冷启动仍须按身份清 leftover。
+
+**实测：** 删除创建路径与物理 TC attach/verify。`begin_attachment` 在模块已加载时 Complete。`bpf_ready`/`topology_ready` 并为 `kmod_ready`。`RouteNetlink::create_veth` 等创建原语仅 `cfg(test)`。leftover 仍按别名/`flx_`/pref 100/table 20260 删除。SM-S9180 换新 `fluxd` 后 `Active`、引擎 4/4、`kmod: seen 25, stolen 13, miss 0`；无 `flxrs*`。未 nsenter、未 `setenforce 0`。未改 `.ko`。Phase 5/6 仍 skip。产品二进制仍嵌入未走的 BPF 对象（批 6）。
+
+**处置：** 批 2 创建旧对象的能力已从热路径拿掉。下一批折合同与 `guide/architecture.md`。不实现 TCX。不回退 iptables。

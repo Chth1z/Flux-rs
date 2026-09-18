@@ -1,11 +1,10 @@
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io;
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::os::fd::{AsRawFd, RawFd};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 
 #[cfg(test)]
 use flux_core::abi::UidStats;
@@ -24,17 +23,13 @@ const HOST_NAME: &str = "flxrs0";
 const PEER_NAME: &str = "flxrs1";
 const HOST_ALIAS: &str = "flux-rs:managed:v1:host";
 const PEER_ALIAS: &str = "flux-rs:managed:v1:peer";
-const VETH_MTU: u32 = 65_535;
 const ROUTE_TABLE: u32 = 20_260;
 const ROUTE_PROTOCOL: u8 = 202;
 const RULE_PRIORITY: u32 = 100;
 const TC_PREF_PREFERRED: u16 = 2;
 const TC_PREF_CLAT_MAX: u16 = 4;
-const MAX_INTERFACES: usize = 64;
 const RT_SCOPE_UNIVERSE: u8 = 0;
 const RTN_UNICAST: u8 = 1;
-const TC_VERIFY_WINDOW: Duration = Duration::from_secs(2);
-const TC_VERIFY_MAX_ATTEMPTS: u8 = 3;
 const IFA_F_SECONDARY_TEMPORARY: u32 = 0x01;
 const IFA_F_DADFAILED: u32 = 0x08;
 const IFA_F_TENTATIVE: u32 = 0x40;
@@ -67,7 +62,6 @@ impl Default for DesiredPolicy {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AttachmentProgress {
-    Wait(Duration),
     Complete,
 }
 
@@ -119,8 +113,7 @@ impl std::fmt::Display for DataplaneError {
 #[derive(Debug, Clone, Default)]
 pub struct DataplaneStatus {
     pub active: bool,
-    pub topology_ready: bool,
-    pub bpf_ready: bool,
+    pub kmod_ready: bool,
     pub attachment_ready: bool,
     pub ifaces: Vec<IfaceStatus>,
     pub sysctl: BTreeMap<String, i64>,
@@ -138,7 +131,6 @@ pub struct Manager {
     fault_ring: Option<RingBuffer>,
     last_control: Option<Control>,
     attached: Vec<OwnedFilter>,
-    attachment: Option<AttachmentState>,
     apps_mode: ListMode,
     cidr_mode: ListMode,
     interfaces_mode: ListMode,
@@ -168,16 +160,6 @@ struct OwnedFilter {
 }
 
 #[derive(Clone, Copy)]
-struct FilterSlot<'a> {
-    ifname: &'a str,
-    ifindex: u32,
-    parent: u32,
-    handle: u32,
-    priority: u16,
-    protocol: u16,
-    program_name: &'a str,
-}
-
 /// Input to `attach_filter_for_test`; constructed only by the device tests
 /// that include this module, never by this crate's own unit tests.
 #[cfg(test)]
@@ -192,22 +174,19 @@ pub struct TestFilterSpec<'a> {
     pub program_name: &'a str,
 }
 
-struct AttachmentState {
-    pending: VecDeque<IfaceStatus>,
-    verifying: Option<Verification>,
-}
-
-struct Verification {
-    iface: IfaceStatus,
-    pref: u16,
-    baseline_counter: u64,
-    baseline_tx: u64,
-    attempts: u8,
-    wait: Duration,
+#[cfg(test)]
+#[allow(dead_code)]
+struct FilterSlot<'a> {
+    ifname: &'a str,
+    ifindex: u32,
+    parent: u32,
+    handle: u32,
+    priority: u16,
+    protocol: u16,
+    program_name: &'a str,
 }
 
 mod attachment;
-use attachment::{exact_clsact, lower_filter_snapshot, select_pref};
 
 type SelfAddressSelection = (BTreeSet<[u8; 4]>, BTreeSet<[u8; 16]>, bool);
 
@@ -231,7 +210,6 @@ impl Manager {
             fault_ring: None,
             last_control: None,
             attached: Vec::new(),
-            attachment: None,
             apps_mode: ListMode::Whitelist,
             cidr_mode: ListMode::Blacklist,
             interfaces_mode: ListMode::Blacklist,
@@ -516,18 +494,13 @@ impl Manager {
             return;
         }
 
-        next.topology_ready = true;
-        next.bpf_ready = true;
+        next.kmod_ready = true;
         next.attachment_ready = self.kmod.is_some();
         next.sysctl = read_status_sysctls();
         if object.is_none() {
             next.warnings.push(
                 "phase-3 network seam is the LOCAL_OUT module; no BPF object was requested"
                     .to_string(),
-            );
-        } else if !next.active {
-            next.warnings.push(
-                "LOCAL_OUT module is loaded with steal idle until the engine is ready".to_string(),
             );
         }
         self.status = next;
@@ -536,8 +509,7 @@ impl Manager {
     fn drop_kmod(&mut self) {
         self.kmod = None;
         self.status.attachment_ready = false;
-        self.status.bpf_ready = false;
-        self.status.topology_ready = false;
+        self.status.kmod_ready = false;
     }
 
     fn ensure_kmod(&mut self) -> Result<(), DataplaneError> {
@@ -563,33 +535,6 @@ impl Manager {
         }
         if self.last_control.is_none() {
             self.last_control = Some(inactive_control(0, 0, 1, 0, 0)?);
-        }
-        Ok(())
-    }
-
-    #[allow(dead_code)]
-    fn ensure_inactive_runtime(&mut self, object: &[u8]) -> Result<(), DataplaneError> {
-        let snapshot = self
-            .route
-            .snapshot()
-            .map_err(|error| DataplaneError::io("rtnetlink_dump", error))?;
-        let host = link_named(&snapshot, HOST_NAME)
-            .ok_or_else(|| DataplaneError::new("veth_missing:flxrs0", "owned host veth absent"))?;
-        let peer = link_named(&snapshot, PEER_NAME)
-            .ok_or_else(|| DataplaneError::new("veth_missing:flxrs1", "owned peer veth absent"))?;
-        let mut control = inactive_control(host.ifindex, peer.ifindex, 1, 0, 0)?;
-        control.cidr_mode = cidr_mode_value(self.cidr_mode);
-
-        if self.runtime.is_none() {
-            let mut runtime = Runtime::load_embedded(object).map_err(DataplaneError::bpf)?;
-            runtime
-                .maps_mut()
-                .publish_control(&control)
-                .map_err(|error| DataplaneError::map_op("control_publish", error))?;
-            let ring = runtime.fault_ring().map_err(DataplaneError::bpf)?;
-            self.runtime = Some(runtime);
-            self.fault_ring = Some(ring);
-            self.last_control = Some(control);
         }
         Ok(())
     }
@@ -1049,55 +994,6 @@ impl Manager {
         Ok(())
     }
 
-    fn activate_iface(&mut self, iface: &IfaceStatus, warning: Option<&str>) {
-        if let Some(status) = self
-            .status
-            .ifaces
-            .iter_mut()
-            .find(|status| status.name == iface.name && status.ifindex == iface.ifindex)
-        {
-            status.status = "active".to_string();
-            status.reason = None;
-            status.reachable = Some(true);
-            if let Some(entry) = status.entry.as_deref() {
-                if let Some(program) = self
-                    .runtime
-                    .as_ref()
-                    .and_then(|runtime| runtime.program_identity(entry))
-                {
-                    status.prog_id = Some(program.id);
-                    status.prog_tag = Some(hex_tag(program.tag));
-                }
-            }
-        }
-        if let Some(warning) = warning {
-            self.status
-                .warnings
-                .push(format!("{}: {warning}", iface.name));
-        }
-    }
-
-    fn exclude_iface(&mut self, iface: &IfaceStatus, reason: &str, warning: Option<String>) {
-        if let Some(status) = self
-            .status
-            .ifaces
-            .iter_mut()
-            .find(|status| status.name == iface.name && status.ifindex == iface.ifindex)
-        {
-            status.status = "excluded".to_string();
-            status.reason = Some(reason.to_string());
-            status.prog_id = None;
-            status.prog_tag = None;
-            // Every caller reaches here after an attach or liveness attempt,
-            // so reachability is decided and negative, not merely unknown.
-            status.reachable = Some(false);
-        }
-        if let Some(warning) = warning {
-            self.status.warnings.push(warning);
-        }
-    }
-
-    /// Removes only objects that satisfy the complete ownership
     /// predicate. The plan is dumped twice before the first deletion.
     /// Each dump is a TrustedSnapshot: an incomplete view cannot become a
     /// deletion permit.
@@ -1135,7 +1031,6 @@ impl Manager {
                 .map_err(|e| DataplaneError::io("veth_delete", e))?;
         }
         self.attached.clear();
-        self.attachment = None;
         Ok(())
     }
 
@@ -1194,375 +1089,6 @@ impl Manager {
             route_families,
         })
     }
-
-    #[allow(dead_code)]
-    fn ensure_topology(&mut self) -> Result<(), DataplaneError> {
-        let snapshot = self
-            .route
-            .snapshot()
-            .map_err(|e| DataplaneError::io("rtnetlink_dump", e))?;
-        let state = topology_state(&snapshot)?;
-        if state == TopologyState::Complete {
-            return Ok(());
-        }
-        // Veth/rule/route repair is a core-path mutation. No captured socket
-        // may observe it under active=1 (§10.4.2).
-        self.publish_inactive()?;
-        self.status.attachment_ready = false;
-        if state == TopologyState::OwnedDrift {
-            self.cleanup_owned()?;
-        }
-        self.create_topology()
-    }
-
-    #[allow(dead_code)]
-    fn create_topology(&mut self) -> Result<(), DataplaneError> {
-        let before = self
-            .route
-            .snapshot()
-            .map_err(|e| DataplaneError::io("rtnetlink_dump", e))?;
-        reject_policy_conflicts(&before)?;
-        let lo_ifindex = link_named(&before, "lo")
-            .map(|link| link.ifindex)
-            .ok_or_else(|| DataplaneError::new("loopback_missing", "rtnetlink has no lo"))?;
-
-        self.route
-            .create_veth(HOST_NAME, PEER_NAME, VETH_MTU)
-            .map_err(|error| {
-                if error.raw_os_error() == Some(libc::EINVAL) {
-                    DataplaneError::new(
-                        "veth_mtu_rejected",
-                        "the kernel rejected RTM_NEWLINK for MTU 65535",
-                    )
-                } else if error.raw_os_error() == Some(libc::EEXIST) {
-                    DataplaneError::new(
-                        "veth_conflict:flxrs0 already exists",
-                        "RTM_NEWLINK CREATE|EXCL reported EEXIST",
-                    )
-                } else {
-                    DataplaneError::io("veth_create", error)
-                }
-            })?;
-
-        let created = self
-            .route
-            .dump_links()
-            .map_err(|e| DataplaneError::io("link_dump", e))?;
-        let host = created.iter().find(|link| link.name == HOST_NAME);
-        let peer = created.iter().find(|link| link.name == PEER_NAME);
-        let (host_ifindex, peer_ifindex) = match (host, peer) {
-            (Some(host), Some(peer))
-                if host.kind.as_deref() == Some("veth")
-                    && peer.kind.as_deref() == Some("veth")
-                    && host.peer_ifindex == Some(peer.ifindex)
-                    && peer.peer_ifindex == Some(host.ifindex)
-                    && host.master_ifindex.is_none()
-                    && peer.master_ifindex.is_none()
-                    && host.mtu == VETH_MTU
-                    && peer.mtu == VETH_MTU =>
-            {
-                (host.ifindex, peer.ifindex)
-            }
-            _ => {
-                // RTM_NEWLINK CREATE|EXCL succeeded in this function, so an
-                // object at the returned host name is the just-created pair.
-                if let Some(host) = host {
-                    let _ = self.route.delete_link(host.ifindex);
-                }
-                return Err(DataplaneError::new(
-                    "veth_layout_failed",
-                    format!(
-                        "the created pair was not an owned reciprocal veth: host={host:?}, peer={peer:?}"
-                    ),
-                ));
-            }
-        };
-
-        // Blueprint §8.9.1 requires aliases to be set after pair creation.
-        // Android 5.15 silently ignores IFLA_IFALIAS attributes carried in the
-        // create request, so both markers deliberately use indexed SETLINK.
-        if let Err(error) = self.route.set_link_alias(host_ifindex, HOST_ALIAS) {
-            self.rollback_created(host_ifindex, lo_ifindex);
-            return Err(DataplaneError::io("veth_host_alias", error));
-        }
-        if let Err(error) = self.route.set_link_alias(peer_ifindex, PEER_ALIAS) {
-            self.rollback_created(host_ifindex, lo_ifindex);
-            return Err(DataplaneError::io("veth_peer_alias", error));
-        }
-
-        if let Err(error) = self.finish_topology(host_ifindex, peer_ifindex, lo_ifindex) {
-            self.rollback_created(host_ifindex, lo_ifindex);
-            return Err(error);
-        }
-
-        let after = self
-            .route
-            .snapshot()
-            .map_err(|e| DataplaneError::io("rtnetlink_dump", e))?;
-        if topology_state(&after)? != TopologyState::Complete {
-            self.rollback_created(host_ifindex, lo_ifindex);
-            return Err(DataplaneError::new(
-                "topology_verify_failed",
-                "post-create dump did not match the exact Flux topology",
-            ));
-        }
-        Ok(())
-    }
-
-    fn finish_topology(
-        &mut self,
-        host_ifindex: u32,
-        peer_ifindex: u32,
-        lo_ifindex: u32,
-    ) -> Result<(), DataplaneError> {
-        // Set address generation before IFF_UP. Otherwise the kernel creates
-        // an IPv6 link-local address immediately and the addressless veth
-        // contract is already violated before convergence can inspect it.
-        write_veth_sysctls()?;
-
-        self.route
-            .set_link_up(host_ifindex)
-            .map_err(|e| DataplaneError::io("veth_host_up", e))?;
-        self.route
-            .set_link_up(peer_ifindex)
-            .map_err(|e| DataplaneError::io("veth_peer_up", e))?;
-
-        for family in [libc::AF_INET as u8, libc::AF_INET6 as u8] {
-            self.route
-                .add_local_route(family, ROUTE_TABLE, ROUTE_PROTOCOL, lo_ifindex)
-                .map_err(|e| DataplaneError::io("route_create", e))?;
-            self.route
-                .add_rule(family, RULE_PRIORITY, ROUTE_TABLE, PEER_NAME)
-                .map_err(|e| DataplaneError::io("rule_create", e))?;
-        }
-
-        match self.route.create_clsact(peer_ifindex) {
-            Ok(()) => {}
-            Err(error) if error.raw_os_error() == Some(libc::EEXIST) => {
-                let qdiscs = self
-                    .route
-                    .dump_qdiscs()
-                    .map_err(|e| DataplaneError::io("qdisc_dump", e))?;
-                if !qdiscs.iter().any(|qdisc| exact_clsact(qdisc, peer_ifindex)) {
-                    return Err(DataplaneError::new(
-                        "clsact_conflict:flxrs1",
-                        "the peer clsact slot exists but is not an exact local clsact",
-                    ));
-                }
-            }
-            Err(error) => return Err(DataplaneError::io("clsact_create", error)),
-        }
-        Ok(())
-    }
-
-    fn rollback_created(&mut self, host_ifindex: u32, lo_ifindex: u32) {
-        for family in [libc::AF_INET as u8, libc::AF_INET6 as u8] {
-            let _ = self
-                .route
-                .delete_rule(family, RULE_PRIORITY, ROUTE_TABLE, PEER_NAME);
-            let _ = self
-                .route
-                .delete_local_route(family, ROUTE_TABLE, ROUTE_PROTOCOL, lo_ifindex);
-        }
-        let _ = self.route.delete_link(host_ifindex);
-    }
-
-    #[allow(dead_code)]
-    fn admit_interfaces(&mut self) -> Result<Vec<IfaceStatus>, DataplaneError> {
-        let snapshot = self
-            .route
-            .snapshot()
-            .map_err(|e| DataplaneError::io("rtnetlink_dump", e))?;
-        self.default_route_ready = snapshot.links.iter().any(|link| {
-            is_potential_candidate(link, &snapshot) && has_default_route(link.ifindex, &snapshot)
-        });
-        let mut candidates = snapshot
-            .links
-            .iter()
-            .filter(|link| is_potential_candidate(link, &snapshot))
-            .filter(|link| {
-                self.interfaces_mode
-                    .includes(self.interfaces.contains(&link.name))
-            })
-            .collect::<Vec<_>>();
-        candidates.sort_by_key(|link| link.ifindex);
-        if candidates.len() > MAX_INTERFACES {
-            return Err(DataplaneError::new(
-                format!("too_many_interfaces:{}", candidates.len()),
-                "the topology candidate exceeds the 64-interface hard limit",
-            ));
-        }
-
-        let selected = candidates
-            .iter()
-            .map(|link| (link.name.clone(), link.ifindex))
-            .collect::<BTreeSet<_>>();
-        let stale = self
-            .attached
-            .iter()
-            .filter(|owned| {
-                owned.identity.parent == netlink::TC_H_EGRESS
-                    && owned.identity.handle == abi::TC_HANDLE_EGRESS
-                    && !selected.contains(&(owned.ifname.clone(), owned.identity.ifindex))
-            })
-            .cloned()
-            .collect::<Vec<_>>();
-        for owned in stale {
-            self.detach_identity(&owned)?;
-            self.attached
-                .retain(|candidate| candidate.identity != owned.identity);
-        }
-
-        let mut statuses = Vec::with_capacity(candidates.len());
-        for link in candidates {
-            statuses.push(self.admit_one(link, &snapshot));
-        }
-        Ok(statuses)
-    }
-
-    fn admit_one(&mut self, link: &netlink::Link, snapshot: &NetworkSnapshot) -> IfaceStatus {
-        let mut status = IfaceStatus {
-            name: link.name.clone(),
-            ifindex: link.ifindex,
-            arphrd: arphrd_name(link.arphrd).map(str::to_string),
-            entry: None,
-            status: "excluded".to_string(),
-            prog_id: None,
-            prog_tag: None,
-            pref: None,
-            reachable: None,
-            reason: None,
-        };
-
-        if (excluded_kind(link.kind.as_deref()) && !is_clat_link(link))
-            || link.master_ifindex.is_some()
-        {
-            status.reason = Some("unsupported_link_type".to_string());
-            return status;
-        }
-        if !has_default_route(link.ifindex, snapshot) {
-            status.reason = Some("not_upstream".to_string());
-            return status;
-        }
-
-        let entry = match link.arphrd {
-            1 => "flx_cap_l2",
-            519 => "flx_cap_l3",
-            0xfffe if is_clat_link(link) => "flx_cap_l3",
-            _ => {
-                status.reason = Some("unsupported_arphrd".to_string());
-                return status;
-            }
-        };
-
-        let clsact = snapshot
-            .qdiscs
-            .iter()
-            .find(|qdisc| qdisc.ifindex == link.ifindex && qdisc.kind.as_deref() == Some("clsact"));
-        let Some(clsact) = clsact else {
-            // Physical clsact belongs to netd. Flux never creates it.
-            status.reason = Some("netd_clsact_missing".to_string());
-            return status;
-        };
-        if clsact.ingress_block || clsact.egress_block || clsact.options_nonempty {
-            status.reason = Some("clsact_shared_block".to_string());
-            return status;
-        }
-        if clsact.unknown_attrs || clsact.duplicate_attrs {
-            status.reason = Some("clsact_foreign".to_string());
-            return status;
-        }
-
-        match RouteNetlink::if_nametoindex(&link.name) {
-            Ok(current) if current == link.ifindex => {}
-            _ => {
-                status.reason = Some("interface_reused".to_string());
-                return status;
-            }
-        }
-
-        let mut filters = match self.route.dump_filters(link.ifindex, netlink::TC_H_EGRESS) {
-            Ok(filters) => filters,
-            Err(_) => {
-                // A failed enumeration is not a reachability verdict, so
-                // `reachable` stays absent rather than claiming false.
-                status.reason = Some("tc_dump_failed".to_string());
-                return status;
-            }
-        };
-
-        if let Some(index) = self.attached.iter().position(|owned| {
-            owned.ifname == link.name
-                && owned.identity.ifindex == link.ifindex
-                && owned.identity.parent == netlink::TC_H_EGRESS
-                && owned.identity.handle == abi::TC_HANDLE_EGRESS
-        }) {
-            let owned = self.attached[index].clone();
-            if self.verify_owned_filter(&owned).is_ok() {
-                let lower = lower_filter_snapshot(&filters, owned.identity.priority);
-                if owned.identity.prog_name == entry && lower == owned.lower_filters {
-                    status.entry = Some(entry.to_string());
-                    status.status = "active".to_string();
-                    status.prog_id = Some(owned.identity.prog_id);
-                    status.prog_tag = Some(hex_tag(owned.identity.prog_tag));
-                    status.pref = Some(owned.identity.priority);
-                    status.reachable = Some(true);
-                    return status;
-                }
-                if self.detach_identity(&owned).is_err() {
-                    status.entry = Some(entry.to_string());
-                    status.reason = Some("identity_drift".to_string());
-                    status.pref = Some(owned.identity.priority);
-                    status.reachable = Some(false);
-                    return status;
-                }
-                self.attached.remove(index);
-                filters = match self.route.dump_filters(link.ifindex, netlink::TC_H_EGRESS) {
-                    Ok(filters) => filters,
-                    Err(_) => {
-                        status.entry = Some(entry.to_string());
-                        status.reason = Some("tc_dump_failed".to_string());
-                        return status;
-                    }
-                };
-            } else {
-                self.attached.remove(index);
-                if filters.iter().any(|filter| {
-                    filter.chain == owned.identity.chain
-                        && filter.priority == owned.identity.priority
-                        && filter.protocol == owned.identity.protocol
-                        && filter.handle == owned.identity.handle
-                }) {
-                    status.entry = Some(entry.to_string());
-                    status.reason = Some("identity_drift".to_string());
-                    status.pref = Some(owned.identity.priority);
-                    status.reachable = Some(false);
-                    return status;
-                }
-            }
-        }
-
-        let Some(pref) = select_pref(link, &filters) else {
-            status.reason = Some(
-                if link.name.starts_with("v4-") {
-                    "clat_order_unverified"
-                } else {
-                    "tc_no_usable_pref"
-                }
-                .to_string(),
-            );
-            return status;
-        };
-
-        status.entry = Some(entry.to_string());
-        status.status = "admitted".to_string();
-        status.pref = Some(pref);
-        // Reachability is decided by the flx_verify liveness probe, not by
-        // where we land in the dump. Leave the field absent until that probe
-        // concludes, so `admitted` never advertises an unverified verdict.
-        status.reachable = None;
-        status
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1612,73 +1138,6 @@ fn is_privacy_address(family: u8, flags: u32) -> bool {
         && flags & (IFA_F_SECONDARY_TEMPORARY | IFA_F_STABLE_PRIVACY) != 0
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum TopologyState {
-    Absent,
-    Complete,
-    OwnedDrift,
-}
-
-fn topology_state(snapshot: &NetworkSnapshot) -> Result<TopologyState, DataplaneError> {
-    let pair = classify_pair(snapshot)?;
-    let Some((host, peer)) = pair else {
-        reject_policy_conflicts(snapshot)?;
-        let has_owned_policy = snapshot.rules.iter().any(is_owned_rule)
-            || snapshot
-                .routes
-                .iter()
-                .any(|route| route.table == ROUTE_TABLE && route.protocol == ROUTE_PROTOCOL);
-        return Ok(if has_owned_policy {
-            TopologyState::OwnedDrift
-        } else {
-            TopologyState::Absent
-        });
-    };
-    reject_policy_conflicts(snapshot)?;
-    let lo = link_named(snapshot, "lo")
-        .map(|link| link.ifindex)
-        .ok_or_else(|| DataplaneError::new("loopback_missing", "rtnetlink has no lo"))?;
-
-    let addresses_empty = !snapshot
-        .addresses
-        .iter()
-        .any(|address| address.ifindex == host.ifindex || address.ifindex == peer.ifindex);
-    let links_exact = host.alias.as_deref() == Some(HOST_ALIAS)
-        && peer.alias.as_deref() == Some(PEER_ALIAS)
-        && host.mtu == VETH_MTU
-        && peer.mtu == VETH_MTU
-        && host.flags & netlink::IFF_UP != 0
-        && peer.flags & netlink::IFF_UP != 0
-        && host.master_ifindex.is_none()
-        && peer.master_ifindex.is_none()
-        && addresses_empty;
-    let qdisc_exact = snapshot
-        .qdiscs
-        .iter()
-        .any(|qdisc| exact_clsact(qdisc, peer.ifindex));
-    let rules_exact = [libc::AF_INET as u8, libc::AF_INET6 as u8]
-        .iter()
-        .all(|family| {
-            snapshot
-                .rules
-                .iter()
-                .any(|rule| rule.family == *family && is_owned_rule(rule))
-        });
-    let routes_exact = [libc::AF_INET as u8, libc::AF_INET6 as u8]
-        .iter()
-        .all(|family| {
-            snapshot
-                .routes
-                .iter()
-                .any(|route| route.family == *family && is_owned_route(route, lo))
-        });
-    if links_exact && qdisc_exact && rules_exact && routes_exact {
-        Ok(TopologyState::Complete)
-    } else {
-        Ok(TopologyState::OwnedDrift)
-    }
-}
-
 fn classify_pair(
     snapshot: &NetworkSnapshot,
 ) -> Result<Option<(&netlink::Link, &netlink::Link)>, DataplaneError> {
@@ -1711,35 +1170,6 @@ fn classify_pair(
             "the reserved names do not form the exact owned veth pair",
         )),
     }
-}
-
-fn reject_policy_conflicts(snapshot: &NetworkSnapshot) -> Result<(), DataplaneError> {
-    for rule in snapshot
-        .rules
-        .iter()
-        .filter(|rule| rule.priority == Some(RULE_PRIORITY))
-    {
-        if !is_owned_rule(rule) {
-            return Err(DataplaneError::new(
-                "rule_conflict:priority 100 occupied",
-                format!("foreign rule: {rule:?}"),
-            ));
-        }
-    }
-    let lo = link_named(snapshot, "lo").map(|link| link.ifindex);
-    for route in snapshot
-        .routes
-        .iter()
-        .filter(|route| route.table == ROUTE_TABLE)
-    {
-        if lo.is_none_or(|lo| !is_owned_route(route, lo)) {
-            return Err(DataplaneError::new(
-                "route_table_conflict:20260",
-                format!("foreign route: {route:?}"),
-            ));
-        }
-    }
-    Ok(())
 }
 
 fn is_owned_rule(rule: &netlink::Rule) -> bool {
@@ -1887,15 +1317,6 @@ fn is_clat_link(link: &netlink::Link) -> bool {
     link.name.starts_with("v4-") && link.arphrd == 0xfffe && link.kind.as_deref() == Some("tun")
 }
 
-fn arphrd_name(arphrd: u16) -> Option<&'static str> {
-    match arphrd {
-        1 => Some("ether"),
-        519 => Some("rawip"),
-        0xfffe => Some("none"),
-        _ => None,
-    }
-}
-
 fn cidr_mode_value(mode: ListMode) -> u16 {
     match mode {
         ListMode::Blacklist => abi::CidrMode::Blacklist as u16,
@@ -2032,10 +1453,6 @@ fn inactive_control(
     })
 }
 
-fn hex_tag(tag: [u8; 8]) -> String {
-    tag.into_iter().map(|byte| format!("{byte:02x}")).collect()
-}
-
 fn default_kmod_dir() -> PathBuf {
     match std::env::var_os("FLUX_KMOD_DIR") {
         Some(dir) if !dir.is_empty() => PathBuf::from(dir),
@@ -2074,25 +1491,6 @@ fn kmod_load_error(error: crate::kmod::LoadError) -> DataplaneError {
     }
 }
 
-fn write_veth_sysctls() -> Result<(), DataplaneError> {
-    for (path, value) in [
-        ("/proc/sys/net/ipv6/conf/flxrs0/addr_gen_mode", "1\n"),
-        ("/proc/sys/net/ipv6/conf/flxrs1/addr_gen_mode", "1\n"),
-        ("/proc/sys/net/ipv4/conf/flxrs1/rp_filter", "0\n"),
-        ("/proc/sys/net/ipv4/conf/flxrs1/accept_local", "1\n"),
-        ("/proc/sys/net/ipv6/conf/flxrs1/accept_ra", "0\n"),
-        ("/proc/sys/net/ipv6/conf/flxrs1/autoconf", "0\n"),
-    ] {
-        fs::write(path, value).map_err(|error| {
-            DataplaneError::io(
-                path.rsplit('/').next().unwrap_or("peer_sysctl_write"),
-                error,
-            )
-        })?;
-    }
-    Ok(())
-}
-
 fn read_status_sysctls() -> BTreeMap<String, i64> {
     let mut values = BTreeMap::new();
     for (name, path) in [
@@ -2120,21 +1518,6 @@ fn read_status_sysctls() -> BTreeMap<String, i64> {
     values
 }
 
-#[cfg(test)]
-fn validate_rp_filter(values: &BTreeMap<String, i64>) -> Result<(), DataplaneError> {
-    match values.get("all.rp_filter").copied() {
-        Some(0) => Ok(()),
-        Some(value) => Err(DataplaneError::new(
-            format!("rp_filter_conflict:all={value}"),
-            "effective rp_filter is max(all, interface); Flux never writes the global value",
-        )),
-        None => Err(DataplaneError::new(
-            "rp_filter_read_failed",
-            "cannot read /proc/sys/net/ipv4/conf/all/rp_filter",
-        )),
-    }
-}
-
 fn ignore_absent(result: io::Result<()>) -> io::Result<()> {
     match result {
         Err(error) if error.raw_os_error() == Some(libc::ENOENT) => Ok(()),
@@ -2158,7 +1541,6 @@ fn errno_name(errno: i32) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::attachment::{lower_filter_snapshot, select_pref};
     use super::*;
 
     fn link(name: &str) -> netlink::Link {
@@ -2176,77 +1558,6 @@ mod tests {
             unknown_attrs: false,
             duplicate_attrs: false,
         }
-    }
-
-    fn filter(pref: u16, name: &str) -> Filter {
-        Filter {
-            ifindex: 7,
-            parent: netlink::TC_H_EGRESS,
-            handle: 1,
-            chain: 0,
-            priority: pref,
-            protocol: netlink::ETH_P_ALL,
-            kind: Some("bpf".to_string()),
-            direct_action: true,
-            bpf_flags: Some(1),
-            prog_id: Some(1),
-            prog_tag: Some([0; 8]),
-            prog_name: Some(name.to_string()),
-            flags_gen: Some(0),
-            unknown_attrs: false,
-            duplicate_attrs: false,
-        }
-    }
-
-    #[test]
-    fn pref_is_selected_per_interface_and_never_uses_one() {
-        assert_eq!(select_pref(&link("wlan0"), &[filter(1, "oem")]), Some(2));
-        assert_eq!(
-            select_pref(&link("wlan0"), &[filter(1, "oem"), filter(2, "oem2")]),
-            Some(3)
-        );
-        let mut other_chain = filter(2, "other-chain");
-        other_chain.chain = 7;
-        assert_eq!(
-            select_pref(&link("wlan0"), &[filter(1, "oem"), other_chain]),
-            Some(2)
-        );
-    }
-
-    #[test]
-    fn lower_filter_snapshot_is_order_independent_and_identity_sensitive() {
-        let one = filter(1, "oem-one");
-        let mut two = filter(2, "oem-two");
-        two.handle = 9;
-        let forward = lower_filter_snapshot(&[one.clone(), two.clone()], 3);
-        let reverse = lower_filter_snapshot(&[two.clone(), one.clone()], 3);
-        assert_eq!(forward, reverse);
-
-        two.flags_gen = Some(8);
-        assert_ne!(forward, lower_filter_snapshot(&[one, two], 3));
-    }
-
-    #[test]
-    fn clat_requires_a_recognizable_filter_and_a_slot_before_it() {
-        assert_eq!(select_pref(&link("v4-rmnet0"), &[]), None);
-        assert_eq!(
-            select_pref(&link("v4-rmnet0"), &[filter(4, "prog_clat_egress")]),
-            Some(2)
-        );
-        let mut other_chain_clat = filter(4, "prog_clat_egress");
-        other_chain_clat.chain = 1;
-        assert_eq!(select_pref(&link("v4-rmnet0"), &[other_chain_clat]), None);
-        assert_eq!(
-            select_pref(
-                &link("v4-rmnet0"),
-                &[
-                    filter(2, "oem"),
-                    filter(3, "oem2"),
-                    filter(4, "prog_clat_egress")
-                ]
-            ),
-            None
-        );
     }
 
     #[test]
@@ -2293,26 +1604,6 @@ mod tests {
         };
 
         assert!(classify_pair(&snapshot).unwrap().is_some());
-        assert_eq!(
-            topology_state(&snapshot).unwrap(),
-            TopologyState::OwnedDrift
-        );
-    }
-
-    #[test]
-    fn global_rp_filter_is_checked_without_ever_being_changed() {
-        let mut values = BTreeMap::new();
-        assert_eq!(
-            validate_rp_filter(&values).unwrap_err().code,
-            "rp_filter_read_failed"
-        );
-        values.insert("all.rp_filter".to_string(), 1);
-        assert_eq!(
-            validate_rp_filter(&values).unwrap_err().code,
-            "rp_filter_conflict:all=1"
-        );
-        values.insert("all.rp_filter".to_string(), 0);
-        assert!(validate_rp_filter(&values).is_ok());
     }
 
     #[test]

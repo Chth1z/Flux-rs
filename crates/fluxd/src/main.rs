@@ -19,8 +19,8 @@
 //!   handling appear ONLY inside `netlink`.
 //! * Raw `bpf(2)` appears ONLY inside `bpf`.
 //!
-//! `reactor` and `dataplane` see typed operations (`create_veth`, `add_rule`,
-//! `attach_filter`, `publish_control`) and never an `nlmsghdr`.
+//! `reactor` and `dataplane` see typed operations (`load_module`, `set_uids`,
+//! `publish_control`) and never an `nlmsghdr`.
 //!
 //! The daemon itself is Linux/Android-only; on other targets only `version`
 //! and `help` work, so `cargo check` stays green on any development host.
