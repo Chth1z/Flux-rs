@@ -1061,3 +1061,11 @@ SM-S9180 / `5.15.211-Qkernel-g7a72da9438` / KernelSU 3.3.0。安装前生产为 
 **判定：** 唯一数据面从不加载该 ELF。嵌入它是第二条可走的路。现行快照是 `SET_LISTENERS` / `SET_UIDS` / `SET_BYPASS`，redirect 目标不属于这条路。`fluxd/bpf/` 仍用 `bpf(2)` 认 leftover `flx_` 的 id/tag。`FLUX_BUILD_BPF=1` 只服务 leftover 分类器的 CI 与 Phase 4。
 
 **处置：** 产品与 `package` 不再编、不再嵌 `flux.bpf.o`。`LiveControl` 不含 ifindex。`check` 只核对 `.ko` 与引擎。SM-S9180 无嵌入分类器的 `fluxd` 仍 `PHASE_SUITES_OK`，日用 Active，`stolen` 上升。下一批是工作区命名 `1.0.0-rc.5`。不实现 TCX。不回退 iptables。
+
+### 0.6.59 rc.5 批 7：工作区命名 `1.0.0-rc.5`（2026-09-18）
+
+**原说法：** rc.4 批 7 与 rc.5 批 7 都还没把 workspace 从 `1.0.0-rc.3` 改名，因此没有可引用的 rc.5 版本身份。
+
+**实际：** `[workspace.package] version` 改为 `1.0.0-rc.5`；`versionCode` 仍由公式派生（`10000005`）。`module.prop` 由该源生成，不另维护。未创建 Git tag、未推送、未签署正式 `1.0.0`。未改数据面。
+
+**处置：** 蓝图页眉、`plan/implementation.md` §17.0、`plan/rc5.md` 身份表、README 与 CHANGELOG 同步到该版本。正式 1.0.0 的 §20 仍在 rc.5 之后。不实现 TCX。

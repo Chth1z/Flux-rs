@@ -14,7 +14,7 @@
 |---|---|
 | 设计对照 | `docs/plan/rc4.md`（C13 已锁定，日用已装：§0.6.48） |
 | 设计日期 | 2026-09-18 |
-| 工作区版本 | 仍是 `1.0.0-rc.3`（rc.4 批 7 命名未做；本 RC 末批命名 `1.0.0-rc.5`） |
+| 工作区版本 | `1.0.0-rc.5` |
 | 正式 1.0.0 门 | 改到 **rc.5 完成之后** |
 
 仍禁止：TUN、cgroup、打补丁的引擎、用户可见 `backend=`、iptables/fwmark 兜底、LAN/热点第三入口、物理口 TCX。失败仍是 Direct，不回退 veth。热点是**新捕获身份**（源 IP/MAC / 转发），不在本 RC 开口。
@@ -109,7 +109,7 @@ BPF 分类器不再是数据面。产品二进制不再为一条走不到的路�
 | **4b** | 本路探索：TX→RX 目录、出接口语义、选中路径分段成本、投递调度（仍禁止钩子内 deliver） | 已落地 §0.6.56。目录为蓝图 §2.4。`[interfaces]` 从捕获语义删除（非空则 `interfaces_ignored`）。选中分段 ns 噪声内不可分。保持 `schedule_work` |
 | **5** | 设备套件对准唯一数据面 | 已落地 §0.6.57。SM-S9180 `PHASE_SUITES_OK`。Phase 3：无 `flxrs*`、`steal_ready`。Phase 5：`SET_BYPASS` 四分组。Phase 6：IPv4 origdst + UDP GSO 四段 + 官方引擎（uid 2000 IPv6 `ENETUNREACH` 打印跳过）。Phase 7：origdst、世代隔离、SIGKILL Direct。根因：`ENOENT` 重试、UDP `skb_gso_segment`、`publish_active` `SET_UIDS` |
 | **6** | 产品不再嵌入走不到的 BPF 分类器 | 已落地 §0.6.58。`FLUX_BUILD_BPF` 不是日用/`package` 前提。现行 `LiveControl` 不含 `flxrs0_ifindex`/`flxrs1_ifindex`。`fluxd check` 不再 `BPF_PROG_LOAD`。SM-S9180 `PHASE_SUITES_OK` |
-| **7** | 工作区命名 `1.0.0-rc.5` | `Cargo.toml` / `module.prop` 同源。不在本批改数据面 |
+| **7** | 工作区命名 `1.0.0-rc.5` | 已落地 §0.6.59。`Cargo.toml` / 派生 `module.prop` 同源。未改数据面 |
 
 ## 5 禁止（本 RC 最容易伪装成创新）
 
