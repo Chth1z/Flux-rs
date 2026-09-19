@@ -559,7 +559,7 @@ impl Manager {
         epoch
     }
 
-    /// The sole Phase 6 commit point. The LOCAL_OUT module must already hold
+    /// The sole `active=1` publication. The LOCAL_OUT module must already hold
     /// `/dev/fluxrs` with `steal_ready` before userspace `active=1`.
     ///
     /// `publish_inactive` `CLEAR_UIDS` so the switch window is Direct.

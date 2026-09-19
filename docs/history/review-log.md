@@ -1157,3 +1157,11 @@ SM-S9180 / `5.15.211-Qkernel-g7a72da9438` / KernelSU 3.3.0。安装前生产为 
 **实际：** 类别查表发生在 UID 命中之后、只在 `capture_all == 0` 时；默认配置零查表。名字仍不是身份。`last_active_iface` 是 clsact 语言，LOCAL_OUT 不因丢网卡而冻结偷包。
 
 **处置：** schema 增加 `[capture]`；`flux-core::egress` 纯函数分类；`SET_EGRESS_MAP`（6）先于收紧的 `SET_CAPTURE`（7）；`GET_STATUS` 追加到 80 字节（`0x8050_4604`）。关掉的类别 `NF_ACCEPT` + `miss_uplink`。`status` 投影三个布尔与 ifindex→类别表。§2.2.3(5)、§7 H2b、§11.2、§14.1、§24、§26、§27 就地改。热点键保留、本批不占 8 号 ioctl。批 1 设备库存仍缺 ADB。不实现 TCX。不回退 iptables。
+
+### 0.6.71 rc.7 批 4：投影遗留对齐 unique 路径（2026-09-19）
+
+**原说法：** `README.md` 与 `guide/introduction.md` 仍把 eBPF / `TC_ACT_UNSPEC` 写成活产品。`reactor::start_phase6_attachment` 名字是 TC 附着阶段。§26 仍有 `CurrentGenerationFault` / `StaleOrDuplicateFault`，等已删除的 BPF fault ring。`plan/implementation.md` §17.0.3 写 Phase 7 未跑、attach 在独立模块。
+
+**实际：** unique 捕获就绪只是 `/dev/fluxrs` + `steal_ready`。ringbuf 不是 epoll 源。SM-S9180 rc.6 已跑 Phase 7（§0.6.68）。leftover `flx_` 身份删除仍从 dump 证明，没有缩成名字匹配。
+
+**处置：** README / introduction 改到 `LOCAL_OUT` `.ko` 与 `NF_ACCEPT` Direct。函数改名为 `publish_when_kmod_ready`。两个 ringbuf 刺激与 `ClearLatchOnly` 从 §26 表和 `runtime.rs` 删除；§12.6 标明 leftover。§17.0.3 就手改到 Phase 7 已跑、kmod unique、leftover 在 `leftover.rs`。Linux clippy `-D warnings` 靠删除 `clone_on_copy` 与死刺激变绿，产品路径不加 `#[allow(dead_code)]`。批 1 设备库存与批 3 热点仍缺 ADB。不实现 TCX。不回退 iptables。

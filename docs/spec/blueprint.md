@@ -1730,6 +1730,8 @@ guard that fails for reasons no log will explain.
   the whole engine generation. The handler is idempotent per generation and
   state; an old or duplicate event only clears the latch and is ignored. Latches
   are cleared before a new generation activates.
+  **Leftover.** Unique capture has no ringbuf epoll source and no
+  `CurrentGenerationFault` stimulus; miss class is `GET_STATUS`.
 - The contract is **"no steady-state event storm"**, not exactly-once delivery.
 
 ## 7.5 The ingress algorithm, `flx_in` on `flxrs1`
@@ -3428,11 +3430,15 @@ implemented it MUST:
 
 ## 12.6 Consuming the ringbuf
 
-The `fault_events` map fd registers directly with `epoll`, because a ringbuf map
-fd supports `EPOLLIN`. Consumption is the `mmap`ed consumer and producer pages
-plus record-header parsing, roughly 80 lines, with no libbpf. Events are a fixed
-32 bytes, so the parsing is trivial and the fault path adds no dependency to a
-binary whose whole point is not having one.
+**Leftover identity, not a unique-path event source.** The `fault_events` map
+fd of a previous ZIP's `flx_` object still has this shape so leftover
+recognition can name it. Unique capture does not `mmap` a ringbuf, does not
+register one with epoll, and does not restart a generation from a fault
+record. Miss class is `GET_STATUS` (§7.4, §10.4, §26).
+
+The leftover consumer, if a dump still presents that map, is the `mmap`ed
+consumer and producer pages plus record-header parsing, roughly 80 lines, with
+no libbpf. Events are a fixed 32 bytes.
 
 ---
 
@@ -3977,8 +3983,6 @@ MUST NOT invent handling for it.
 | inotify: `packages.list` changed | ignore | re-parse | re-parse, then a policy transaction |
 | nl80211: connect, roam or disconnect | ignore | re-read the SSID set (§29.2); if it no longer pauses, attempt activation | re-read the SSID set; if it now pauses, publish `active=0`, stop the engine, go Inactive (§29.5); otherwise no action |
 | pidfd: engine exited | should not occur | record, restart with backoff | publish `active=0`, restart with backoff, new generation |
-| ringbuf: current-generation fault | should not occur | clear the latch | publish `active=0`, restart the generation |
-| ringbuf: old-generation or duplicate fault | ignore | ignore | **clear the latch and ignore** — the handler is idempotent per generation |
 | timerfd: debounce expired | — | run the pending convergence | same |
 | timerfd: backoff expired | — | retry activation | retry starting the engine |
 | timerfd: readiness backoff | — | re-arm SOCK_DIAG ProbeReady | same |
@@ -3988,7 +3992,7 @@ MUST NOT invent handling for it.
 **Four invariants:**
 
 1. **The only way into `Active`** is userspace `active=1` of §8.7 step 10 (after `SET_LISTENERS`), and **the first action on leaving `Active`** is always clearing UIDs / publishing `active=0`. There is no other path in either direction, which is what lets every other rule reason about `active` without enumerating cases.
-2. **A policy transaction never changes the top-level state** (§10.5, D5). Only an engine generation switch, **core** topology drift, or the engine exiting leaves `Active`.
+2. **A policy transaction never changes the top-level state** (§10.5, D5). Only an engine generation switch, **core** topology drift, or the engine exiting leaves `Active`. There is no BPF fault-ring stimulus: unique miss class is `GET_STATUS`.
 3. **Events arriving during a transaction are neither dropped nor recursed into.** Record them in a pending set and consume them in one convergence after the current transaction ends. Re-entering the reactor from inside a transaction is forbidden.
 4. **Capture-side drift MUST be handled locally and MUST NOT escalate into a
    global transaction.** The table gives capture-side and core drift separate
@@ -4478,8 +4482,9 @@ to nothing; an empty list MUST cost no generic netlink traffic.
 ## 29.6 What the existing event sources already cover
 
 Flux's event sources all sit on one epoll: signalfd, inotify, rtnetlink, generic
-netlink for `nl80211`, pidfd, ringbuf, timerfd, the control socket and the
-subscription worker's eventfd (§10.4). The automation below adds **no new
+netlink for `nl80211`, pidfd, timerfd, the control socket and the
+subscription worker's eventfd (§10.4). The leftover BPF ringbuf is not among
+them. The automation below adds **no new
 mechanism** — each item connects an event already being watched to a behaviour
 the user can observe.
 

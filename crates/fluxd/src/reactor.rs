@@ -9,7 +9,7 @@
 //! Domain FSMs live in `engine`, `control` and `subscription`. This file turns
 //! epoll into Stimulus, asks the Planner for Commands, and executes them.
 //!
-//! Phase 6 publishes `active=1` only after policy preparation, four verified
+//! `active=1` is published only after policy preparation, four verified
 //! engine sockets and a live LOCAL_OUT module (`steal_ready`).
 //!
 //! Convergence is non-reentrant by construction: the loop is single-threaded,
@@ -39,8 +39,6 @@ use crate::logger::Logger;
 use crate::netlink::sock_diag::{dump_retryable, ProbeReady, ProbeStep};
 use crate::supervisor::{BACKOFF_RESET_AFTER, BACKOFF_STEPS, LOCK_HELD_EXIT_CODE};
 use crate::watch::{WatchAction, WatchSet};
-#[cfg(test)]
-use flux_core::abi::{FaultEvent, FaultKey, FaultReason};
 use flux_core::config::{FluxConfig, ListMode, NodeConfig};
 use flux_core::control_wire::{
     counter_hints, Counters, EngineStatus, Request, Response, RootManagerStatus, SsidStatus, State,
@@ -127,7 +125,7 @@ struct Reactor {
     next_control_token: u64,
     engine: Option<EngineChild>,
     engine_transaction: Option<EngineTransaction>,
-    /// A socket-ready child waiting for the Phase 6 active commit.
+    /// A socket-ready child waiting for kmod-ready `active=1` publication.
     activation_role: Option<WaitRole>,
     /// SOCK_DIAG ProbeReady while Waiting. Dropped on promote, fail, or cancel.
     diag_probe: Option<ProbeReady>,
@@ -580,7 +578,7 @@ impl Reactor {
             }
         } else if self.topology_changed {
             // Topology debounce stays capture-side until change_type exists
-            // (batch 6). Core freeze remains the engine-exit / fault / disable
+            // (batch 6). Core freeze remains the engine-exit / disable
             // paths. Mis-classifying core as capture-side must not PublishInactive.
             Stimulus::CaptureSideDrift
         } else {
@@ -1432,14 +1430,14 @@ impl Reactor {
         self.engine_line.clear();
     }
 
-    fn start_phase6_attachment(&mut self, params: engine_config::EngineParams) {
+    fn publish_when_kmod_ready(&mut self, params: engine_config::EngineParams) {
         let activating = self.activation_role.is_some() || !self.dataplane.status().active;
         if activating {
             if let Err(error) =
                 self.dataplane
                     .prepare_generation(params.generation, params.port_v4, params.port_v6)
             {
-                self.fail_phase6_activation("inactive control publication", error);
+                self.fail_active_publication("inactive control publication", error);
                 return;
             }
         }
@@ -1448,11 +1446,11 @@ impl Reactor {
             return;
         }
         if activating || !self.dataplane.status().active {
-            self.finish_phase6_activation();
+            self.finish_active_publication();
         }
     }
 
-    fn finish_phase6_activation(&mut self) {
+    fn finish_active_publication(&mut self) {
         let candidate_generation = match self.activation_role.as_ref() {
             Some(WaitRole::Candidate(plan)) => Some(plan.generation),
             _ => None,
@@ -1480,7 +1478,7 @@ impl Reactor {
             }
         }
         if let Err(error) = self.dataplane.publish_active() {
-            self.fail_phase6_activation("active control publication", error);
+            self.fail_active_publication("active control publication", error);
             return;
         }
         let Some(child) = self.engine.as_ref() else {
@@ -1488,7 +1486,7 @@ impl Reactor {
                 code: "engine_not_ready".to_string(),
                 detail: "LOCAL_OUT became ready without a supervised engine child".to_string(),
             };
-            self.fail_phase6_activation("activation commit", error);
+            self.fail_active_publication("activation commit", error);
             return;
         };
         self.generations.commit(child.params.generation);
@@ -1529,7 +1527,11 @@ impl Reactor {
         }
     }
 
-    fn fail_phase6_activation(&mut self, operation: &str, error: crate::dataplane::DataplaneError) {
+    fn fail_active_publication(
+        &mut self,
+        operation: &str,
+        error: crate::dataplane::DataplaneError,
+    ) {
         let detail = format!("{operation} failed: {error}");
         let engine_error = EngineError::Io(io::Error::other(detail.clone()));
         self.record_dataplane_error(operation, error);
@@ -1849,11 +1851,11 @@ impl Reactor {
         self.topology_changed = false;
 
         // A socket-ready candidate can legitimately wait with active=0 while
-        // the device has no upstream. A later rtnetlink event must resume its
-        // TC phase instead of being trapped behind `convergence_busy()`.
+        // the module is not yet live. A later rtnetlink event must resume
+        // publication instead of being trapped behind `convergence_busy()`.
         if self.activation_role.is_some() {
             if let Some(params) = self.engine.as_ref().map(|child| child.params) {
-                self.start_phase6_attachment(params);
+                self.publish_when_kmod_ready(params);
             }
             return;
         }
@@ -1888,7 +1890,7 @@ impl Reactor {
                 self.subscription.pending = None;
             }
             if let Some(params) = self.engine.as_ref().map(|child| child.params) {
-                self.start_phase6_attachment(params);
+                self.publish_when_kmod_ready(params);
             }
             return;
         }
@@ -2485,13 +2487,13 @@ impl Reactor {
         disarm_timer(&self.engine_timer);
         let params = child.params;
         self.logger.log(&format!(
-            "generation {}: 4/4 sockets verified by pid+inode; waiting for Phase 6 commit (pid {}, starttime {})",
+            "generation {}: 4/4 sockets verified by pid+inode; waiting for kmod-ready publish (pid {}, starttime {})",
             child.params.generation, child.pid, child.start_time
         ));
         self.engine = Some(child);
         self.activation_role = Some(role);
         self.engine_cancel_requested = false;
-        self.start_phase6_attachment(params);
+        self.publish_when_kmod_ready(params);
     }
 
     fn begin_candidate_failure(&mut self, mut plan: SwitchPlan, error: EngineError) {
@@ -3579,7 +3581,7 @@ impl Reactor {
             root_manager: self.root_manager.clone(),
             engine: engine_status,
             policy: self.dataplane.status().policy,
-            ssid: self.ssid_status.clone(),
+            ssid: self.ssid_status,
             capture: self.dataplane.status().capture,
             uplinks: self.dataplane.status().uplinks.clone(),
             counters,
@@ -3636,27 +3638,6 @@ fn clean_manager_value(value: Option<String>, fallback: &str) -> String {
                 })
         })
         .unwrap_or_else(|| fallback.to_string())
-}
-
-#[cfg(test)]
-fn fault_key(event: &FaultEvent) -> Option<FaultKey> {
-    let valid = event.generation != 0
-        && matches!(event.family, 4 | 6)
-        && matches!(event.protocol, value if value == libc::IPPROTO_TCP as u8 || value == libc::IPPROTO_UDP as u8)
-        && matches!(
-            event.reason,
-            value if value == FaultReason::EgressListener as u16
-                || value == FaultReason::IngressAssign as u16
-        )
-        && event.pad0 == 0
-        && event.pad1 == 0;
-    valid.then_some(FaultKey {
-        generation: event.generation,
-        family: event.family,
-        protocol: event.protocol,
-        reason: event.reason,
-        pad0: 0,
-    })
 }
 
 /// Whether a failed cold start should be retried on the backoff timer.
@@ -3916,48 +3897,5 @@ mod tests {
             clean_manager_value(Some("x".repeat(65)), "unknown"),
             "unknown"
         );
-    }
-
-    #[test]
-    fn fault_records_are_validated_before_they_drive_recovery() {
-        let valid = FaultEvent {
-            generation: 7,
-            family: 4,
-            protocol: libc::IPPROTO_TCP as u8,
-            reason: FaultReason::EgressListener as u16,
-            pad0: 0,
-            seq: 0,
-            pad1: 0,
-        };
-        assert_eq!(
-            fault_key(&valid),
-            Some(FaultKey {
-                generation: 7,
-                family: 4,
-                protocol: libc::IPPROTO_TCP as u8,
-                reason: FaultReason::EgressListener as u16,
-                pad0: 0,
-            })
-        );
-
-        for malformed in [
-            FaultEvent {
-                generation: 0,
-                ..valid
-            },
-            FaultEvent { family: 5, ..valid },
-            FaultEvent {
-                protocol: libc::IPPROTO_ICMP as u8,
-                ..valid
-            },
-            FaultEvent {
-                reason: 99,
-                ..valid
-            },
-            FaultEvent { pad0: 1, ..valid },
-            FaultEvent { pad1: 1, ..valid },
-        ] {
-            assert_eq!(fault_key(&malformed), None);
-        }
     }
 }

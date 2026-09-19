@@ -1,7 +1,8 @@
 # Flux-rs
 
-Flux-rs is transparent per-app proxying for rooted Android, implemented with
-eBPF and an **unmodified** official
+Flux-rs is transparent per-app proxying for rooted Android: a GKI-line
+`LOCAL_OUT` kernel module classifies packets by socket UID and hands the apps
+you picked to an **unmodified** official
 [sing-box](https://github.com/SagerNet/sing-box) binary. It does not create a
 VPN, alter packets' IP addresses or ports, or take over traffic from apps you
 did not select.
@@ -15,29 +16,27 @@ did not select.
 
 ## What it does
 
-For each packet leaving a supported physical interface, Flux reads the owning
-socket UID. A selected app is redirected, without L3/L4 rewriting, to four
-sing-box TProxy listeners. Unselected apps, fixed and user bypass destinations,
-and unsupported interfaces continue through Android's normal classifier chain.
+For each packet leaving a local socket (`NF_INET_LOCAL_OUT`), Flux reads the
+owning socket UID. A selected app is redirected, without L3/L4 rewriting, to
+four sing-box TProxy listeners. Unselected apps and fixed or user bypass
+destinations stay `NF_ACCEPT`: Android continues as if Flux were not installed.
 
 The failure boundary is deliberately exact:
 
-- Before a TCP socket or UDP datagram is admitted, a missing capability,
-  listener, interface attachment, valid snapshot, or supported packet layout
-  means **Direct** (`TC_ACT_UNSPEC`). Android's CLAT and OEM filters still run.
-- After a TCP socket has been admitted as captured, an internal failure drops
-  that packet instead of silently leaking the connection to its real
-  destination. Already-admitted TCP is therefore not promised fail-open.
+- Before `NF_STOLEN`, a missing live flag, UID miss, bypass hit, missing
+  listener, unsupported packet layout, or a `[capture]` uplink turned off
+  means **Direct** (`NF_ACCEPT`).
+- After a TCP socket has been stolen, an internal failure drops that packet
+  instead of silently leaking the connection to its real destination.
+  Already-stolen TCP is therefore not promised fail-open.
 - An engine event-loop livelock while its listeners remain present cannot be
   detected. There is no heartbeat or active connectivity probe.
 
-Flux does not attach to VPN/TUN devices, bridge or tethering traffic, cgroup
-hooks, or forwarded/LAN ingress. It does not modify netd fwmarks, replace AOSP
-BPF programs, flush system qdiscs/rules, inject broad SELinux policy, or ship a
-Flux WebUI. Flux does not need to be the first classifier in a dump: each
-attachment must pass identity, ordering, and live reachability verification.
-An OEM chain that makes the Flux filter unreachable leaves only that interface
-Direct with a specific reason in `status`.
+Flux does not occupy the system VPN slot, attach cgroup hooks, rewrite
+addresses, flush system qdiscs/rules, inject broad SELinux policy, or ship a
+Flux WebUI. Hotspot / tethering capture is off by default (`[capture] hotspot`).
+Selected packets are stolen before they would enter a system VPN TUN; that
+composition has no switch.
 
 ## Requirements
 
@@ -47,7 +46,7 @@ Direct with a specific reason in `status`.
 | CPU | arm64/aarch64 |
 | Kernel floor | 5.15 |
 | Base page | exactly 4096 bytes |
-| Runtime | initial Android network namespace and the required BPF/TC/veth/RPDB capabilities |
+| Runtime | initial Android network namespace; `finit_module` of the GKI-line `.ko` |
 
 The version and kernel floor are courtesy filters, not capability proof.
 Activation performs the real operations and stays `Inactive`/Direct on the
@@ -89,14 +88,12 @@ captured traffic is routed.
   or another delegated process belongs to that process and is not captured for
   the requesting app. System DNS is the documented `fchown()` exception.
 - A selected VPN provider's outer socket may itself be selected; Flux warns but
-  does not try to infer intent. Traffic already routed through a VPN TUN is
-  excluded.
+  does not try to infer intent. Selected apps never reach that TUN.
 - An app's explicit Android network identity is not inherited by sing-box's
   new root-owned outbound socket. Official sing-box outbound controls remain
   the user's responsibility.
-- VLAN/QinQ, unknown link layouts, unverified CLAT ordering, and interfaces
-  shadowed by an OEM filter remain Direct. Support is proven at runtime, not by
-  a device-model whitelist.
+- Unsupported packet layouts stay Direct (`miss_prepare`). Support is proven at
+  runtime, not by a device-model whitelist.
 
 ## Install and first use
 
@@ -111,15 +108,17 @@ with inotify, so toggling the module takes effect immediately instead of at the
 next boot, and there is no separate switch file, no `action.sh` and no second
 place to look. `fluxd enable` / `fluxd disable` write the same file. The
 manager's module description doubles as a live status readout, for example
-`🥰 [RUNNING] PID: 1234 · 黑名单 · 排除清单 3 项 · rmnet_data0`.
+`🥰 [RUNNING] PID: 1234 · 黑名单 · 排除清单 3 项`.
 This reports local capture readiness, not Internet connectivity.
 
 Configuration responsibilities are separate:
 
-- `/data/adb/flux-rs/config/flux.toml` — which apps, which destinations, which
-  interfaces and which Wi-Fi networks, each as a mode plus a list, along with
-  the ordered `nodes.sources` list. All four selection dimensions default to
-  an empty blacklist; use an explicit whitelist to select only named apps.
+- `/data/adb/flux-rs/config/flux.toml` — which apps, which destinations and
+  which Wi-Fi networks, each as a mode plus a list; which uplinks to capture
+  (`[capture]` wifi / cellular / hotspot); and the ordered `nodes.sources`
+  list. Apps, CIDR and SSID default to an empty blacklist; use an explicit
+  whitelist to select only named apps. Capture defaults to wifi and cellular
+  on, hotspot off.
 - `/data/adb/flux-rs/config/advanced.toml` — optional fetch, refinement, group
   matching and daemon-log retention policy. Omitted settings use built-in defaults.
 - `/data/adb/flux-rs/config/template.json` — the sing-box configuration
@@ -212,8 +211,8 @@ and `--raw` disables address redaction with a warning.
 Dependency versions are not pinned. Rust follows `stable`, Cargo requirements
 are open, and `Cargo.lock` is a local generated resolution; `cargo update`
 refreshes it. Packaging resolves the latest stable official sing-box once per
-operation and uses the configured NDK. The BPF ABI remains an explicit
-compatibility contract. Packaging has one entry point and an explicit file allowlist.
+operation and uses the configured NDK. The leftover BPF ABI remains the identity contract for deleting old `flx_`
+objects on upgrade. Packaging has one entry point and an explicit file allowlist.
 
 ```sh
 cargo test --workspace

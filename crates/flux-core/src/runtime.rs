@@ -68,10 +68,6 @@ pub enum Stimulus {
     SsidResume,
     /// pidfd: the engine child exited.
     EngineExited,
-    /// Ringbuf event for the committed generation.
-    CurrentGenerationFault,
-    /// Ringbuf event for an old generation, or a duplicate.
-    StaleOrDuplicateFault,
     /// Trailing debounce timer.
     DebounceExpired,
     /// Crash/retry backoff timer.
@@ -82,9 +78,9 @@ pub enum Stimulus {
     Sighup,
     /// `SIGTERM` / `SIGINT`.
     Sigterm,
-    /// Phase 6 published `active=1`.
+    /// kmod published `active=1`.
     ActivationCommitted,
-    /// Phase 6 or candidate start failed before commit.
+    /// Activation or a candidate start failed before commit.
     ActivationFailed,
     /// The engine child has been reaped while stopping.
     EngineStopped,
@@ -123,8 +119,6 @@ pub enum CommandKind {
     ReparseThenPolicy,
     /// Restart the engine with the crash backoff.
     RestartWithBackoff,
-    /// Clear the fault latch; do not restart.
-    ClearLatchOnly,
     /// Consume the pending event set in one convergence.
     RunPendingConvergence,
     /// Retry activation / engine start.
@@ -357,20 +351,6 @@ pub fn step(phase: Phase, stimulus: Stimulus) -> Step {
             ],
         ),
 
-        (Phase::Disabled, Stimulus::CurrentGenerationFault) => unexpected(phase),
-        (Phase::Stopping | Phase::Inactive | Phase::Paused, Stimulus::CurrentGenerationFault) => {
-            with(phase, &[CommandKind::ClearLatchOnly])
-        }
-        (Phase::Activating | Phase::Active, Stimulus::CurrentGenerationFault) => with(
-            Phase::Inactive,
-            &[
-                CommandKind::PublishInactive,
-                CommandKind::RestartWithBackoff,
-            ],
-        ),
-
-        (_, Stimulus::StaleOrDuplicateFault) => with(phase, &[CommandKind::ClearLatchOnly]),
-
         (Phase::Disabled | Phase::Stopping, Stimulus::DebounceExpired) => stay(phase),
         (_, Stimulus::DebounceExpired) => with(phase, &[CommandKind::RunPendingConvergence]),
 
@@ -414,7 +394,7 @@ pub fn freezes_capture(commands: &[CommandKind]) -> bool {
 
 impl CommandKind {
     /// True when the adapter should run the shared dataplane/engine executor.
-    /// Freeze, stop, exit, latch-clear and SOCK_DIAG recheck are not this.
+    /// Freeze, stop, exit and SOCK_DIAG recheck are not this.
     pub fn needs_converge(self) -> bool {
         matches!(
             self,
@@ -445,11 +425,11 @@ pub struct Observation {
     pub ssid_paused: bool,
     /// A supervised engine child exists.
     pub engine_present: bool,
-    /// BPF control leaf `active==1`.
+    /// Userspace has published kmod `active=1`.
     pub dataplane_active: bool,
-    /// Socket-ready child waiting for the Phase 6 commit.
+    /// Socket-ready child waiting for kmod-ready `active=1` publication.
     pub awaiting_commit: bool,
-    /// An engine transaction or TC verification is in flight.
+    /// An engine transaction is in flight.
     pub convergence_busy: bool,
 }
 
@@ -772,7 +752,7 @@ mod tests {
     }
 
     #[test]
-    fn engine_exit_and_faults() {
+    fn engine_exit() {
         assert_eq!(
             commands_of(Phase::Disabled, Stimulus::EngineExited),
             vec![CommandKind::IgnoreUnexpected]
@@ -788,21 +768,6 @@ mod tests {
         let from_active = step(Phase::Active, Stimulus::EngineExited);
         assert_eq!(from_active.phase, Phase::Inactive);
         assert!(freezes_capture(&from_active.commands));
-        assert_eq!(
-            commands_of(Phase::Inactive, Stimulus::CurrentGenerationFault),
-            vec![CommandKind::ClearLatchOnly]
-        );
-        let fault = step(Phase::Active, Stimulus::CurrentGenerationFault);
-        assert_eq!(fault.phase, Phase::Inactive);
-        assert!(freezes_capture(&fault.commands));
-        assert_eq!(
-            commands_of(Phase::Active, Stimulus::StaleOrDuplicateFault),
-            vec![CommandKind::ClearLatchOnly]
-        );
-        assert!(!freezes_capture(&commands_of(
-            Phase::Active,
-            Stimulus::StaleOrDuplicateFault
-        )));
     }
 
     #[test]
@@ -1047,7 +1012,6 @@ mod tests {
         ));
         assert!(CommandKind::PublishEgressMap.needs_converge());
         assert!(!CommandKind::PublishInactive.needs_converge());
-        assert!(!CommandKind::ClearLatchOnly.needs_converge());
         let (_, next) = plan(model, Stimulus::Reload);
         assert_eq!(next[0].id, CommandId(2));
         assert_eq!(next[1].id, CommandId(3));

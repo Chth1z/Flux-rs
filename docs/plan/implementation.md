@@ -8,7 +8,7 @@
 
 ## 17.0 当前实施状态（2026-09-19）
 
-**1.0.0-rc.4 把「如何把原包交给官方 sing-box」做成唯一数据面。** rc.5 在这条路上完善并挖掉旧 TC 故事。rc.6 把 `.ko` 之后的架构收成准入 / 交付 / 引擎 / 粘合四个面，工作区版本是 `1.0.0-rc.6`。所有者 2026-09-18 锁定 C13：捕获钩子为 `NF_INET_LOCAL_OUT` 的 `.ko`，`insmod` 失败则 Direct，不回退 veth。所有者 2026-09-19 锁定：删除 `[interfaces]`（出现即失败，无兼容键）；不买上行类别；选中 App 与系统 VPN 不叠加且无开关。正式 1.0.0 仍走远端 CI、候选 ZIP 的 §20、三管理器 smoke。SM-S9180 已跑 rc.6 全量实机套件（§0.6.68）。**1.0.0-rc.7 已立案**：计划是 `docs/plan/rc7.md`，立案记录 §0.6.69，工作区版本仍是 `1.0.0-rc.6`（rc.7 在该计划最后一批才命名）。所有者 2026-09-19 锁定该轮 GOV-1.2：把「勾选 App 的流量」扩成三个捕获身份，用 `[capture]` 的 `wifi` / `cellular` / `hotspot` 三个角色布尔表达（缺席即 `true`/`true`/`false`，未知键与非布尔解析失败并点名）；机制是 kmod 在 UID 命中之后看出口类别（新 `H2b`，`H0`–`H4` 含义不变），关掉的类别是 `NF_ACCEPT` + `miss_uplink`；使用者不写网卡名，`[interfaces]` 仍出现即失败；热点走只读探针优先，为真则在同一 `.ko` 上加第二只 `nf_hook_ops` 与两个 tether inbound，为假则写永久边界、不挂假钩子；不为造出 FORWARD 而关 tether offload；VPN 仍是边界。批 2 已把 `[capture]` wifi/cellular、H2b 与 `SET_EGRESS_MAP`/`SET_CAPTURE` 写进合同与代码（§0.6.70）。热点仍等批 1 探针结论。不实现 TCX、WebUI、默认控制面、校园网自动旁路；不把 iptables TPROXY 当第二条热路径。
+**1.0.0-rc.4 把「如何把原包交给官方 sing-box」做成唯一数据面。** rc.5 在这条路上完善并挖掉旧 TC 故事。rc.6 把 `.ko` 之后的架构收成准入 / 交付 / 引擎 / 粘合四个面，工作区版本是 `1.0.0-rc.6`。所有者 2026-09-18 锁定 C13：捕获钩子为 `NF_INET_LOCAL_OUT` 的 `.ko`，`insmod` 失败则 Direct，不回退 veth。所有者 2026-09-19 锁定：删除 `[interfaces]`（出现即失败，无兼容键）；不买上行类别；选中 App 与系统 VPN 不叠加且无开关。正式 1.0.0 仍走远端 CI、候选 ZIP 的 §20、三管理器 smoke。SM-S9180 已跑 rc.6 全量实机套件（§0.6.68）。**1.0.0-rc.7 已立案**：计划是 `docs/plan/rc7.md`，立案记录 §0.6.69，工作区版本仍是 `1.0.0-rc.6`（rc.7 在该计划最后一批才命名）。所有者 2026-09-19 锁定该轮 GOV-1.2：把「勾选 App 的流量」扩成三个捕获身份，用 `[capture]` 的 `wifi` / `cellular` / `hotspot` 三个角色布尔表达（缺席即 `true`/`true`/`false`，未知键与非布尔解析失败并点名）；机制是 kmod 在 UID 命中之后看出口类别（新 `H2b`，`H0`–`H4` 含义不变），关掉的类别是 `NF_ACCEPT` + `miss_uplink`；使用者不写网卡名，`[interfaces]` 仍出现即失败；热点走只读探针优先，为真则在同一 `.ko` 上加第二只 `nf_hook_ops` 与两个 tether inbound，为假则写永久边界、不挂假钩子；不为造出 FORWARD 而关 tether offload；VPN 仍是边界。批 2 已把 `[capture]` wifi/cellular、H2b 与 `SET_EGRESS_MAP`/`SET_CAPTURE` 写进合同与代码（§0.6.70）。批 4 已把 README / `introduction.md` 从活着的 eBPF·TC 说法改到 `LOCAL_OUT` `.ko`，并把 `start_phase6_attachment` 与等不到的 ringbuf 刺激删到事实（§0.6.71）。热点仍等批 1 探针结论。不实现 TCX、WebUI、默认控制面、校园网自动旁路；不把 iptables TPROXY 当第二条热路径。
 
 | 范围 | 当前状态 | 主要证据 |
 |---|---|---|
@@ -21,7 +21,7 @@
 | 1.0.0-rc.4 | 批 0–6b 通过并在 SM-S9180 全日用安装；批 7 工作区命名未做 | `docs/plan/rc4.md`；§0.6.32–0.6.49。S6 为本机 dst 投递。日用路径已切到唯一 LOCAL_OUT（§0.6.48） |
 | 1.0.0-rc.5 | 批 0–7 落地。工作区版本 `1.0.0-rc.5`（`versionCode` 10000005）。合同已折 LOCAL_OUT（§0.6.54）；`miss_*` 分计数（§0.6.55）；TX→RX 目录与 `[interfaces]` 非捕获门（§0.6.56）；设备套件在 SM-S9180 对准唯一数据面（§0.6.57）；产品不再嵌入 BPF 分类器（§0.6.58）；命名 §0.6.59 | `docs/plan/rc5.md` |
 | 1.0.0-rc.6 | 批 0–6 落地。工作区版本 `1.0.0-rc.6`（`versionCode` 10000006）。GOV-1.2 已锁；观察收口（§0.6.62）；拆 attachment（§0.6.63）；删 `[interfaces]`（§0.6.64）；`bpf/` leftover（§0.6.65）；命名与 clippy（§0.6.66）；命名 §0.6.67。SM-S9180 `PHASE_SUITES_OK` 且日用 Active（§0.6.68） | `docs/plan/rc6.md` |
-| 1.0.0-rc.7 | **批 0 立案；批 1 只读探针脚本已入库、设备库存未跑（当时无 ADB）；批 2 出口类别与 `[capture]` 已落地。** 批 3 热点或永久边界、批 4 投影遗留、批 5 设备、批 6 命名未做。工作区仍是 `1.0.0-rc.6` | `docs/plan/rc7.md`；§0.6.69、§0.6.70 |
+| 1.0.0-rc.7 | **批 0 立案；批 1 只读探针脚本已入库、设备库存未跑（当时无 ADB）；批 2 出口类别与 `[capture]` 已落地；批 4 投影遗留已落地。** 批 3 热点或永久边界、批 5 设备、批 6 命名未做。工作区仍是 `1.0.0-rc.6` | `docs/plan/rc7.md`；§0.6.69、§0.6.70、§0.6.71 |
 | 发布剩余 | **尚未具备正式发布结论** | §20 验收见 §17.0.3；签在 rc.7 完成之后 |
 | rc.3 主题 | 批 0–7 已落地（合同、TrustedSnapshot、开关三态、WatchSet、ProbeReady、PolicyEpoch 双 bank、Planner Commands、EngineSpec cwd、CLI 退出码、订阅批次预算、typed map、l3_end 解析、fragment 计数名、freeze 清单、诊断 canary）；批 8 可选、未做 | `docs/plan/rc3.md` |
 
@@ -31,31 +31,31 @@ rc.2 按 PHIL-1/2/4 与蓝图 §5：不为单一实现预建 trait；非法生�
 
 ### 17.0.2 现行合同与当前实现的差距
 
-rc.1 的产品缺口已处理。本轮把 §26 收成纯函数、reactor 降为 epoll 适配器、clsact attach 收成模块、ingress 已建立/分片走 I1b。校园网仍只有现象记录，没有现场根因，不写进本版合同。I1b 已在 SM-S9180 / 5.15.211 经 Phase 4 `Runtime::load_embedded` 过 verifier；远端 CI 与候选 ZIP 的 §20 仍是正式 1.0.0 的签署门。
+unique 捕获是 `LOCAL_OUT` `.ko` + `sk_uid` + 内核 `nf_tproxy`。§26 在 `flux-core`；reactor 是 epoll 适配器。leftover `flx_` 身份删除仍从内核 dump 证明（`leftover.rs`），产品 `fluxd` 不嵌入分类器。校园网仍只有现象记录，没有现场根因，不写进本版合同。远端 CI 与候选 ZIP 的 §20 仍是正式 1.0.0 的签署门。
 
 ### 17.0.3 1.0.0 候选审核与发布验收
 
-**签署放在远端 CI 与设备 §20 之后。** 取舍标准不变：优先消除重复真相和无效状态。远端 CI、候选 ZIP 真机 §20、三管理器 smoke 仍是发布门，不是已落地的 rc.6 各批。WSL 本地通过不等于远端 CI；旧设备记录不等于这个候选已通过。rc.3 的控制面加深保留；rc.4 的唯一数据面不拆掉重做。
+**签署放在远端 CI 与设备 §20 之后。** 取舍标准不变：优先消除重复真相和无效状态。远端 CI、候选 ZIP 真机 §20、三管理器 smoke 仍是发布门，不是已落地的 rc.6 / 进行中的 rc.7 各批。WSL 本地通过不等于远端 CI；旧设备记录不等于这个候选已通过。rc.3 的控制面加深保留；rc.4 的唯一数据面不拆掉重做。
 
 | §20 条目 | 当前结论 | 发布前剩余动作 |
 |---|---|---|
-| 1、6：真实引擎原目的地址 | 本树 Phase 6 双栈 origdst 通过；见 §0.6.19、§0.6.27 | 对 rc.3 候选 ZIP 重跑 |
-| 2：仓库结构 | 三个 crate；§26 在 flux-core；attach 在独立模块 | 审核本次模块调整 |
+| 1、6：真实引擎原目的地址 | 本树 Phase 6 双栈 origdst 通过；SM-S9180 rc.6 套件再证（§0.6.68） | 对签署候选 ZIP 重跑 |
+| 2：仓库结构 | 三个 crate；§26 在 flux-core；unique path 是 kmod；leftover 身份删除在 `leftover.rs` | 审核本次模块调整 |
 | 3：官方引擎来源 | rc.1 解析 1.14.1 的路径保留 | 正式版本按同一路径重新解析 |
 | 4：页大小 | 4 KiB 产品边界保留 | 正式发布说明由所有者审核 |
-| 5：未选 UID 热路径 | E1 未改 | 候选真机短时 sanity check |
-| 7：故障与已准入流 | 本树 Phase 6 含 DRAINING；未跑 Phase 7 | 候选重跑 Phase 6–7，含 ingress 快路径 |
-| 8：系统共存 | 内核对象管理策略未改 | 候选设备前后枚举 diff |
+| 5：未选 UID 热路径 | E1 未改（UID 未命中即 `NF_ACCEPT`，零 L3） | 候选真机短时 sanity check |
+| 7：故障与已准入流 | SM-S9180 Phase 7 origdst / 世代隔离 / SIGKILL 后 Direct（§0.6.68） | 签署候选 ZIP 重跑 Phase 6–7。ingress 快路径是 leftover 身份，不是 unique 捕获 |
+| 8：系统共存 | leftover 身份删除策略未改；unique 捕获不挂物理口 TC | 候选设备前后枚举 diff |
 | 9：卸载与残留 | 安装路径未改 | 候选卸载并重启后的残留检查 |
-| 10：三个管理器 | KernelSU 上 rc.3 开发 ZIP 升级通过（§0.6.29） | Magisk、APatch 各一次 smoke |
-| 11：可复现打包 | rc.1 双构建通过 | rc.3 冻结清单后再跑两次干净打包 |
+| 10：三个管理器 | KernelSU 上 rc.6 开发覆盖通过（§0.6.68） | Magisk、APatch 各一次 smoke |
+| 11：可复现打包 | rc.1 双构建通过 | 冻结清单后再跑两次干净打包 |
 | 12：DNS 精度 | 历史 Q9 可查 | 候选验证被选与未选 DNS |
 | 13：用户边界说明 | 词表不因投影合并而改 | 所有者审核对外表述 |
-| 14：实现差距 | rc.3 加深核心，不扩产品 | 所有者审核最终分支及设备验证 |
+| 14：实现差距 | rc.7 扩捕获身份，不扩 WebUI / 默认控制面 | 所有者审核最终分支及设备验证 |
 
 审核通过后的顺序：
 
-1. 授权在测试设备安装候选，补齐上表设备证据。本树 I1b 已在 5.15.211 过 verifier；候选 ZIP 仍要重跑 §20（§15.1）。
+1. 授权在测试设备安装候选，补齐上表设备证据。本树 unique path 已在 SM-S9180 跑 Phase 3/5/6/7（§0.6.68）；候选 ZIP 仍要重跑 §20（§15.1）。
 2. 在 workspace manifest 提升到 `1.0.0`，更新经审核的发布说明；不增加依赖版本锁。
 3. 在最终提交上跑适用门禁和两次干净打包。
 4. 由所有者确定推送、签名 tag 和正式发布时机。

@@ -1,4 +1,4 @@
-//! Unique dataplane: LOCAL_OUT `fluxrs.ko`, leftover veth cleanup, Phase 6 arm.
+//! Unique dataplane: LOCAL_OUT `fluxrs.ko`, leftover veth cleanup, arm steal.
 //!
 //! Capture is the GKI-line module (`kmod/`). This module still speaks typed
 //! rtnetlink so a cold start can delete leftover `flxrs*` / pref-100 objects
