@@ -1133,3 +1133,11 @@ SM-S9180 / `5.15.211-Qkernel-g7a72da9438` / KernelSU 3.3.0。安装前生产为 
 **实际：** `[workspace.package] version` 改为 `1.0.0-rc.6`；`versionCode` 仍由公式派生（`10000006`）。`module.prop` 由该源生成，不另维护。未创建 Git tag、未推送、未签署正式 `1.0.0`。未改数据面。
 
 **处置：** 蓝图页眉、`plan/implementation.md` §17.0、`plan/rc6.md` 身份表、README 与 CHANGELOG 同步到该版本。正式 1.0.0 的 §20 仍在远端 CI 与设备验收之后。不实现 TCX。
+
+### 0.6.68 rc.6：SM-S9180 全量实机验收（2026-09-19）
+
+**原说法：** rc.6 批 0–6 只跑宿主门禁；全量实机测试放在命名之后。日用 `flux.toml` 若仍有 `[interfaces]`，解析失败并点名，但尚未在设备上兑现。
+
+**实测：** SM-S9180 / 5.15.211-Qkernel / KernelSU。WSL 交叉编出工作区 `1.0.0-rc.6` 的 `fluxd` 与 stage-6 `fluxrs-android13-5.15.ko`，覆盖进已装模块。带 `[interfaces]` 的日用配置使 `check` 以 `flux_config_invalid` 点名失败，引擎不起、不装 `.ko`。删掉该表后 `reload` 为 Active（18 selected，4/4 sockets）。`device-phase-suites.sh`：Phase 3 kill-9 恢复且无 `flxrs*`；Phase 5 `SET_BYPASS` 四分组 `seen 0→1 / 1→1 / 1→1 / 1→2`；Phase 6 IPv4 origdst + UDP GSO + 官方 sing-box origdst（uid 2000 对文档前缀为 `ENETUNREACH`，IPv6 origdst 跳过并打印）；Phase 7 origdst、世代隔离、SIGKILL 后 `GET_STATUS` Direct。`PHASE_SUITES_OK`。恢复后 Active，`stolen` 上升，`miss_*` 为 0，无 `flxrs0`/`flxrs1`。未 nsenter、未 `setenforce 0`。未打 tag、未推送、未签署正式 `1.0.0`。
+
+**处置：** rc.6 宿主门禁与本机设备套件已兑现。正式 1.0.0 仍走远端 CI、候选 ZIP 的 §20、三管理器 smoke。不实现 TCX。不回退 iptables。
