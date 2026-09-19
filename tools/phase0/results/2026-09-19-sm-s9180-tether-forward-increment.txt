@@ -1,0 +1,63 @@
+########## 0. context
+probe: tools/phase0/tether-forward-observe.sh + tether-forward-snap.sh
+date: 2026-09-19
+device_host: SM-S9180 / 5.15.211-Qkernel / sdk 36 / Enforcing
+device_client: Lineage lilac (user build; no su). Clock was 2024-02-18;
+  set via IAlarmManager.setTime (service call alarm 2); auto_time=1.
+  Host and client then agreed on 2026-09-19 CST.
+blast: read-only. no SoftAP start/stop, no dumpsys on the host, no STOLEN,
+  no offload disable, no SSID/password change.
+redaction: no addresses, BSSID, or SSID in this file. Client was associated
+  to the host SoftAP (swlan0 /24, metered). WAN was cellular (wlan0 DOWN).
+
+########## 1. live topology (hotspot on)
+ip_forward: 1
+ip6_forward: 1
+downstream: swlan0 oper=up
+uplink: wlan0 DOWN; rmnet_ipa0 + rmnet_data0 carrying WAN
+bpf_tethering: present, 22 ents (same AOSP offload pins as the hotspot-off
+  inventory). Samsung semSmartHS swlan objects still pinned.
+
+########## 2. increment (host GET_STATUS-style counters, not a kmod hook)
+
+T0 10:09:13Z  baseline with hotspot already up
+  swlan0 rx_pkt=1242 tx_pkt=663
+  iptables FORWARD policy ACCEPT 26381 / 25396169
+  tetherctrl_FORWARD 26384 / 25396289
+  ip6tables FORWARD 304 / 23280
+  nf_conntrack_lines 580
+
+T1 10:09:47Z  after client ping -c 15 1.1.1.1 (15/15)
+  swlan0 rx_pkt=1376 (+134) tx_pkt=738 (+75)
+  rmnet_data0 rx +69 tx +184
+  rmnet_ipa0 rx +53 tx +169
+  iptables FORWARD 26457 (+76 pkts / +6425 B)
+  tetherctrl_FORWARD 26460 (+76)
+  ip6tables FORWARD 347 (+43; other v6 during the window)
+
+T2 10:10:13Z  after client ping6 -c 8 2001:4860:4860::8888 (8/7)
+  swlan0 rx_pkt=1467 (+91) tx_pkt=786 (+48)
+  iptables FORWARD 26487 (+30)
+  ip6tables FORWARD 378 (+31 pkts / +2354 B)
+
+T3 10:10:31Z  after client curl -I http://example.com -> HTTP/1.1 200
+  swlan0 rx_pkt=1540 (+73) tx_pkt=834 (+48)
+  iptables FORWARD 26517 (+30 pkts)
+  ip6tables FORWARD 400 (+22)
+  nf_conntrack_lines 553
+  conntrack tuples matching the swlan /24: 352 (grep -c; addresses not kept)
+
+########## 3. verdict
+Client ICMP and TCP through this SoftAP incremented iptables
+tetherctrl_FORWARD and ip6tables FORWARD in the same windows as swlan0
+and the cellular WAN. AOSP tether offload pins were present. Samsung IPA
+was the WAN. Packets were not hidden from netfilter FORWARD.
+
+iptables filter FORWARD is the xtables NF_INET_FORWARD hook. This is the
+batch-1 pass criterion: client packets reach NF_INET_FORWARD.
+
+Batch 3: write the second nf_hook_ops (independent ioctl/queue/counters)
+and the two tether inbounds. Do not skip the hook; do not disable offload.
+A counting-only probe hook was not required.
+
+OBS_OK. INCREMENT_OK. FORWARD_REACHED.

@@ -1173,3 +1173,11 @@ SM-S9180 / `5.15.211-Qkernel-g7a72da9438` / KernelSU 3.3.0。安装前生产为 
 **实测：** SM-S9180 / 5.15.211-Qkernel / sdk 36 / Enforcing。`ip_forward=0`，`ap0`/`swlan0`/`wlan1`/`rndis0`/`usb0`/`bt-pan` 均不存在。`/sys/fs/bpf/tethering/` 在热点关闭时仍挂着 AOSP offload map 与 8 个 `schedcls` 程序（钉于 2026-09-18 14:29）。`/sys/fs/bpf` 另有 Samsung `semSmartHS` 的 `swlan` 分类器对象，当时无对应 netdev。iptables `tetherctrl_FORWARD` 本机累计 IPv4 25864 包 / 约 25 MiB，IPv6 为 0——说明这一次开机里曾经有 IPv4 共享流量走过 iptables FORWARD，不能证明现在的新客户端流仍打到 `NF_INET_FORWARD`，也不能证明 IPA 把钩子上的包抽空。`nf_conntrack` 603 行，抽样不像热点客户端。未 `dumpsys`、未关 offload、未开 SoftAP、未挂钩子。数字见 `tools/phase0/results/2026-09-19-sm-s9180-tether-forward-observe.txt`。
 
 **处置：** 库存不是批 3 的通过/失败。第二次跑需要热点开着且有客户端流，再看下游/上行 `ip -s link` 增量与 conntrack；仍说不清才允许只计数、不 `NF_STOLEN` 的 FORWARD 探针钩子，用完即卸。不实现 TCX。不回退 iptables。
+
+### 0.6.73 rc.7 批 1：客户端包到达 SM-S9180 的 `NF_INET_FORWARD`（2026-09-19）
+
+**原说法：** Samsung IPA / eBPF tether offload 会让客户端包不到 `NF_INET_FORWARD`（推理）。AOSP BPF offload 只接管已建流、首包仍走 FORWARD（推理）。
+
+**实测：** SM-S9180 热点开着，`ip_forward=1` / `ip6_forward=1`，下游 `swlan0` UP，WAN 是蜂窝（`wlan0` DOWN，`rmnet_ipa0` + `rmnet_data0`）。`/sys/fs/bpf/tethering/` 仍钉着 22 个 AOSP offload 对象。客户端（Lineage lilac，user，无 su）已关联 SoftAP。时钟原为 2024-02-18，用 `IAlarmManager.setTime` 校到 2026-09-19 CST，并打开 `auto_time`。随后 `ping -c 15 1.1.1.1` 15/15、`ping6` 8/7、`curl -I http://example.com` HTTP 200。同一窗口内主机 `tetherctrl_FORWARD` IPv4 与 ip6tables FORWARD 随 `swlan0` / `rmnet_data0` 上升（IPv4 ping 窗 +76 包，IPv6 ping 窗 ip6 +31 包，HTTP 窗 IPv4 +30 包）。swlan `/24` 在 `nf_conntrack` 里约 352 条。未关 offload、未 `dumpsys` 主机、未挂钩子。数字见 `tools/phase0/results/2026-09-19-sm-s9180-tether-forward-increment.txt`。
+
+**处置：** 批 1 通过判据成立：客户端包到达 `NF_INET_FORWARD`。offload 钉存在但没有把包从 netfilter FORWARD 抽空。批 3 写第二只 `nf_hook_ops` 与两个 tether inbound，不写永久边界，不占「假钩子」。不需要只计数探针钩子。不为造出 FORWARD 而关 offload。不实现 TCX。不回退 iptables。

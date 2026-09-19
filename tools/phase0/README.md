@@ -45,7 +45,8 @@ them when the thing under them changes:
 | `observe.sh` | everything about an unfamiliar device | first thing on any new device |
 | `local-out-floor-run.sh` | rc.4 batch 2 — LOCAL_OUT uid+hash miss vs TC E1 sendto cost | changing `kmod/fluxrs_hook.c` unselected path |
 | `local-out-stage-run.sh` | rc.4 batch 3 — compile-gated `FLUXRS_STAGE`. S2–S4 passed; S5 without dst panicked; S6 UDP+TCP origdst dual-stack on official TPROXY (0.6.36–0.6.42). Default build is stage 6 / NOCFI=1. Do not insmod stage 5. | changing `kmod/fluxrs_hook.c` selected path |
-| `tether-forward-observe.sh` | rc.7 batch 1 — is a tether downstream up, are AOSP offload pins present, do FORWARD/conntrack objects exist. Read-only, no dumpsys, no STOLEN. A counting-only FORWARD hook is a later script if this cannot tell. | opening `[capture] hotspot`; new device; changing tethering/offload |
+| `tether-forward-observe.sh` | rc.7 batch 1 — is a tether downstream up, are AOSP offload pins present, do FORWARD/conntrack objects exist. Read-only, no dumpsys, no STOLEN. | opening `[capture] hotspot`; new device; changing tethering/offload |
+| `tether-forward-snap.sh` | rc.7 batch 1 increment — one-line iface/FORWARD/conntrack counters. Read-only. Pair with a client flow. | same |
 | `device-gso-prove.sh` | rc.4 — TX GSO must steal without `skb_warn_bad_offload` (0.6.48) | changing `fluxrs_prepare_rx` |
 
 ### How to run one

@@ -305,13 +305,13 @@ struct fluxrs_tether {             /* 批 3，且探针为真 */
 
 ### 4.1 标成推理的东西（GOV-2）
 
-批 1 之前，下面几条是**推理**，不是事实，不得写成「热点在 SM-S9180 上能用」：
+批 1 已把前两条从推理收成实测（§0.6.73）。其余在批 3 之前仍是推理，不得写成「热点偷包在 SM-S9180 上已经能用」：
 
-- 「Samsung 的 IPA / eBPF tether offload 会让客户端包不到 `NF_INET_FORWARD`」——推理，批 1 实测。
-- 「AOSP 的 BPF tether offload 只接管 conntrack 已建的流，首包仍走 FORWARD」——推理，批 1 实测。
+- 「Samsung 的 IPA / eBPF tether offload 会让客户端包不到 `NF_INET_FORWARD`」——**证伪**。热点开、offload 钉仍在、WAN 为蜂窝/IPA 时，iptables `tetherctrl_FORWARD` 与 ip6tables FORWARD 随客户端 ICMP/TCP 增量。
+- 「AOSP 的 BPF tether offload 只接管 conntrack 已建的流，首包仍走 FORWARD」——未单独拆「首包 vs 已建」。已证明**至少有一部分**客户端包（含 ICMP 与随后的 TCP HEAD）打到 FORWARD；不需要为了造出 FORWARD 去关 offload。
 - 「S6 的 TX→RX 序列（linearize / GSO reset / checksum / scrub / 本机 dst / assign）对 FORWARD 的 RX skb 同样够用，worker 可复用」——推理，批 3 **测量**。
 - 「tproxy socket 以原目的地址为源回程，内核把回包正常路由回下游客户端」——推理，批 3 实测。
-- 「USB / 蓝牙共享与 Wi-Fi 热点在 FORWARD 上是同一个身份」——机制上同一只钩子；某介质设备上探不到就是边界，不是第三张表。
+- 「USB / 蓝牙共享与 Wi-Fi 热点在 FORWARD 上是同一个身份」——机制上同一只钩子；某介质设备上探不到就是边界，不是第三张表。本轮只测了 Wi-Fi SoftAP。
 
 ---
 
