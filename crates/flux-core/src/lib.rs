@@ -3,7 +3,7 @@
 //! This crate holds everything that needs no syscall: configuration parsing,
 //! app selector resolution, CIDR canonicalisation, the PolicyEpoch model,
 //! dump completeness, the data-plane ABI mirror, parse bound arithmetic, the control-protocol wire types, the §26
-//! lifecycle Planner (`plan` / `step`), GKI-line matching, kmod ioctl encoding, and version arithmetic. It therefore compiles and tests
+//! lifecycle Planner (`plan` / `step`), GKI-line matching, kmod ioctl encoding, egress classification, and version arithmetic. It therefore compiles and tests
 //! on any host, including Windows.
 //!
 //! Boundaries that must not erode (blueprint §5):
@@ -22,6 +22,7 @@ pub mod btf;
 pub mod cidr;
 pub mod config;
 pub mod control_wire;
+pub mod egress;
 pub mod engine_config;
 pub mod gki_line;
 pub mod kmod_uapi;

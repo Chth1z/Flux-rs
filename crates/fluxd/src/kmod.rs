@@ -162,6 +162,28 @@ impl LoadedModule {
         ioctl_bytes(self._ctl.as_raw_fd(), kmod_uapi::SET_BYPASS, &mut body)
     }
 
+    /// Replace the ifindex → class table. Empty slice clears it.
+    pub fn set_egress_map(&self, ents: &[kmod_uapi::ClassEnt]) -> io::Result<()> {
+        if ents.len() > kmod_uapi::EGRESS_MAX {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "too many rows for FLUXRS_SET_EGRESS_MAP",
+            ));
+        }
+        let mut body = kmod_uapi::encode_egress_map(ents);
+        ioctl_bytes(self._ctl.as_raw_fd(), kmod_uapi::SET_EGRESS_MAP, &mut body)
+    }
+
+    /// Publish `[capture] wifi/cellular`. Must follow [`Self::set_egress_map`]
+    /// when tightening either bit.
+    pub fn set_capture(&self, wifi: bool, cellular: bool) -> io::Result<()> {
+        let mut body = kmod_uapi::Capture {
+            wifi: u32::from(wifi),
+            cellular: u32::from(cellular),
+        };
+        ioctl(self._ctl.as_raw_fd(), kmod_uapi::SET_CAPTURE, &mut body)
+    }
+
     /// Drop every published UID. Listeners stay until replaced or the fd closes.
     pub fn clear_uids(&self) -> io::Result<()> {
         let fd = self._ctl.as_raw_fd();
@@ -204,8 +226,8 @@ fn ioctl<T>(fd: std::os::fd::RawFd, req: u32, arg: &mut T) -> io::Result<()> {
 
 fn ioctl_bytes(fd: std::os::fd::RawFd, req: u32, arg: &mut [u8]) -> io::Result<()> {
     loop {
-        // SAFETY: fd is /dev/fluxrs; req is SET_BYPASS; arg is the packed
-        // header-plus-arrays buffer the kernel copy_from_user reads.
+        // SAFETY: fd is /dev/fluxrs; req is SET_BYPASS or SET_EGRESS_MAP; arg
+        // is the packed header-plus-arrays buffer the kernel copy_from_user reads.
         let result = unsafe { libc::ioctl(fd, req as _, arg.as_mut_ptr()) };
         if result == 0 {
             return Ok(());

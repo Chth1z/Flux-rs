@@ -8,8 +8,9 @@ use std::path::{Path, PathBuf};
 
 use flux_core::abi::{self, LpmV4Key, LpmV6Key};
 use flux_core::cidr::{Ipv4Cidr, Ipv6Cidr};
-use flux_core::config::ListMode;
-use flux_core::control_wire::{Counters, PolicyCounts};
+use flux_core::config::{CaptureConfig, ListMode};
+use flux_core::control_wire::{Counters, PolicyCounts, UplinkStatus};
+use flux_core::egress::{self, EgressClass, EgressFact};
 use flux_core::policy_epoch::{self, PolicyEpoch};
 
 use crate::bpf;
@@ -40,6 +41,7 @@ pub struct DesiredPolicy {
     pub selected_uids: BTreeSet<u32>,
     pub bypass_v4: BTreeMap<LpmV4Key, abi::BypassTag>,
     pub bypass_v6: BTreeMap<LpmV6Key, abi::BypassTag>,
+    pub capture: CaptureConfig,
 }
 
 impl Default for DesiredPolicy {
@@ -50,6 +52,7 @@ impl Default for DesiredPolicy {
             selected_uids: BTreeSet::new(),
             bypass_v4: BTreeMap::new(),
             bypass_v6: BTreeMap::new(),
+            capture: CaptureConfig::default(),
         }
     }
 }
@@ -103,6 +106,8 @@ pub struct DataplaneStatus {
     pub policy: PolicyCounts,
     pub warnings: Vec<String>,
     pub error: Option<DataplaneError>,
+    pub capture: CaptureConfig,
+    pub uplinks: Vec<UplinkStatus>,
 }
 
 pub struct Manager {
@@ -229,6 +234,7 @@ impl Manager {
                 miss_queue: status.miss_queue,
                 miss_prepare: status.miss_prepare,
                 miss_dst: status.miss_dst,
+                miss_uplink: status.miss_uplink,
             });
         }
         Ok(Counters::default())
@@ -287,6 +293,8 @@ impl Manager {
             active: self.status.active,
             sysctl: read_status_sysctls(),
             policy: self.status.policy,
+            capture: self.status.capture,
+            uplinks: self.status.uplinks.clone(),
             ..DataplaneStatus::default()
         };
 
@@ -369,6 +377,7 @@ impl Manager {
                 bypass_v6: desired.bypass_v6.len() as u32,
                 ..PolicyCounts::default()
             };
+            self.status.capture = desired.capture;
             return Ok(());
         }
         if desired.selected_uids.len() > abi::UID_SELECTED_MAX as usize {
@@ -403,6 +412,7 @@ impl Manager {
             ));
         }
 
+        self.publish_egress(desired.capture)?;
         let selected: Vec<u32> = next.selected.iter().copied().collect();
         let dropped: Vec<u32> = from.selected.difference(&next.selected).copied().collect();
         let kmod = self.kmod.as_ref().ok_or_else(|| {
@@ -450,6 +460,7 @@ impl Manager {
         self.cidr_mode = desired.cidr_mode;
 
         self.status.policy = self.policy_counts();
+        self.status.capture = desired.capture;
         self.status
             .warnings
             .retain(|warning| !warning.contains("self_addr_lru"));
@@ -459,6 +470,65 @@ impl Manager {
                     .to_string(),
             );
         }
+        Ok(())
+    }
+
+    fn publish_egress(&mut self, capture: CaptureConfig) -> Result<(), DataplaneError> {
+        let kmod = self.kmod.as_ref().ok_or_else(|| {
+            DataplaneError::new(
+                "lkm_not_loaded",
+                "LOCAL_OUT module is not holding /dev/fluxrs",
+            )
+        })?;
+        let snapshot = self
+            .route
+            .snapshot()
+            .map_err(|error| DataplaneError::io("rtnetlink_dump", error))?;
+        let iftypes = wireless_iftypes();
+        let facts: Vec<EgressFact> = snapshot
+            .links
+            .iter()
+            .map(|link| EgressFact {
+                ifindex: link.ifindex,
+                ifname: link.name.clone(),
+                kind: link.kind.clone(),
+                iftype: iftypes.get(&link.ifindex).copied(),
+                parent_ifindex: link
+                    .peer_ifindex
+                    .filter(|&idx| snapshot.links.iter().any(|other| other.ifindex == idx)),
+            })
+            .collect();
+        let map = egress::build_egress_map(&facts).map_err(|error| match error {
+            egress::EgressMapError::TooMany(n) => DataplaneError::new(
+                "policy_capacity:egress",
+                format!("{n} netdevs exceed the egress-class map"),
+            ),
+        })?;
+        kmod.set_egress_map(&map)
+            .map_err(|error| DataplaneError::io("lkm_set_egress_map", error))?;
+        kmod.set_capture(capture.wifi, capture.cellular)
+            .map_err(|error| DataplaneError::io("lkm_set_capture", error))?;
+        self.status.uplinks = map
+            .iter()
+            .map(|ent| {
+                let name = facts
+                    .iter()
+                    .find(|fact| fact.ifindex == ent.ifindex)
+                    .map(|fact| fact.ifname.clone())
+                    .unwrap_or_else(|| format!("if{}", ent.ifindex));
+                let class = match ent.cls {
+                    flux_core::kmod_uapi::CLASS_WIFI => EgressClass::Wifi,
+                    flux_core::kmod_uapi::CLASS_CELLULAR => EgressClass::Cellular,
+                    flux_core::kmod_uapi::CLASS_DOWNSTREAM => EgressClass::Downstream,
+                    _ => EgressClass::Other,
+                };
+                UplinkStatus {
+                    ifindex: ent.ifindex,
+                    name,
+                    class: class.as_str().to_string(),
+                }
+            })
+            .collect();
         Ok(())
     }
 
@@ -983,6 +1053,23 @@ fn excluded_kind(kind: Option<&str>) -> bool {
 
 fn is_clat_link(link: &netlink::Link) -> bool {
     link.name.starts_with("v4-") && link.arphrd == 0xfffe && link.kind.as_deref() == Some("tun")
+}
+
+fn wireless_iftypes() -> BTreeMap<u32, u32> {
+    let mut socket = match crate::netlink::GenlSocket::open() {
+        Ok(socket) => socket,
+        Err(_) => return BTreeMap::new(),
+    };
+    let Ok(Some(family)) = socket.resolve_nl80211() else {
+        return BTreeMap::new();
+    };
+    match socket.dump_interfaces(family.id) {
+        Ok(interfaces) => interfaces
+            .into_iter()
+            .map(|iface| (iface.ifindex, iface.iftype))
+            .collect(),
+        Err(_) => BTreeMap::new(),
+    }
 }
 
 fn kmod_set_bypass(

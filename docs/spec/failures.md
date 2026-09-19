@@ -140,9 +140,13 @@ Every possible failure point specifies **how it is detected, what action is take
     "paused": false,                   // The dimension is holding Flux Inactive (§29.5)
     "matched_entry": null              // 1-based position in the expanded list of the entry that caused a pause
   },                                   // The SSID itself never appears here (§29.5)
+  "capture": { "wifi": true, "cellular": true, "hotspot": false },
+  "uplinks": [                         // glue's ifindex → class table; not a writable policy
+    { "ifindex": 22, "name": "wlan0", "class": "wifi" }
+  ],
   "counters": {                        // GET_STATUS only; there is no BPF counter home
     "selected_seen": 20, "stolen": 18, "miss_listener": 2,
-    "miss_queue": 0, "miss_prepare": 0, "miss_dst": 0
+    "miss_queue": 0, "miss_prepare": 0, "miss_dst": 0, "miss_uplink": 0
   },
   "sysctl": { },                       // leftover flxrs1 rp_filter is not a unique-path gate
   "warnings": [ /* See 24.3 */ ],
@@ -186,6 +190,7 @@ Unique capture has no `ifaces[]` array. Per-interface `reachable` / `pref` / `fl
 | Module vermagic and `uname -r` share a GKI line but are not identical | `"lkm_vermagic:<vermagic> kernel:<uname -r> (same GKI line; finit_module is the gate)"` |
 | `[ssid]` has entries but `nl80211` is unavailable or the interface dump failed | `"ssid_unreadable: Wi-Fi state cannot be read; the [ssid] list is not applied"` (§29.5 — activation is not blocked) |
 | The `[ssid]` dimension is holding Flux inactive | `"ssid_paused: the connected Wi-Fi network is excluded by [ssid]; Flux resumes when it changes"` |
+| `[capture]` wifi, cellular and hotspot are all false | `"capture_all_off: [capture] wifi, cellular and hotspot are all false; selected apps stay Direct and miss_uplink will rise"` |
 
 ## 24.4 Hints that MUST be produced: one sentence per `GET_STATUS` miss class
 
@@ -197,6 +202,7 @@ The opposite of zero observability is not "print more numbers"; it is to **name 
 | `miss_queue > 0` | `"selected packets were dropped because the steal queue was full; they did not leak to WAN"` |
 | `miss_prepare > 0` | `"selected packets were dropped preparing the TX skb for local deliver (linearize or checksum)"` |
 | `miss_dst > 0` | `"selected packets were dropped attaching loopback local dst before deliver"` |
+| `miss_uplink > 0` | `"selected packets were accepted because [capture] turned that uplink off"` |
 | All counters are 0 and `state == Active` | `"no selected traffic observed; verify the app list resolves to the UIDs you expect"` |
 
 `stolen > 0` does not suppress a `miss_*` sentence: those classes can coexist on the same generation. The no-traffic sentence MUST NOT be produced when any `GET_STATUS` field is non-zero.

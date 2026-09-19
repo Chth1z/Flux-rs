@@ -32,6 +32,12 @@ list = []
 mode = "blacklist"
 list = []
 
+[capture]
+# 三个角色布尔，不是网卡名。省略本表则 wifi/cellular 开、hotspot 关。
+# wifi = true
+# cellular = true
+# hotspot = false
+
 [nodes]
 # 订阅 URL、手工节点 URI、@本地文件可混合填写，按顺序合并。
 # 例如 sources = ["https://provider.example.invalid/sub", "@nodes.txt"]

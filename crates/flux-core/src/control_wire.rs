@@ -13,7 +13,7 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-use crate::config::ListMode;
+use crate::config::{CaptureConfig, ListMode};
 
 /// Maximum accepted request size. Larger requests close the connection.
 pub const MAX_REQUEST_BYTES: usize = 64 * 1024;
@@ -148,6 +148,17 @@ pub struct SsidStatus {
     pub matched_entry: Option<usize>,
 }
 
+/// One live netdev as glue classified it for H2b (`docs/plan/rc7.md` §2.4).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UplinkStatus {
+    /// Kernel ifindex.
+    pub ifindex: u32,
+    /// `IFLA_IFNAME`. Diagnostic only; not a writable policy key.
+    pub name: String,
+    /// `wifi` / `cellular` / `downstream` / `other`.
+    pub class: String,
+}
+
 /// Data-plane counters projected into `status` (blueprint §24.1).
 ///
 /// These fields are `GET_STATUS` from `/dev/fluxrs`. There is no BPF
@@ -167,6 +178,8 @@ pub struct Counters {
     pub miss_prepare: u64,
     /// Selected packets dropped attaching loopback local dst.
     pub miss_dst: u64,
+    /// UID hit, egress class turned off by `[capture]` (H2b).
+    pub miss_uplink: u64,
 }
 
 impl Counters {
@@ -178,6 +191,7 @@ impl Counters {
             || self.miss_queue > 0
             || self.miss_prepare > 0
             || self.miss_dst > 0
+            || self.miss_uplink > 0
     }
 }
 
@@ -206,6 +220,11 @@ pub fn counter_hints(state: State, counters: &Counters) -> Vec<String> {
     if counters.miss_dst > 0 {
         hints.push(
             "selected packets were dropped attaching loopback local dst before deliver".to_string(),
+        );
+    }
+    if counters.miss_uplink > 0 {
+        hints.push(
+            "selected packets were accepted because [capture] turned that uplink off".to_string(),
         );
     }
     if state == State::Active && *counters == Counters::default() {
@@ -244,6 +263,12 @@ pub struct Response {
     /// Conditional Wi-Fi activation status; null when `[ssid]` is empty.
     #[serde(default)]
     pub ssid: Option<SsidStatus>,
+    /// `[capture]` roles currently in the candidate. Defaults are on/on/off.
+    #[serde(default)]
+    pub capture: CaptureConfig,
+    /// Glue's ifindex → class table. Derivative of rtnetlink + nl80211.
+    #[serde(default)]
+    pub uplinks: Vec<UplinkStatus>,
     /// Summed data-plane counters.
     pub counters: Counters,
     /// Selected sysctl values, e.g. `all.rp_filter` (blueprint §24.1).
@@ -342,6 +367,12 @@ mod tests {
                 paused: false,
                 matched_entry: None,
             }),
+            capture: CaptureConfig::default(),
+            uplinks: vec![UplinkStatus {
+                ifindex: 22,
+                name: "wlan0".to_string(),
+                class: "wifi".to_string(),
+            }],
             counters: Counters {
                 selected_seen: 41,
                 stolen: 38,
@@ -369,6 +400,7 @@ mod tests {
         assert_eq!(counters.miss_queue, 0);
         assert_eq!(counters.miss_prepare, 0);
         assert_eq!(counters.miss_dst, 0);
+        assert_eq!(counters.miss_uplink, 0);
     }
 
     #[test]
@@ -380,6 +412,7 @@ mod tests {
             miss_queue: 1,
             miss_prepare: 3,
             miss_dst: 4,
+            miss_uplink: 5,
         })
         .expect("serialise");
         assert!(json.contains("\"selected_seen\":9"));
@@ -388,6 +421,7 @@ mod tests {
         assert!(json.contains("\"miss_queue\":1"));
         assert!(json.contains("\"miss_prepare\":3"));
         assert!(json.contains("\"miss_dst\":4"));
+        assert!(json.contains("\"miss_uplink\":5"));
         assert!(!json.contains("in_assign_tcp\":7"));
     }
 
@@ -427,5 +461,15 @@ mod tests {
         assert!(queue
             .iter()
             .any(|hint| hint.contains("steal queue was full")));
+
+        let uplink = counter_hints(
+            State::Active,
+            &Counters {
+                miss_uplink: 3,
+                ..Counters::default()
+            },
+        );
+        assert_eq!(uplink.len(), 1);
+        assert!(uplink[0].contains("[capture] turned that uplink off"));
     }
 }

@@ -217,16 +217,30 @@ fn dispatch(command: &str, rest: &[String]) -> ExitCode {
             };
             println!("wifi:       {wifi}");
         }
+        let capture = response.capture;
+        println!(
+            "capture:    wifi {}, cellular {}, hotspot {}",
+            if capture.wifi { "on" } else { "off" },
+            if capture.cellular { "on" } else { "off" },
+            if capture.hotspot { "on" } else { "off" }
+        );
+        for uplink in &response.uplinks {
+            println!(
+                "uplink:     {} {} {}",
+                uplink.ifindex, uplink.name, uplink.class
+            );
+        }
         let counters = &response.counters;
         if counters.kmod_observed() {
             println!(
-                "kmod:       seen {}, stolen {}, miss {}, queue {}, prepare {}, dst {}",
+                "kmod:       seen {}, stolen {}, miss {}, queue {}, prepare {}, dst {}, uplink {}",
                 counters.selected_seen,
                 counters.stolen,
                 counters.miss_listener,
                 counters.miss_queue,
                 counters.miss_prepare,
-                counters.miss_dst
+                counters.miss_dst,
+                counters.miss_uplink
             );
         }
         match &response.last_error {

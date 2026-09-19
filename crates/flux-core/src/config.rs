@@ -21,7 +21,8 @@ use crate::selector::{compose_uid, AppSelector, PackageIndex, SelectorError};
 /// Largest accepted flux.toml or referenced list file, in bytes (§11.2.3).
 pub const MAX_CONFIG_BYTES: usize = 256 * 1024;
 
-const TOP_LEVEL_KEYS: &[&str] = &["apps", "cidr", "ssid", "nodes"];
+const TOP_LEVEL_KEYS: &[&str] = &["apps", "cidr", "ssid", "capture", "nodes"];
+const CAPTURE_KEYS: &[&str] = &["wifi", "cellular", "hotspot"];
 const DIMENSION_KEYS: &[&str] = &["mode", "list"];
 const FETCH_KEYS: &[&str] = &["interval", "timeout", "retries", "user_agent"];
 const REFINEMENT_KEYS: &[&str] = &["exclude_pattern", "rename", "strip_emoji", "max_tag_length"];
@@ -125,6 +126,44 @@ impl Default for LogConfig {
             retain: 1,
         }
     }
+}
+
+/// Role booleans for the three capture identities (`docs/plan/rc7.md` §1.2).
+///
+/// Table absence uses these defaults. Names and ifindexes are not keys.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CaptureConfig {
+    /// Steal selected LOCAL_OUT packets whose egress class is Wi-Fi.
+    #[serde(default = "default_true")]
+    pub wifi: bool,
+    /// Steal selected LOCAL_OUT packets whose egress class is cellular.
+    #[serde(default = "default_true")]
+    pub cellular: bool,
+    /// Arm the FORWARD hotspot identity when the probe has proven it.
+    /// Stored here as one policy fact; the kernel sees it as a different ioctl.
+    #[serde(default)]
+    pub hotspot: bool,
+}
+
+impl Default for CaptureConfig {
+    fn default() -> Self {
+        Self {
+            wifi: true,
+            cellular: true,
+            hotspot: false,
+        }
+    }
+}
+
+impl CaptureConfig {
+    /// Both local uplinks steal: H2b does not look up the class map.
+    pub const fn capture_all_local(self) -> bool {
+        self.wifi && self.cellular
+    }
+}
+
+const fn default_true() -> bool {
+    true
 }
 
 /// Provider-specific node cleanup (§28.4).
@@ -263,6 +302,9 @@ pub struct FluxConfig {
     pub ssid_mode: ListMode,
     /// Exact SSIDs compared byte-for-byte by the daemon (§29.1).
     pub ssids: Vec<String>,
+    /// Three capture-identity roles. Absent table = today: Wi-Fi and
+    /// cellular on, hotspot off.
+    pub capture: CaptureConfig,
     /// Ordered sources with compiled advanced policy.
     pub nodes: NodeConfig,
     /// Daemon log retention.
@@ -279,6 +321,7 @@ impl Default for FluxConfig {
             bypass_v6: Vec::new(),
             ssid_mode: ListMode::Blacklist,
             ssids: Vec::new(),
+            capture: CaptureConfig::default(),
             nodes: NodeConfig::default(),
             log: LogConfig::default(),
         }
@@ -320,6 +363,7 @@ impl FluxConfig {
         let (cidr_mode, raw_cidrs) = dimension(table, "cidr", ListMode::Blacklist, &mut read_file)?;
         let (ssid_mode, raw_ssids) = dimension(table, "ssid", ListMode::Blacklist, &mut read_file)?;
         let (bypass_v4, bypass_v6) = parse_cidrs(&raw_cidrs)?;
+        let capture = parse_capture(table)?;
 
         let (mut nodes, log) = parse_advanced(advanced)?;
         nodes.sources = parse_nodes(table, &nodes.policy, &mut read_file)?;
@@ -331,6 +375,7 @@ impl FluxConfig {
             bypass_v6,
             ssid_mode,
             ssids: deduplicate_strings(&raw_ssids)?,
+            capture,
             nodes,
             log,
         })
@@ -544,6 +589,18 @@ fn deduplicate_strings(raw: &[String]) -> Result<Vec<String>, ConfigError> {
         }
     }
     Ok(raw.to_vec())
+}
+
+fn parse_capture(table: &toml::value::Table) -> Result<CaptureConfig, ConfigError> {
+    let Some(capture) = optional_table(table, "capture", "")? else {
+        return Ok(CaptureConfig::default());
+    };
+    reject_unknown_keys(capture, "capture", CAPTURE_KEYS)?;
+    Ok(CaptureConfig {
+        wifi: optional_bool(capture, "wifi", true, "capture")?,
+        cellular: optional_bool(capture, "cellular", true, "capture")?,
+        hotspot: optional_bool(capture, "hotspot", false, "capture")?,
+    })
 }
 
 fn reject_removed_tables(table: &toml::value::Table) -> Result<(), ConfigError> {
@@ -1075,6 +1132,7 @@ max_tag_length = 48
         assert_eq!(config.bypass_v4[0].to_string(), "192.0.2.0/24");
         assert_eq!(config.bypass_v6[0].to_string(), "2001:db8:10::/48");
         assert_eq!(config.ssid_mode, ListMode::Whitelist);
+        assert_eq!(config.capture, CaptureConfig::default());
         assert_eq!(config.nodes.fetch.timeout, 5);
         assert_eq!(FluxConfig::parse(b"").unwrap(), FluxConfig::default());
         assert_eq!(
@@ -1083,6 +1141,39 @@ max_tag_length = 48
                 name: "interfaces".to_string(),
                 detail: "[interfaces] was removed; capture is by app UID. Delete this table."
                     .to_string(),
+            }
+        );
+    }
+
+    #[test]
+    fn capture_table_is_three_role_booleans() {
+        let config =
+            FluxConfig::parse(b"[capture]\nwifi = false\ncellular = true\nhotspot = true\n")
+                .unwrap();
+        assert!(!config.capture.wifi);
+        assert!(config.capture.cellular);
+        assert!(config.capture.hotspot);
+        assert!(!config.capture.capture_all_local());
+        assert_eq!(
+            FluxConfig::parse(b"[capture]\nvpn = false\n").unwrap_err(),
+            ConfigError::UnknownKey {
+                key: "capture.vpn".to_string(),
+                closest: Some("wifi".to_string()),
+            }
+        );
+        assert!(matches!(
+            FluxConfig::parse(b"[capture]\nwifi = 1\n"),
+            Err(ConfigError::WrongType(ref detail)) if detail.contains("capture.wifi")
+        ));
+        assert!(matches!(
+            FluxConfig::parse(b"[capture]\nwifi = \"yes\"\n"),
+            Err(ConfigError::WrongType(_))
+        ));
+        assert_eq!(
+            FluxConfig::parse(b"[capture]\nwlan0 = true\n").unwrap_err(),
+            ConfigError::UnknownKey {
+                key: "capture.wlan0".to_string(),
+                closest: Some("wifi".to_string()),
             }
         );
     }

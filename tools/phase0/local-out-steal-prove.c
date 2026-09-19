@@ -46,6 +46,11 @@ struct fluxrs_status {
 	uint64_t miss_queue;
 	uint64_t miss_prepare;
 	uint64_t miss_dst;
+	uint64_t miss_uplink;
+	uint32_t capture_wifi;
+	uint32_t capture_cellular;
+	uint32_t egress_map_count;
+	uint32_t pad0;
 };
 
 #define FLUXRS_SET_LISTENERS \

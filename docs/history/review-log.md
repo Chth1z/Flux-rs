@@ -1149,3 +1149,11 @@ SM-S9180 / `5.15.211-Qkernel-g7a72da9438` / KernelSU 3.3.0。安装前生产为 
 **实际：** 上行维度的失败在于**用网卡名表达策略**，不在于这一维本身；换成角色布尔后它与 UID 正交、每包只多一次「UID 命中之后」的类别查表，默认配置下一次也不查。热点不是 UID 的推广，是 PHIL-0 那句产品话的**第二个身份**（下游转发包没有 `sk_uid`），因此它扩宽产品边界，属 GOV-1.2。offload 的证伪只需只读证据（`ip -s link` 增量、`/sys/fs/bpf/tethering/`、`/proc/net/nf_conntrack` 客户端元组；`iptables-save -c` 仅旁证；禁止 `dumpsys`。被动计数说不清时才允许只计数、不 `NF_STOLEN` 的 FORWARD 探针钩子），不需要先挂产品钩子。「Samsung IPA / eBPF tether offload 让包不到 `NF_INET_FORWARD`」目前是**推理**，未实测。`reactor::start_phase6_attachment`、§26 里等已删 BPF fault ring 的刺激、`InterfaceGone { last_active_iface }` 与 `plan/implementation.md` §17.0.3 仍是 TC 语言。
 
 **处置：** 计划为 `docs/plan/rc7.md`，本条是它的立案记录。所有者当日锁定 GOV-1.2：激进无兼容不变（`[interfaces]` 出现即解析失败，不设兼容键）；新增 `[capture]` 一张表、三个角色布尔 `wifi` / `cellular` / `hotspot`，缺席即 `true` / `true` / `false`，未知键与非布尔值解析失败并点名；机制是 kmod 在 UID 命中之后看 `nf_hook_state->out` 的类别（新的 `H2b`，`H0`–`H4` 含义不变），被关掉的类别是 `NF_ACCEPT` + `miss_uplink`，不静默 Direct；未选中地板仍是零 L3、零类别查表；`ifindex → {wifi, cellular, downstream, other}` 由 glue 从 rtnetlink 与 nl80211 事件构造，使用者不写网卡名，`other` 与查表未命中同值且仍捕获。热点走探针优先：只读探针证明包到 FORWARD 则在同一 `.ko` 上加第二只 `nf_hook_ops`（同一 fd 绑 `live`，独立 ioctl、独立队列、独立计数）并另注入 `flux-in-tether-v4` / `flux-in-tether-v6`；证明不到则写永久边界，不挂假钩子、不占那个 ioctl 号。不为造出 FORWARD 而关 offload。USB / 蓝牙共享与 Wi-Fi 热点同一身份，不是第三张表。VPN 仍是边界、不是第四个键。`GET_STATUS` 仍是唯一数据面 UAPI，只在 C 结构末尾追加（`56` → `80` → `128` 字节，ioctl 号随 size 改变，旧 `fluxd` 得到 `ENOTTY`），新 ioctl 号从 6 开始，`SET_EGRESS_MAP` 必须先于收紧的 `SET_CAPTURE`。本 RC 不做 per-app 上行矩阵、UID×上行矩阵、12 socket 的 inbound 拆分、MAC/CIDR 客户端名单、per-flow ringbuf。批 0 不改数据面、不改蓝图；条款随各批就地改（AUTH-7.2），章节号不重排。不实现 TCX。不回退 iptables。
+
+### 0.6.70 rc.7 批 2：`[capture]` wifi/cellular 与 H2b（2026-09-19）
+
+**原说法：** 批 2 尚未开工。§2.2.3(5) 写「不按 `state->out` 过滤」。§26 `InterfaceGone { last_active_iface }` 会在最后一张物理网卡消失时离开 Active。`GET_STATUS` 仍是 56 字节。
+
+**实际：** 类别查表发生在 UID 命中之后、只在 `capture_all == 0` 时；默认配置零查表。名字仍不是身份。`last_active_iface` 是 clsact 语言，LOCAL_OUT 不因丢网卡而冻结偷包。
+
+**处置：** schema 增加 `[capture]`；`flux-core::egress` 纯函数分类；`SET_EGRESS_MAP`（6）先于收紧的 `SET_CAPTURE`（7）；`GET_STATUS` 追加到 80 字节（`0x8050_4604`）。关掉的类别 `NF_ACCEPT` + `miss_uplink`。`status` 投影三个布尔与 ifindex→类别表。§2.2.3(5)、§7 H2b、§11.2、§14.1、§24、§26、§27 就地改。热点键保留、本批不占 8 号 ioctl。批 1 设备库存仍缺 ADB。不实现 TCX。不回退 iptables。

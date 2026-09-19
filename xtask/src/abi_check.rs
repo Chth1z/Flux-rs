@@ -128,7 +128,12 @@ fn kmod_struct_specs() -> Vec<StructSpec> {
                 miss_listener,
                 miss_queue,
                 miss_prepare,
-                miss_dst
+                miss_dst,
+                miss_uplink,
+                capture_wifi,
+                capture_cellular,
+                egress_map_count,
+                pad0
             ]
         ),
         struct_spec!(
@@ -138,6 +143,9 @@ fn kmod_struct_specs() -> Vec<StructSpec> {
         ),
         struct_spec!("fluxrs_pfx4", kmod_uapi::Pfx4, [addr, prefixlen, tag, pad]),
         struct_spec!("fluxrs_pfx6", kmod_uapi::Pfx6, [addr, prefixlen, tag, pad]),
+        struct_spec!("fluxrs_class_ent", kmod_uapi::ClassEnt, [ifindex, cls, pad]),
+        struct_spec!("fluxrs_egress_map", kmod_uapi::EgressMap, [count]),
+        struct_spec!("fluxrs_capture", kmod_uapi::Capture, [wifi, cellular]),
     ]
 }
 
@@ -147,15 +155,31 @@ fn kmod_numeric_defines() -> Vec<(&'static str, u64)> {
         ("FLUXRS_UID_SLOT_MAX", kmod_uapi::UID_SLOT_MAX as u64),
         ("FLUXRS_LPM_MAX", kmod_uapi::LPM_MAX as u64),
         ("FLUXRS_SELF_MAX", kmod_uapi::SELF_MAX as u64),
+        ("FLUXRS_EGRESS_MAX", kmod_uapi::EGRESS_MAX as u64),
         ("FLUXRS_CIDR_BLACKLIST", abi::CidrMode::Blacklist as u64),
         ("FLUXRS_CIDR_WHITELIST", abi::CidrMode::Whitelist as u64),
         ("FLUXRS_BYPASS_RESERVED", abi::BypassTag::Reserved as u64),
         ("FLUXRS_BYPASS_POLICY", abi::BypassTag::Policy as u64),
+        ("FLUXRS_CLASS_OTHER", u64::from(kmod_uapi::CLASS_OTHER)),
+        ("FLUXRS_CLASS_WIFI", u64::from(kmod_uapi::CLASS_WIFI)),
+        (
+            "FLUXRS_CLASS_CELLULAR",
+            u64::from(kmod_uapi::CLASS_CELLULAR),
+        ),
+        (
+            "FLUXRS_CLASS_DOWNSTREAM",
+            u64::from(kmod_uapi::CLASS_DOWNSTREAM),
+        ),
         ("FLUXRS_SET_LISTENERS", u64::from(kmod_uapi::SET_LISTENERS)),
         ("FLUXRS_SET_UIDS", u64::from(kmod_uapi::SET_UIDS)),
         ("FLUXRS_CLEAR_UIDS", u64::from(kmod_uapi::CLEAR_UIDS)),
         ("FLUXRS_GET_STATUS", u64::from(kmod_uapi::GET_STATUS)),
         ("FLUXRS_SET_BYPASS", u64::from(kmod_uapi::SET_BYPASS)),
+        (
+            "FLUXRS_SET_EGRESS_MAP",
+            u64::from(kmod_uapi::SET_EGRESS_MAP),
+        ),
+        ("FLUXRS_SET_CAPTURE", u64::from(kmod_uapi::SET_CAPTURE)),
     ]
 }
 

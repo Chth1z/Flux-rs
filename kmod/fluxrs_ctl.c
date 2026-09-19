@@ -67,6 +67,16 @@ static long fluxrs_ctl_ioctl(struct file *file, unsigned int cmd,
 		return 0;
 	case FLUXRS_SET_BYPASS:
 		return fluxrs_set_bypass((void __user *)arg);
+	case FLUXRS_SET_EGRESS_MAP:
+		return fluxrs_set_egress_map((void __user *)arg);
+	case FLUXRS_SET_CAPTURE: {
+		struct fluxrs_capture capture;
+
+		if (copy_from_user(&capture, (void __user *)arg,
+				   sizeof(capture)))
+			return -EFAULT;
+		return fluxrs_set_capture(&capture);
+	}
 	default:
 		return -ENOTTY;
 	}

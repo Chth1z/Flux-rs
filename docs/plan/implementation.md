@@ -8,7 +8,7 @@
 
 ## 17.0 当前实施状态（2026-09-19）
 
-**1.0.0-rc.4 把「如何把原包交给官方 sing-box」做成唯一数据面。** rc.5 在这条路上完善并挖掉旧 TC 故事。rc.6 把 `.ko` 之后的架构收成准入 / 交付 / 引擎 / 粘合四个面，工作区版本是 `1.0.0-rc.6`。所有者 2026-09-18 锁定 C13：捕获钩子为 `NF_INET_LOCAL_OUT` 的 `.ko`，`insmod` 失败则 Direct，不回退 veth。所有者 2026-09-19 锁定：删除 `[interfaces]`（出现即失败，无兼容键）；不买上行类别；选中 App 与系统 VPN 不叠加且无开关。正式 1.0.0 仍走远端 CI、候选 ZIP 的 §20、三管理器 smoke。SM-S9180 已跑 rc.6 全量实机套件（§0.6.68）。**1.0.0-rc.7 已立案**：计划是 `docs/plan/rc7.md`，立案记录 §0.6.69，工作区版本仍是 `1.0.0-rc.6`（rc.7 在该计划最后一批才命名）。所有者 2026-09-19 锁定该轮 GOV-1.2：把「勾选 App 的流量」扩成三个捕获身份，用 `[capture]` 的 `wifi` / `cellular` / `hotspot` 三个角色布尔表达（缺席即 `true`/`true`/`false`，未知键与非布尔解析失败并点名）；机制是 kmod 在 UID 命中之后看出口类别（新 `H2b`，`H0`–`H4` 含义不变），关掉的类别是 `NF_ACCEPT` + `miss_uplink`；使用者不写网卡名，`[interfaces]` 仍出现即失败；热点走只读探针优先，为真则在同一 `.ko` 上加第二只 `nf_hook_ops` 与两个 tether inbound，为假则写永久边界、不挂假钩子；不为造出 FORWARD 而关 tether offload；VPN 仍是边界。该轮批 1–6 **均未开工**，本文的进度表不得替它们记账。不实现 TCX、WebUI、默认控制面、校园网自动旁路；不把 iptables TPROXY 当第二条热路径。
+**1.0.0-rc.4 把「如何把原包交给官方 sing-box」做成唯一数据面。** rc.5 在这条路上完善并挖掉旧 TC 故事。rc.6 把 `.ko` 之后的架构收成准入 / 交付 / 引擎 / 粘合四个面，工作区版本是 `1.0.0-rc.6`。所有者 2026-09-18 锁定 C13：捕获钩子为 `NF_INET_LOCAL_OUT` 的 `.ko`，`insmod` 失败则 Direct，不回退 veth。所有者 2026-09-19 锁定：删除 `[interfaces]`（出现即失败，无兼容键）；不买上行类别；选中 App 与系统 VPN 不叠加且无开关。正式 1.0.0 仍走远端 CI、候选 ZIP 的 §20、三管理器 smoke。SM-S9180 已跑 rc.6 全量实机套件（§0.6.68）。**1.0.0-rc.7 已立案**：计划是 `docs/plan/rc7.md`，立案记录 §0.6.69，工作区版本仍是 `1.0.0-rc.6`（rc.7 在该计划最后一批才命名）。所有者 2026-09-19 锁定该轮 GOV-1.2：把「勾选 App 的流量」扩成三个捕获身份，用 `[capture]` 的 `wifi` / `cellular` / `hotspot` 三个角色布尔表达（缺席即 `true`/`true`/`false`，未知键与非布尔解析失败并点名）；机制是 kmod 在 UID 命中之后看出口类别（新 `H2b`，`H0`–`H4` 含义不变），关掉的类别是 `NF_ACCEPT` + `miss_uplink`；使用者不写网卡名，`[interfaces]` 仍出现即失败；热点走只读探针优先，为真则在同一 `.ko` 上加第二只 `nf_hook_ops` 与两个 tether inbound，为假则写永久边界、不挂假钩子；不为造出 FORWARD 而关 tether offload；VPN 仍是边界。批 2 已把 `[capture]` wifi/cellular、H2b 与 `SET_EGRESS_MAP`/`SET_CAPTURE` 写进合同与代码（§0.6.70）。热点仍等批 1 探针结论。不实现 TCX、WebUI、默认控制面、校园网自动旁路；不把 iptables TPROXY 当第二条热路径。
 
 | 范围 | 当前状态 | 主要证据 |
 |---|---|---|
@@ -21,7 +21,7 @@
 | 1.0.0-rc.4 | 批 0–6b 通过并在 SM-S9180 全日用安装；批 7 工作区命名未做 | `docs/plan/rc4.md`；§0.6.32–0.6.49。S6 为本机 dst 投递。日用路径已切到唯一 LOCAL_OUT（§0.6.48） |
 | 1.0.0-rc.5 | 批 0–7 落地。工作区版本 `1.0.0-rc.5`（`versionCode` 10000005）。合同已折 LOCAL_OUT（§0.6.54）；`miss_*` 分计数（§0.6.55）；TX→RX 目录与 `[interfaces]` 非捕获门（§0.6.56）；设备套件在 SM-S9180 对准唯一数据面（§0.6.57）；产品不再嵌入 BPF 分类器（§0.6.58）；命名 §0.6.59 | `docs/plan/rc5.md` |
 | 1.0.0-rc.6 | 批 0–6 落地。工作区版本 `1.0.0-rc.6`（`versionCode` 10000006）。GOV-1.2 已锁；观察收口（§0.6.62）；拆 attachment（§0.6.63）；删 `[interfaces]`（§0.6.64）；`bpf/` leftover（§0.6.65）；命名与 clippy（§0.6.66）；命名 §0.6.67。SM-S9180 `PHASE_SUITES_OK` 且日用 Active（§0.6.68） | `docs/plan/rc6.md` |
-| 1.0.0-rc.7 | **仅批 0 已落地（立案）**：GOV-1.2 已锁，计划与路由指向 `docs/plan/rc7.md`，未改数据面、未改蓝图。批 1 只读 FORWARD/offload 探针、批 2 出口类别与 `[capture]`、批 3 热点或永久边界、批 4 投影遗留、批 5 设备、批 6 命名 **均未开工** | `docs/plan/rc7.md`；§0.6.69 |
+| 1.0.0-rc.7 | **批 0 立案；批 1 只读探针脚本已入库、设备库存未跑（当时无 ADB）；批 2 出口类别与 `[capture]` 已落地。** 批 3 热点或永久边界、批 4 投影遗留、批 5 设备、批 6 命名未做。工作区仍是 `1.0.0-rc.6` | `docs/plan/rc7.md`；§0.6.69、§0.6.70 |
 | 发布剩余 | **尚未具备正式发布结论** | §20 验收见 §17.0.3；签在 rc.7 完成之后 |
 | rc.3 主题 | 批 0–7 已落地（合同、TrustedSnapshot、开关三态、WatchSet、ProbeReady、PolicyEpoch 双 bank、Planner Commands、EngineSpec cwd、CLI 退出码、订阅批次预算、typed map、l3_end 解析、fragment 计数名、freeze 清单、诊断 canary）；批 8 可选、未做 | `docs/plan/rc3.md` |
 

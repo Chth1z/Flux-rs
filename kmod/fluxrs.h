@@ -18,11 +18,17 @@
 #define FLUXRS_UID_SLOT_MAX 1024u
 #define FLUXRS_LPM_MAX 65536u
 #define FLUXRS_SELF_MAX 256u
+#define FLUXRS_EGRESS_MAX 256u
 
 #define FLUXRS_CIDR_BLACKLIST 0u
 #define FLUXRS_CIDR_WHITELIST 1u
 #define FLUXRS_BYPASS_RESERVED 1u
 #define FLUXRS_BYPASS_POLICY 2u
+
+#define FLUXRS_CLASS_OTHER 0u
+#define FLUXRS_CLASS_WIFI 1u
+#define FLUXRS_CLASS_CELLULAR 2u
+#define FLUXRS_CLASS_DOWNSTREAM 3u
 
 struct fluxrs_listeners {
 	__be32 v4_addr;
@@ -47,6 +53,11 @@ struct fluxrs_status {
 	__u64 miss_queue;
 	__u64 miss_prepare;
 	__u64 miss_dst;
+	__u64 miss_uplink;
+	__u32 capture_wifi;
+	__u32 capture_cellular;
+	__u32 egress_map_count;
+	__u32 pad0;
 };
 
 /* Header of FLUXRS_SET_BYPASS. Packed immediately after, in the same
@@ -75,12 +86,30 @@ struct fluxrs_pfx6 {
 	__u8 pad[2];
 };
 
+struct fluxrs_class_ent {
+	__u32 ifindex;
+	__u8 cls;
+	__u8 pad[3];
+};
+
+struct fluxrs_egress_map {
+	__u32 count;
+};
+
+struct fluxrs_capture {
+	__u32 wifi;
+	__u32 cellular;
+};
+
 #define FLUXRS_SET_LISTENERS \
 	_IOW(FLUXRS_IOCTL_MAGIC, 1, struct fluxrs_listeners)
 #define FLUXRS_SET_UIDS _IOW(FLUXRS_IOCTL_MAGIC, 2, struct fluxrs_uids)
 #define FLUXRS_CLEAR_UIDS _IO(FLUXRS_IOCTL_MAGIC, 3)
 #define FLUXRS_GET_STATUS _IOR(FLUXRS_IOCTL_MAGIC, 4, struct fluxrs_status)
 #define FLUXRS_SET_BYPASS _IOW(FLUXRS_IOCTL_MAGIC, 5, struct fluxrs_bypass)
+#define FLUXRS_SET_EGRESS_MAP \
+	_IOW(FLUXRS_IOCTL_MAGIC, 6, struct fluxrs_egress_map)
+#define FLUXRS_SET_CAPTURE _IOW(FLUXRS_IOCTL_MAGIC, 7, struct fluxrs_capture)
 
 #ifndef FLUXRS_UAPI_ONLY
 typedef struct sock *(*fluxrs_get_sock_v4_t)(struct net *net, struct sk_buff *skb,
@@ -134,6 +163,10 @@ void fluxrs_get_status(struct fluxrs_status *s);
 int fluxrs_set_bypass(void __user *arg);
 bool fluxrs_policy_direct(struct sk_buff *skb, u8 pf);
 void fluxrs_bypass_exit(void);
+
+int fluxrs_set_egress_map(void __user *arg);
+int fluxrs_set_capture(const struct fluxrs_capture *c);
+void fluxrs_egress_exit(void);
 
 int fluxrs_ctl_register(void);
 void fluxrs_ctl_unregister(void);

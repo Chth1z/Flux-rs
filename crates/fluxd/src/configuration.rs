@@ -50,10 +50,23 @@ pub fn describe_flux_error(e: &ConfigError) -> String {
             format!("file is {size} bytes, the limit is {MAX_CONFIG_BYTES}")
         }
         ConfigError::Syntax(detail) => format!("TOML syntax: {detail}"),
-        ConfigError::UnknownKey { key, closest } => match closest {
-            Some(hint) => format!("unknown key `{key}` (did you mean `{hint}`?)"),
-            None => format!("unknown key `{key}`"),
-        },
+        ConfigError::UnknownKey { key, closest } => {
+            if key == "capture" || key.starts_with("capture.") {
+                match closest {
+                    Some(hint) => format!(
+                        "unknown key `{key}` under [capture] (did you mean `{hint}`?); legal keys are wifi, cellular, hotspot"
+                    ),
+                    None => format!(
+                        "unknown key `{key}` under [capture]; legal keys are wifi, cellular, hotspot"
+                    ),
+                }
+            } else {
+                match closest {
+                    Some(hint) => format!("unknown key `{key}` (did you mean `{hint}`?)"),
+                    None => format!("unknown key `{key}`"),
+                }
+            }
+        }
         ConfigError::WrongType(detail) => detail.clone(),
         ConfigError::InvalidValue(detail) => detail.clone(),
         ConfigError::TooManyApps(n) => format!("{n} apps exceed the selection limit"),

@@ -3352,6 +3352,12 @@ impl Reactor {
         let flux = self.flux_config_from_authority()?;
 
         let mut warnings = Vec::new();
+        if !flux.capture.wifi && !flux.capture.cellular && !flux.capture.hotspot {
+            warnings.push(
+                "capture_all_off: [capture] wifi, cellular and hotspot are all false; selected apps stay Direct and miss_uplink will rise"
+                    .to_string(),
+            );
+        }
         let selected_uids =
             if flux.apps_mode == flux_core::config::ListMode::Whitelist && flux.apps.is_empty() {
                 warnings.push("flux.toml selects no apps: nothing will be proxied".to_string());
@@ -3438,6 +3444,7 @@ impl Reactor {
             selected_uids,
             bypass_v4,
             bypass_v6,
+            capture: flux.capture,
         };
         Ok(PolicyCandidate {
             flux,
@@ -3572,7 +3579,9 @@ impl Reactor {
             root_manager: self.root_manager.clone(),
             engine: engine_status,
             policy: self.dataplane.status().policy,
-            ssid: self.ssid_status,
+            ssid: self.ssid_status.clone(),
+            capture: self.dataplane.status().capture,
+            uplinks: self.dataplane.status().uplinks.clone(),
             counters,
             sysctl: self.dataplane.status().sysctl.clone(),
             warnings,

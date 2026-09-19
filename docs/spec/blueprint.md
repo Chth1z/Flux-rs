@@ -768,13 +768,15 @@ only (§8.1).
    `skb->dev` is typically still unset until `ip_output` / `ip6_output`
    (**Verified**, Linux `net/ipv4/ip_output.c` `__ip_local_out` then
    `ip_output`). Filtering on `skb->dev` would therefore be the wrong
-   identity. Flux does **not** filter on `state->out` either: the product
-   sentence is UID, not iface. A `flux.toml` that still contains
-   `[interfaces]` MUST fail to parse, naming the table and stating that
-   capture is by app UID. The table MUST NOT be a compatibility key, MUST
-   NOT move into `advanced.toml`, and MUST NOT change steal. The superseded
-   **clsact churn window** is gone for capture; leftover `flx_` filters are
-   still deleted on cold start.
+   identity. After a UID hit, H2b may look up the **class** of
+   `state->out` (`wifi` / `cellular` / `downstream` / `other`) published
+   by glue; the user never writes a name or ifindex. `[capture]` holds
+   three role booleans. A `flux.toml` that still contains `[interfaces]`
+   MUST fail to parse, naming the table and stating that capture is by
+   app UID. The table MUST NOT be a compatibility key, MUST NOT move into
+   `advanced.toml`, and MUST NOT change steal. The superseded **clsact
+   churn window** is gone for capture; leftover `flx_` filters are still
+   deleted on cold start.
 6. **Proxied traffic loses the app's DSCP marking.** Stolen packets never
    reach physical egress classifiers (`dscpPolicy` at pref 5,
    `DscpPolicyTracker.java:50-51`). sing-box's **outbound leg** still
@@ -1506,8 +1508,12 @@ The live algorithm is `fluxrs_local_out` in `kmod/fluxrs_hook.c` (default
 H0  if live == 0                                          -> NF_ACCEPT
 H1  sk = skb->sk; if !sk or overflowuid                   -> NF_ACCEPT
     uid = sk_uid; binary search SET_UIDS; if miss         -> NF_ACCEPT
-         /* unselected floor: no L3 parse */
+         /* unselected floor: no L3 parse, no class lookup */
 H2  if reserved / self-addr / SET_BYPASS hit              -> NF_ACCEPT
+H2b if capture_all == 0: class of state->out->ifindex
+         WIFI && !wifi  -> miss_uplink++;                 -> NF_ACCEPT
+         CELLULAR && !cell -> miss_uplink++;              -> NF_ACCEPT
+         /* capture_all = wifi && cellular; default config does no lookup */
 H3  if listeners unset or proto not TCP/UDP v4/v6         -> NF_ACCEPT
 H4  selected_seen++; if steal queue full
          miss_queue++;                                    -> NF_DROP
@@ -3138,6 +3144,11 @@ list = ["100.64.0.0/10", "@chnroute.txt"]
 A `[interfaces]` table MUST fail to parse, naming the table and stating that
 capture is by app UID (§2.2.3(5)). It is not a fourth dimension.
 
+`[capture]` is not a mode/list dimension. It is three role booleans
+(`wifi`, `cellular`, `hotspot`) whose absence is `true` / `true` / `false`.
+Unknown keys and non-boolean values MUST fail to parse, naming the key and
+the three legal roles. Names and ifindexes MUST NOT be representable here.
+
 §29.1 adds `[ssid]` as a third traffic-selection dimension in the same shape.
 
 Node inputs use `[nodes] sources` (§28.2.2), without a mode: sources contribute
@@ -3762,14 +3773,16 @@ stages are catalogued in §2.4; per-stage nanoseconds are not resolved.
 
 | Path | Work performed |
 |---|---|
-| Unselected UID — the overwhelming majority of traffic | LOCAL_OUT: `live`, `sk_fullsock`, `sk_uid`, binary search miss, `NF_ACCEPT`. **No packet parsing, no CIDR** (§2.2.4) |
+| Unselected UID — the overwhelming majority of traffic | LOCAL_OUT: `live`, `sk_fullsock`, `sk_uid`, binary search miss, `NF_ACCEPT`. **No packet parsing, no CIDR, no class lookup** (§2.2.4) |
 | Selected, bypass / reserved / self-addr | the above plus L3 parse of destination, `NF_ACCEPT`. Still no steal |
-| Selected, stolen | UID hit, L3, proto, enqueue, `schedule_work`; worker: GSO `skb_gso_segment`, linearize, `skb_gso_reset`, checksum, scrub, loopback dst, `nf_tproxy` lookup, assign, `ip_local_deliver` / `ip6_input` (§2.4) |
+| Selected, uplink class off | H2b: `miss_uplink++`, `NF_ACCEPT`. Only when `capture_all == 0` |
+| Selected, stolen | UID hit, L3, H2b, proto, enqueue, `schedule_work`; worker: GSO `skb_gso_segment`, linearize, `skb_gso_reset`, checksum, scrub, loopback dst, `nf_tproxy` lookup, assign, `ip_local_deliver` / `ip6_input` (§2.4) |
 | Queue full | `miss_queue++`, `NF_DROP`. No WAN leak |
 | Worker miss | `kfree_skb` plus `miss_listener` / `miss_prepare` / `miss_dst` |
 
 UID classification and `cidr_mode` still form one PolicyEpoch: `SET_BYPASS`
-then `SET_UIDS`. The superseded SK_STORAGE `DIRECT` / `CAPTURED` steady-state
+then `SET_UIDS`. Glue publishes `SET_EGRESS_MAP` before a tightening
+`SET_CAPTURE`. The superseded SK_STORAGE `DIRECT` / `CAPTURED` steady-state
 and `bpf_redirect` L2/L3 rows MUST NOT be read as live cost.
 
 `NF_STOLEN` transfers ownership of the skb to the worker rather than copying
@@ -3953,10 +3966,10 @@ MUST NOT invent handling for it.
 | `reload` | re-validate the configuration and report; change nothing | attempt activation again | policy domain: commit a PolicyEpoch (§10.5), **leaving `active` untouched**; engine domain: the candidate switch of §9.4 |
 | `stop` | exit cleanly with 0 | publish `active=0`, stop the engine, exit 0 | as Inactive |
 | `status`, `check` | read-only | read-only | read-only |
-| rtnetlink: new interface | ignore | re-evaluate admission and activate if otherwise ready | debounce, admit, attach; a failure excludes only that interface |
-| rtnetlink: interface gone | ignore | update the candidate set | remove from the active set; if it becomes empty, go Inactive |
-| rtnetlink: address change | ignore | update the desired self-address set | update the self-address maps additively, **leaving `active` untouched** |
-| rtnetlink: **capture-side** drift — a physical interface's `clsact` or our egress filter was deleted | ignore | reconverge | **leave `active` untouched**: debounce, then re-attach the egress filter. If the `clsact` is gone, exclude the interface as `netd_clsact_missing` and wait for netd's `RTM_NEWQDISC` — Flux does not create it (§8.5). A failure removes only that interface from the active set |
+| rtnetlink: new interface | ignore | re-evaluate admission and activate if otherwise ready | debounce, republish the ifindex class map; leave `active` untouched |
+| rtnetlink: interface gone | ignore | update the candidate set | republish the ifindex class map; **do not** leave `Active` — unique capture is not attached to a physical name |
+| rtnetlink: address change | ignore | update the desired self-address set | update the self-address maps additively **and** republish the class map (CLAT `v4-*`), **leaving `active` untouched** |
+| rtnetlink: **capture-side** drift — topology that used to mean a physical `clsact` / egress filter was deleted | ignore | reconverge | **leave `active` untouched**: debounce, then republish `SET_EGRESS_MAP`. Unique capture does not re-attach a TC filter. A netd `clsact` delete is leftover-identity work, not a steal freeze |
 | rtnetlink: **core** drift — `flxrs0`/`flxrs1`, the ingress filter, the rule or the local route was deleted or altered | ignore | reconverge | **publish `active=0` first**, reconverge by the predicate, and set `active=1` only on success |
 | rtnetlink: `ENOBUFS` or overrun | ignore | full re-dump | full re-dump (§10.4.1 rule 2) |
 | inotify: `flux.toml` changed | update the validation result only | attempt activation again | policy epoch commit (§10.5) |
@@ -3979,21 +3992,20 @@ MUST NOT invent handling for it.
 3. **Events arriving during a transaction are neither dropped nor recursed into.** Record them in a pending set and consume them in one convergence after the current transaction ends. Re-entering the reactor from inside a transaction is forbidden.
 4. **Capture-side drift MUST be handled locally and MUST NOT escalate into a
    global transaction.** The table gives capture-side and core drift separate
-   rows for the reason in §8.5.1: netd deletes the `clsact` every time an
-   interface joins or leaves a network, and a netd restart after a
-   system_server crash clears the clsact of **every** interface.
+   rows because netd still deletes `clsact` on network changes, and leftover
+   `flx_` identity must still be deleted without freezing steal.
 
-   Routing those events through "publish `active=0`, reconverge, `active=1`"
-   would mean **every Wi-Fi reconnection briefly cuts proxied traffic across the
-   whole device**. The correct handling re-attaches the filter on that one
-   interface with `active` untouched throughout, leaving every other interface
-   unaffected.
+   Unique capture does not attach a filter on a physical egress, so the
+   handling is `PublishEgressMap` (one `SET_EGRESS_MAP` / `SET_CAPTURE`
+   republish) with `active` untouched. Routing those events through
+   "publish `active=0`, reconverge, `active=1`" would still briefly cut
+   proxied traffic across the whole device on every Wi-Fi reconnection.
 
    **This is the easiest thing in the state machine to get wrong, and the
    consequence is the most visible** — which is why the distinction is a row in
    the table rather than a note under it.
 
-The Active capture-side row is `ReattachCaptureLocally`. `plan` MUST NOT
+The Active capture-side row is `PublishEgressMap`. `plan` MUST NOT
 emit `PublishInactive` for that stimulus; `freezes_capture` exists so a
 regression cannot hide in the adapter.
 

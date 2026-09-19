@@ -96,7 +96,7 @@ Three implementation constraints: compare before writing and do not write when t
 
 **Everything under `config/` is yours; nothing under `run/` is.** This boundary is the entire configuration model:
 
-- `config/flux.toml`: which apps are selected, which destinations are Direct, and where nodes come from. `[interfaces]` is not a key: its presence is a parse failure (§2.2.3(5));
+- `config/flux.toml`: which apps are selected, which destinations are Direct, and where nodes come from. `[interfaces]` is not a key: its presence is a parse failure (§2.2.3(5)). `[capture]` is three role booleans (`wifi`, `cellular`, `hotspot`); absence is on/on/off. Unknown keys and non-booleans fail to parse;
 - `config/advanced.toml`: fetch, refinement, group matching and log retention (§11.2.4), with no duplicate fields or override order between files;
 - `config/template.json`: the sing-box configuration template—the DNS, routing rules, and selector skeleton. **This is what you edit**, not the file the engine actually runs;
 - `run/sing-box.<gen>.json`: generated from the template + raw subscription, one read-only file per generation, deleted when the generation changes.
@@ -132,6 +132,10 @@ sources = []        # HTTP(S) subscriptions, sharing URIs and/or @nodes.txt
 Rules:
 
 - Unknown keys are rejected, with the closest valid key reported.
+- `[capture]` accepts only `wifi`, `cellular` and `hotspot` as booleans.
+  A missing table is `true` / `true` / `false`. A name (`wlan0`) or extra
+  role (`vpn`) is a parse failure. All three false is not a parse failure:
+  `miss_uplink` rises and `status` warns.
 - Packages and CIDRs MUST be canonical, deduplicated and within capacity.
 - A missing package, or a shared-UID expansion, MUST be shown explicitly by
   `check`.
@@ -235,12 +239,13 @@ Human-readable output MUST include at least:
 - engine PID, readiness of the 4 sockets, and effective file;
 - selected/draining/bypass/self-address counts;
 - when `[ssid]` has entries: whether Wi-Fi is connected and whether the dimension is pausing Flux, without the network's name (§29.5);
-- `GET_STATUS` counters (`selected_seen`, `stolen`, `miss_listener`, `miss_queue`, `miss_prepare`, `miss_dst`) when the kmod is observed;
+- `[capture]` three booleans and the glue `uplinks` list (`ifindex` / name / class), so a misclassified `rmnet_data0` is visible without becoming a writable key;
+- `GET_STATUS` counters (`selected_seen`, `stolen`, `miss_listener`, `miss_queue`, `miss_prepare`, `miss_dst`, `miss_uplink`) when the kmod is observed;
 - current warnings, hints, and the first concrete error.
 
 Unique capture does not attach on a physical name. Human-readable output MUST NOT print per-interface `flx_cap_*` / `pref` / `reachable` rows, and MUST NOT print an `[interfaces]` mode. A `flux.toml` that still contains `[interfaces]` fails to parse (§2.2.3(5)).
 
-`Active` requires the engine generation to be committed, userspace `active=1`, `/dev/fluxrs` open, and `steal_ready`. When the module is missing or `steal_ready=0`, the top-level state is `Inactive` with a `lkm_*` reason. Losing a physical interface does **not** leave Active.
+`Active` requires the engine generation to be committed, userspace `active=1`, `/dev/fluxrs` open, and `steal_ready`. When the module is missing or `steal_ready=0`, the top-level state is `Inactive` with a `lkm_*` reason. Losing a physical interface does **not** leave Active: glue republishes the class map.
 
 ### 27.3.4 Exit codes
 

@@ -416,6 +416,8 @@ mod tests {
             },
             policy: PolicyCounts::default(),
             ssid: None,
+            capture: Default::default(),
+            uplinks: vec![],
             counters: Counters::default(),
             sysctl: Default::default(),
             warnings: vec![],

@@ -45,11 +45,9 @@ pub enum Stimulus {
     Check,
     /// A physical interface appeared.
     NewInterface,
-    /// A physical interface disappeared.
-    InterfaceGone {
-        /// True when the departing interface was the last active capture iface.
-        last_active_iface: bool,
-    },
+    /// A physical interface disappeared. Unique capture does not freeze:
+    /// glue republishes the ifindex class map.
+    InterfaceGone,
     /// An address on an admitted interface changed.
     AddressChange,
     /// Leftover physical `clsact` or `flx_` filter was deleted (§26 invariant 4).
@@ -111,16 +109,12 @@ pub enum CommandKind {
     PolicyTransaction,
     /// Engine candidate switch (§9.4).
     EngineCandidateSwitch,
-    /// Re-evaluate interface admission.
+    /// Re-evaluate whether activation can proceed.
     ReevaluateAdmission,
-    /// Admit and attach one new interface; failure excludes only that iface.
-    AdmitAndAttach,
-    /// Drop one interface from the active set.
-    ExcludeInterface,
+    /// Republish the ifindex → class map; leave `active` untouched.
+    PublishEgressMap,
     /// Update self-address maps additively; leave `active` untouched.
     UpdateSelfAddresses,
-    /// Re-attach one egress filter. MUST NOT freeze capture (§26 invariant 4).
-    ReattachCaptureLocally,
     /// Full topology re-dump.
     FullRedump,
     /// Regenerate the engine config, then a candidate switch.
@@ -260,44 +254,36 @@ pub fn step(phase: Phase, stimulus: Stimulus) -> Step {
         }
         (Phase::Activating, Stimulus::NewInterface) => stay(phase),
         (Phase::Active, Stimulus::NewInterface) => {
-            with(Phase::Active, &[CommandKind::AdmitAndAttach])
+            with(Phase::Active, &[CommandKind::PublishEgressMap])
         }
 
-        (Phase::Disabled | Phase::Stopping, Stimulus::InterfaceGone { .. }) => stay(phase),
-        (Phase::Inactive | Phase::Paused, Stimulus::InterfaceGone { .. }) => {
+        (Phase::Disabled | Phase::Stopping, Stimulus::InterfaceGone) => stay(phase),
+        (Phase::Inactive | Phase::Paused, Stimulus::InterfaceGone) => {
             with(phase, &[CommandKind::ReevaluateAdmission])
         }
-        (Phase::Activating, Stimulus::InterfaceGone { .. }) => stay(phase),
-        (
-            Phase::Active,
-            Stimulus::InterfaceGone {
-                last_active_iface: true,
-            },
-        ) => with(
-            Phase::Inactive,
-            &[CommandKind::PublishInactive, CommandKind::ExcludeInterface],
-        ),
-        (
-            Phase::Active,
-            Stimulus::InterfaceGone {
-                last_active_iface: false,
-            },
-        ) => with(Phase::Active, &[CommandKind::ExcludeInterface]),
+        (Phase::Activating, Stimulus::InterfaceGone) => stay(phase),
+        (Phase::Active, Stimulus::InterfaceGone) => {
+            with(Phase::Active, &[CommandKind::PublishEgressMap])
+        }
 
         (Phase::Disabled | Phase::Stopping, Stimulus::AddressChange) => stay(phase),
         (Phase::Inactive | Phase::Paused | Phase::Activating, Stimulus::AddressChange) => {
             with(phase, &[CommandKind::UpdateSelfAddresses])
         }
-        (Phase::Active, Stimulus::AddressChange) => {
-            with(Phase::Active, &[CommandKind::UpdateSelfAddresses])
-        }
+        (Phase::Active, Stimulus::AddressChange) => with(
+            Phase::Active,
+            &[
+                CommandKind::UpdateSelfAddresses,
+                CommandKind::PublishEgressMap,
+            ],
+        ),
 
         (Phase::Disabled | Phase::Stopping, Stimulus::CaptureSideDrift) => stay(phase),
         (Phase::Inactive | Phase::Paused | Phase::Activating, Stimulus::CaptureSideDrift) => {
             with(phase, &[CommandKind::RunPendingConvergence])
         }
         (Phase::Active, Stimulus::CaptureSideDrift) => {
-            with(Phase::Active, &[CommandKind::ReattachCaptureLocally])
+            with(Phase::Active, &[CommandKind::PublishEgressMap])
         }
 
         (Phase::Disabled | Phase::Stopping, Stimulus::CoreDrift) => stay(phase),
@@ -436,10 +422,8 @@ impl CommandKind {
                 | Self::PolicyTransaction
                 | Self::EngineCandidateSwitch
                 | Self::ReevaluateAdmission
-                | Self::AdmitAndAttach
-                | Self::ExcludeInterface
+                | Self::PublishEgressMap
                 | Self::UpdateSelfAddresses
-                | Self::ReattachCaptureLocally
                 | Self::FullRedump
                 | Self::RegenerateThenSwitch
                 | Self::ReparseThenPolicy
@@ -712,7 +696,7 @@ mod tests {
     fn capture_side_drift_from_active_does_not_freeze() {
         let stepped = step(Phase::Active, Stimulus::CaptureSideDrift);
         assert_eq!(stepped.phase, Phase::Active);
-        assert_eq!(stepped.commands, vec![CommandKind::ReattachCaptureLocally]);
+        assert_eq!(stepped.commands, vec![CommandKind::PublishEgressMap]);
         assert!(!freezes_capture(&stepped.commands));
     }
 
@@ -731,30 +715,27 @@ mod tests {
     }
 
     #[test]
-    fn last_iface_gone_leaves_active() {
-        let last = step(
-            Phase::Active,
-            Stimulus::InterfaceGone {
-                last_active_iface: true,
-            },
-        );
-        assert_eq!(last.phase, Phase::Inactive);
-        assert!(freezes_capture(&last.commands));
-        let rest = step(
-            Phase::Active,
-            Stimulus::InterfaceGone {
-                last_active_iface: false,
-            },
-        );
-        assert_eq!(rest.phase, Phase::Active);
-        assert!(!freezes_capture(&rest.commands));
+    fn iface_events_republish_the_class_map_and_stay_active() {
+        let gone = step(Phase::Active, Stimulus::InterfaceGone);
+        assert_eq!(gone.phase, Phase::Active);
+        assert_eq!(gone.commands, vec![CommandKind::PublishEgressMap]);
+        assert!(!freezes_capture(&gone.commands));
+        let appeared = step(Phase::Active, Stimulus::NewInterface);
+        assert_eq!(appeared.phase, Phase::Active);
+        assert_eq!(appeared.commands, vec![CommandKind::PublishEgressMap]);
     }
 
     #[test]
     fn address_change_leaves_active() {
         let stepped = step(Phase::Active, Stimulus::AddressChange);
         assert_eq!(stepped.phase, Phase::Active);
-        assert_eq!(stepped.commands, vec![CommandKind::UpdateSelfAddresses]);
+        assert_eq!(
+            stepped.commands,
+            vec![
+                CommandKind::UpdateSelfAddresses,
+                CommandKind::PublishEgressMap
+            ]
+        );
         assert!(!freezes_capture(&stepped.commands));
     }
 
@@ -1057,14 +1038,14 @@ mod tests {
         assert_eq!(model.phase, Phase::Active);
         assert_eq!(commands.len(), 1);
         assert_eq!(commands[0].id, CommandId(1));
-        assert_eq!(commands[0].kind, CommandKind::ReattachCaptureLocally);
+        assert_eq!(commands[0].kind, CommandKind::PublishEgressMap);
         assert!(!freezes_capture(
             &commands
                 .iter()
                 .map(|command| command.kind)
                 .collect::<Vec<_>>()
         ));
-        assert!(CommandKind::ReattachCaptureLocally.needs_converge());
+        assert!(CommandKind::PublishEgressMap.needs_converge());
         assert!(!CommandKind::PublishInactive.needs_converge());
         assert!(!CommandKind::ClearLatchOnly.needs_converge());
         let (_, next) = plan(model, Stimulus::Reload);

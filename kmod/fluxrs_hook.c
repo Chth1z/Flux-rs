@@ -27,6 +27,9 @@
 #include <linux/sort.h>
 #include <linux/slab.h>
 #include <linux/string.h>
+#include <linux/mutex.h>
+#include <linux/rcupdate.h>
+#include <linux/uaccess.h>
 #include <net/sock.h>
 #include "fluxrs.h"
 
@@ -70,11 +73,23 @@ static atomic64_t miss_listener;
 static atomic64_t miss_queue;
 static atomic64_t miss_prepare;
 static atomic64_t miss_dst;
+static atomic64_t miss_uplink;
+static atomic_t cap_wifi = ATOMIC_INIT(1);
+static atomic_t cap_cell = ATOMIC_INIT(1);
+static atomic_t capture_all = ATOMIC_INIT(1);
 
 static u32 uid_sorted[FLUXRS_UID_SLOT_MAX];
 static u32 uid_n;
 static struct fluxrs_listeners listeners;
 static bool listeners_set;
+
+struct fluxrs_egress_live {
+	u32 n;
+	struct fluxrs_class_ent ent[FLUXRS_EGRESS_MAX];
+};
+
+static DEFINE_MUTEX(egress_mu);
+static struct fluxrs_egress_live __rcu *egress_live;
 
 #if FLUXRS_STAGE >= 2
 static struct sk_buff_head steal_q;
@@ -171,6 +186,18 @@ void fluxrs_get_status(struct fluxrs_status *s)
 	s->miss_queue = atomic64_read(&miss_queue);
 	s->miss_prepare = atomic64_read(&miss_prepare);
 	s->miss_dst = atomic64_read(&miss_dst);
+	s->miss_uplink = atomic64_read(&miss_uplink);
+	s->capture_wifi = atomic_read(&cap_wifi) ? 1 : 0;
+	s->capture_cellular = atomic_read(&cap_cell) ? 1 : 0;
+	{
+		const struct fluxrs_egress_live *map;
+
+		rcu_read_lock();
+		map = rcu_dereference(egress_live);
+		s->egress_map_count = map ? map->n : 0;
+		rcu_read_unlock();
+	}
+	s->pad0 = 0;
 	(void)listeners_set;
 }
 
@@ -194,6 +221,138 @@ static bool uid_selected(u32 uid)
 			hi = mid;
 	}
 	return false;
+}
+
+static int cmp_ifindex(const void *a, const void *b)
+{
+	u32 va = ((const struct fluxrs_class_ent *)a)->ifindex;
+	u32 vb = ((const struct fluxrs_class_ent *)b)->ifindex;
+
+	if (va < vb)
+		return -1;
+	if (va > vb)
+		return 1;
+	return 0;
+}
+
+static u8 egress_lookup(u32 ifindex)
+{
+	const struct fluxrs_egress_live *map;
+	u32 lo = 0;
+	u32 hi;
+	u8 cls = FLUXRS_CLASS_OTHER;
+
+	if (!ifindex)
+		return FLUXRS_CLASS_OTHER;
+	rcu_read_lock();
+	map = rcu_dereference(egress_live);
+	if (!map) {
+		rcu_read_unlock();
+		return FLUXRS_CLASS_OTHER;
+	}
+	hi = map->n;
+	while (lo < hi) {
+		u32 mid = lo + ((hi - lo) >> 1);
+		u32 v = map->ent[mid].ifindex;
+
+		if (v == ifindex) {
+			cls = map->ent[mid].cls;
+			break;
+		}
+		if (v < ifindex)
+			lo = mid + 1;
+		else
+			hi = mid;
+	}
+	rcu_read_unlock();
+	return cls;
+}
+
+int fluxrs_set_capture(const struct fluxrs_capture *c)
+{
+	if ((c->wifi != 0 && c->wifi != 1) ||
+	    (c->cellular != 0 && c->cellular != 1))
+		return -EINVAL;
+	atomic_set(&cap_wifi, c->wifi ? 1 : 0);
+	atomic_set(&cap_cell, c->cellular ? 1 : 0);
+	atomic_set(&capture_all, (c->wifi && c->cellular) ? 1 : 0);
+	return 0;
+}
+
+int fluxrs_set_egress_map(void __user *arg)
+{
+	struct fluxrs_egress_map hdr;
+	struct fluxrs_egress_live *next;
+	struct fluxrs_egress_live *old;
+	struct fluxrs_class_ent *ents;
+	u32 i;
+
+	if (copy_from_user(&hdr, arg, sizeof(hdr)))
+		return -EFAULT;
+	if (hdr.count > FLUXRS_EGRESS_MAX)
+		return -EINVAL;
+	next = kzalloc(sizeof(*next), GFP_KERNEL);
+	if (!next)
+		return -ENOMEM;
+	if (hdr.count) {
+		ents = kmalloc_array(hdr.count, sizeof(*ents), GFP_KERNEL);
+		if (!ents) {
+			kfree(next);
+			return -ENOMEM;
+		}
+		if (copy_from_user(ents,
+				   (char __user *)arg + sizeof(hdr),
+				   hdr.count * sizeof(*ents))) {
+			kfree(ents);
+			kfree(next);
+			return -EFAULT;
+		}
+		for (i = 0; i < hdr.count; i++) {
+			if (ents[i].ifindex == 0 ||
+			    ents[i].cls > FLUXRS_CLASS_DOWNSTREAM) {
+				kfree(ents);
+				kfree(next);
+				return -EINVAL;
+			}
+		}
+		if (hdr.count > 1)
+			sort(ents, hdr.count, sizeof(*ents), cmp_ifindex,
+			     NULL);
+		for (i = 1; i < hdr.count; i++) {
+			if (ents[i].ifindex == ents[i - 1].ifindex) {
+				kfree(ents);
+				kfree(next);
+				return -EINVAL;
+			}
+		}
+		next->n = hdr.count;
+		memcpy(next->ent, ents, hdr.count * sizeof(*ents));
+		kfree(ents);
+	}
+	mutex_lock(&egress_mu);
+	old = rcu_dereference_protected(egress_live,
+					lockdep_is_held(&egress_mu));
+	rcu_assign_pointer(egress_live, next);
+	mutex_unlock(&egress_mu);
+	synchronize_rcu();
+	kfree(old);
+	return 0;
+}
+
+void fluxrs_egress_exit(void)
+{
+	struct fluxrs_egress_live *old;
+
+	mutex_lock(&egress_mu);
+	old = rcu_dereference_protected(egress_live,
+					lockdep_is_held(&egress_mu));
+	RCU_INIT_POINTER(egress_live, NULL);
+	mutex_unlock(&egress_mu);
+	synchronize_rcu();
+	kfree(old);
+	atomic_set(&cap_wifi, 1);
+	atomic_set(&cap_cell, 1);
+	atomic_set(&capture_all, 1);
 }
 
 /*
@@ -588,7 +747,6 @@ static unsigned int fluxrs_local_out(void *priv, struct sk_buff *skb,
 #endif
 
 	(void)priv;
-	(void)state;
 	if (!atomic_read(&live))
 		return NF_ACCEPT;
 	sk = skb->sk;
@@ -603,6 +761,20 @@ static unsigned int fluxrs_local_out(void *priv, struct sk_buff *skb,
 		return NF_ACCEPT;
 	if (fluxrs_policy_direct(skb, state->pf))
 		return NF_ACCEPT;
+	if (!atomic_read(&capture_all)) {
+		u8 cls = FLUXRS_CLASS_OTHER;
+
+		if (state->out)
+			cls = egress_lookup(state->out->ifindex);
+		if (cls == FLUXRS_CLASS_WIFI && !atomic_read(&cap_wifi)) {
+			atomic64_inc(&miss_uplink);
+			return NF_ACCEPT;
+		}
+		if (cls == FLUXRS_CLASS_CELLULAR && !atomic_read(&cap_cell)) {
+			atomic64_inc(&miss_uplink);
+			return NF_ACCEPT;
+		}
+	}
 	atomic64_inc(&selected_seen);
 #if FLUXRS_STAGE < 2
 	return NF_ACCEPT;
@@ -663,12 +835,14 @@ void fluxrs_hook_unregister(void)
 	skb_queue_purge(&steal_q);
 #endif
 	fluxrs_bypass_exit();
-	pr_info("fluxrs: stage=%d seen=%llu stolen=%llu miss=%llu queue=%llu prepare=%llu dst=%llu\n",
+	fluxrs_egress_exit();
+	pr_info("fluxrs: stage=%d seen=%llu stolen=%llu miss=%llu queue=%llu prepare=%llu dst=%llu uplink=%llu\n",
 		FLUXRS_STAGE,
 		(unsigned long long)atomic64_read(&selected_seen),
 		(unsigned long long)atomic64_read(&stolen),
 		(unsigned long long)atomic64_read(&miss_listener),
 		(unsigned long long)atomic64_read(&miss_queue),
 		(unsigned long long)atomic64_read(&miss_prepare),
-		(unsigned long long)atomic64_read(&miss_dst));
+		(unsigned long long)atomic64_read(&miss_dst),
+		(unsigned long long)atomic64_read(&miss_uplink));
 }
