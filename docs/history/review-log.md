@@ -1165,3 +1165,11 @@ SM-S9180 / `5.15.211-Qkernel-g7a72da9438` / KernelSU 3.3.0。安装前生产为 
 **实际：** unique 捕获就绪只是 `/dev/fluxrs` + `steal_ready`。ringbuf 不是 epoll 源。SM-S9180 rc.6 已跑 Phase 7（§0.6.68）。leftover `flx_` 身份删除仍从 dump 证明，没有缩成名字匹配。
 
 **处置：** README / introduction 改到 `LOCAL_OUT` `.ko` 与 `NF_ACCEPT` Direct。函数改名为 `publish_when_kmod_ready`。两个 ringbuf 刺激与 `ClearLatchOnly` 从 §26 表和 `runtime.rs` 删除；§12.6 标明 leftover。§17.0.3 就手改到 Phase 7 已跑、kmod unique、leftover 在 `leftover.rs`。Linux clippy `-D warnings` 靠删除 `clone_on_copy` 与死刺激变绿，产品路径不加 `#[allow(dead_code)]`。批 1 设备库存与批 3 热点仍缺 ADB。不实现 TCX。不回退 iptables。
+
+### 0.6.72 rc.7 批 1：SM-S9180 热点关着时的只读库存（2026-09-19）
+
+**原说法：** 批 1 设备库存未跑。Samsung IPA / eBPF tether offload 会让客户端包不到 `NF_INET_FORWARD` 是推理。
+
+**实测：** SM-S9180 / 5.15.211-Qkernel / sdk 36 / Enforcing。`ip_forward=0`，`ap0`/`swlan0`/`wlan1`/`rndis0`/`usb0`/`bt-pan` 均不存在。`/sys/fs/bpf/tethering/` 在热点关闭时仍挂着 AOSP offload map 与 8 个 `schedcls` 程序（钉于 2026-09-18 14:29）。`/sys/fs/bpf` 另有 Samsung `semSmartHS` 的 `swlan` 分类器对象，当时无对应 netdev。iptables `tetherctrl_FORWARD` 本机累计 IPv4 25864 包 / 约 25 MiB，IPv6 为 0——说明这一次开机里曾经有 IPv4 共享流量走过 iptables FORWARD，不能证明现在的新客户端流仍打到 `NF_INET_FORWARD`，也不能证明 IPA 把钩子上的包抽空。`nf_conntrack` 603 行，抽样不像热点客户端。未 `dumpsys`、未关 offload、未开 SoftAP、未挂钩子。数字见 `tools/phase0/results/2026-09-19-sm-s9180-tether-forward-observe.txt`。
+
+**处置：** 库存不是批 3 的通过/失败。第二次跑需要热点开着且有客户端流，再看下游/上行 `ip -s link` 增量与 conntrack；仍说不清才允许只计数、不 `NF_STOLEN` 的 FORWARD 探针钩子，用完即卸。不实现 TCX。不回退 iptables。

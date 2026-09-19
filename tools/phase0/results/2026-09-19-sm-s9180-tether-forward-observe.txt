@@ -1,0 +1,58 @@
+########## 0. context
+probe: tools/phase0/tether-forward-observe.sh
+probe_version: 1
+date: 2026-09-19T09:40:48Z
+device: SM-S9180
+kernel: 5.15.211-Qkernel-g7a72da9438
+sdk: 36
+selinux: Enforcing
+redactor: /data/adb/modules/Flux-rs/bin/fluxd __redact-stdin
+blast: read-only. no SoftAP start/stop, no dumpsys, no STOLEN, no offload disable.
+
+########## 1. forwarding / downstream
+ip_forward: 0
+ip6_forward: 0
+downstream_name_hits: none
+  looked for: ap0 ap1 swlan0 wlan1 wlan2 rndis0 usb0 bt-pan
+uplinks seen: wlan0 UP DORMANT; rmnet_ipa0 UP; rmnet_data0,2,8 UP
+p2p0: DOWN. wifi-aware0: DOWN.
+
+########## 2. AOSP tether offload pins (/sys/fs/bpf/tethering)
+dir: present (pinned 2026-09-18 14:29, persist while hotspot is off)
+maps: tether_dev, downstream4/6/64, upstream4/6, error, limit, stats
+progs: schedcls tether downstream/upstream 4/6 ether+rawip (8 programs)
+test_* maps also present (AOSP self-test objects)
+
+########## 3. Samsung SmartHS objects (/sys/fs/bpf, not under tethering/)
+prog_semSmartHS_schedcls_{egress,ingress}_mbb{_prio,}_swlan
+maps: etsm stats, mbb ip/mac/pause
+These exist while hotspot is down. Attachment to a live swlan was not
+observed (no swlan netdev).
+
+########## 4. xtables FORWARD (side evidence, not the pass criterion)
+IPv4 FORWARD policy ACCEPT 25861 packets / 25361366 bytes
+  oem_fwd / fw_FORWARD / bw_FORWARD / tetherctrl_FORWARD each 25864 / 25361486
+IPv6 FORWARD 0
+Lifetime since boot (or last counter reset). ip_forward is 0 now, so this is
+historical: some IPv4 tethering traffic on this boot DID traverse the
+iptables FORWARD chain. It does not prove a live NF_INET_FORWARD hit for a
+new client flow, and it does not prove IPA/eBPF offload leaves those packets
+on the hook.
+
+########## 5. nf_conntrack
+nf_conntrack_lines: 603
+head -8: phone-local looking tuples (10.x / 100.x / 192.x); no identified
+tether-client subnet. Addresses redacted.
+
+########## 6. verdict
+Inventory only. OBS_OK.
+No live downstream, ip_forward=0: this run cannot prove packets hit
+NF_INET_FORWARD, and cannot prove they never do.
+Facts that survive this run:
+  - AOSP tether offload objects are pinned on SM-S9180 even with hotspot off.
+  - Samsung SmartHS swlan classifiers exist as pinned objects.
+  - iptables tetherctrl_FORWARD has a non-zero lifetime count on this boot.
+Batch 3 is not opened on this file. Need a second run with hotspot up and a
+client flow, then (only if increments still cannot tell) a counting-only
+FORWARD hook, no STOLEN, unload after.
+Do not disable tether offload. Do not dumpsys.
