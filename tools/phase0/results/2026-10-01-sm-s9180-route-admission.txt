@@ -1,0 +1,179 @@
+########## 0. context
+probe: tools/phase0/route-admit-prove.c (NDK r27 clang, aarch64, API 31)
+date: 2026-10-01
+device: SM-S9180
+kernel: 5.15.211-Qkernel-g7a72da9438
+  /proc/version: built by runner@runnervm... with clang 18.0.1 on 2026-08-30.
+  This is a third-party build, not the vendor's (vendor modules on the same
+  device carry 5.15.189-android13-8).
+sdk: 36
+selinux: Enforcing; probe ran as uid 0, context u:r:ksu:s0, CapEff full
+manager: KernelSU 3.3.0 (lkm)
+uplink during the run: cellular (rmnet_data7, IPv4 + IPv6); wlan0 down
+live Flux during the run: rc.6 kmod data plane Active, 18 selected UIDs.
+  The probe uid (19990, no package holds it) was not among them.
+blast: one probe uid, documentation prefixes only (203.0.113.0/24,
+  2001:db8:ffff::/48), TAP netdevs fluxpr0/fluxpr1, tables 20270/20271,
+  rules at pref 9100/9101. No netd rule, sysctl or iptables object touched.
+redaction: the probe prints no real address.
+
+########## 1. why this probe exists: the shipped .ko and the KMI
+Checked on the build host (android13-5.15 common at 5.15.202, the tree
+kmod/ is built against):
+  fluxrs-android13-5.15.ko has 55 undefined symbols.
+  Not in the union of the 38 KMI symbol lists the GKI build uses
+  (8589 symbols, build.config.gki.aarch64): ip6_input, in6addr_loopback.
+  Resolved at run time through __symbol_get and also not in that union:
+  nf_tproxy_get_sock_v4/v6, nf_tproxy_handle_time_wait4/6,
+  nf_tproxy_laddr4/6.
+  build.config.gki.aarch64:59 TRIM_NONLISTED_KMI=${TRIM_NONLISTED_KMI:-1}.
+  The DDK kdir used for the build has CONFIG_TRIM_UNUSED_KSYMS unset.
+On this device:
+  /proc/kallsyms lists 19102 __ksymtab_ entries, among them ip6_input,
+  in6addr_loopback and nf_tproxy_get_sock_v4. /proc/config.gz says
+  CONFIG_TRIM_UNUSED_KSYMS=y with a vendor whitelist path, but the export
+  table is more than twice the size of the GKI union.
+So the module loading and stealing here says nothing about a stock GKI
+kernel. Not measured on one: no such device was available.
+
+########## 2. the probe run (third run; first two found two wrong
+########## expectations in the probe, recorded in section 5)
+1. ask the kernel what this uid would do today
+PASS ipv4: uid 19990 egresses rmnet_data7 with a preferred source
+PASS ipv6: uid 19990 egresses rmnet_data7 with a preferred source
+2. the anchor: a TAP that exists only while its fd does
+PASS anchor fluxpr0 is up, ifindex 52
+PASS anchor holds no address of either family
+3. routes: local default anchored on the TAP, plus a throw
+PASS ipv4: local default dev fluxpr0 src <preferred> table 20270
+PASS ipv4: throw 203.0.113.128/25 (stands for a bypass prefix)
+PASS ipv6: local default dev fluxpr0 src <preferred> table 20270
+4. rules: uidrange + ipproto, nothing else
+PASS rules installed at pref 9100 for uid 19990; the kernel lists 4
+     carrying our protocol tag
+5. what the kernel now answers
+PASS probe uid, tcp: resolves to local delivery
+PASS probe uid, udp: resolves to local delivery
+PASS probe uid, icmp: untouched (kernel answers Android's own route)
+PASS probe uid, protocol left out (the kernel substitutes UDP): resolves
+     to local delivery
+PASS probe uid, tcp, destination under the throw: untouched
+PASS another uid, tcp: untouched
+PASS uid 0, tcp (the engine): untouched
+PASS probe uid, tcp, socket bound to the uplink device: untouched
+PASS ipv6 probe uid, tcp: resolves to local delivery
+PASS ipv6 probe uid, icmpv6: untouched
+PASS ipv6 another uid, tcp: untouched
+6. sk_lookup: maps, verifier, netns link
+PASS maps created: two HASH, one SOCKMAP, one PERCPU_ARRAY
+NOTE self-address maps: 3 v4 entries, 8 v6 entries
+PASS verifier accepted the 123-instruction sk_lookup program
+PASS four transparent listeners are in the SOCKMAP
+PASS sk_lookup link attached to the network namespace
+7. traffic from the probe uid
+PASS tcp4: peer is the route's preferred source
+PASS tcp4: accepted socket's local name is the original destination
+PASS tcp4: payload round trip
+PASS tcp4: 256 MiB in 0.136 s (1878 MiB/s), 4111 reads, largest 65536 bytes
+PASS tcp4 (bound source): peer is the route's preferred source
+PASS tcp4: accepted socket's local name is the original destination
+PASS tcp4: payload round trip
+PASS udp4: ORIGDSTADDR cmsg carries the original destination
+PASS udp4: source is the route's preferred source
+PASS udp4: reply from the original destination reached the client
+PASS udp4: one UDP_SEGMENT superframe arrived as four 256-byte datagrams
+PASS tcp6: peer / original destination / payload round trip
+PASS udp6: ORIGDSTADDR / source / reply / UDP_SEGMENT as four datagrams
+NOTE reference 127.0.0.1: 256 MiB in 0.166 s (1541 MiB/s), 4174 reads,
+     largest 65536 bytes
+8. edges the kernel has to handle by itself
+NOTE time-wait buckets on the device: 10 before, 11 after round 1
+PASS a second SYN on the same 4-tuple recycled the TIME_WAIT socket
+     through sk_lookup
+PASS pidfd_getfd took the other process's listener
+PASS one SOCKMAP update moved new connections to the other process
+PASS the slot emptied itself when that process was killed
+PASS with no listener the SYN is dropped (not refused) and counted as a miss
+9. counters (per-CPU, summed)
+NOTE steered tcp4: 9   steered udp4: 4   steered tcp6: 2   steered udp6: 4
+NOTE miss tcp4: 4
+10. close the anchor: the routes must die with it
+PASS netdev fluxpr0 is gone
+NOTE routes left in table 20270: 1 (the device-less throw)
+PASS probe uid, tcp, rules still present but table emptied: untouched
+PASS ipv6 probe uid, tcp, after the anchor closed: untouched
+PASS SIGKILL of the holder removed its netdev and its route
+11. leave nothing behind
+PASS no rule and no route of ours remains
+done: 0 failure(s)
+
+Bulk figures across the three runs, same payload direction (client to
+listener): 907, 1654, 1878 MiB/s diverted; 1195, 1272, 1541 MiB/s plain
+127.0.0.1. The two are not separable on this device. Reads of 65536 bytes
+show superframes crossing loopback whole. Do not quote a percentage.
+
+########## 3. what one more rule costs (route-admit-prove bench)
+uid 0, UDP connect + disconnect by raw syscall = 2 output route lookups,
+no packet sent, 100000 iterations x 5 runs, median:
+rules=   0  2073 ns/connect  (min 1833 max 4059)
+rules=  16  2262 ns/connect  => 5.9 ns per rule per lookup
+rules=  64  2759 ns/connect  => 5.4 ns per rule per lookup
+rules= 256  5030 ns/connect  => 5.8 ns per rule per lookup
+rules=1024 17289 ns/connect  => 7.4 ns per rule per lookup
+The rules matched a uid range the caller is not in, which is what an
+unselected flow sees. A connected socket pays this once per route lookup,
+not per packet.
+A first bench through Bionic's connect() read 192 us per iteration: that
+is libnetd_client asking netd to mark the socket, not the route lookup.
+
+########## 4. Android's own loopback check sees these flows
+ftrace kprobe on __inet_lookup_listener during a probe run, two stacks per
+new TCP flow:
+  __inet_lookup_listener <- __bpf_skc_lookup <- bpf_sk_lookup_tcp
+    <- bpf_prog_..._egress_stats_5_10_25q4 <- __cgroup_bpf_run_filter_skb
+  __inet_lookup_listener <- ip_protocol_deliver_rcu <- ip_local_deliver
+    <- ip_rcv_finish <- ip_rcv <- process_backlog
+bpftool prog dump xlated of that cgroup_skb program (tag ab5e06b9b88e1888,
+DEFINE_NETD_BPF_PROG_RANGES(egress, stats, 5_10, INF, 25Q4, 26Q2)) shows,
+on egress with skb->ifindex == 1, for a TCP SYN or a UDP datagram:
+bpf_sk_lookup_tcp/udp of the destination socket, its uid from socket
+storage, `if (sender_uid == receiver_uid) return false`, then a
+LoopbackAccessEvent into a ring buffer, rate-limited per minute.
+Pinned maps present: loopback_access_metrics_enabled_map = true,
+loopback_permission_enabled_map, loopback_access_cache_map,
+loopback_access_ringbuf.
+Consequences measured here:
+  - every new diverted flow runs the sk_lookup program twice, so its
+    counters count lookups, not flows (9 for 5 TCP flows above: the
+    TIME_WAIT SYN is looked up once by the kernel path that recycles it);
+  - nothing was blocked: all flows above passed with the listeners owned
+    by uid 0.
+Source (android17-release, bpf/progs/netd.c, uids_have_loopback_permissions):
+`if (is_system_uid(sender_uid) || is_system_uid(receiver_uid)) return true;`
+before any cross-profile or permission test. An engine running as root is
+therefore exempt as the receiver. That line carries a TODO to narrow the
+exempt system uids; it is the dependency to watch.
+
+########## 5. what the probe had wrong, and what that taught
+1. "route get without a protocol is a neutral question". It is not:
+   inet_rtm_getroute defaults ip_proto to IPPROTO_UDP, so the answer was
+   our own UDP rule. The neutral question names ICMP / ICMPv6, which Flux
+   never claims.
+2. "with no listener the SYN is refused". It is dropped: a reset would be
+   sourced from the foreign destination, and tcp_v4_send_reset has no
+   transparent socket to justify that source. The client times out.
+   A route left in place without a listener is a black hole.
+
+########## 6. verdict
+Every mechanism the question names worked on this 5.15 device with no
+kernel module and no netfilter hook: uidrange+ipproto rules, a local
+default anchored on a TAP fd, loopback delivery with original headers and
+whole superframes, sk_lookup + SOCKMAP selection including TIME_WAIT
+recycling, a listener taken from another process, and fd-bound teardown
+under SIGKILL.
+Boundaries seen: a socket bound to a device is not diverted; ICMP is not
+diverted; a missing listener drops rather than refuses.
+Not covered by this run: forwarded (tethered) traffic, a real engine,
+real apps, an uplink change during a flow, a stock GKI kernel.
+
+ROUTE_ADMIT_OK.
