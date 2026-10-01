@@ -5,6 +5,79 @@ This project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Changed: the data plane (1.0.0-rc.7)
+
+The entries further down that mention TC, a veth, `FLUX_ABI_MAGIC`, per-UID
+statistics or a kernel module describe data planes that have since been
+replaced. They are kept because they are what happened.
+
+- **Admission is a route.** For each range of selected UIDs, rules send TCP and
+  UDP route lookups to one table whose only answers are `throw` (leave it to
+  Android) and `local` (deliver on this device). A captured flow crosses
+  loopback with its headers untouched, and one `sk_lookup` program hands it to
+  the engine's listener (`docs/spec/blueprint.md` §2, §7, §8). Flux ships no
+  kernel module and attaches no netfilter, TC or cgroup hook; none of its code
+  runs on a packet.
+- **Why.** The `LOCAL_OUT` module of rc.4 to rc.6 needed eight symbols that are
+  not in the android13-5.15 KMI lists. It loaded on the one test device
+  because that device runs an untrimmed third-party kernel, which says nothing
+  about a stock one (`docs/history/review-log.md` §0.6.74).
+- Turning the module off, `fluxd disable` and `fluxd stop` leave nothing of
+  Flux in the kernel. A daemon that is killed loses capture at once: the
+  capture routes hang on a network device that exists only while the daemon
+  holds it open, so selected apps go direct instead of into a dead proxy.
+- A live TCP connection is reset before capture is taken away from it — the
+  app deselected, a destination listed as direct, a `[capture]` class turned
+  off, the engine replaced, an `[ssid]` pause, disable — so it reconnects at
+  once instead of hanging on a path that changed underneath it.
+- A captured flow that finds no engine gets no socket at all. It is never
+  handed to another socket on the device and never sent to its real
+  destination.
+- `[cidr]` entries are routes in the kernel's own table: up to 65 536 prefixes
+  per family at no per-packet cost. The refusal to run on kernels 6.6.0 to
+  6.6.46 (`unsupported_lpm_trie_kernel`) is gone with the BPF trie it guarded.
+- `[capture] wifi` / `cellular` now follow the class of each address family's
+  default network rather than the interface of each packet. `[capture]
+  hotspot = true` is accepted and warns that it has no effect yet.
+- A network handover no longer leaves `Active`: the capture route follows the
+  default network, and a handover that interrupts a kernel dump is retried
+  instead of being treated as a failure.
+- `status` shows, per address family, the uplink being proxied, and the
+  steering counters `steered` / `miss` / `error`. The `kmod` line is gone. In
+  the JSON form `policy`, `uplinks` and `counters` changed shape and
+  `abi_magic` no longer exists. New error tokens: `netns_mismatch`,
+  `bpf_denied`, `steer_load:*`, `steer_attach:*`, `anchor*`, `rule_*`,
+  `route_*`, `listener_take:*`, `listener_register:*`. Tokens of the retired
+  data planes (`lkm_*`, `tc_*`, `veth_*`, `clsact_*` and the rest listed in
+  `docs/spec/failures.md` §23) are no longer produced.
+- Proxied bytes are accounted by Android to the system, on the engine's
+  root-owned socket, rather than twice against the app.
+- A resolver at a private address was never captured, and the documents now
+  say so (`docs/spec/blueprint.md` §1.3.3): on a network whose DHCP names the
+  router as the resolver, a selected app's system DNS leaves directly.
+
+### Fixed (1.0.0-rc.7)
+
+- `fluxd enable` after a completed `fluxd disable` — or turning the module off
+  and on again in the manager — did nothing until the daemon was restarted.
+- `fluxd reload` while disabled said it re-validated the configuration and
+  discarded the result. It now reports what `fluxd check` reports.
+- The daemon refuses to run outside the initial network namespace
+  (`netns_mismatch`), as the contract always required.
+
+### Removed (1.0.0-rc.7)
+
+- `kmod/` and `bpf/`, and with them every line of C that was built: the steering program is
+  assembled by the Rust code that loads it. Building needs no clang with a BPF
+  backend, no libbpf headers and no bpftool.
+- `cargo xtask abi-check` and `cargo xtask btf-check`, which compared a C
+  header and a hand-written BTF blob with their Rust mirrors. There is no
+  private kernel ABI left to compare.
+- The Phase 3 to 7 device suites. `plane` drives the data plane against a real
+  kernel — in a network namespace on any Linux host and in CI, or on a device
+  — and `daemon_device` runs the daemon with the official engine
+  (`tools/phase0/README.md`).
+
 ### Added
 
 - Subscriptions (`docs/spec/blueprint.md` §28). `[subscription]` in `flux.toml`
@@ -264,6 +337,17 @@ alternatives with reasons.
 
 The previous 385 commits are preserved in an offline bundle outside this
 repository and are not part of this history.
+
+## [1.0.0-rc.7] - 2026-10-02
+
+Named workspace version for the replacement of the data plane
+(`docs/history/review-log.md` §0.6.74 to §0.6.81). Derived `versionCode` is
+`10000007`. Not a signed 1.0.0. The device suites passed on SM-S9180 with the
+build that preceded the last three changes (the `SK_DROP` verdict, the large
+destination list, the event drain); the build as committed has run on a 6.18
+kernel only, and re-running it on the device is the first open item in
+`docs/plan/rc7.md`. The remaining publish gates are in
+`docs/plan/implementation.md` §17.0.2 and §17.0.3.
 
 ## [1.0.0-rc.6] - 2026-09-19
 

@@ -1,87 +1,63 @@
-# Phase 0 tooling
+# Device tooling
 
-These tools preserve the measured test shapes and the raw evidence as they were
-when taken. **For any design claim, read `docs/spec/blueprint.md`**, which is the
-whole contract; the incremental layers these tools were written against have
-been folded into it.
+What it takes to learn what a device is like, and to prove the data plane on
+it. **For any design claim, read `docs/spec/blueprint.md`**; these tools exist
+to check it against a kernel, never to state it.
 
-Two places where the tooling still shows its age, and the blueprint is the
-authority: the harness reasons about dump-first ordering, which §8.5.0 replaced
-with measured reachability, and the historical Q2 harness isolated the lookup
-test with one shared port where §9.1 now uses distinct v4 and v6 listener ports.
-
-Phase 0 is the falsification step that runs **before** implementation. Its
-purpose is to break assumptions cheaply, on real hardware, while changing them
-is still free. It splits in two:
-
-| Half | What it does | Tool |
+| Tool | What it does | Changes state |
 |---|---|---|
-| **Observation** | Answers "what is this device actually like" | `observe.sh` (read-only) |
-| **Falsification** | Answers "does the mechanism work here" — Q1–Q10 in `docs/history/phase0.md` §16.1 | the harnesses below |
+| `observe.sh` | Describes a device: kernel config, policy routing, netfilter on the loopback hop, links, BPF already attached, DNS posture | **no** |
+| `build-android.sh` | Cross-builds `fluxd` and the two device suites into `scratch/device/` | build host only |
+| `device-suites.sh` | Runs `plane` and `daemon_device` on a device | **yes** — see its header |
+| `route-admit-prove.c` | The falsification probe that preceded the data plane: every mechanism it relies on, exercised with objects of its own | yes — see its header |
+| `tether-forward-observe.sh`, `tether-forward-snap.sh` | Hotspot inventory: is a downstream up, do forwarded packets pass `FORWARD` | **no** |
 
-## These are regression tools, not one-shot scripts
+The harnesses of the two earlier data planes — the TC/veth probes `q1` to
+`q10` and the `LOCAL_OUT` module stages — were deleted with the code they
+measured. They are in `git show 19c526f:tools/phase0/`, and what they found is
+in `docs/history/phase0.md` and `docs/history/review-log.md`.
 
-Six of the ten questions are answered (`docs/history/phase0.md` §16.5 through
-§16.10). The remaining four cannot be answered before the code they test exists,
-and `docs/plan/implementation.md` §17.2 assigns each one to the stage that can
-actually run it.
+## The two device suites
 
-Every harness here stays useful after its question is closed, because the answer
-is a property of a device and a kernel, not a fact about the universe. Re-run
-them when the thing under them changes:
+They are the same two test binaries a Linux host runs, built for Android
+(`crates/fluxd/tests/plane.rs`, `crates/fluxd/tests/daemon_device.rs`):
 
-| Harness | Answers | Re-run when |
-|---|---|---|
-| `q1-run-device.sh` | Q1 — SK_STORAGE first decision | the §7.3 algorithm changes |
-| `q1-run.sh` | Q1 in a netns on a dev host, with real concurrency | you want contention that a phone will not produce |
-| `q2-run-device.sh` | Q2 — 4 listener sockets, sk_lookup fields, **sk_assign succeeds** | **every engine version bump** (§9.2 requires it) |
-| `q6-veth-observe.sh` | Q6 observation, OEM chains, sysctl starting point, veth lifecycle | new device; also stage 3's Q8 |
-| `q9-run-device.sh` | Q9 — per-app DNS attribution (D18) | new device or Android version |
-| `q10-run.sh` | Q10 — whether a vendor filter shadows us | new device |
-| `loadall-product.sh` | the four product programs pass the verifier | **every change to `flux.bpf.c`** (CI does this automatically) |
-| `secname-probe.sh` + `secname-load.sh` + `secname-attach.sh` | which ELF section names load *and* attach | changing a `FLUX_SEC_*` |
-| `btf-inspect.sh` | why libbpf cannot size a map from BTF | libbpf says "can't determine value size" |
-| `wsl-capability.sh` | whether the build host can compile BPF at all | new development machine |
-| `observe.sh` | everything about an unfamiliar device | first thing on any new device |
-| `local-out-floor-run.sh` | rc.4 batch 2 — LOCAL_OUT uid+hash miss vs TC E1 sendto cost | changing `kmod/fluxrs_hook.c` unselected path |
-| `local-out-stage-run.sh` | rc.4 batch 3 — compile-gated `FLUXRS_STAGE`. S2–S4 passed; S5 without dst panicked; S6 UDP+TCP origdst dual-stack on official TPROXY (0.6.36–0.6.42). Default build is stage 6 / NOCFI=1. Do not insmod stage 5. | changing `kmod/fluxrs_hook.c` selected path |
-| `tether-forward-observe.sh` | rc.7 batch 1 — is a tether downstream up, are AOSP offload pins present, do FORWARD/conntrack objects exist. Read-only, no dumpsys, no STOLEN. | opening `[capture] hotspot`; new device; changing tethering/offload |
-| `tether-forward-snap.sh` | rc.7 batch 1 increment — one-line iface/FORWARD/conntrack counters. Read-only. Pair with a client flow. | same |
-| `device-gso-prove.sh` | rc.4 — TX GSO must steal without `skb_warn_bad_offload` (0.6.48) | changing `fluxrs_prepare_rx` |
-
-### How to run one
-
-They all follow the same shape, and all of them clean up after themselves on
-every exit path including SIGINT:
+- **`plane`** drives the data plane directly and plays both ends. A forked
+  child is the engine — four transparent listeners that report who each flow
+  came from and where it was going — and other forked children are apps that
+  take a UID and connect. What it asserts is what the kernel did: capture and
+  every boundary of it, policy edits, a large destination list, arming and
+  disarming, a dead engine, a killed daemon.
+- **`daemon_device`** runs the real `fluxd daemon` with the official sing-box
+  installed on the device, through enable, traffic, reload, engine death and
+  stop.
 
 ```bash
-# compile the probe on the build host (WSL is fine)
-wsl -u root bash -c "cd /mnt/d/Github/Flux-rs && \
-  clang -target bpf -O2 -g -mcpu=v3 -I bpf/include \
-  -I /usr/include/x86_64-linux-gnu \
-  -c tools/phase0/q1_probe.bpf.c -o /tmp/q1_probe.o"
-
-adb push /tmp/q1_probe.o /data/local/tmp/
-adb push tools/phase0/q1-run-device.sh /data/local/tmp/q1.sh
-adb shell "su -c 'sh /data/local/tmp/q1.sh'"
+# WSL or Linux, with an NDK
+sh tools/phase0/build-android.sh
 ```
 
-`-I bpf/include` is only needed by probes that include the real `flux_abi.h`,
-which several deliberately do so that a pass transfers to the product rather
-than to a simplified stand-in.
+```bash
+adb shell mkdir -p /data/local/tmp/flux
+```
 
-### Three traps these harnesses were bitten by
+```bash
+adb push scratch/device/fluxd scratch/device/plane scratch/device/daemon_device tools/phase0/device-suites.sh /data/local/tmp/flux/
+```
 
-Worth knowing before writing the next one:
+```bash
+adb shell su -c 'sh /data/local/tmp/flux/device-suites.sh'
+```
 
-1. **`bpftool` prints BTF-typed maps as JSON with the struct's field names**, not
-   as hex. A hex parser silently produces nothing. Parse the JSON, keep hex as a
-   fallback.
-2. **Return a negative errno through a map only in a signed type.** A `__u64`
-   slot turns `-94` into a 2^64 two's complement that no shell can compare, and
-   the harness then reports a perfectly good result as a failure.
-3. **`ip netns exec` hides bpffs**, so a pinned program is invisible inside the
-   namespace. Use `nsenter --net=...` instead, which keeps the mount namespace.
+A pass ends with `DEVICE_SUITES_OK` and leaves no rule, route, netdev or BPF
+link of Flux's in the kernel. The script stops a running product daemon first
+and starts it again on every exit path; it never touches the module switch.
+
+On a Linux host the first suite runs in a network namespace of its own and
+touches nothing outside it (`FLUX_PLANE_TEST=netns`, as root). That is the run
+CI does. It proves the logic against a real kernel; it does not prove the 5.15
+verifier, Android's netd or SELinux, which is why the device run is not
+optional (blueprint §15.1).
 
 ## `observe.sh`
 
@@ -90,64 +66,68 @@ command either reads a file or asks the kernel to describe existing state. Safe
 to run on a daily driver.
 
 ```bash
-adb push tools/phase0/observe.sh /data/local/tmp/
-adb shell 'chmod 755 /data/local/tmp/observe.sh'
-adb shell 'su -c "sh /data/local/tmp/observe.sh"' > result.txt
+adb push tools/phase0/observe.sh scratch/device/fluxd /data/local/tmp/
 ```
 
-Every section names the blueprint section it exists to verify. Keep that
-mapping current — a probe whose findings cannot be traced to a design claim is
-just noise.
+```bash
+adb shell 'su -c "FLUX_REDACTOR=/data/local/tmp/fluxd sh /data/local/tmp/observe.sh"' > result.txt
+```
 
-| Section | Verifies |
+Every section names the design claim it exists to check. Keep that mapping
+current — a probe whose findings cannot be traced to a claim is just noise.
+
+| Section | Checks |
 |---|---|
-| 1 | §4 kernel config floor |
-| 2 | D10 / §12 — BTF, without which the `SK_STORAGE` map cannot be created |
-| 3 | §8.4 — `rp_filter` / `accept_local` / `ip_forward`, the veth return path |
-| 4 | §3.3.1 — `ARPHRD` type, which decides the L2 vs L3 egress entry |
-| 5–6 | §8.5.1 / §8.5.2 / §8.5.3 — clsact lifecycle and who already owns which TC preference |
-| 7 | §8.3 — is the 1..9999 `ip rule` window free, is table 20260 empty |
-| 8 | §3.1 — which fwmark bits are actually in use |
-| 9 | §0.1 item 2 — is any cgroup `SOCK_ADDR` slot actually attached |
-| 10 | attached vs merely loaded; vendor BPF inventory |
-| 11 | §1.3 — DNS posture |
-| 12 | D8 — `packages.list` shape |
-| 13 | leftover state and name collisions |
+| 1 | §4 — the kernel options the data plane needs, and the TUN clone device |
+| 2 | §3.1, §8.3 — the rule priorities below netd's are free; priority 9000 and table 20260 are unused or Flux's |
+| 3 | §3.1 — which fwmark bits Android uses (Flux uses none) |
+| 4 | §2.1 — netfilter rules on the loopback hop a captured flow takes |
+| 5 | §8.6 — what an uplink can be on this device, and what the kernel answers uid 0 |
+| 6 | §3.2, §2.2.3 — BPF already on the path: netns links, cgroup programs, netd's loopback maps |
+| 7 | sysctls a reader will ask about. Flux writes one, on its own anchor (§8.9.6) |
+| 8 | §1.3 — DNS posture |
+| 9 | §11.3 — `packages.list` shape |
+| 10 | §3.5, §8.1 — other proxies, a system VPN, a foreign `flux0` |
+| 11 | memlock and descriptor limits |
 
 ### Redaction
 
-Output is redacted by default. Host portions of addresses, MAC addresses and
-NFLOG cookies are masked, because the analytical value is in whether an address
-exists and what scope it has, never in its value.
+Output is redacted by default, by the same code `fluxd bugreport` uses: host
+portions of addresses, MAC addresses and NFLOG cookies are masked, because the
+analytical value is in whether an address exists and what scope it has, never
+in its value. The script refuses to print in default mode when that redactor
+is missing.
 
 `FLUX_PROBE_RAW=1` disables redaction. **Never commit unredacted output** — the
-previous repository shipped a device serial number into git history and that
-mistake is why this filter exists.
+previous repository shipped a device serial number into git history, and that
+mistake is why the filter exists. Audit a result before storing it
+(`docs/governance.md` GOV-4.3).
 
-### Two traps this tool exists to avoid
+## Traps the tooling was bitten by
 
-Both were found the hard way while writing it, and both would silently produce
-a wrong conclusion:
+Worth knowing before writing the next probe:
 
-1. **Sample TC filters more than once.** A vendor can attach its egress program
-   minutes after the link is already carrying traffic. On SM-S9180, `wlan0` had
-   `clsact` and a global address but no filter; Samsung's program appeared
-   several minutes later. A one-shot conflict check at activation time reports
-   "preference 1 is free" and is wrong shortly afterwards.
-
-2. **`loaded_at` is not the attach time.** `bpftool prog show` reports when the
-   *program* was loaded, which on Android is a few seconds after boot for
-   everything the bpfloader pins. Attachment happens later and separately. Do
-   not infer occupancy from load time.
+1. **A route query without a protocol is not a neutral question.**
+   `inet_rtm_getroute` substitutes UDP, so the answer is Flux's own UDP rule.
+   The neutral question names ICMP, which Flux never claims.
+2. **Bionic's `connect()` is not a route lookup.** It asks netd to mark the
+   socket first, which costs a hundred times more than the lookup being
+   measured. Benchmark with the raw syscall.
+3. **`bpftool` prints BTF-typed maps as JSON with the struct's field names**,
+   not as hex. A hex parser silently produces nothing.
+4. **`loaded_at` is not the attach time.** On Android everything the bpfloader
+   pins was loaded seconds after boot; attachment happens later and
+   separately. Do not infer occupancy from load time.
+5. **A device counter counts what it counts.** The steering counters count
+   socket lookups, and netd's loopback check performs one more per new flow
+   (blueprint §2.2.3): five flows are not five lookups.
 
 ## Results
 
-`results/` holds redacted, analysed snapshots. One file per device and build.
-The analysis that matters is folded back into `docs/history/phase0.md` —
-these files are the raw evidence behind it, kept so that a future claim can be
-checked against what was actually measured rather than what was remembered.
+`results/` holds redacted, analysed snapshots, one file per device and
+question. They are the raw evidence behind every "Measured" in the blueprint,
+kept so that a later claim can be checked against what was actually observed
+rather than what was remembered. Files older than 2026-10-01 describe a data
+plane that no longer exists; they stay because the history cites them.
 
-Findings that changed the design are tracked separately in
-`docs/history/review-log.md`, including the ten times the design was overturned
-by its own evidence. Three of those came out of these harnesses, and two of the
-three overturned claims the design itself had made.
+Findings that changed the design are in `docs/history/review-log.md`.

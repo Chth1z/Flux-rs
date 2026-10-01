@@ -1,8 +1,8 @@
-//! Typed rtnetlink and generic-netlink boundaries for Flux network state.
+//! Typed rtnetlink, sock_diag and generic-netlink boundaries.
 //!
 //! Raw message construction, sequence/ACK handling and TLV parsing stay in
-//! this module. Callers work with typed snapshots and mutations only. See
-//! blueprint §8.5, §8.6, §8.9 and §10.4.
+//! this module. Callers work with typed facts and writes only. See blueprint
+//! §8.6, §8.9 and §10.4.
 
 #![cfg_attr(not(any(target_os = "linux", target_os = "android")), allow(dead_code))]
 
@@ -17,13 +17,6 @@ pub mod sock_diag;
 #[cfg(any(target_os = "linux", target_os = "android"))]
 pub use genl::{GenlSocket, Nl80211Family, NL80211_IFTYPE_STATION};
 #[cfg(any(target_os = "linux", target_os = "android"))]
-pub use route::Address;
-#[cfg(any(target_os = "linux", target_os = "android"))]
-pub use route::{
-    EventSocket, Filter, Link, NetworkSnapshot, Qdisc, Route, RouteNetlink, Rule, IFF_LOOPBACK,
-    IFF_UP, TC_CLSACT_HANDLE, TC_H_CLSACT, TC_H_EGRESS,
-};
-#[cfg(any(target_os = "linux", target_os = "android"))]
-pub use route::{FilterIdentity, ETH_P_ALL, TC_H_INGRESS};
+pub use route::{Egress, EventSocket, Link, Rtnl};
 #[cfg(any(target_os = "linux", target_os = "android"))]
 pub use wire::DrainResult;

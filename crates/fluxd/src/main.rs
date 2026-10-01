@@ -5,7 +5,8 @@
 //! ```text
 //! main -> {supervisor, reactor}
 //! reactor -> {supervisor's shared policy constants, layout, control, packages,
-//!             netlink, bpf, dataplane, engine, subscription, configuration}
+//!             dataplane, engine, subscription, configuration}
+//! dataplane -> {netlink, bpf}
 //! ```
 //!
 //! Nothing below `reactor` depends back on it. All traffic and control state
@@ -19,16 +20,15 @@
 //!   handling appear ONLY inside `netlink`.
 //! * Raw `bpf(2)` appears ONLY inside `bpf`.
 //!
-//! `reactor` and `dataplane` see typed operations (`load_module`, `set_uids`,
-//! `publish_control`) and never an `nlmsghdr`.
+//! `reactor` sees the data plane as a policy to put in force and a switch to
+//! arm; `dataplane` sees typed writes and facts and never an `nlmsghdr`.
 //!
 //! The daemon itself is Linux/Android-only; on other targets only `version`
 //! and `help` work, so `cargo check` stays green on any development host.
 
+#[cfg(any(target_os = "linux", target_os = "android"))]
 mod bpf;
 mod dataplane;
-#[cfg(any(target_os = "linux", target_os = "android"))]
-mod kmod;
 mod packages;
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -99,7 +99,7 @@ COMMANDS:
     enable     Remove the disable file (the daemon reacts via inotify)
     disable    Create the disable file (the daemon reacts via inotify)
     bugreport  Write a diagnostic zip (--with-logcat, --raw, -o <dir>)
-    version    Print version and ABI magic
+    version    Print version and commit
 
 The design contract is docs/spec/blueprint.md.
 "
@@ -115,9 +115,8 @@ fn main() -> ExitCode {
     match command {
         "version" => {
             println!(
-                "fluxd {} (ABI magic {:#010X}, commit {})",
+                "fluxd {} (commit {})",
                 flux_core::VERSION,
-                flux_core::abi::FLUX_ABI_MAGIC,
                 option_env!("FLUX_COMMIT").unwrap_or("unknown"),
             );
             ExitCode::SUCCESS
@@ -194,13 +193,12 @@ fn dispatch(command: &str, rest: &[String]) -> ExitCode {
             _ => println!("engine:     not running"),
         }
         println!(
-            "policy:     apps {} ({} selected, {} draining); cidr {} ({} v4, {} v6); {} self addresses",
+            "policy:     apps {} ({} selected); cidr {} ({} v4, {} v6); {} self addresses",
             response.policy.apps_mode.as_str(),
             response.policy.selected,
-            response.policy.draining,
             response.policy.cidr_mode.as_str(),
-            response.policy.bypass_v4,
-            response.policy.bypass_v6,
+            response.policy.cidrs_v4,
+            response.policy.cidrs_v6,
             response.policy.self_addresses
         );
         if let Some(ssid) = response.ssid {
@@ -226,21 +224,24 @@ fn dispatch(command: &str, rest: &[String]) -> ExitCode {
         );
         for uplink in &response.uplinks {
             println!(
-                "uplink:     {} {} {}",
-                uplink.ifindex, uplink.name, uplink.class
+                "uplink:     {} {} ({}{})",
+                uplink.family,
+                uplink.name,
+                uplink.class,
+                if uplink.admitted { "" } else { ", not proxied" }
             );
         }
         let counters = &response.counters;
-        if counters.kmod_observed() {
+        if counters.observed() {
+            let steered = counters.steered;
             println!(
-                "kmod:       seen {}, stolen {}, miss {}, queue {}, prepare {}, dst {}, uplink {}",
-                counters.selected_seen,
-                counters.stolen,
-                counters.miss_listener,
-                counters.miss_queue,
-                counters.miss_prepare,
-                counters.miss_dst,
-                counters.miss_uplink
+                "steered:    tcp4 {}, udp4 {}, tcp6 {}, udp6 {}; miss {}, error {}",
+                steered.tcp4,
+                steered.udp4,
+                steered.tcp6,
+                steered.udp6,
+                counters.miss.total(),
+                counters.error.total()
             );
         }
         match &response.last_error {

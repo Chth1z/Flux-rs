@@ -13,9 +13,6 @@
 //!   module works on 16 KiB base-page devices; official sing-box alignment is
 //!   measured from the resolved official asset, which is never rebuilt.
 
-mod abi_check;
-mod btf_check;
-mod cdefs;
 mod doc_check;
 mod elf;
 mod engine_release;
@@ -34,19 +31,23 @@ use std::process::{Command, ExitCode};
 /// document or a workflow that no longer resolves — blueprint §15.4 rule 3
 /// orders that check, after an audit found CI invoking a task that had been
 /// deleted and documents listing retired ones.
-pub const TASKS: [&str; 11] = [
+pub const TASKS: [&str; 8] = [
     "ci",
-    "abi-check",
-    "btf-check",
     "template-check",
     "doc-check",
     "fidelity",
-    "build-bpf",
     "package",
     "verify-package",
     "freeze",
     "release",
 ];
+
+/// Tasks that existed once and were removed with what they checked.
+///
+/// A record of what was true — `docs/history/`, the changelog — may go on
+/// naming them. A living document or a workflow that does is describing a
+/// command nobody can run.
+pub const RETIRED_TASKS: [&str; 2] = ["abi-check", "btf-check"];
 
 fn usage() -> &'static str {
     "\
@@ -54,13 +55,10 @@ cargo xtask <TASK>
 
 TASKS:
     ci             fmt --check, clippy -D warnings, test, deny, doc-check
-    abi-check      clang-computed fluxrs.h / flux_abi.h layouts vs the Rust mirrors
-    btf-check      clang .BTF flux_decision layout vs the hand-written blob
     template-check latest official sing-box validates the shipped default template
     doc-check      the mechanical documentation checks (implementation.md \u{a7}17.4)
     fidelity A B   what a re-issue of a document dropped: citations, cross-refs,
                    identifiers, constants
-    build-bpf      compile bpf/flux.bpf.c with clang
     package        build the module ZIP from the allowlist
     verify-package package twice from clean cross-build state, assert equal hashes
     freeze         record candidate identity under dist/freeze/
@@ -117,8 +115,6 @@ fn main() -> ExitCode {
             return ExitCode::SUCCESS;
         }
         "ci" => ci(),
-        "abi-check" => abi_check::run(),
-        "btf-check" => btf_check::run(),
         "template-check" => package::template_check(),
         "doc-check" => doc_check::run(),
         "fidelity" => {
@@ -130,7 +126,6 @@ fn main() -> ExitCode {
                 }
             }
         }
-        "build-bpf" => package::build_bpf(),
         "package" => package::run(),
         "verify-package" => package::verify(),
         "freeze" => freeze::run(),
@@ -160,7 +155,7 @@ fn main() -> ExitCode {
 
 #[cfg(test)]
 mod tests {
-    use super::{usage, TASKS};
+    use super::{usage, RETIRED_TASKS, TASKS};
 
     #[test]
     fn every_task_is_documented_in_usage() {
@@ -170,6 +165,13 @@ mod tests {
                 text.contains(task),
                 "`{task}` is dispatchable but absent from usage()"
             );
+        }
+    }
+
+    #[test]
+    fn a_retired_task_is_not_also_a_task() {
+        for task in RETIRED_TASKS {
+            assert!(!TASKS.contains(&task), "`{task}` is both retired and live");
         }
     }
 }

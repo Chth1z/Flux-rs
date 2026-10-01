@@ -4,13 +4,13 @@
 //! (`2 family × 2 protocol`) via `SOCK_DIAG_BY_FAMILY` / `inet_diag` and
 //! cross-check every returned inode against `/proc/<pid>/fd`.
 //!
-//! Unselect uses the same family, type 21 (`SOCK_DESTROY`), never `ss -K`.
-//! An incomplete dump (`NLMSG_DONE` missing, `NLM_F_DUMP_INTR`, truncated)
-//! destroys nothing: leak live TCP rather than reset a socket we did not
-//! fully identify. Raw netlink bytes stay inside `netlink/` (§5).
+//! Withdrawing capture uses the same family, type 21 (`SOCK_DESTROY`), never
+//! `ss -K`. An incomplete dump (`NLMSG_DONE` missing, `NLM_F_DUMP_INTR`,
+//! truncated) destroys nothing: leak live TCP rather than reset a socket we
+//! did not fully identify. Raw netlink bytes stay inside `netlink/` (§5).
 
 use std::io;
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::os::fd::RawFd;
 use std::time::{Duration, Instant};
 
@@ -222,22 +222,14 @@ pub struct DestroyReport {
     pub already_gone: u32,
 }
 
-/// Reset live TCP owned by `uids` after they leave `SELECTED`.
+/// Resets every live TCP connection for which `leaving(uid, destination)`
+/// holds.
 ///
-/// Dumps IPv4 and IPv6 TCP, then destroys only sockets whose `idiag_uid`
-/// matches. Incomplete dumps return `Err` and destroy nothing. uid 0 and
+/// Dumps IPv4 and IPv6 TCP, then destroys only the sockets the predicate
+/// names. Incomplete dumps return `Err` and destroy nothing. uid 0 and
 /// overflowuid are never targeted. Listen / TIME_WAIT / CLOSE are skipped.
 /// Does not invoke `ss`.
-pub fn destroy_tcp_for_uids(uids: &[u32]) -> io::Result<DestroyReport> {
-    let wanted: Vec<u32> = uids
-        .iter()
-        .copied()
-        .filter(|uid| *uid != 0 && *uid != OVERFLOWUID)
-        .collect();
-    if wanted.is_empty() {
-        return Ok(DestroyReport::default());
-    }
-
+pub fn destroy_tcp_where(leaving: impl Fn(u32, IpAddr) -> bool) -> io::Result<DestroyReport> {
     let mut targets = Vec::new();
     for family in [libc::AF_INET as u8, libc::AF_INET6 as u8] {
         let items = match dump_tcp_family(family) {
@@ -246,12 +238,22 @@ pub fn destroy_tcp_for_uids(uids: &[u32]) -> io::Result<DestroyReport> {
             Err(error) => return Err(error),
         };
         for message in items {
-            if let Some(diag) = parse_diag_tcp(&message.payload) {
-                if wanted.contains(&diag.uid) && tcp_is_live_client(diag.state) {
-                    targets.push(diag);
-                }
+            let Some(diag) = parse_diag_tcp(&message.payload) else {
+                continue;
+            };
+            if diag.uid == 0 || diag.uid == OVERFLOWUID || !tcp_is_live_client(diag.state) {
+                continue;
+            }
+            if diag
+                .destination()
+                .is_some_and(|destination| leaving(diag.uid, destination))
+            {
+                targets.push(diag);
             }
         }
+    }
+    if targets.is_empty() {
+        return Ok(DestroyReport::default());
     }
 
     let mut socket = RequestSocket::open_nonblocking(libc::NETLINK_SOCK_DIAG)?;
@@ -349,6 +351,30 @@ struct DiagTcp {
     uid: u32,
 }
 
+impl DiagTcp {
+    /// The remote address, as the family the flow uses on the wire: a
+    /// dual-stack socket talking IPv4 reports a mapped address.
+    fn destination(&self) -> Option<IpAddr> {
+        // `struct inet_diag_sockid`: sport, dport, src[16], dst[16], ...
+        let dst = &self.sockid[20..36];
+        match i32::from(self.family) {
+            libc::AF_INET => {
+                let octets: [u8; 4] = dst[..4].try_into().ok()?;
+                Some(IpAddr::V4(Ipv4Addr::from(octets)))
+            }
+            libc::AF_INET6 => {
+                let octets: [u8; 16] = dst.try_into().ok()?;
+                let address = Ipv6Addr::from(octets);
+                Some(match address.to_ipv4_mapped() {
+                    Some(mapped) => IpAddr::V4(mapped),
+                    None => IpAddr::V6(address),
+                })
+            }
+            _ => None,
+        }
+    }
+}
+
 fn parse_diag_tcp(payload: &[u8]) -> Option<DiagTcp> {
     if payload.len() < INET_DIAG_MSG_MIN_LEN {
         return None;
@@ -437,7 +463,7 @@ fn match_diag_msg(payload: &[u8], exp: &SocketExpectation) -> Option<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::net::{Ipv4Addr, TcpListener, UdpSocket};
+    use std::net::{TcpListener, UdpSocket};
     use std::time::{Duration, Instant};
 
     // The Q2 machinery, exercised against sockets this test itself owns:
@@ -580,14 +606,42 @@ mod tests {
     }
 
     #[test]
-    fn destroy_tcp_for_uids_skips_root_and_empty() {
+    fn a_predicate_that_names_nothing_destroys_nothing() {
+        match destroy_tcp_where(|_, _| false) {
+            Ok(report) => assert_eq!(report, DestroyReport::default()),
+            // No TCP sock_diag handler on this kernel: nothing was dumped,
+            // so nothing was destroyed either.
+            Err(error) => assert!(dump_retryable(&error) || error.raw_os_error().is_some()),
+        }
+    }
+
+    #[test]
+    fn the_destination_is_the_family_on_the_wire() {
+        let mut payload = vec![0u8; INET_DIAG_MSG_MIN_LEN];
+        payload[0] = libc::AF_INET as u8;
+        payload[1] = TCP_ESTABLISHED;
+        // sockid starts at 4: sport, dport, src[16], dst[16].
+        payload[4 + 20..4 + 24].copy_from_slice(&[203, 0, 113, 9]);
+        let diag = parse_diag_tcp(&payload).expect("ipv4");
         assert_eq!(
-            destroy_tcp_for_uids(&[]).expect("empty"),
-            DestroyReport::default()
+            diag.destination(),
+            Some(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 9)))
         );
+
+        let v6: Ipv6Addr = "2001:db8::9".parse().unwrap();
+        payload[0] = libc::AF_INET6 as u8;
+        payload[4 + 20..4 + 36].copy_from_slice(&v6.octets());
         assert_eq!(
-            destroy_tcp_for_uids(&[0, OVERFLOWUID]).expect("root"),
-            DestroyReport::default()
+            parse_diag_tcp(&payload).expect("ipv6").destination(),
+            Some(IpAddr::V6(v6))
+        );
+
+        // A dual-stack socket connected to an IPv4 peer is an IPv4 flow.
+        let mapped = Ipv4Addr::new(198, 51, 100, 7).to_ipv6_mapped();
+        payload[4 + 20..4 + 36].copy_from_slice(&mapped.octets());
+        assert_eq!(
+            parse_diag_tcp(&payload).expect("mapped").destination(),
+            Some(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 7)))
         );
     }
 

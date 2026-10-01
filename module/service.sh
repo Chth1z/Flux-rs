@@ -19,7 +19,7 @@ if [ "$KSU" = "true" ]; then
 	MANAGER=kernelsu
 	MANAGER_VER="${KSU_VER:-unknown}"
 	# built-in / lkm / late-load. Worth recording: lkm and late-load run on
-	# stock vendor kernels, where BPF feature gaps are far more likely.
+	# stock vendor kernels, which is the first thing to know about a report.
 	MANAGER_MODE="${KSU_RUNTIME_MODE:-unknown}"
 elif [ "$APATCH" = "true" ]; then
 	MANAGER=apatch

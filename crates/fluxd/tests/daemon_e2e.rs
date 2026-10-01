@@ -5,11 +5,11 @@
 //! Scenarios:
 //!
 //! 1. Cold start through `fluxd daemon`: engine spawned, `status --json`
-//!    reports Inactive (with the explicit pre-attachment reason), engine running,
-//!    4/4 sockets (§17.5 exit criteria 1 and 4).
+//!    reports Active, engine running, 4/4 sockets, and — because this run has
+//!    no data plane — a warning that says so (§17.5 exit criteria 1 and 4).
 //! 2. A second `fluxd daemon` is rejected by the flock with a readable
 //!    reason naming the holder pid (exit criterion 3).
-//! 3. `fluxd disable` / `enable`: the state flips Disabled ⇄ Inactive, the
+//! 3. `fluxd disable` / `enable`: the state flips Disabled ⇄ Active, the
 //!    engine stops and restarts with a new generation.
 //! 4. `fluxd reload`: hot switch — generation grows, pid changes.
 //! 5. `SIGKILL` of the supervised engine freezes capture, exposes the
@@ -77,9 +77,9 @@ mod tests {
                 .env("FLUX_LISTEN_V4", "127.0.0.1")
                 .env("FLUX_LISTEN_V6", "::1")
                 .env("FLUX_FAKE_READY_DELAY_MS", "400")
-                // This E2E covers the reactor/engine transaction. Phase 3
-                // rtnetlink ownership is exercised separately on a root ADB
-                // device; the spawned test binary normally lacks CAP_NET_ADMIN.
+                // This E2E covers the reactor/engine transaction. The data
+                // plane has its own root-only suite (`tests/plane.rs`); the
+                // spawned test binary normally lacks CAP_NET_ADMIN.
                 .env("FLUX_TEST_SKIP_DATAPLANE", "1")
                 .stdin(Stdio::null())
                 .stdout(Stdio::piped())
@@ -193,7 +193,8 @@ mod tests {
             std::thread::sleep(Duration::from_millis(100));
         };
 
-        assert_eq!(response.state, State::Inactive, "no data plane => Inactive");
+        let expected = if full { State::Active } else { State::Inactive };
+        assert_eq!(response.state, expected);
         assert_eq!(
             response.ssid, None,
             "an empty [ssid] list must serialize status.ssid as null"
@@ -213,7 +214,7 @@ mod tests {
                 .warnings
                 .iter()
                 .any(|w| w.contains("no data plane")),
-            "Inactive must carry its reason, not silence (§17.5 criterion 4): {:?}",
+            "a run without a data plane must say so (§17.5 criterion 4): {:?}",
             response.warnings
         );
         if full {
@@ -243,7 +244,10 @@ mod tests {
         // Human-readable form: never empty, names the state.
         let (code, stdout, _) = env.run(&["status"]);
         assert_eq!(code, 0);
-        assert!(stdout.contains("state:      Inactive"), "{stdout}");
+        assert!(
+            stdout.contains(&format!("state:      {expected:?}")),
+            "{stdout}"
+        );
         assert!(stdout.contains("warning:"), "{stdout}");
     }
 
@@ -284,7 +288,10 @@ mod tests {
             }
             std::thread::sleep(Duration::from_millis(100));
         };
-        assert_eq!(response.state, State::Inactive);
+        assert_eq!(
+            response.state,
+            if full { State::Active } else { State::Inactive }
+        );
         assert!(!env.root.join("disable").exists());
         if full {
             assert!(response.engine.running, "enable => engine restarted");
@@ -444,7 +451,7 @@ mod tests {
         let before = env.status();
         let generation = before.generation;
         let pid = before.engine.pid;
-        let initial_v4 = before.policy.bypass_v4;
+        let initial_v4 = before.policy.cidrs_v4;
 
         std::fs::write(
             env.root.join("config/flux.toml"),
@@ -452,7 +459,7 @@ mod tests {
         )
         .expect("write valid policy");
         let updated = wait_status(env, Duration::from_secs(10), |response| {
-            response.policy.bypass_v4 == initial_v4 + 1 && response.last_error.is_none()
+            response.policy.cidrs_v4 == initial_v4 + 1 && response.last_error.is_none()
         });
         assert_eq!(
             updated.generation, generation,
@@ -506,7 +513,7 @@ mod tests {
         )
         .expect("repair policy");
         let repaired = wait_status(env, Duration::from_secs(10), |response| {
-            response.last_error.is_none() && response.policy.bypass_v4 == initial_v4 + 2
+            response.last_error.is_none() && response.policy.cidrs_v4 == initial_v4 + 2
         });
         assert_eq!(
             repaired.generation, engine_updated.generation,
@@ -918,7 +925,7 @@ mod tests {
         }
         assert!(
             !contains("logcat.txt"),
-            "logcat MUST NOT be included by default (docs/spec/interaction.md §27.6)"
+            "logcat MUST NOT be included by default (docs/spec/interaction.md §27.4)"
         );
         assert!(
             !contains(CONFIG_SENTINEL),

@@ -1,11 +1,15 @@
 //! Pure §26 lifecycle: phases, stimuli, commands, and the status projection.
 //!
-//! The daemon's epoll loop is an adapter over [`plan`]: it decodes events,
+//! The daemon's epoll loop is an adapter over [`step`]: it decodes events,
 //! asks this module what to do, and executes the returned [`Command`]s.
-//! Illegal combinations of disable / engine / dataplane flags are not
+//! Illegal combinations of switch / engine / capture flags are not
 //! representable as a [`Phase`]. The JSON `State` and the `module.prop` line
 //! are both projections of one [`CommittedView`] (blueprint §10.1, §26,
 //! §27.1.3).
+//!
+//! The network is not in this table. A route, an address or a link changing
+//! never changes the phase: the data plane reconciles itself against the
+//! kernel on every such event (§8.7), and this module is not asked.
 
 use crate::control_wire::State;
 
@@ -22,11 +26,11 @@ pub enum Phase {
     Inactive,
     /// An engine candidate is in flight (check / spawn / sock_diag).
     Activating,
-    /// Control steal is armed (`publish_active`) and `/dev/fluxrs` is live.
+    /// Capture is armed for a verified engine generation.
     Active,
 }
 
-/// A §26 table event, plus the completions the table implies but does not name.
+/// A §26 table row.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Stimulus {
     /// Process start finished constructing the reactor.
@@ -35,381 +39,102 @@ pub enum Stimulus {
     Enable,
     /// The disable file appeared.
     Disable,
-    /// Control `reload` or equivalent.
+    /// Control `reload`, or `SIGHUP`.
     Reload,
-    /// Control `stop`.
+    /// Control `stop`, `SIGTERM` or `SIGINT`.
     Stop,
-    /// Control `status`. Read-only.
-    Status,
-    /// Control `check`. Read-only.
-    Check,
-    /// A physical interface appeared.
-    NewInterface,
-    /// A physical interface disappeared. Unique capture does not freeze:
-    /// glue republishes the ifindex class map.
-    InterfaceGone,
-    /// An address on an admitted interface changed.
-    AddressChange,
-    /// Leftover physical `clsact` or `flx_` filter was deleted (§26 invariant 4).
-    CaptureSideDrift,
-    /// `/dev/fluxrs` dropped, `steal_ready` went to 0, or leftover `flxrs*` identity drifted.
-    CoreDrift,
-    /// rtnetlink `ENOBUFS` or overrun.
-    NetlinkOverrun,
-    /// `flux.toml` changed.
-    FluxTomlChanged,
-    /// `template.json` or a `@file` list changed.
-    TemplateOrListChanged,
-    /// `packages.list` changed.
-    PackagesChanged,
+    /// A burst of authority-file changes has settled.
+    Settled,
     /// `[ssid]` now pauses.
     SsidPause,
     /// `[ssid]` no longer pauses.
     SsidResume,
     /// pidfd: the engine child exited.
     EngineExited,
-    /// Trailing debounce timer.
-    DebounceExpired,
-    /// Crash/retry backoff timer.
+    /// The crash backoff elapsed.
     BackoffExpired,
-    /// Candidate SOCK_DIAG backoff timer.
-    ReadinessBackoff,
-    /// `SIGHUP`.
-    Sighup,
-    /// `SIGTERM` / `SIGINT`.
-    Sigterm,
-    /// kmod published `active=1`.
-    ActivationCommitted,
-    /// Activation or a candidate start failed before commit.
-    ActivationFailed,
-    /// The engine child has been reaped while stopping.
-    EngineStopped,
 }
 
-/// A userspace action [`plan`] asks the adapter to perform. No syscalls here.
+/// A userspace action [`step`] asks the adapter to perform. No syscalls here.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CommandKind {
-    /// Combination absent from §26: log and ignore; do not invent handling.
-    IgnoreUnexpected,
-    /// Run the full activation sequence (§8.7).
-    AttemptActivation,
+pub enum Command {
+    /// Bring both domains to what the authority files say (§8.7, §10.5).
+    Converge,
+    /// Withdraw capture. Always first on the way out of `Active` (§26
+    /// invariant 1).
+    Disarm,
     /// Terminate the engine generation (pidfd-driven).
     StopEngine,
-    /// Publish `active=0` before any other leave-Active work (§26 invariant 1).
-    PublishInactive,
-    /// Process exit 0 after capture is frozen.
-    ExitProcess,
-    /// Re-validate configuration; change nothing in the data plane.
-    RevalidateOnly,
-    /// Commit one PolicyEpoch; leave `active` untouched (§10.5).
-    PolicyTransaction,
-    /// Engine candidate switch (§9.4).
-    EngineCandidateSwitch,
-    /// Re-evaluate whether activation can proceed.
-    ReevaluateAdmission,
-    /// Republish the ifindex → class map; leave `active` untouched.
-    PublishEgressMap,
-    /// Update self-address maps additively; leave `active` untouched.
-    UpdateSelfAddresses,
-    /// Full topology re-dump.
-    FullRedump,
-    /// Regenerate the engine config, then a candidate switch.
-    RegenerateThenSwitch,
-    /// Re-parse packages, then a policy transaction.
-    ReparseThenPolicy,
-    /// Restart the engine with the crash backoff.
-    RestartWithBackoff,
-    /// Consume the pending event set in one convergence.
-    RunPendingConvergence,
-    /// Retry activation / engine start.
-    RetryActivation,
-    /// Re-check SOCK_DIAG for the candidate.
-    RecheckSockDiag,
-}
-
-/// Identity of one command in a boot. Completions that carry a stale id must
-/// not commit.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct CommandId(pub u64);
-
-/// One adapter action with an identity so a late completion cannot commit.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Command {
-    /// Monotonic id assigned by [`plan`].
-    pub id: CommandId,
-    /// What the adapter should do.
-    pub kind: CommandKind,
-}
-
-/// Planner memory: the observed [`Phase`] and the next command id.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Model {
-    /// Last observed or table-advanced phase.
-    pub phase: Phase,
-    next_id: u64,
-}
-
-impl Model {
-    /// Start of a boot. Phase is reconstructed from [`Observation`] after I/O.
-    pub fn new(phase: Phase) -> Self {
-        Self { phase, next_id: 1 }
-    }
+    /// Start the engine again after the crash backoff.
+    RestartEngine,
+    /// Exit 0 once nothing is left running.
+    Exit,
 }
 
 /// Result of one [`step`] call.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Step {
     /// Phase after the stimulus.
     pub phase: Phase,
     /// Adapter actions, in order. Empty means "no userspace work".
-    pub commands: Vec<CommandKind>,
+    pub commands: &'static [Command],
 }
 
-fn stay(phase: Phase) -> Step {
-    Step {
-        phase,
-        commands: Vec::new(),
+impl Step {
+    /// Whether the adapter is asked for `command`.
+    pub fn asks(&self, command: Command) -> bool {
+        self.commands.contains(&command)
     }
 }
 
-fn with(phase: Phase, commands: &[CommandKind]) -> Step {
-    Step {
-        phase,
-        commands: commands.to_vec(),
-    }
+const fn stay(phase: Phase) -> Option<Step> {
+    to(phase, &[])
 }
 
-fn unexpected(phase: Phase) -> Step {
-    with(phase, &[CommandKind::IgnoreUnexpected])
+const fn to(phase: Phase, commands: &'static [Command]) -> Option<Step> {
+    Some(Step { phase, commands })
 }
 
-/// Advance the lifecycle. Combinations absent from §26 yield
-/// [`CommandKind::IgnoreUnexpected`] and leave the phase unchanged.
-pub fn step(phase: Phase, stimulus: Stimulus) -> Step {
+/// Advance the lifecycle. `None` is a combination absent from §26: one that
+/// should not occur. The adapter logs it and MUST NOT invent handling.
+pub fn step(phase: Phase, stimulus: Stimulus) -> Option<Step> {
+    use Command::{Converge, Disarm, Exit, RestartEngine, StopEngine};
+    use Phase::{Activating, Active, Disabled, Inactive, Paused, Stopping};
+
     match (phase, stimulus) {
-        (_, Stimulus::Status | Stimulus::Check) => stay(phase),
+        (Disabled | Stopping, Stimulus::Bootstrap) => stay(phase),
+        (Inactive | Paused, Stimulus::Bootstrap) => to(phase, &[Converge]),
+        (Activating | Active, Stimulus::Bootstrap) => None,
 
-        (Phase::Disabled | Phase::Stopping, Stimulus::Bootstrap) => stay(phase),
-        (Phase::Inactive | Phase::Paused, Stimulus::Bootstrap) => {
-            with(phase, &[CommandKind::AttemptActivation])
-        }
-        (Phase::Activating | Phase::Active, Stimulus::Bootstrap) => unexpected(phase),
+        (Disabled, Stimulus::Enable) => to(Inactive, &[Converge]),
+        (_, Stimulus::Enable) => stay(phase),
 
-        (Phase::Disabled, Stimulus::Enable) => {
-            with(Phase::Inactive, &[CommandKind::AttemptActivation])
-        }
-        (
-            Phase::Stopping | Phase::Inactive | Phase::Paused | Phase::Activating | Phase::Active,
-            Stimulus::Enable,
-        ) => stay(phase),
+        (Disabled | Stopping, Stimulus::Disable) => stay(phase),
+        (Inactive | Paused | Activating, Stimulus::Disable) => to(Stopping, &[StopEngine]),
+        (Active, Stimulus::Disable) => to(Stopping, &[Disarm, StopEngine]),
 
-        (Phase::Disabled | Phase::Stopping, Stimulus::Disable) => stay(phase),
-        (Phase::Inactive | Phase::Paused | Phase::Activating, Stimulus::Disable) => {
-            with(Phase::Stopping, &[CommandKind::StopEngine])
-        }
-        (Phase::Active, Stimulus::Disable) => with(
-            Phase::Stopping,
-            &[CommandKind::PublishInactive, CommandKind::StopEngine],
-        ),
+        // Nothing to reload while off; an in-flight candidate is not
+        // interrupted, the request stays queued behind it.
+        (Disabled | Stopping | Activating, Stimulus::Reload) => stay(phase),
+        (Inactive | Paused | Active, Stimulus::Reload) => to(phase, &[Converge]),
 
-        (Phase::Disabled | Phase::Stopping, Stimulus::Reload | Stimulus::Sighup) => {
-            with(phase, &[CommandKind::RevalidateOnly])
-        }
-        (Phase::Inactive | Phase::Paused, Stimulus::Reload | Stimulus::Sighup) => {
-            with(phase, &[CommandKind::AttemptActivation])
-        }
-        (Phase::Activating, Stimulus::Reload | Stimulus::Sighup) => stay(phase),
-        (Phase::Active, Stimulus::Reload | Stimulus::Sighup) => with(
-            Phase::Active,
-            &[
-                CommandKind::PolicyTransaction,
-                CommandKind::EngineCandidateSwitch,
-            ],
-        ),
+        (Disabled | Stopping, Stimulus::Stop) => to(phase, &[Exit]),
+        (_, Stimulus::Stop) => to(Stopping, &[Disarm, StopEngine, Exit]),
 
-        (Phase::Disabled | Phase::Stopping, Stimulus::Stop | Stimulus::Sigterm) => {
-            with(phase, &[CommandKind::ExitProcess])
-        }
-        (
-            Phase::Inactive | Phase::Paused | Phase::Activating | Phase::Active,
-            Stimulus::Stop | Stimulus::Sigterm,
-        ) => with(
-            Phase::Stopping,
-            &[
-                CommandKind::PublishInactive,
-                CommandKind::StopEngine,
-                CommandKind::ExitProcess,
-            ],
-        ),
+        (Disabled | Stopping, Stimulus::Settled | Stimulus::BackoffExpired) => stay(phase),
+        (_, Stimulus::Settled | Stimulus::BackoffExpired) => to(phase, &[Converge]),
 
-        (Phase::Disabled | Phase::Stopping, Stimulus::NewInterface) => stay(phase),
-        (Phase::Inactive | Phase::Paused, Stimulus::NewInterface) => {
-            with(phase, &[CommandKind::ReevaluateAdmission])
-        }
-        (Phase::Activating, Stimulus::NewInterface) => stay(phase),
-        (Phase::Active, Stimulus::NewInterface) => {
-            with(Phase::Active, &[CommandKind::PublishEgressMap])
-        }
+        (Disabled | Stopping, Stimulus::SsidPause) => stay(phase),
+        (Inactive | Paused, Stimulus::SsidPause) => stay(Paused),
+        (Activating | Active, Stimulus::SsidPause) => to(Paused, &[Disarm, StopEngine]),
 
-        (Phase::Disabled | Phase::Stopping, Stimulus::InterfaceGone) => stay(phase),
-        (Phase::Inactive | Phase::Paused, Stimulus::InterfaceGone) => {
-            with(phase, &[CommandKind::ReevaluateAdmission])
-        }
-        (Phase::Activating, Stimulus::InterfaceGone) => stay(phase),
-        (Phase::Active, Stimulus::InterfaceGone) => {
-            with(Phase::Active, &[CommandKind::PublishEgressMap])
-        }
-
-        (Phase::Disabled | Phase::Stopping, Stimulus::AddressChange) => stay(phase),
-        (Phase::Inactive | Phase::Paused | Phase::Activating, Stimulus::AddressChange) => {
-            with(phase, &[CommandKind::UpdateSelfAddresses])
-        }
-        (Phase::Active, Stimulus::AddressChange) => with(
-            Phase::Active,
-            &[
-                CommandKind::UpdateSelfAddresses,
-                CommandKind::PublishEgressMap,
-            ],
-        ),
-
-        (Phase::Disabled | Phase::Stopping, Stimulus::CaptureSideDrift) => stay(phase),
-        (Phase::Inactive | Phase::Paused | Phase::Activating, Stimulus::CaptureSideDrift) => {
-            with(phase, &[CommandKind::RunPendingConvergence])
-        }
-        (Phase::Active, Stimulus::CaptureSideDrift) => {
-            with(Phase::Active, &[CommandKind::PublishEgressMap])
-        }
-
-        (Phase::Disabled | Phase::Stopping, Stimulus::CoreDrift) => stay(phase),
-        (Phase::Inactive | Phase::Paused | Phase::Activating, Stimulus::CoreDrift) => {
-            with(phase, &[CommandKind::RunPendingConvergence])
-        }
-        (Phase::Active, Stimulus::CoreDrift) => with(
-            Phase::Activating,
-            &[
-                CommandKind::PublishInactive,
-                CommandKind::RunPendingConvergence,
-            ],
-        ),
-
-        (Phase::Disabled | Phase::Stopping, Stimulus::NetlinkOverrun) => stay(phase),
-        (_, Stimulus::NetlinkOverrun) => with(phase, &[CommandKind::FullRedump]),
-
-        (Phase::Disabled | Phase::Stopping, Stimulus::FluxTomlChanged) => {
-            with(phase, &[CommandKind::RevalidateOnly])
-        }
-        (Phase::Inactive | Phase::Paused, Stimulus::FluxTomlChanged) => {
-            with(phase, &[CommandKind::AttemptActivation])
-        }
-        (Phase::Activating, Stimulus::FluxTomlChanged) => stay(phase),
-        (Phase::Active, Stimulus::FluxTomlChanged) => {
-            with(Phase::Active, &[CommandKind::PolicyTransaction])
-        }
-
-        (Phase::Disabled | Phase::Stopping, Stimulus::TemplateOrListChanged) => {
-            with(phase, &[CommandKind::RevalidateOnly])
-        }
-        (Phase::Inactive | Phase::Paused, Stimulus::TemplateOrListChanged) => {
-            with(phase, &[CommandKind::AttemptActivation])
-        }
-        (Phase::Activating, Stimulus::TemplateOrListChanged) => stay(phase),
-        (Phase::Active, Stimulus::TemplateOrListChanged) => {
-            with(Phase::Active, &[CommandKind::RegenerateThenSwitch])
-        }
-
-        (Phase::Disabled | Phase::Stopping, Stimulus::PackagesChanged) => stay(phase),
-        (Phase::Inactive | Phase::Paused, Stimulus::PackagesChanged) => {
-            with(phase, &[CommandKind::ReparseThenPolicy])
-        }
-        (Phase::Activating, Stimulus::PackagesChanged) => stay(phase),
-        (Phase::Active, Stimulus::PackagesChanged) => {
-            with(Phase::Active, &[CommandKind::ReparseThenPolicy])
-        }
-
-        (Phase::Disabled | Phase::Stopping, Stimulus::SsidPause) => stay(phase),
-        (Phase::Inactive | Phase::Paused, Stimulus::SsidPause) => stay(Phase::Paused),
-        (Phase::Activating | Phase::Active, Stimulus::SsidPause) => with(
-            Phase::Paused,
-            &[CommandKind::PublishInactive, CommandKind::StopEngine],
-        ),
-
-        (Phase::Paused, Stimulus::SsidResume) => {
-            with(Phase::Inactive, &[CommandKind::AttemptActivation])
-        }
+        (Paused, Stimulus::SsidResume) => to(Inactive, &[Converge]),
         (_, Stimulus::SsidResume) => stay(phase),
 
-        (Phase::Disabled, Stimulus::EngineExited) => unexpected(phase),
-        (Phase::Stopping, Stimulus::EngineExited) => stay(Phase::Disabled),
-        (Phase::Inactive | Phase::Paused, Stimulus::EngineExited) => {
-            with(phase, &[CommandKind::RestartWithBackoff])
-        }
-        (Phase::Activating | Phase::Active, Stimulus::EngineExited) => with(
-            Phase::Inactive,
-            &[
-                CommandKind::PublishInactive,
-                CommandKind::RestartWithBackoff,
-            ],
-        ),
-
-        (Phase::Disabled | Phase::Stopping, Stimulus::DebounceExpired) => stay(phase),
-        (_, Stimulus::DebounceExpired) => with(phase, &[CommandKind::RunPendingConvergence]),
-
-        (Phase::Disabled | Phase::Stopping, Stimulus::BackoffExpired) => stay(phase),
-        (_, Stimulus::BackoffExpired) => with(phase, &[CommandKind::RetryActivation]),
-
-        (Phase::Disabled | Phase::Stopping, Stimulus::ReadinessBackoff) => stay(phase),
-        (_, Stimulus::ReadinessBackoff) => with(phase, &[CommandKind::RecheckSockDiag]),
-
-        (Phase::Activating, Stimulus::ActivationCommitted) => stay(Phase::Active),
-        (Phase::Activating, Stimulus::ActivationFailed) => {
-            with(Phase::Inactive, &[CommandKind::PublishInactive])
-        }
-        (_, Stimulus::ActivationCommitted | Stimulus::ActivationFailed) => unexpected(phase),
-
-        (Phase::Stopping, Stimulus::EngineStopped) => stay(Phase::Disabled),
-        (_, Stimulus::EngineStopped) => unexpected(phase),
-    }
-}
-
-/// Assign identities to [`step`] output so a late completion cannot commit.
-pub fn plan(mut model: Model, stimulus: Stimulus) -> (Model, Vec<Command>) {
-    let stepped = step(model.phase, stimulus);
-    model.phase = stepped.phase;
-    let commands = stepped
-        .commands
-        .into_iter()
-        .map(|kind| {
-            let id = CommandId(model.next_id);
-            model.next_id = model.next_id.saturating_add(1);
-            Command { id, kind }
-        })
-        .collect();
-    (model, commands)
-}
-
-/// True when `commands` would freeze capture. Capture-side drift MUST NOT.
-pub fn freezes_capture(commands: &[CommandKind]) -> bool {
-    commands.contains(&CommandKind::PublishInactive)
-}
-
-impl CommandKind {
-    /// True when the adapter should run the shared dataplane/engine executor.
-    /// Freeze, stop, exit and SOCK_DIAG recheck are not this.
-    pub fn needs_converge(self) -> bool {
-        matches!(
-            self,
-            Self::AttemptActivation
-                | Self::PolicyTransaction
-                | Self::EngineCandidateSwitch
-                | Self::ReevaluateAdmission
-                | Self::PublishEgressMap
-                | Self::UpdateSelfAddresses
-                | Self::FullRedump
-                | Self::RegenerateThenSwitch
-                | Self::ReparseThenPolicy
-                | Self::RunPendingConvergence
-                | Self::RetryActivation
-        )
+        (Disabled, Stimulus::EngineExited) => None,
+        (Stopping, Stimulus::EngineExited) => stay(Disabled),
+        (Inactive | Paused, Stimulus::EngineExited) => to(phase, &[RestartEngine]),
+        (Activating | Active, Stimulus::EngineExited) => to(Inactive, &[Disarm, RestartEngine]),
     }
 }
 
@@ -425,9 +150,9 @@ pub struct Observation {
     pub ssid_paused: bool,
     /// A supervised engine child exists.
     pub engine_present: bool,
-    /// Userspace has published kmod `active=1`.
-    pub dataplane_active: bool,
-    /// Socket-ready child waiting for kmod-ready `active=1` publication.
+    /// Capture is armed.
+    pub capture_armed: bool,
+    /// A socket-ready child whose listeners are being registered and armed.
     pub awaiting_commit: bool,
     /// An engine transaction is in flight.
     pub convergence_busy: bool,
@@ -446,7 +171,7 @@ impl Phase {
         if o.ssid_paused {
             return Phase::Paused;
         }
-        if o.dataplane_active && o.engine_present && !o.awaiting_commit {
+        if o.capture_armed && o.engine_present && !o.awaiting_commit {
             return Phase::Active;
         }
         if o.engine_present || o.awaiting_commit || o.convergence_busy {
@@ -519,8 +244,8 @@ pub fn project(phase: Phase, error: Option<&str>) -> CommittedView {
     }
 }
 
-/// Monotonic engine generation owner. `committed == 0` before the first
-/// successful Phase 6 pointer swap.
+/// Monotonic engine generation owner (§6.5). `committed == 0` before the
+/// first generation is armed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Generations {
     next: u64,
@@ -553,7 +278,7 @@ impl Generations {
         id
     }
 
-    /// Record a successful Phase 6 commit.
+    /// Record the generation capture was armed for.
     pub fn commit(&mut self, id: u64) {
         self.committed = id;
     }
@@ -562,191 +287,188 @@ impl Generations {
     pub fn committed(self) -> u64 {
         self.committed
     }
-
-    /// The next id that [`Self::allocate`] will return.
-    pub fn peek_next(self) -> u64 {
-        self.next
-    }
-
-    /// A ringbuf fault is current only when it names the committed generation
-    /// and the live child still carries that same id.
-    pub fn fault_is_current(self, event_generation: u64, child_generation: Option<u64>) -> bool {
-        self.committed != 0
-            && event_generation == self.committed
-            && child_generation == Some(self.committed)
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use Command::{Converge, Disarm, Exit, RestartEngine, StopEngine};
 
-    fn commands_of(phase: Phase, stimulus: Stimulus) -> Vec<CommandKind> {
-        step(phase, stimulus).commands
+    const ALL_PHASES: [Phase; 6] = [
+        Phase::Disabled,
+        Phase::Stopping,
+        Phase::Paused,
+        Phase::Inactive,
+        Phase::Activating,
+        Phase::Active,
+    ];
+
+    const ALL_STIMULI: [Stimulus; 10] = [
+        Stimulus::Bootstrap,
+        Stimulus::Enable,
+        Stimulus::Disable,
+        Stimulus::Reload,
+        Stimulus::Stop,
+        Stimulus::Settled,
+        Stimulus::SsidPause,
+        Stimulus::SsidResume,
+        Stimulus::EngineExited,
+        Stimulus::BackoffExpired,
+    ];
+
+    fn taken(phase: Phase, stimulus: Stimulus) -> Step {
+        step(phase, stimulus).unwrap_or_else(|| panic!("{phase:?} + {stimulus:?} is absent"))
+    }
+
+    fn commands_of(phase: Phase, stimulus: Stimulus) -> &'static [Command] {
+        taken(phase, stimulus).commands
     }
 
     fn phase_of(phase: Phase, stimulus: Stimulus) -> Phase {
-        step(phase, stimulus).phase
+        taken(phase, stimulus).phase
     }
 
     #[test]
-    fn status_and_check_never_mutate() {
-        for phase in [
-            Phase::Disabled,
-            Phase::Stopping,
-            Phase::Paused,
-            Phase::Inactive,
-            Phase::Activating,
-            Phase::Active,
-        ] {
-            assert_eq!(step(phase, Stimulus::Status), stay(phase));
-            assert_eq!(step(phase, Stimulus::Check), stay(phase));
-        }
-    }
-
-    #[test]
-    fn bootstrap_table() {
+    fn bootstrap() {
         assert_eq!(
             phase_of(Phase::Disabled, Stimulus::Bootstrap),
             Phase::Disabled
         );
+        assert!(commands_of(Phase::Disabled, Stimulus::Bootstrap).is_empty());
         assert_eq!(
             commands_of(Phase::Inactive, Stimulus::Bootstrap),
-            vec![CommandKind::AttemptActivation]
+            [Converge]
         );
+    }
+
+    #[test]
+    fn exactly_three_combinations_are_absent() {
+        let absent: Vec<(Phase, Stimulus)> = ALL_PHASES
+            .into_iter()
+            .flat_map(|phase| ALL_STIMULI.map(|stimulus| (phase, stimulus)))
+            .filter(|(phase, stimulus)| step(*phase, *stimulus).is_none())
+            .collect();
         assert_eq!(
-            commands_of(Phase::Active, Stimulus::Bootstrap),
-            vec![CommandKind::IgnoreUnexpected]
+            absent,
+            [
+                (Phase::Disabled, Stimulus::EngineExited),
+                (Phase::Activating, Stimulus::Bootstrap),
+                (Phase::Active, Stimulus::Bootstrap),
+            ]
         );
     }
 
     #[test]
     fn enable_disable_stop() {
         assert_eq!(
-            step(Phase::Disabled, Stimulus::Enable),
-            with(Phase::Inactive, &[CommandKind::AttemptActivation])
+            taken(Phase::Disabled, Stimulus::Enable),
+            Step {
+                phase: Phase::Inactive,
+                commands: &[Converge]
+            }
         );
-        assert!(commands_of(Phase::Inactive, Stimulus::Enable).is_empty());
-        assert!(commands_of(Phase::Active, Stimulus::Enable).is_empty());
+        for phase in [
+            Phase::Stopping,
+            Phase::Paused,
+            Phase::Inactive,
+            Phase::Activating,
+            Phase::Active,
+        ] {
+            assert!(commands_of(phase, Stimulus::Enable).is_empty(), "{phase:?}");
+            assert_eq!(phase_of(phase, Stimulus::Enable), phase);
+        }
         assert!(commands_of(Phase::Disabled, Stimulus::Disable).is_empty());
         assert_eq!(
-            step(Phase::Inactive, Stimulus::Disable),
-            with(Phase::Stopping, &[CommandKind::StopEngine])
+            taken(Phase::Inactive, Stimulus::Disable),
+            Step {
+                phase: Phase::Stopping,
+                commands: &[StopEngine]
+            }
         );
         assert_eq!(
-            step(Phase::Active, Stimulus::Disable),
-            with(
-                Phase::Stopping,
-                &[CommandKind::PublishInactive, CommandKind::StopEngine]
-            )
+            taken(Phase::Active, Stimulus::Disable),
+            Step {
+                phase: Phase::Stopping,
+                commands: &[Disarm, StopEngine]
+            }
         );
+        assert_eq!(commands_of(Phase::Disabled, Stimulus::Stop), [Exit]);
         assert_eq!(
-            commands_of(Phase::Disabled, Stimulus::Stop),
-            vec![CommandKind::ExitProcess]
+            taken(Phase::Active, Stimulus::Stop),
+            Step {
+                phase: Phase::Stopping,
+                commands: &[Disarm, StopEngine, Exit]
+            }
         );
-        assert!(commands_of(Phase::Active, Stimulus::Stop).contains(&CommandKind::PublishInactive));
-        assert_eq!(phase_of(Phase::Active, Stimulus::Stop), Phase::Stopping);
     }
 
     #[test]
-    fn reload_is_sighup() {
-        assert_eq!(
-            step(Phase::Disabled, Stimulus::Reload),
-            step(Phase::Disabled, Stimulus::Sighup)
-        );
-        assert_eq!(
-            commands_of(Phase::Disabled, Stimulus::Reload),
-            vec![CommandKind::RevalidateOnly]
-        );
-        assert_eq!(
-            commands_of(Phase::Inactive, Stimulus::Reload),
-            vec![CommandKind::AttemptActivation]
-        );
-        assert_eq!(
-            commands_of(Phase::Active, Stimulus::Reload),
-            vec![
-                CommandKind::PolicyTransaction,
-                CommandKind::EngineCandidateSwitch
-            ]
-        );
+    fn reload() {
+        assert!(commands_of(Phase::Disabled, Stimulus::Reload).is_empty());
+        assert_eq!(commands_of(Phase::Inactive, Stimulus::Reload), [Converge]);
+        assert_eq!(commands_of(Phase::Active, Stimulus::Reload), [Converge]);
+        assert_eq!(phase_of(Phase::Active, Stimulus::Reload), Phase::Active);
+        // Queued behind the candidate that is in flight.
         assert!(commands_of(Phase::Activating, Stimulus::Reload).is_empty());
     }
 
     #[test]
-    fn capture_side_drift_from_active_does_not_freeze() {
-        let stepped = step(Phase::Active, Stimulus::CaptureSideDrift);
+    fn disarm_is_first_on_every_way_out_of_active() {
+        for stimulus in ALL_STIMULI {
+            let Some(stepped) = step(Phase::Active, stimulus) else {
+                continue;
+            };
+            if stepped.phase != Phase::Active {
+                assert_eq!(stepped.commands.first(), Some(&Disarm), "{stimulus:?}");
+            } else {
+                assert!(!stepped.asks(Disarm), "{stimulus:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn nothing_but_the_table_enters_active() {
+        // `Active` is reached by arming capture, which the adapter reports
+        // through `Phase::observe`; no stimulus jumps there.
+        for phase in ALL_PHASES {
+            if phase == Phase::Active {
+                continue;
+            }
+            for stimulus in ALL_STIMULI {
+                if let Some(stepped) = step(phase, stimulus) {
+                    assert_ne!(stepped.phase, Phase::Active, "{phase:?} + {stimulus:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_policy_edit_leaves_active_armed() {
+        let stepped = taken(Phase::Active, Stimulus::Settled);
         assert_eq!(stepped.phase, Phase::Active);
-        assert_eq!(stepped.commands, vec![CommandKind::PublishEgressMap]);
-        assert!(!freezes_capture(&stepped.commands));
-    }
-
-    #[test]
-    fn core_drift_from_active_freezes_first() {
-        let stepped = step(Phase::Active, Stimulus::CoreDrift);
-        assert_eq!(stepped.phase, Phase::Activating);
-        assert_eq!(
-            stepped.commands,
-            vec![
-                CommandKind::PublishInactive,
-                CommandKind::RunPendingConvergence
-            ]
-        );
-        assert!(freezes_capture(&stepped.commands));
-    }
-
-    #[test]
-    fn iface_events_republish_the_class_map_and_stay_active() {
-        let gone = step(Phase::Active, Stimulus::InterfaceGone);
-        assert_eq!(gone.phase, Phase::Active);
-        assert_eq!(gone.commands, vec![CommandKind::PublishEgressMap]);
-        assert!(!freezes_capture(&gone.commands));
-        let appeared = step(Phase::Active, Stimulus::NewInterface);
-        assert_eq!(appeared.phase, Phase::Active);
-        assert_eq!(appeared.commands, vec![CommandKind::PublishEgressMap]);
-    }
-
-    #[test]
-    fn address_change_leaves_active() {
-        let stepped = step(Phase::Active, Stimulus::AddressChange);
-        assert_eq!(stepped.phase, Phase::Active);
-        assert_eq!(
-            stepped.commands,
-            vec![
-                CommandKind::UpdateSelfAddresses,
-                CommandKind::PublishEgressMap
-            ]
-        );
-        assert!(!freezes_capture(&stepped.commands));
-    }
-
-    #[test]
-    fn policy_events_leave_active() {
-        assert_eq!(
-            phase_of(Phase::Active, Stimulus::FluxTomlChanged),
-            Phase::Active
-        );
-        assert!(!freezes_capture(&commands_of(
-            Phase::Active,
-            Stimulus::FluxTomlChanged
-        )));
-        assert_eq!(
-            commands_of(Phase::Active, Stimulus::PackagesChanged),
-            vec![CommandKind::ReparseThenPolicy]
-        );
-        assert_eq!(
-            commands_of(Phase::Active, Stimulus::TemplateOrListChanged),
-            vec![CommandKind::RegenerateThenSwitch]
-        );
+        assert_eq!(stepped.commands, [Converge]);
     }
 
     #[test]
     fn ssid_pause_and_resume() {
-        let pause = step(Phase::Active, Stimulus::SsidPause);
-        assert_eq!(pause.phase, Phase::Paused);
-        assert!(freezes_capture(&pause.commands));
         assert_eq!(
-            step(Phase::Paused, Stimulus::SsidResume),
-            with(Phase::Inactive, &[CommandKind::AttemptActivation])
+            taken(Phase::Active, Stimulus::SsidPause),
+            Step {
+                phase: Phase::Paused,
+                commands: &[Disarm, StopEngine]
+            }
+        );
+        assert_eq!(
+            phase_of(Phase::Inactive, Stimulus::SsidPause),
+            Phase::Paused
+        );
+        assert!(commands_of(Phase::Inactive, Stimulus::SsidPause).is_empty());
+        assert_eq!(
+            taken(Phase::Paused, Stimulus::SsidResume),
+            Step {
+                phase: Phase::Inactive,
+                commands: &[Converge]
+            }
         );
         assert!(commands_of(Phase::Active, Stimulus::SsidResume).is_empty());
     }
@@ -754,68 +476,35 @@ mod tests {
     #[test]
     fn engine_exit() {
         assert_eq!(
-            commands_of(Phase::Disabled, Stimulus::EngineExited),
-            vec![CommandKind::IgnoreUnexpected]
-        );
-        assert_eq!(
             phase_of(Phase::Stopping, Stimulus::EngineExited),
             Phase::Disabled
         );
         assert_eq!(
             commands_of(Phase::Inactive, Stimulus::EngineExited),
-            vec![CommandKind::RestartWithBackoff]
+            [RestartEngine]
         );
-        let from_active = step(Phase::Active, Stimulus::EngineExited);
-        assert_eq!(from_active.phase, Phase::Inactive);
-        assert!(freezes_capture(&from_active.commands));
+        assert_eq!(
+            taken(Phase::Active, Stimulus::EngineExited),
+            Step {
+                phase: Phase::Inactive,
+                commands: &[Disarm, RestartEngine]
+            }
+        );
     }
 
     #[test]
     fn timers() {
-        assert!(commands_of(Phase::Disabled, Stimulus::DebounceExpired).is_empty());
+        assert!(commands_of(Phase::Disabled, Stimulus::Settled).is_empty());
+        assert_eq!(commands_of(Phase::Active, Stimulus::Settled), [Converge]);
         assert_eq!(
-            commands_of(Phase::Active, Stimulus::DebounceExpired),
-            vec![CommandKind::RunPendingConvergence]
+            commands_of(Phase::Activating, Stimulus::Settled),
+            [Converge]
         );
         assert_eq!(
             commands_of(Phase::Inactive, Stimulus::BackoffExpired),
-            vec![CommandKind::RetryActivation]
+            [Converge]
         );
-        assert_eq!(
-            commands_of(Phase::Activating, Stimulus::ReadinessBackoff),
-            vec![CommandKind::RecheckSockDiag]
-        );
-    }
-
-    #[test]
-    fn completions_close_the_machine() {
-        assert_eq!(
-            phase_of(Phase::Activating, Stimulus::ActivationCommitted),
-            Phase::Active
-        );
-        assert_eq!(
-            step(Phase::Activating, Stimulus::ActivationFailed),
-            with(Phase::Inactive, &[CommandKind::PublishInactive])
-        );
-        assert_eq!(
-            phase_of(Phase::Stopping, Stimulus::EngineStopped),
-            Phase::Disabled
-        );
-        assert_eq!(
-            commands_of(Phase::Active, Stimulus::ActivationCommitted),
-            vec![CommandKind::IgnoreUnexpected]
-        );
-        assert_eq!(
-            commands_of(Phase::Inactive, Stimulus::EngineStopped),
-            vec![CommandKind::IgnoreUnexpected]
-        );
-    }
-
-    #[test]
-    fn activating_queues_config_events() {
-        assert!(commands_of(Phase::Activating, Stimulus::Reload).is_empty());
-        assert!(commands_of(Phase::Activating, Stimulus::FluxTomlChanged).is_empty());
-        assert!(commands_of(Phase::Activating, Stimulus::NewInterface).is_empty());
+        assert!(commands_of(Phase::Stopping, Stimulus::BackoffExpired).is_empty());
     }
 
     #[test]
@@ -825,7 +514,7 @@ mod tests {
             shutdown: false,
             ssid_paused: false,
             engine_present: false,
-            dataplane_active: false,
+            capture_armed: false,
             awaiting_commit: false,
             convergence_busy: false,
         };
@@ -863,10 +552,18 @@ mod tests {
         assert_eq!(
             Phase::observe(Observation {
                 engine_present: true,
-                dataplane_active: true,
+                capture_armed: true,
                 ..inactive
             }),
             Phase::Active
+        );
+        // Armed without an engine is not Active: there is nobody to steer to.
+        assert_eq!(
+            Phase::observe(Observation {
+                capture_armed: true,
+                ..inactive
+            }),
+            Phase::Inactive
         );
     }
 
@@ -905,115 +602,5 @@ mod tests {
         assert_eq!(gens.allocate(), 2);
         gens.commit(2);
         assert_eq!(gens.committed(), 2);
-        assert!(gens.fault_is_current(2, Some(2)));
-        assert!(!gens.fault_is_current(1, Some(2)));
-        assert!(!gens.fault_is_current(2, Some(1)));
-        assert!(!gens.fault_is_current(2, None));
-    }
-
-    const ALL_PHASES: [Phase; 6] = [
-        Phase::Disabled,
-        Phase::Stopping,
-        Phase::Paused,
-        Phase::Inactive,
-        Phase::Activating,
-        Phase::Active,
-    ];
-
-    #[test]
-    fn capture_side_drift_never_publishes_inactive() {
-        for phase in ALL_PHASES {
-            assert!(
-                !freezes_capture(&commands_of(phase, Stimulus::CaptureSideDrift)),
-                "{phase:?} capture-side drift must not freeze capture"
-            );
-        }
-    }
-
-    #[test]
-    fn core_drift_from_non_active_does_not_invent_a_cutover() {
-        for phase in [
-            Phase::Disabled,
-            Phase::Stopping,
-            Phase::Paused,
-            Phase::Inactive,
-            Phase::Activating,
-        ] {
-            assert!(
-                !commands_of(phase, Stimulus::CoreDrift).contains(&CommandKind::PublishInactive),
-                "{phase:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn remaining_table_cells() {
-        assert!(commands_of(Phase::Disabled, Stimulus::NewInterface).is_empty());
-        assert_eq!(
-            commands_of(Phase::Inactive, Stimulus::NewInterface),
-            vec![CommandKind::ReevaluateAdmission]
-        );
-        assert_eq!(
-            commands_of(Phase::Active, Stimulus::NetlinkOverrun),
-            vec![CommandKind::FullRedump]
-        );
-        assert!(commands_of(Phase::Disabled, Stimulus::NetlinkOverrun).is_empty());
-        assert_eq!(
-            commands_of(Phase::Inactive, Stimulus::AddressChange),
-            vec![CommandKind::UpdateSelfAddresses]
-        );
-        assert_eq!(
-            commands_of(Phase::Paused, Stimulus::SsidPause),
-            stay(Phase::Paused).commands
-        );
-        assert_eq!(
-            phase_of(Phase::Inactive, Stimulus::SsidPause),
-            Phase::Paused
-        );
-        assert_eq!(
-            commands_of(Phase::Disabled, Stimulus::PackagesChanged),
-            Vec::<CommandKind>::new()
-        );
-        assert_eq!(
-            commands_of(Phase::Inactive, Stimulus::CaptureSideDrift),
-            vec![CommandKind::RunPendingConvergence]
-        );
-        assert_eq!(
-            step(Phase::Disabled, Stimulus::Enable).phase,
-            Phase::Inactive
-        );
-        assert!(commands_of(Phase::Stopping, Stimulus::Enable).is_empty());
-    }
-
-    #[test]
-    fn section_26_absent_combo_is_ignore() {
-        assert_eq!(
-            commands_of(Phase::Active, Stimulus::Bootstrap),
-            vec![CommandKind::IgnoreUnexpected]
-        );
-        assert_eq!(
-            commands_of(Phase::Disabled, Stimulus::EngineExited),
-            vec![CommandKind::IgnoreUnexpected]
-        );
-    }
-
-    #[test]
-    fn plan_assigns_monotonic_ids_and_does_not_freeze_on_capture_drift() {
-        let (model, commands) = plan(Model::new(Phase::Active), Stimulus::CaptureSideDrift);
-        assert_eq!(model.phase, Phase::Active);
-        assert_eq!(commands.len(), 1);
-        assert_eq!(commands[0].id, CommandId(1));
-        assert_eq!(commands[0].kind, CommandKind::PublishEgressMap);
-        assert!(!freezes_capture(
-            &commands
-                .iter()
-                .map(|command| command.kind)
-                .collect::<Vec<_>>()
-        ));
-        assert!(CommandKind::PublishEgressMap.needs_converge());
-        assert!(!CommandKind::PublishInactive.needs_converge());
-        let (_, next) = plan(model, Stimulus::Reload);
-        assert_eq!(next[0].id, CommandId(2));
-        assert_eq!(next[1].id, CommandId(3));
     }
 }

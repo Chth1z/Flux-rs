@@ -20,7 +20,14 @@
 
 use std::collections::BTreeMap;
 
-use crate::abi::{APP_ID_MAX, APP_ID_MIN, USER_ID_MAX, USER_ID_STRIDE};
+/// Lowest Android application UID (`FIRST_APPLICATION_UID`).
+pub const APP_ID_MIN: u32 = 10_000;
+/// Highest Android application UID (`LAST_APPLICATION_UID`).
+pub const APP_ID_MAX: u32 = 19_999;
+/// Android per-user UID stride.
+pub const USER_ID_STRIDE: u32 = 100_000;
+/// Highest accepted Android user id.
+pub const USER_ID_MAX: u32 = 999;
 
 /// Why a selector could not be resolved.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -104,7 +111,7 @@ impl AppSelector {
 /// Composes an Android UID from a user id and an app id.
 ///
 /// Refuses exactly two things: `appId` 0, because that is the engine's own uid
-/// and admitting it is what would open the capture loop (§7.4); and an `appId`
+/// and admitting it is what would open the capture loop (§2.3); and an `appId`
 /// at or beyond one user's stride, because the composed UID would then land in
 /// a different user. A system uid such as 1000 or 2000 composes normally — the
 /// caller warns about what selecting it means (§1.4).

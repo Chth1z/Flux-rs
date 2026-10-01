@@ -8,11 +8,6 @@ on:
         required: false
         type: string
         default: ""
-      bpftool_tag:
-        description: Frozen bpftool release tag; empty follows upstream latest
-        required: false
-        type: string
-        default: ""
 
 permissions:
   contents: read
@@ -21,7 +16,6 @@ env:
   CARGO_TERM_COLOR: always
   RUSTFLAGS: -D warnings
   FLUX_NDK_REVISION: ${{ inputs.ndk_revision }}
-  FLUX_BPFTOOL_TAG: ${{ inputs.bpftool_tag }}
 
 jobs:
   rust:
@@ -48,9 +42,27 @@ jobs:
       - name: Test
         run: cargo test --workspace
 
-      # The four mechanical documentation checks of implementation.md 17.4:
-      # chapter map, relative links, FLUX_SEC_*/SEC_* identity, overturn
-      # numbering. Each has caught a real defect before it was automated.
+      # The data plane against this runner's kernel (blueprint 15.1): the real
+      # steering program through the real verifier, real rules and routes,
+      # real sockets, in a network namespace the suite creates for itself.
+      # Nothing outside that namespace is touched. The runner's kernel is
+      # newer than the 5.15 baseline, so this is an early filter; the verdict
+      # on the baseline is the device run.
+      #
+      # The binary is built as the runner's user and only executed as root,
+      # so nothing root-owned is left in the cache.
+      - name: Data plane in a network namespace
+        run: |
+          set -eu
+          cargo test -p fluxd --test plane --no-run 2>&1 | tee plane-build.log
+          bin=$(sed -n 's/.*Executable tests\/plane.rs (\(.*\))$/\1/p' plane-build.log | tail -n 1)
+          test -x "$bin"
+          sudo env FLUX_PLANE_TEST=netns RUST_BACKTRACE=1 "$bin" | tee plane.log
+          grep -qx PLANE_OK plane.log
+
+      # The mechanical documentation checks of implementation.md 17.4: chapter
+      # map, relative links, identifiers, overturn numbering, task names. Each
+      # has caught a real defect before it was automated.
       - name: Doc check
         run: cargo xtask doc-check
 
@@ -79,92 +91,6 @@ jobs:
         run: cargo test -p fluxd --bin fluxd
       - name: Doc check
         run: cargo xtask doc-check
-
-  bpf:
-    name: bpf object
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # 2026-09-17
-
-      - name: Install clang and BPF headers
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y clang llvm libbpf-dev
-          # clang -target bpf does not search the x86_64 multiarch include
-          # directory, so <linux/types.h> cannot find <asm/types.h> without
-          # the conventional compatibility link.
-          sudo ln -sfn /usr/include/x86_64-linux-gnu/asm /usr/include/asm
-
-      - uses: Swatinem/rust-cache@f0d9c3887740aee45f6153b24b3a6b815192ec16 # 2026-09-17
-
-      # Leftover TC object for the verifier / btf-check jobs. Unique capture
-      # is fluxrs.ko; product fluxd does not load this ELF.
-      - name: Compile leftover classifier object
-        env:
-          FLUX_BUILD_BPF: "1"
-        run: cargo build -p fluxd --bin fluxd
-
-      # Live UAPI is kmod/fluxrs.h (kmod_uapi.rs). Leftover identity remains
-      # flux_abi.h (abi.rs). clang computes both C sides.
-      - name: ABI offset cross-check
-        run: cargo xtask abi-check
-
-      # The SK_STORAGE value BTF is hand-written for kernel-5.15 stability.
-      # Compare its normalized struct layout against clang's actual .BTF
-      # section so a C ABI edit cannot leave the loader blob stale.
-      - name: BTF layout cross-check
-        run: cargo xtask btf-check
-
-      # Ubuntu's /usr/sbin/bpftool shim refuses to run when the hosted runner's
-      # Azure kernel is newer than the linux-tools archive. A freeze list names
-      # the tag; development CI follows upstream latest.
-      - name: Install bpftool
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -eu
-          sudo apt-get install -y build-essential libelf-dev zlib1g-dev libcap-dev
-          BPFTMP=$(mktemp -d)
-          if [ -n "${FLUX_BPFTOOL_TAG:-}" ]; then
-            BPFTOOL_TAG="$FLUX_BPFTOOL_TAG"
-          else
-            BPFTOOL_TAG=$(gh api repos/libbpf/bpftool/releases/latest --jq .tag_name)
-          fi
-          git clone --depth 1 --branch "$BPFTOOL_TAG" --recurse-submodules --shallow-submodules \
-            https://github.com/libbpf/bpftool.git "$BPFTMP/bpftool"
-          make -C "$BPFTMP/bpftool/src" -j"$(nproc)"
-          sudo install -m 0755 "$BPFTMP/bpftool/src/bpftool" /usr/local/bin/bpftool
-          sudo bpftool version
-          echo "BPFTOOL=/usr/local/bin/bpftool" >> "$GITHUB_ENV"
-
-      # The cheapest gate the project has, and it has already earned its place:
-      # the run that first exercised it found that every program carried an ELF
-      # section name libbpf refuses (SEC("tc/cap_l2") and friends), so not one
-      # of them could be loaded at all. Compiling had not noticed, because
-      # compiling never does. See docs/history/phase0.md section 16.8.
-      #
-      # bpftool builds maps from the BTF declarations. Unique fluxd does not
-      # BPF_MAP_CREATE; leftover C placeholders come from map_table.rs
-      # (blueprint 12.2). A pass here means leftover PROGRAM LOGIC still
-      # verifies. The runner's kernel is x86_64 and newer than the arm64 5.15
-      # baseline, so this supplements leftover-identity CI rather than
-      # replacing on-device unique-path tests. A verifier rejection here is
-      # still real and worth failing the build over.
-      - name: Verifier gate
-        run: |
-          set -eu
-          obj=$(find target -name 'flux.bpf.o' -print -quit)
-          if [ -z "$obj" ]; then
-            echo "flux.bpf.o not produced by the build step above"; exit 1
-          fi
-          echo "object: $obj"
-          sudo "$BPFTOOL" prog loadall "$obj" /sys/fs/bpf/fluxci
-          echo "--- loaded:"
-          sudo "$BPFTOOL" prog show pinned /sys/fs/bpf/fluxci/flx_cap_l2
-          sudo "$BPFTOOL" prog show pinned /sys/fs/bpf/fluxci/flx_cap_l3
-          sudo "$BPFTOOL" prog show pinned /sys/fs/bpf/fluxci/flx_in
-          sudo "$BPFTOOL" prog show pinned /sys/fs/bpf/fluxci/flx_verify
-          sudo rm -rf /sys/fs/bpf/fluxci
 
   android:
     name: aarch64-linux-android
@@ -197,7 +123,6 @@ jobs:
         env:
           ANDROID_NDK_HOME: ${{ steps.setup-ndk.outputs.ndk-path }}
           GH_TOKEN: ${{ github.token }}
-          FLUX_KMOD_STUB: "1"
         run: cargo xtask verify-package
 
       # A short-lived CI artifact is for device acceptance only. It is not a

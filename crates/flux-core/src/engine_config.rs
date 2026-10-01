@@ -27,7 +27,25 @@ use serde_json::Map;
 /// outside the crate cannot name the type it is handed.
 pub use serde_json::Value;
 
-use crate::abi::{LISTEN_V4_STR, LISTEN_V6_STR};
+use std::net::{Ipv4Addr, Ipv6Addr};
+
+/// RFC 5737 TEST-NET-2 address the IPv4 tproxy inbound binds.
+///
+/// Flows are handed to the listeners by socket, not by address
+/// (`crate::steer`), so the address only has to be one that nothing on this
+/// device or its network can reach by naming it: not a local address, so no
+/// app can connect to the inbound directly and make the engine proxy to
+/// itself. It is deliberately clear of `198.18.0.0/15`, which sing-box
+/// conventionally uses for fakeip (blueprint D21, §9.0).
+pub const LISTEN_V4: Ipv4Addr = Ipv4Addr::new(198, 51, 100, 1);
+/// RFC 3849 documentation address the IPv6 tproxy inbound binds. See
+/// [`LISTEN_V4`].
+pub const LISTEN_V6: Ipv6Addr = Ipv6Addr::new(0x2001, 0xdb8, 0, 1, 0, 0, 0, 2);
+/// Lowest listener port drawn. Above Android's usual `ip_local_port_range`
+/// so a draw cannot collide with an ephemeral port.
+pub const LISTEN_PORT_MIN: u16 = 61_000;
+/// Inclusive upper bound of the listener port draw.
+pub const LISTEN_PORT_MAX: u16 = 65_535;
 
 /// Largest accepted user `template.json`, in bytes (blueprint §9.6).
 pub const MAX_ENGINE_CONFIG_BYTES: usize = 8 * 1024 * 1024;
@@ -264,13 +282,13 @@ fn injected_inbounds(params: &EngineParams) -> Value {
         {
             "type": "tproxy",
             "tag": INBOUND_TAG_V4,
-            "listen": LISTEN_V4_STR,
+            "listen": LISTEN_V4.to_string(),
             "listen_port": params.port_v4,
         },
         {
             "type": "tproxy",
             "tag": INBOUND_TAG_V6,
-            "listen": LISTEN_V6_STR,
+            "listen": LISTEN_V6.to_string(),
             "listen_port": params.port_v6,
         },
     ])
@@ -620,11 +638,11 @@ mod tests {
 
         assert_eq!(inbounds[0]["type"], "tproxy");
         assert_eq!(inbounds[0]["tag"], INBOUND_TAG_V4);
-        assert_eq!(inbounds[0]["listen"], LISTEN_V4_STR);
+        assert_eq!(inbounds[0]["listen"], LISTEN_V4.to_string());
         assert_eq!(inbounds[0]["listen_port"], 61_001);
 
         assert_eq!(inbounds[1]["tag"], INBOUND_TAG_V6);
-        assert_eq!(inbounds[1]["listen"], LISTEN_V6_STR);
+        assert_eq!(inbounds[1]["listen"], LISTEN_V6.to_string());
         assert_eq!(inbounds[1]["listen_port"], 61_002);
 
         for inbound in inbounds {

@@ -9,11 +9,10 @@
 //! avoid gratuitous breakage, but 0.9.1 does not pretend that an independent
 //! wire-version or migration framework already exists.
 
-use std::collections::BTreeMap;
-
 use serde::{Deserialize, Serialize};
 
 use crate::config::{CaptureConfig, ListMode};
+use crate::steer::{Outcome, Slot};
 
 /// Maximum accepted request size. Larger requests close the connection.
 pub const MAX_REQUEST_BYTES: usize = 64 * 1024;
@@ -21,14 +20,13 @@ pub const MAX_REQUEST_BYTES: usize = 64 * 1024;
 /// Top-level daemon state (blueprint §10.1, §24.1).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum State {
-    /// The `disable` file is present; control is inactive and the engine is
-    /// stopped. Owned kernel objects may remain until a later converge/reboot.
+    /// The `disable` file is present; nothing of Flux is in the kernel and
+    /// the engine is stopped.
     Disabled,
-    /// Enabled but control is inactive, e.g. starting up or blocked by an
-    /// error. This does not by itself prove that no owned objects exist.
+    /// Enabled but not capturing, e.g. starting up or blocked by an error.
     Inactive,
-    /// The engine generation is committed and `/dev/fluxrs` is live with
-    /// `steal_ready` and listeners published.
+    /// The engine generation is committed: its listeners are registered and
+    /// the capture routes are installed.
     Active,
 }
 
@@ -46,14 +44,13 @@ pub enum Request {
     Check,
     /// Persist enabled and try to activate.
     Enable,
-    /// Persist disabled, publish inactive, and stop the engine. It does not
-    /// promise synchronous leftover teardown.
+    /// Persist disabled, withdraw capture, and stop the engine.
     Disable,
     /// Re-read configuration and converge.
     Reload,
     /// Fetch the configured subscription once and rotate only if output changes.
     Subscribe,
-    /// Publish inactive, stop the engine, and exit zero without a broad flush.
+    /// Withdraw capture, stop the engine, and exit zero.
     Stop,
 }
 
@@ -83,15 +80,11 @@ pub struct PolicyCounts {
     pub cidr_mode: ListMode,
     /// Selected UIDs.
     pub selected: u32,
-    /// Draining UIDs.
-    pub draining: u32,
-    /// IPv4 LPM entries, including fixed and user `[cidr]` entries, but not the
-    /// separate self-address HASH.
-    pub bypass_v4: u32,
-    /// IPv6 LPM entries, including fixed and user `[cidr]` entries, but not the
-    /// separate self-address HASH.
-    pub bypass_v6: u32,
-    /// Dynamically injected device-own address entries.
+    /// The user's IPv4 prefixes. The reserved set is not counted.
+    pub cidrs_v4: u32,
+    /// The user's IPv6 prefixes. The reserved set is not counted.
+    pub cidrs_v6: u32,
+    /// Addresses of this device known to the steering program.
     pub self_addresses: u32,
 }
 
@@ -101,9 +94,8 @@ impl Default for PolicyCounts {
             apps_mode: ListMode::Whitelist,
             cidr_mode: ListMode::Blacklist,
             selected: 0,
-            draining: 0,
-            bypass_v4: 0,
-            bypass_v6: 0,
+            cidrs_v4: 0,
+            cidrs_v6: 0,
             self_addresses: 0,
         }
     }
@@ -111,10 +103,8 @@ impl Default for PolicyCounts {
 
 /// Root-module manager identity exported by `service.sh` (blueprint §13.2.0).
 ///
-/// KernelSU's runtime mode is operationally important: `lkm` and `late-load`
-/// use the vendor kernel and therefore have a different BPF capability profile
-/// from `built-in`.  Keeping this structured avoids burying the first support
-/// question in a free-text warning.
+/// Keeping this structured avoids burying the first support question in a
+/// free-text warning.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct RootManagerStatus {
@@ -148,86 +138,112 @@ pub struct SsidStatus {
     pub matched_entry: Option<usize>,
 }
 
-/// One live netdev as glue classified it for H2b (`docs/plan/rc7.md` §2.4).
+/// How the engine leaves the device in one family, as the kernel answered.
+///
+/// A family with no row has no route: no capture route exists for it either,
+/// exactly as an app has no route there without Flux. The source address is
+/// deliberately not reported.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UplinkStatus {
-    /// Kernel ifindex.
+    /// `ipv4` or `ipv6`.
+    pub family: String,
+    /// Kernel ifindex of the outgoing interface.
     pub ifindex: u32,
-    /// `IFLA_IFNAME`. Diagnostic only; not a writable policy key.
+    /// Its name. Diagnostic only; not a writable policy key.
     pub name: String,
     /// `wifi` / `cellular` / `downstream` / `other`.
     pub class: String,
+    /// Whether `[capture]` proxies while the default network is of this class.
+    pub admitted: bool,
 }
 
-/// Data-plane counters projected into `status` (blueprint §24.1).
+/// One count per listener slot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SlotCounts {
+    /// IPv4 TCP.
+    pub tcp4: u64,
+    /// IPv4 UDP.
+    pub udp4: u64,
+    /// IPv6 TCP.
+    pub tcp6: u64,
+    /// IPv6 UDP.
+    pub udp6: u64,
+}
+
+impl SlotCounts {
+    /// Sum over the four slots.
+    pub const fn total(self) -> u64 {
+        self.tcp4 + self.udp4 + self.tcp6 + self.udp6
+    }
+
+    fn set(&mut self, slot: Slot, value: u64) {
+        match slot {
+            Slot::Tcp4 => self.tcp4 = value,
+            Slot::Udp4 => self.udp4 = value,
+            Slot::Tcp6 => self.tcp6 = value,
+            Slot::Udp6 => self.udp6 = value,
+        }
+    }
+}
+
+/// The steering program's counters, summed over CPUs (blueprint §24.1).
 ///
-/// These fields are `GET_STATUS` from `/dev/fluxrs`. There is no BPF
-/// counter home.
+/// They count socket lookups, not flows: every UDP datagram is a lookup, and
+/// Android's own loopback accounting looks a new flow up a second time. They
+/// answer "is anything arriving, and where does it go", nothing finer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Counters {
-    /// LOCAL_OUT hits on a selected UID (`GET_STATUS.selected_seen`).
-    pub selected_seen: u64,
-    /// Packets stolen and handed toward TPROXY (`GET_STATUS.stolen`).
-    pub stolen: u64,
-    /// Selected packets whose TPROXY lookup missed or was not transparent.
-    pub miss_listener: u64,
-    /// Selected packets dropped because the steal queue was full (`NF_DROP`).
-    pub miss_queue: u64,
-    /// Selected packets dropped while linearizing or checksumming the TX skb.
-    pub miss_prepare: u64,
-    /// Selected packets dropped attaching loopback local dst.
-    pub miss_dst: u64,
-    /// UID hit, egress class turned off by `[capture]` (H2b).
-    pub miss_uplink: u64,
+    /// Lookups handed to an engine listener.
+    pub steered: SlotCounts,
+    /// Lookups that found the listener slot empty.
+    pub miss: SlotCounts,
+    /// Lookups the kernel refused to hand over.
+    pub error: SlotCounts,
 }
 
 impl Counters {
-    /// Any LOCAL_OUT module counter that means selected traffic was classified.
-    pub fn kmod_observed(self) -> bool {
-        self.selected_seen > 0
-            || self.stolen > 0
-            || self.miss_listener > 0
-            || self.miss_queue > 0
-            || self.miss_prepare > 0
-            || self.miss_dst > 0
-            || self.miss_uplink > 0
+    /// Builds the projection from the per-counter sums, indexed as
+    /// [`Outcome::counter`].
+    pub fn from_sums(sums: &[u64]) -> Self {
+        let mut counters = Self::default();
+        for slot in Slot::ALL {
+            let read = |outcome: Outcome| {
+                sums.get(outcome.counter(slot) as usize)
+                    .copied()
+                    .unwrap_or_default()
+            };
+            counters.steered.set(slot, read(Outcome::Steered));
+            counters.miss.set(slot, read(Outcome::Miss));
+            counters.error.set(slot, read(Outcome::Error));
+        }
+        counters
+    }
+
+    /// Whether any admitted flow has reached socket lookup.
+    pub const fn observed(self) -> bool {
+        self.steered.total() + self.miss.total() + self.error.total() > 0
     }
 }
 
-/// One sentence per `GET_STATUS` miss class (blueprint §24.4).
+/// One sentence per counter class (blueprint §24.4).
 /// Combinations of counters MUST NOT be used to infer a second cause.
 pub fn counter_hints(state: State, counters: &Counters) -> Vec<String> {
     let mut hints = Vec::new();
-    if counters.miss_listener > 0 {
+    if counters.miss.total() > 0 {
         hints.push(
-            "selected packets missed the TPROXY listener; the engine may have been restarting"
+            "admitted flows found no engine listener and were dropped; the engine was restarting or had just exited"
                 .to_string(),
         );
     }
-    if counters.miss_queue > 0 {
+    if counters.error.total() > 0 {
         hints.push(
-            "selected packets were dropped because the steal queue was full; they did not leak to WAN"
+            "the kernel refused to hand admitted flows to the engine; another sk_lookup program may have chosen first"
                 .to_string(),
         );
     }
-    if counters.miss_prepare > 0 {
-        hints.push(
-            "selected packets were dropped preparing the TX skb for local deliver (linearize or checksum)"
-                .to_string(),
-        );
-    }
-    if counters.miss_dst > 0 {
-        hints.push(
-            "selected packets were dropped attaching loopback local dst before deliver".to_string(),
-        );
-    }
-    if counters.miss_uplink > 0 {
-        hints.push(
-            "selected packets were accepted because [capture] turned that uplink off".to_string(),
-        );
-    }
-    if state == State::Active && *counters == Counters::default() {
+    if state == State::Active && !counters.observed() {
         hints.push(
             "no selected traffic observed; verify the app list resolves to the UIDs you expect"
                 .to_string(),
@@ -243,8 +259,6 @@ pub struct Response {
     pub ok: bool,
     /// Product version, e.g. `0.9.0`.
     pub version: String,
-    /// ABI magic as a hex string, e.g. `0xF10C0903`.
-    pub abi_magic: String,
     /// Top-level state.
     pub state: State,
     /// Current generation, 0 before the first activation.
@@ -266,16 +280,14 @@ pub struct Response {
     /// `[capture]` roles currently in the candidate. Defaults are on/on/off.
     #[serde(default)]
     pub capture: CaptureConfig,
-    /// Glue's ifindex → class table. Derivative of rtnetlink + nl80211.
+    /// The engine's uplink per family. Derivative of a kernel route query.
     #[serde(default)]
     pub uplinks: Vec<UplinkStatus>,
-    /// Summed data-plane counters.
+    /// Summed steering counters.
     pub counters: Counters,
-    /// Selected sysctl values, e.g. `all.rp_filter` (blueprint §24.1).
-    pub sysctl: BTreeMap<String, i64>,
     /// Free-text warnings (blueprint §24.3).
     pub warnings: Vec<String>,
-    /// Derived hints translating counter combinations into hypotheses (§24.4).
+    /// One sentence per counter class (§24.4).
     pub hints: Vec<String>,
     /// A stable error token, or null when there is no error (blueprint §24.2).
     pub last_error: Option<String>,
@@ -330,15 +342,9 @@ mod tests {
 
     #[test]
     fn response_round_trips() {
-        let mut sysctl = BTreeMap::new();
-        sysctl.insert("all.rp_filter".to_string(), 0);
-        sysctl.insert("flxrs1.rp_filter".to_string(), 0);
-        sysctl.insert("flxrs1.accept_local".to_string(), 1);
-
         let response = Response {
             ok: true,
             version: "0.9.0".to_string(),
-            abi_magic: format!("{:#010X}", crate::abi::FLUX_ABI_MAGIC),
             state: State::Active,
             generation: 7,
             backoff_seconds: 0,
@@ -357,9 +363,8 @@ mod tests {
                 apps_mode: ListMode::Whitelist,
                 cidr_mode: ListMode::Blacklist,
                 selected: 3,
-                draining: 1,
-                bypass_v4: 12,
-                bypass_v6: 6,
+                cidrs_v4: 12,
+                cidrs_v6: 6,
                 self_addresses: 4,
             },
             ssid: Some(SsidStatus {
@@ -369,17 +374,24 @@ mod tests {
             }),
             capture: CaptureConfig::default(),
             uplinks: vec![UplinkStatus {
+                family: "ipv4".to_string(),
                 ifindex: 22,
                 name: "wlan0".to_string(),
                 class: "wifi".to_string(),
+                admitted: true,
             }],
             counters: Counters {
-                selected_seen: 41,
-                stolen: 38,
-                miss_listener: 2,
-                ..Counters::default()
+                steered: SlotCounts {
+                    tcp4: 41,
+                    udp4: 38,
+                    ..SlotCounts::default()
+                },
+                miss: SlotCounts {
+                    tcp4: 2,
+                    ..SlotCounts::default()
+                },
+                error: SlotCounts::default(),
             },
-            sysctl,
             warnings: vec!["system private DNS is on; name resolution bypasses Flux".to_string()],
             hints: vec![],
             last_error: None,
@@ -393,83 +405,89 @@ mod tests {
 
     #[test]
     fn counters_default_to_zero_when_absent() {
-        let counters: Counters = from_line(r#"{"stolen":5}"#).expect("partial decode");
-        assert_eq!(counters.stolen, 5);
-        assert_eq!(counters.selected_seen, 0);
-        assert_eq!(counters.miss_listener, 0);
-        assert_eq!(counters.miss_queue, 0);
-        assert_eq!(counters.miss_prepare, 0);
-        assert_eq!(counters.miss_dst, 0);
-        assert_eq!(counters.miss_uplink, 0);
+        let counters: Counters = from_line(r#"{"steered":{"tcp4":5}}"#).expect("partial decode");
+        assert_eq!(counters.steered.tcp4, 5);
+        assert_eq!(counters.steered.udp6, 0);
+        assert_eq!(counters.miss, SlotCounts::default());
+        assert_eq!(counters.error, SlotCounts::default());
     }
 
     #[test]
-    fn kmod_status_fields_keep_their_ioctl_names() {
-        let json = to_line(&Counters {
-            selected_seen: 9,
-            stolen: 7,
-            miss_listener: 2,
-            miss_queue: 1,
-            miss_prepare: 3,
-            miss_dst: 4,
-            miss_uplink: 5,
-        })
-        .expect("serialise");
-        assert!(json.contains("\"selected_seen\":9"));
-        assert!(json.contains("\"stolen\":7"));
-        assert!(json.contains("\"miss_listener\":2"));
-        assert!(json.contains("\"miss_queue\":1"));
-        assert!(json.contains("\"miss_prepare\":3"));
-        assert!(json.contains("\"miss_dst\":4"));
-        assert!(json.contains("\"miss_uplink\":5"));
-        assert!(!json.contains("in_assign_tcp\":7"));
+    fn counters_are_projected_by_outcome_and_slot() {
+        // Twelve distinct sums, in the order the kernel map holds them.
+        let sums: Vec<u64> = (1..=12).collect();
+        let counters = Counters::from_sums(&sums);
+        assert_eq!(
+            counters.steered,
+            SlotCounts {
+                tcp4: 1,
+                udp4: 2,
+                tcp6: 3,
+                udp6: 4
+            }
+        );
+        assert_eq!(
+            counters.miss,
+            SlotCounts {
+                tcp4: 5,
+                udp4: 6,
+                tcp6: 7,
+                udp6: 8
+            }
+        );
+        assert_eq!(
+            counters.error,
+            SlotCounts {
+                tcp4: 9,
+                udp4: 10,
+                tcp6: 11,
+                udp6: 12
+            }
+        );
+        assert_eq!(counters.steered.total(), 10);
+        // A short read leaves the missing counters at zero instead of
+        // shifting the rest.
+        assert_eq!(Counters::from_sums(&[7]).steered.tcp4, 7);
+        assert!(!Counters::from_sums(&[]).observed());
     }
 
     #[test]
-    fn status_hints_are_one_sentence_per_miss_class() {
+    fn status_hints_are_one_sentence_per_counter_class() {
         let empty = counter_hints(State::Active, &Counters::default());
         assert_eq!(empty.len(), 1);
         assert!(empty[0].starts_with("no selected traffic observed"));
+        // The same silence while inactive says nothing about the app list.
+        assert!(counter_hints(State::Inactive, &Counters::default()).is_empty());
 
-        let kmod_live = Counters {
-            selected_seen: 20,
-            stolen: 18,
-            miss_listener: 2,
+        let steering = Counters {
+            steered: SlotCounts {
+                tcp4: 20,
+                ..SlotCounts::default()
+            },
             ..Counters::default()
         };
-        let kmod_hints = counter_hints(State::Active, &kmod_live);
-        assert!(
-            !kmod_hints
-                .iter()
-                .any(|hint| hint.contains("no selected traffic")),
-            "{kmod_hints:?}"
-        );
-        assert!(kmod_hints
-            .iter()
-            .any(|hint| hint.contains("missed the TPROXY listener")));
-        assert_eq!(kmod_hints.len(), 1);
+        assert!(counter_hints(State::Active, &steering).is_empty());
 
-        let queue = counter_hints(
-            State::Active,
-            &Counters {
-                selected_seen: 8,
-                stolen: 7,
-                miss_queue: 1,
-                ..Counters::default()
+        let missing = Counters {
+            miss: SlotCounts {
+                udp6: 2,
+                ..SlotCounts::default()
             },
-        );
-        assert!(queue
-            .iter()
-            .any(|hint| hint.contains("steal queue was full")));
+            ..steering
+        };
+        let hints = counter_hints(State::Active, &missing);
+        assert_eq!(hints.len(), 1);
+        assert!(hints[0].contains("found no engine listener"));
 
-        let uplink = counter_hints(
-            State::Active,
-            &Counters {
-                miss_uplink: 3,
-                ..Counters::default()
+        let refused = Counters {
+            error: SlotCounts {
+                tcp6: 1,
+                ..SlotCounts::default()
             },
-        );
-        assert_eq!(uplink.len(), 1);
-        assert!(uplink[0].contains("[capture] turned that uplink off"));
+            ..steering
+        };
+        let hints = counter_hints(State::Active, &refused);
+        assert_eq!(hints.len(), 1);
+        assert!(hints[0].contains("refused"));
     }
 }

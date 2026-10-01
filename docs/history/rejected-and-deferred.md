@@ -44,6 +44,14 @@
 
 **1.0.0-rc.4 对上表两行的现行处置（C13，2026-09-18）：** 「保留 iptables TPROXY 作为兜底后端」与「多后端 fallback」仍然拒绝。被取代的只是「产品身份就是 eBPF-only」——唯一数据面改为 `NF_INET_LOCAL_OUT` LKM + 内核 `nf_tproxy`，由 `fluxd` 加载；失败则 Direct，不回退 TC+veth，也不写 xtables/fwmark。目标形状见 `plan/rc4.md`。
 
+**1.0.0-rc.7 对上表三行的现行处置（C14，2026-10-01）：** 三行的结论被取代；表中原文保留，它是当时对当时那个用法的评估，那个评估本身没有错。
+
+- 「`BPF_PROG_TYPE_SK_LOOKUP`」现在是导向机制。当时担心它介入设备上所有入站 socket 查找；现行程序对不属于 Flux 的流只做至多两次哈希查找并一律放行，放行以外的判决只留给已判定属于 Flux 的流（蓝图 §7.1），由宿主解释器逐类断言。
+- 「SOCKMAP / `pidfd_getfd` listener handoff」被拒绝的是让引擎配合交出 fd 的私有协议。现行做法不需要引擎知情：daemon 对已经核对过身份的 socket 各取一个引用，socket 关闭时内核自己把它移出 slot（§7.4）。
+- 「重定向到 `lo` ingress + `iif lo` 规则」的否决理由——loopback 保留 dst、接收侧不再路由——正是现行交付路径成立的原因。区别在于现在是**路由查找本身**回答 `local`，包一开始拿到的就是本机交付的 dst，而不是事后重定向一个带着出网 dst 的包（§2.1）。
+
+其余各行不变：iptables/nftables TPROXY、多后端、TUN、任何 cgroup attach 仍然拒绝。rc.4 那一段里的「唯一数据面改为 LKM」由 C14 取代，理由见 `review-log.md` §0.6.74；记录见 §0.6.75。
+
 ---
 
 # 第 21 部分：需要项目所有者确认的事项
@@ -72,7 +80,8 @@
 | C10 | deferred | **仅指开箱即用的代理控制面**，仍推迟。0.9.5 不默认启用 `clash_api`，也不打包任何 UI |
 | C11 | current | 订阅转换由 0.9.5 规范（§28）。所有者 2026-08-30 确认从推迟转入本版范围 |
 | C12 | current | — |
-| C13 | current | 1.0.0-rc.4：唯一数据面为 `LOCAL_OUT` `.ko`；`insmod` 失败则 Direct。见 `plan/rc4.md` |
+| C13 | superseded | C14（那个 `.ko` 依赖 KMI 之外的符号，`review-log.md` §0.6.74） |
+| C14 | current | 1.0.0-rc.7：策略路由准入 + `sk_lookup` 导向，无内核模块。见 `review-log.md` §0.6.75 |
 
 ## 21.1 确认项：全部已关闭（2026-08-25 定稿）
 
@@ -94,6 +103,7 @@
 | **C10** | 代理控制面 | **后续版本做，0.9.1 不做**（所有者 2026-08-29 确认）。0.9.1 默认配置无 `clash_api`、zashboard 或远程内容；用户可在自有配置中启用回环 + secret 的 `clash_api`（R091-03） |
 | **C11** | 订阅 | **后续版本做，0.9.1 不做**（所有者 2026-08-29 确认）。目标形态是类似 `Flux-original` 的订阅转换（URI 列表 → outbound）；0.9.1 不做订阅、转换或自动替换用户配置，也不为它预建 seam（R091-03、R091-14） |
 | **C12** | 诊断包是否含 `logcat` | **默认不含**，`--with-logcat` 显式开启并警告。理由：`logcat -b all` 含通知内容、Wi-Fi BSSID（可定位）、蜂窝小区、账号名、其它应用自己打的日志，且**无法脱敏**——那是几千个应用产生的无结构文本。Android 自己把 `READ_LOGS` 定为 signature 级权限正是因为这个 |
+| **C14** | rc.7 数据面 | **准入即路由**（2026-10-01）。选中 UID 的 TCP/UDP 由 `uidrange` + `ipproto` 规则送进一张只有 `throw` 与 `local` 的表；判给本机的流经 loopback 原样交付，一段 `sk_lookup` 程序把它交给未修改的官方 sing-box。没有内核模块、netfilter 钩子、TC、fwmark、iptables。捕获路由挂在 daemon 持有 fd 的 TAP 上，daemon 死则捕获随之消失。取代 C13 的依据是所有者 2026-10-01 的移交授权（全面接管，技术与架构求最优）；所有者审阅本分支时可以推翻。热点仍在范围内、尚未实现。计划：`plan/rc7.md` |
 | **C13** | rc.4 数据面 | **`NF_INET_LOCAL_OUT` 的 `.ko` 是唯一捕获路径**（所有者 2026-09-18）。按 `sk_uid` 分类，内核 `nf_tproxy` 交给未修改官方 sing-box；删除 veth 与物理口 TC 捕获。`fluxd` 加载模块，控制 fd 关闭后钩子必须 `NF_ACCEPT`。`insmod` 失败则 Direct，不回退 TC+veth。同 RC 做 `SOCK_DESTROY`。不做 INGRESS/dummy、不做 iptables TPROXY、不把 LAN/TCX 塞进这条通路。计划：`plan/rc4.md` |
 
 ### 定稿状态
@@ -105,6 +115,8 @@
 - 清库重建**已执行**，不再需要第二次授权。
 
 C13（2026-09-18）把主路线从 TC+veth 换成 LKM `LOCAL_OUT`。批 1 加载证伪点已在 SM-S9180 关闭（§0.6.32）。批 2 未选中地板未测出明显更差（§0.6.33）。批 3：`nf_tproxy` 运行期解析已通；S2–S4 通过（§0.6.36–0.6.38）；**LOCAL_OUT 内同步投递**（§0.6.34）、**未 scrub 的 workqueue 投递**（§0.6.35）与 **scrub 后无 dst 的 `ip6_input`**（§0.6.39）均证伪。**第二次 `ip_rcv` / dummy 注入不做**（§0.6.40）。S6 在 scrub 后挂 loopback 本机 dst 再投递：官方 TPROXY **UDP origdst 双栈通过**（§0.6.41）；IPv6 TCP 另需把 TX `tcp_skb_cb` 收成 `IP6CB->nhoff`（§0.6.42）。**UDP+TCP origdst 双栈通过。** 默认 `FLUXRS_STAGE=6` `FLUXRS_NOCFI=1`。ioctl UAPI 已进 flux-core。**批 4：`dataplane::Manager` 已接唯一 LOCAL_OUT 路径**（§0.6.43）。**批 5：取消勾选走 `SOCK_DESTROY`（type 21），禁止 `ss -K`；dump 不全则不拆。** **批 6：ZIP 带 GKI 代 `.ko`；`fluxd check` 写 vermagic；`customize.sh` 不 `insmod`。** **批 6b：`SET_UIDS` 对齐 ABI 1024；`SET_BYPASS` 发布用户 CIDR 与 self-addr。** 不回退 iptables。
+
+C14（2026-10-01）把主路线从 LKM `LOCAL_OUT` 换成策略路由准入 + `sk_lookup` 导向。上一段记的 rc.4 各批结论描述的是已删除的数据面，保留为记录，不再是现行事实。
 
 仍然成立的约束：Phase 0 断言失败若需要改全局系统语义或放弃某类设备，属**范围变更**，回 GOV-1.2 找所有者。
 
@@ -166,9 +178,17 @@ TCX 是**独立的 attach 点**，不挂在 qdisc 上，所以 `tcQdiscDelDevCls
 - 若内核拒绝该 anchor 组合，**回落到 clsact 路径**，不要退化成"无序追加的 TCX"——那既没有 clsact 路径的 pref 可选性，又没有 TCX 的定位能力，是两头落空。
 - 返回值**一行不用改**：chizi 的注释证明 `TC_ACT_UNSPEC` 在 TCX 上同样是唯一能让链继续的值，`TC_ACT_PIPE` 会截断 TCX 程序数组（§0.5.10(a)）。
 
+### 22.2.2 1.0.0-rc.7 对本节的现行处置（2026-10-01）
+
+- **TCX 一项关闭，不是延期。** 它要消灭的两类失败——netd 删 qdisc 连带删 filter、厂商占住更低的 pref——都属于「在物理接口上挂分类器」。现行数据面不在任何接口上挂东西（蓝图 §12.5.1），两类失败不复存在。
+- **热点的插入点变了。** 不再是 `flx_cap_lan` 加 `flux_control` 里的一张源 LPM map，而是 `iif <下游接口>` 的规则加第二组监听 slot，全部是推理、尚未证伪，见 `plan/rc7.md` 3.1。它在 rc.7 的范围内，尚未实现。
+- 「分片 UDP 的续传」「16 KiB base page」两行里提到的 `flux_decision`、`engine.lock` 已不存在。分片由本机交付在 socket 查找之前重组（蓝图 §2.4，推理，未实测）；16 KiB 仍由官方引擎资产的对齐决定（§3.8）。
+
 ## 22.3 刻意不做，且将来也不做
 
 nftables/iptables 后端、TUN 后端、cgroup attach、SOCKMAP/FD handoff、机型 catalog、eBPF 内域名/规则集、在线学习、flush 系统防火墙链、写全局安全 sysctl、替用户关 Private DNS。理由分散在 §1.3、§3、§19，都不是"暂时不做"。
+
+**rc.7 更正（2026-10-01）：** 上面清单里的「SOCKMAP/FD handoff」不再成立，见第 19 部分之后的 C14 处置。清单里其余各项不变，并新增一项：内核模块（`review-log.md` §0.6.74）。
 
 **`bpf_redirect_peer` 也属于这一类，且更彻底：它不是"我们选择不做"，而是不存在的选项。** 它要求 TC ingress **且**目标设备在不同 netns，本设计是 egress 侧 + 同 netns，两条都不满足（§19）。它一度被我记为延期优化，那是错的。
 

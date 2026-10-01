@@ -113,12 +113,10 @@ pub fn run() -> Result<(), String> {
     let release = engine_release::Release::resolve()?;
     let ndk = probe_ndk()?;
     let clang = probe_clang(&ndk.path)?;
-    let bpftool = probe_bpftool()?;
     let actions = collect_action_pins(&root)?;
     require_actions(&actions)?;
 
     util::write_bytes(dest.join("ndk-revision").as_path(), ndk.revision.as_bytes())?;
-    util::write_bytes(dest.join("bpftool-tag").as_path(), bpftool.tag.as_bytes())?;
     util::write_bytes(
         dest.join("source-commit").as_path(),
         source_commit.as_bytes(),
@@ -153,20 +151,8 @@ pub fn run() -> Result<(), String> {
         (
             "clang".into(),
             toml::Value::Table(toml::Table::from_iter([
-                ("host".into(), clang.host.into()),
-                ("host_version".into(), clang.host_version.into()),
                 ("android".into(), clang.android.into()),
                 ("android_version".into(), clang.android_version.into()),
-                ("bpf".into(), clang.bpf.into()),
-                ("bpf_version".into(), clang.bpf_version.into()),
-            ])),
-        ),
-        (
-            "bpftool".into(),
-            toml::Value::Table(toml::Table::from_iter([
-                ("tag".into(), bpftool.tag.into()),
-                ("commit".into(), bpftool.commit.into()),
-                ("version".into(), bpftool.version.into()),
             ])),
         ),
         ("actions".into(), actions_table(&actions)),
@@ -343,20 +329,14 @@ fn probe_ndk() -> Result<Ndk, String> {
     Ok(Ndk { revision, path })
 }
 
+/// The one C compiler a build depends on: the NDK's, as linker and for the
+/// C parts of Rust dependencies. Flux compiles no C of its own.
 struct Clang {
-    host: String,
-    host_version: String,
     android: String,
     android_version: String,
-    bpf: String,
-    bpf_version: String,
 }
 
 fn probe_clang(ndk: &Path) -> Result<Clang, String> {
-    let host = std::env::var("CLANG").unwrap_or_else(|_| "clang".to_string());
-    let host_version = first_line(&command_text(&host, &["--version"])?);
-    let bpf = host.clone();
-    let bpf_version = host_version.clone();
     let android = ndk
         .join("toolchains/llvm/prebuilt")
         .read_dir()
@@ -373,49 +353,8 @@ fn probe_clang(ndk: &Path) -> Result<Clang, String> {
         &["--version"],
     )?);
     Ok(Clang {
-        host,
-        host_version,
         android: android.display().to_string(),
         android_version,
-        bpf,
-        bpf_version,
-    })
-}
-
-struct Bpftool {
-    tag: String,
-    commit: String,
-    version: String,
-}
-
-fn probe_bpftool() -> Result<Bpftool, String> {
-    let metadata =
-        engine_release::api_json("https://api.github.com/repos/libbpf/bpftool/releases/latest")?;
-    let tag = metadata["tag_name"]
-        .as_str()
-        .ok_or("bpftool latest release has no tag_name")?
-        .to_string();
-    let commit = engine_release::api_json(&format!(
-        "https://api.github.com/repos/libbpf/bpftool/commits/{tag}"
-    ))?;
-    let sha = commit["sha"]
-        .as_str()
-        .ok_or("bpftool tag did not resolve to a commit SHA")?
-        .to_string();
-    if sha.len() != 40 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return Err("bpftool tag did not resolve to a 40-character SHA".into());
-    }
-    let version = Command::new("bpftool")
-        .arg("version")
-        .output()
-        .ok()
-        .filter(|output| output.status.success())
-        .map(|output| first_line(&String::from_utf8_lossy(&output.stdout)))
-        .unwrap_or_else(|| "not-installed".to_string());
-    Ok(Bpftool {
-        tag,
-        commit: sha,
-        version,
     })
 }
 

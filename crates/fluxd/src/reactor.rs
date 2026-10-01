@@ -1,4 +1,4 @@
-//! Single-threaded epoll adapter over `flux_core::runtime::plan`.
+//! Single-threaded epoll adapter over `flux_core::runtime::step`.
 //!
 //! Implements blueprint §10.1, §10.4 and §26: event
 //! sources are signalfd, inotify, the control socket, child pidfds, child
@@ -7,10 +7,12 @@
 //! periodic polling anywhere** — that is a hard product constraint, not a
 //! preference; both timers here are one-shot and armed only by an event.
 //! Domain FSMs live in `engine`, `control` and `subscription`. This file turns
-//! epoll into Stimulus, asks the Planner for Commands, and executes them.
+//! epoll into Stimulus, asks the §26 table for Commands, and executes them.
+//! The network is not a Stimulus: the data plane reconciles itself on every
+//! rtnetlink event, in any phase.
 //!
-//! `active=1` is published only after policy preparation, four verified
-//! engine sockets and a live LOCAL_OUT module (`steal_ready`).
+//! Capture is armed only after the policy is in force and the engine's four
+//! verified listeners are registered with the steering program.
 //!
 //! Convergence is non-reentrant by construction: the loop is single-threaded,
 //! while each engine transaction advances one fd/timer event at a time. Later
@@ -40,12 +42,13 @@ use crate::netlink::sock_diag::{dump_retryable, ProbeReady, ProbeStep};
 use crate::supervisor::{BACKOFF_RESET_AFTER, BACKOFF_STEPS, LOCK_HELD_EXIT_CODE};
 use crate::watch::{WatchAction, WatchSet};
 use flux_core::config::{FluxConfig, ListMode, NodeConfig};
+use flux_core::control_wire::PolicyCounts;
 use flux_core::control_wire::{
     counter_hints, Counters, EngineStatus, Request, Response, RootManagerStatus, SsidStatus, State,
 };
 use flux_core::engine_config::{self, MAX_ENGINE_CONFIG_BYTES};
 use flux_core::runtime::{
-    plan, project, CommandKind, DisplayKind, Generations, Model, Observation, Phase, Stimulus,
+    project, step, Command, DisplayKind, Generations, Observation, Phase, Step, Stimulus,
 };
 use flux_core::selector::PackageIndex;
 use flux_core::snapshot::Presence;
@@ -80,10 +83,10 @@ const TOK_SOCK_DIAG: u64 = 20;
 const TOK_CONTROL_CONN_BASE: u64 = 1_024;
 
 const CONTROL_TIMEOUT: Duration = Duration::from_secs(2);
-/// Bound a mutating request below the CLI's 30-second socket timeout. Module
-/// load plus leftover cleanup can exceed any small fixed budget; at this
-/// deadline the daemon returns an honest intermediate status instead of
-/// letting the client mistake a live daemon for a missing one.
+/// Bound a mutating request below the CLI's 30-second socket timeout. An
+/// engine transaction can exceed any small fixed budget; at this deadline the
+/// daemon returns an honest intermediate status instead of letting the client
+/// mistake a live daemon for a missing one.
 const CONTROL_CONVERGE_TIMEOUT: Duration = Duration::from_secs(20);
 const CONTROL_SUBSCRIBE_TIMEOUT: Duration = Duration::from_secs(120);
 const MAX_CONTROL_CONNECTIONS: usize = 32;
@@ -91,7 +94,7 @@ const MAX_CONTROL_CONNECTIONS: usize = 32;
 #[derive(Debug, Clone)]
 struct PolicyCandidate {
     flux: FluxConfig,
-    desired: crate::dataplane::DesiredPolicy,
+    desired: crate::dataplane::Policy,
     warnings: Vec<String>,
 }
 
@@ -125,15 +128,22 @@ struct Reactor {
     next_control_token: u64,
     engine: Option<EngineChild>,
     engine_transaction: Option<EngineTransaction>,
-    /// A socket-ready child waiting for kmod-ready `active=1` publication.
+    /// A socket-ready child whose listeners are being registered and armed.
+    /// Set and cleared within one event; it marks which transaction a
+    /// failure in between belongs to.
     activation_role: Option<WaitRole>,
     /// SOCK_DIAG ProbeReady while Waiting. Dropped on promote, fail, or cancel.
     diag_probe: Option<ProbeReady>,
     engine_cancel_requested: bool,
     shutdown_requested: bool,
+    /// The switch position the §26 table was last told about. The `disable`
+    /// file is the authority; this is how far it has been acted on, so a
+    /// position that changed but has not been handled yet is still an edge
+    /// to raise and cannot be mistaken for a settled phase.
+    switch_disabled: bool,
     /// Buffered partial line of engine output between reads.
     engine_line: Vec<u8>,
-    /// Sole owner of next + committed (§6.5). No third u64 participates in fault comparison.
+    /// Sole owner of next + committed (§6.5).
     generations: Generations,
     last_error: Option<String>,
     last_error_detail: Option<String>,
@@ -147,7 +157,9 @@ struct Reactor {
     reload_requested: bool,
     policy_changed: bool,
     engine_config_changed: bool,
-    topology_changed: bool,
+    /// A route event arrived since the last debounce expiry. Consumed only by
+    /// subscription retry; the data plane has already reacted.
+    route_changed: bool,
     wifi_changed: bool,
     dataplane_error_active: bool,
     config_warnings: Vec<String>,
@@ -160,15 +172,35 @@ struct Reactor {
     ssid_paused: bool,
     policy_retry_available: bool,
     /// `None` when the page size is the required 4096; otherwise the actual
-    /// size. sing-box and the BPF maps both assume 4 KiB pages (§25).
+    /// size. The pinned engine build assumes 4 KiB pages (§25).
     bad_page_size: Option<i64>,
+    /// This process is not in the network namespace Android's apps run in
+    /// (§3.9). Rules, the anchor and the listeners would be somewhere no app
+    /// can reach.
+    foreign_netns: bool,
     /// Root manager identity supplied by the sole boot entry, `service.sh`.
     root_manager: RootManagerStatus,
     /// Last status line written to `module.prop`, so an unchanged state does
     /// not rewrite the manager's file on every event.
     module_prop_status: Option<String>,
-    /// Planner memory. Phase is rebuilt from [`Observation`] after I/O.
-    planner: Model,
+    /// The last settled phase: what the next stimulus is planned from. It
+    /// is rebuilt from [`Observation`] after I/O.
+    settled: Phase,
+}
+
+/// Whether this process and init are in different network namespaces.
+///
+/// Reading init's namespace link needs privilege. A process that cannot read
+/// it is not the product daemon, which runs as root, and is not judged.
+fn in_foreign_netns() -> bool {
+    use std::os::unix::fs::MetadataExt;
+    match (
+        fs::metadata("/proc/self/ns/net"),
+        fs::metadata("/proc/1/ns/net"),
+    ) {
+        (Ok(own), Ok(init)) => (own.dev(), own.ino()) != (init.dev(), init.ino()),
+        _ => false,
+    }
 }
 
 /// Foreground daemon body. The supervisor re-execs into this function.
@@ -236,8 +268,7 @@ impl Reactor {
         let subscription_timer = make_timerfd()?;
         let subscription_worker = crate::subscription::Worker::new()?;
         let server = ControlServer::bind(&layout.control_socket())?;
-        let mut dataplane = crate::dataplane::Manager::open()?;
-        dataplane.set_kmod_dir(layout.module_dir().join(crate::kmod::DIR_NAME));
+        let dataplane = crate::dataplane::Manager::open()?;
         let root_manager = root_manager_from_env();
 
         // Cold start: any effective file is a leftover of a previous instance
@@ -267,6 +298,7 @@ impl Reactor {
         // SAFETY: sysconf has no preconditions.
         let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
         let bad_page_size = (page_size != 4096).then_some(page_size);
+        let foreign_netns = in_foreign_netns();
 
         epoll_add(&epoll, signal_fd.as_raw_fd(), TOK_SIGNAL)?;
         epoll_add(&epoll, server.as_raw_fd(), TOK_CONTROL)?;
@@ -286,6 +318,7 @@ impl Reactor {
             subscription_timer.as_raw_fd(),
             TOK_SUBSCRIPTION_TIMER,
         )?;
+        let switch_disabled = layout.disabled();
 
         Ok(Self {
             layout,
@@ -310,6 +343,7 @@ impl Reactor {
             diag_probe: None,
             engine_cancel_requested: false,
             shutdown_requested: false,
+            switch_disabled,
             engine_line: Vec::new(),
             generations: Generations::new(),
             last_error: None,
@@ -322,7 +356,7 @@ impl Reactor {
             reload_requested: false,
             policy_changed: false,
             engine_config_changed: false,
-            topology_changed: false,
+            route_changed: false,
             wifi_changed: false,
             dataplane_error_active: false,
             config_warnings: Vec::new(),
@@ -335,19 +369,20 @@ impl Reactor {
             ssid_paused: false,
             policy_retry_available: true,
             bad_page_size,
+            foreign_netns,
             root_manager,
             module_prop_status: None,
-            planner: Model::new(Phase::Inactive),
+            settled: Phase::Inactive,
         })
     }
 
     fn run(&mut self) -> u8 {
-        self.planner.phase = self.phase();
+        self.settled = self.phase();
         if self.layout.disabled() {
-            // Bootstrap from Disabled is a stay. Leftover maps from a previous
-            // boot still need the disable tail.
+            // Bootstrap from Disabled is a stay. Rules a previous instance
+            // left behind still need the disable tail.
             self.deactivate_runtime();
-            self.planner.phase = self.phase();
+            self.settled = self.phase();
         } else {
             self.apply_stimulus(Stimulus::Bootstrap, "cold start");
         }
@@ -386,10 +421,11 @@ impl Reactor {
                     TOK_INOTIFY => self.handle_inotify(),
                     TOK_DEBOUNCE => {
                         drain_timer(&self.debounce_timer);
-                        let topology_changed = self.topology_changed;
-                        let stimulus = self.take_debounce_stimulus();
-                        self.apply_stimulus(stimulus, "debounced filesystem/network change");
-                        if topology_changed {
+                        let route_changed = std::mem::take(&mut self.route_changed);
+                        if let Some(stimulus) = self.take_debounce_stimulus() {
+                            self.apply_stimulus(stimulus, "debounced filesystem/Wi-Fi change");
+                        }
+                        if route_changed {
                             self.maybe_retry_subscription_on_route();
                         }
                     }
@@ -435,9 +471,14 @@ impl Reactor {
                 self.finish_shutdown();
                 return 0;
             }
-            // Once per wakeup rather than per transition: the state a user
-            // should see is the settled one, and the write is skipped unless
-            // the rendered line actually changed.
+            // Once per wakeup rather than per transition. An engine
+            // transaction settles in its own event, not inside a stimulus;
+            // the phase the next stimulus is planned from has to follow it,
+            // or an `enable` after a finished `disable` is planned from
+            // `Stopping` and does nothing.
+            self.settled = self.phase();
+            // The state a user should see is the settled one too, and the
+            // write is skipped unless the rendered line actually changed.
             self.sync_module_prop();
         }
     }
@@ -466,11 +507,11 @@ impl Reactor {
     /// Reconstructs the §26 phase from committed facts after I/O.
     fn observation(&self) -> Observation {
         Observation {
-            disable_present: self.layout.disabled(),
+            disable_present: self.switch_disabled,
             shutdown: self.shutdown_requested,
             ssid_paused: self.ssid_paused,
             engine_present: self.engine.is_some(),
-            dataplane_active: self.dataplane.status().active,
+            capture_armed: self.dataplane.status().active,
             awaiting_commit: self.activation_role.is_some(),
             convergence_busy: self.convergence_busy(),
         }
@@ -506,97 +547,92 @@ impl Reactor {
         view
     }
 
-    /// Ask the Planner, then execute. `planner.phase` is the last settled
-    /// phase: Enable/Disable must not rebuild it from the file that just
-    /// changed, or the §26 row is lost.
+    /// Tells the §26 table about the switch, if its position differs from the
+    /// one last acted on. The edge is that difference, so a duplicate event,
+    /// a lost one, and the echo of this daemon's own write are all harmless.
+    fn sync_switch(&mut self, reason: &str) {
+        let disabled = self.layout.disabled();
+        if disabled != self.switch_disabled {
+            let stimulus = if disabled {
+                Stimulus::Disable
+            } else {
+                Stimulus::Enable
+            };
+            self.apply_stimulus(stimulus, reason);
+        }
+    }
+
+    /// Ask the §26 table, then execute. `settled` is the last settled phase:
+    /// Enable/Disable must not rebuild it from the file that just changed,
+    /// or the row is lost.
     fn apply_stimulus(&mut self, stimulus: Stimulus, reason: &str) {
-        let phase = self.planner.phase;
-        let (model, commands) = plan(self.planner, stimulus);
-        self.planner = model;
-        let kinds: Vec<CommandKind> = commands.iter().map(|command| command.kind).collect();
-        if kinds.contains(&CommandKind::IgnoreUnexpected) {
+        let phase = self.settled;
+        match stimulus {
+            Stimulus::Disable => self.switch_disabled = true,
+            Stimulus::Enable => self.switch_disabled = false,
+            _ => {}
+        }
+        let Some(step) = step(phase, stimulus) else {
             self.logger
                 .log(&format!("ignoring unexpected {stimulus:?} in {phase:?}"));
-            self.planner.phase = phase;
+            return;
+        };
+        self.settled = step.phase;
+        if step.commands.is_empty() {
             return;
         }
-        if kinds.is_empty() {
-            return;
-        }
-        self.execute_commands(&kinds, stimulus, reason);
-        self.planner.phase = self.phase();
+        self.execute(step, reason);
+        self.settled = self.phase();
     }
 
-    fn execute_commands(&mut self, kinds: &[CommandKind], stimulus: Stimulus, reason: &str) {
-        if kinds.contains(&CommandKind::ExitProcess) {
+    /// Each tail withdraws capture before it touches the engine, which is
+    /// what the table's leading `Disarm` asks for.
+    fn execute(&mut self, step: Step, reason: &str) {
+        if step.asks(Command::Exit) {
             self.request_shutdown(reason);
-            return;
-        }
-
-        let deactivate = matches!(stimulus, Stimulus::Disable | Stimulus::SsidPause)
-            && kinds.contains(&CommandKind::StopEngine);
-        if deactivate {
+        } else if step.asks(Command::StopEngine) {
             self.deactivate_runtime();
-            return;
-        }
-
-        if kinds.contains(&CommandKind::PublishInactive) {
-            if let Err(error) = self.dataplane.publish_inactive() {
-                self.record_dataplane_error("inactive publication", error);
-            }
-        }
-
-        if kinds.contains(&CommandKind::StopEngine)
-            || kinds.contains(&CommandKind::RestartWithBackoff)
-        {
-            self.engine_cancel_requested = true;
-            self.cancel_engine_work();
-        }
-
-        if kinds.iter().any(|kind| kind.needs_converge()) {
+        } else if step.asks(Command::Converge) {
             self.converge(reason);
-            return;
-        }
-
-        if kinds.contains(&CommandKind::RevalidateOnly) {
-            let _ = checks::quick_check(&self.layout, &self.spec);
         }
     }
 
+    /// What the settled burst asks the §26 table for, if anything.
+    ///
     /// Wi-Fi events must dump before Pause/Resume is chosen; the last
-    /// `ssid_paused` flag is the previous verdict, not this one.
-    fn take_debounce_stimulus(&mut self) -> Stimulus {
-        if self.wifi_changed && !self.topology_changed {
+    /// `ssid_paused` flag is the previous verdict, not this one. A burst of
+    /// route events alone asks for nothing: the data plane reacted to each
+    /// one as it arrived.
+    fn take_debounce_stimulus(&mut self) -> Option<Stimulus> {
+        if self.policy_changed || self.engine_config_changed || self.reload_requested {
+            Some(Stimulus::Settled)
+        } else if self.wifi_changed {
             let policy = self.current_policy.as_ref().map(|policy| SsidPolicy {
                 mode: policy.flux.ssid_mode,
                 entries: policy.flux.ssids.clone(),
             });
-            if self.evaluate_ssid(policy.as_ref(), false) {
+            Some(if self.evaluate_ssid(policy.as_ref(), false) {
                 Stimulus::SsidPause
             } else {
                 Stimulus::SsidResume
-            }
-        } else if self.topology_changed {
-            // Topology debounce stays capture-side until change_type exists
-            // (batch 6). Core freeze remains the engine-exit / disable
-            // paths. Mis-classifying core as capture-side must not PublishInactive.
-            Stimulus::CaptureSideDrift
+            })
         } else {
-            Stimulus::DebounceExpired
+            None
         }
     }
 
     /// The one-line status the manager shows. Built from committed in-memory
-    /// state only — no BPF or netlink read — because it runs on every wakeup.
+    /// state only — no kernel read — because it runs on every wakeup.
     fn module_prop_line(&self) -> String {
         let view = self.committed_view();
         let error = self.status_error();
         match view.display {
-            DisplayKind::Stopping => "😴 [STOPPING] 正在停止".into(),
-            DisplayKind::Stopped => "😴 [STOPPED] 已停止".into(),
-            DisplayKind::Paused => "😴 [PAUSED] 当前 Wi-Fi 已排除".into(),
+            // The wording is §27.1.3's, character for character.
+            DisplayKind::Stopping => "🤔 [STOPPING] 正在停止".into(),
+            DisplayKind::Stopped => "😴 [STOPPED] 已停用".into(),
+            DisplayKind::Paused => "😴 [PAUSED] 当前 Wi-Fi 不符合启用条件".into(),
             DisplayKind::Failed => format!("🤯 [FAILED] {}", error.expect("Failed implies token")),
-            DisplayKind::Starting => "🤔 [STARTING] 正在启动".into(),
+            DisplayKind::Starting => "🤔 [STARTING] 正在应用配置".into(),
             DisplayKind::Running => {
                 let child = self.engine.as_ref().expect("Running implies engine");
                 let selection = self
@@ -627,9 +663,12 @@ impl Reactor {
         }
         self.logger.log(&format!("shutting down ({why})"));
         self.shutdown_requested = true;
-        if let Err(error) = self.dataplane.publish_inactive() {
+        // A clean exit leaves nothing of Flux in the kernel. Only a killed
+        // daemon leaves rules behind, and those are inert without it.
+        self.dataplane.converge(false);
+        if let Some(error) = self.dataplane.status().error.clone() {
             self.logger
-                .log(&format!("cannot freeze capture during shutdown: {error}"));
+                .log(&format!("cannot withdraw capture during shutdown: {error}"));
         }
         disarm_timer(&self.subscription_timer);
         self.engine_cancel_requested = true;
@@ -642,7 +681,7 @@ impl Reactor {
         self.logger.log("exited");
     }
 
-    /// Drains signalfd. SIGTERM/SIGINT become Planner `Sigterm` Commands.
+    /// Drains signalfd. A signal is the same §26 row as its control request.
     fn handle_signals(&mut self) {
         loop {
             let mut info = std::mem::MaybeUninit::<libc::signalfd_siginfo>::uninit();
@@ -665,10 +704,10 @@ impl Reactor {
                     self.logger.log("SIGHUP: reload");
                     self.reload_requested = true;
                     self.policy_retry_available = true;
-                    self.apply_stimulus(Stimulus::Sighup, "SIGHUP");
+                    self.apply_stimulus(Stimulus::Reload, "SIGHUP");
                 }
                 libc::SIGTERM | libc::SIGINT => {
-                    self.apply_stimulus(Stimulus::Sigterm, "signal");
+                    self.apply_stimulus(Stimulus::Stop, "signal");
                 }
                 _ => {}
             }
@@ -972,26 +1011,30 @@ impl Reactor {
         }
     }
 
+    /// The current status with a read-only validation of both configurations
+    /// attached.
+    fn check_response(&mut self) -> Response {
+        let report = checks::quick_check(&self.layout, &self.spec);
+        let mut response = self.build_status(report.ok());
+        for error in &report.errors {
+            response.warnings.push(format!("check error: {error}"));
+        }
+        response.warnings.extend(report.warnings);
+        response
+    }
+
     /// Executes an already-decoded request. Socket I/O remains outside this
     /// function so a slow peer can never occupy the reactor.
     fn dispatch_request(&mut self, request: Request) -> (Option<Response>, bool) {
         let response = match request {
             Request::Status => Some(self.build_status(true)),
-            Request::Check => {
-                let report = checks::quick_check(&self.layout, &self.spec);
-                let mut response = self.build_status(report.ok());
-                for error in &report.errors {
-                    response.warnings.push(format!("check error: {error}"));
-                }
-                response.warnings.extend(report.warnings);
-                Some(response)
-            }
+            Request::Check => Some(self.check_response()),
             Request::Enable => {
                 let result = self.layout.set_enabled();
                 if let Err(e) = &result {
                     self.logger.log(&format!("enable failed: {e}"));
                 } else {
-                    self.apply_stimulus(Stimulus::Enable, "enable");
+                    self.sync_switch("enable");
                 }
                 if result.is_ok() && self.convergence_busy() {
                     return (None, false);
@@ -1007,7 +1050,7 @@ impl Reactor {
                 if let Err(e) = &result {
                     self.logger.log(&format!("disable failed: {e}"));
                 } else {
-                    self.apply_stimulus(Stimulus::Disable, "disable");
+                    self.sync_switch("disable");
                 }
                 if result.is_ok() && self.convergence_busy() {
                     return (None, false);
@@ -1017,6 +1060,13 @@ impl Reactor {
                     response.warnings.push(format!("disable failed: {e}"));
                 }
                 Some(response)
+            }
+            Request::Reload if self.switch_disabled => {
+                // Nothing is running to reload. What the caller can still
+                // learn is whether the next enable would start, and that is
+                // the check report.
+                self.apply_stimulus(Stimulus::Reload, "reload");
+                Some(self.check_response())
             }
             Request::Reload => {
                 self.reload_requested = true;
@@ -1093,12 +1143,9 @@ impl Reactor {
                 self.logger.log(&format!("inotify rebuild failed: {error}"));
             }
         }
-        if switch_changed {
-            if self.layout.disabled() {
-                self.apply_stimulus(Stimulus::Disable, "disable-file change");
-            } else {
-                self.apply_stimulus(Stimulus::Enable, "disable-file change");
-            }
+        // A rebuild means events may have been lost, the switch among them.
+        if switch_changed || rebuild {
+            self.sync_switch("disable-file change");
         }
         if policy_changed || engine_config_changed {
             self.policy_changed |= policy_changed;
@@ -1110,24 +1157,31 @@ impl Reactor {
         }
     }
 
+    /// The data plane follows the network at once; only subscription retry
+    /// waits for the burst to settle.
     fn handle_rtnetlink(&mut self) {
-        match self.dataplane.drain_events() {
-            Ok(crate::netlink::DrainResult::Quiet) => {}
-            Ok(crate::netlink::DrainResult::Changed) => {
-                self.topology_changed = true;
-                arm_timer(&self.debounce_timer, DEBOUNCE);
+        match self.dataplane.on_network_event() {
+            Ok(false) => {}
+            Ok(true) if self.dataplane_error_active => {
+                // A data plane that could not be brought up is tried again
+                // when the network changes, like anything else that failed
+                // for a reason outside the configuration (§25).
+                self.route_changed = true;
+                self.policy_retry_available = true;
+                self.queue_policy_retry();
             }
-            Ok(crate::netlink::DrainResult::Resync) => {
-                self.logger
-                    .log("rtnetlink overrun: scheduling a full topology dump");
-                self.topology_changed = true;
+            Ok(true) => {
+                self.route_changed = true;
                 arm_timer(&self.debounce_timer, DEBOUNCE);
             }
             Err(error) => {
-                self.logger
-                    .log(&format!("rtnetlink event read failed: {error}"));
-                self.topology_changed = true;
-                arm_timer(&self.debounce_timer, DEBOUNCE);
+                // The kernel keeps the last state that was reached. Putting
+                // the policy in force again is the retry, and that is the
+                // ordinary policy path.
+                self.record_dataplane_error("network sync", error);
+                self.route_changed = true;
+                self.policy_retry_available = true;
+                self.queue_policy_retry();
             }
         }
     }
@@ -1310,26 +1364,26 @@ impl Reactor {
     }
 
     fn handle_engine_exit(&mut self) {
-        let phase = self.planner.phase;
-        let (model, commands) = plan(self.planner, Stimulus::EngineExited);
-        self.planner = model;
-        if commands
-            .iter()
-            .any(|command| command.kind == CommandKind::IgnoreUnexpected)
-        {
-            self.logger
-                .log(&format!("ignoring unexpected EngineExited in {phase:?}"));
-        } else if commands
-            .iter()
-            .any(|command| command.kind == CommandKind::PublishInactive)
-        {
-            if let Err(error) = self.dataplane.publish_inactive() {
-                self.logger
-                    .log(&format!("cannot freeze capture after engine exit: {error}"));
+        let phase = self.settled;
+        let step = step(phase, Stimulus::EngineExited);
+        match step {
+            None => self
+                .logger
+                .log(&format!("ignoring unexpected EngineExited in {phase:?}")),
+            Some(step) => {
+                self.settled = step.phase;
+                if step.asks(Command::Disarm) {
+                    if let Err(error) = self.dataplane.publish_inactive() {
+                        self.logger.log(&format!(
+                            "cannot withdraw capture after engine exit: {error}"
+                        ));
+                    }
+                }
             }
         }
+        let restart = step.is_some_and(|step| step.asks(Command::RestartEngine));
         let Some(mut child) = self.engine.take() else {
-            self.planner.phase = self.phase();
+            self.settled = self.phase();
             return;
         };
         self.flush_engine_line(child.pid);
@@ -1363,7 +1417,7 @@ impl Reactor {
                     self.finish_transaction_error(candidate_error, Some(activation_error));
                 }
             }
-            self.planner.phase = self.phase();
+            self.settled = self.phase();
             return;
         }
         self.last_error = Some(format!("engine_exited:{exit}"));
@@ -1372,17 +1426,17 @@ impl Reactor {
         if ran_for >= BACKOFF_RESET_AFTER {
             self.crash_count = 0;
         }
-        if self.engine_transaction.is_none() {
-            let step = BACKOFF_STEPS[(self.crash_count as usize).min(BACKOFF_STEPS.len() - 1)];
-            self.crash_count += 1;
-            self.logger
-                .log(&format!("restart in {step}s (crash {})", self.crash_count));
-            self.schedule_backoff(step);
-        } else {
+        if self.engine_transaction.is_some() {
             self.logger
                 .log("current engine exited while its replacement was being checked");
+        } else if restart {
+            let wait = BACKOFF_STEPS[(self.crash_count as usize).min(BACKOFF_STEPS.len() - 1)];
+            self.crash_count += 1;
+            self.logger
+                .log(&format!("restart in {wait}s (crash {})", self.crash_count));
+            self.schedule_backoff(wait);
         }
-        self.planner.phase = self.phase();
+        self.settled = self.phase();
     }
 
     fn drain_engine_output(&mut self) {
@@ -1430,23 +1484,28 @@ impl Reactor {
         self.engine_line.clear();
     }
 
-    fn publish_when_kmod_ready(&mut self, params: engine_config::EngineParams) {
-        let activating = self.activation_role.is_some() || !self.dataplane.status().active;
-        if activating {
-            if let Err(error) =
-                self.dataplane
-                    .prepare_generation(params.generation, params.port_v4, params.port_v6)
-            {
-                self.fail_active_publication("inactive control publication", error);
-                return;
-            }
-        }
-        if !self.dataplane.status().kmod_ready {
-            self.logger.log("LOCAL_OUT module not ready; waiting");
+    /// Registers the running engine's listeners and arms capture, unless
+    /// capture is already armed for it.
+    fn arm_capture(&mut self) {
+        if self.activation_role.is_none() && self.dataplane.status().active {
             return;
         }
-        if activating || !self.dataplane.status().active {
-            self.finish_active_publication();
+        let Some(child) = self.engine.as_ref() else {
+            return;
+        };
+        let registered = match child.listeners {
+            Some(inodes) => {
+                self.dataplane
+                    .register_listeners(child.pid, child.pidfd.as_raw_fd(), inodes)
+            }
+            None => Err(crate::dataplane::DataplaneError {
+                code: "engine_not_ready".to_string(),
+                detail: "the engine's listeners were not verified".to_string(),
+            }),
+        };
+        match registered {
+            Ok(()) => self.finish_active_publication(),
+            Err(error) => self.fail_active_publication("listener registration", error),
         }
     }
 
@@ -1478,13 +1537,13 @@ impl Reactor {
             }
         }
         if let Err(error) = self.dataplane.publish_active() {
-            self.fail_active_publication("active control publication", error);
+            self.fail_active_publication("arming capture", error);
             return;
         }
         let Some(child) = self.engine.as_ref() else {
             let error = crate::dataplane::DataplaneError {
                 code: "engine_not_ready".to_string(),
-                detail: "LOCAL_OUT became ready without a supervised engine child".to_string(),
+                detail: "capture was armed without a supervised engine child".to_string(),
             };
             self.fail_active_publication("activation commit", error);
             return;
@@ -1499,7 +1558,7 @@ impl Reactor {
                 self.last_error = None;
                 self.last_error_detail = None;
                 self.logger.log(&format!(
-                    "generation {}: policy, 4/4 sockets and LOCAL_OUT verified; steal armed",
+                    "generation {}: policy in force, 4/4 listeners registered; capture armed",
                     child.params.generation
                 ));
             }
@@ -1507,13 +1566,13 @@ impl Reactor {
                 self.last_error = Some(candidate_error.token());
                 self.last_error_detail = candidate_error.detail();
                 self.logger.log(&format!(
-                    "generation {}: old generation recovered and active=1 committed",
+                    "generation {}: old generation recovered; capture armed",
                     child.params.generation
                 ));
             }
             None => {
                 self.logger.log(&format!(
-                    "generation {}: inactive data plane reactivated",
+                    "generation {}: capture re-armed",
                     child.params.generation
                 ));
             }
@@ -1563,7 +1622,7 @@ impl Reactor {
         self.dataplane_error_active = true;
     }
 
-    /// Reconciles the disable switch, network/BPF seam and engine domain.
+    /// Reconciles the disable switch, the policy domain and the engine domain.
     fn converge(&mut self, reason: &str) {
         if self.shutdown_requested {
             self.engine_cancel_requested = true;
@@ -1591,10 +1650,17 @@ impl Reactor {
         }
 
         if let Some(page_size) = self.bad_page_size {
-            // §25: a non-4KiB kernel cannot run this build's data plane and
-            // the pinned engine binary assumes 4 KiB pages too. Halt in
+            // §25: the pinned engine binary assumes 4 KiB pages. Halt in
             // Inactive; status explains.
             self.last_error = Some(format!("unsupported_page_size:{page_size}"));
+            return;
+        }
+        if self.foreign_netns {
+            self.last_error = Some("netns_mismatch".to_string());
+            self.last_error_detail = Some(
+                "fluxd is not in the initial network namespace; a mount namespace is not one"
+                    .to_string(),
+            );
             return;
         }
         // The state root is Flux's own: a drifted mode or owner is put back
@@ -1612,22 +1678,18 @@ impl Reactor {
             }
         }
 
-        let refresh_self_addresses = self.topology_changed;
         let engine_busy = self.convergence_busy();
         let need_start = !engine_busy && self.engine.is_none();
         let want_engine =
             !engine_busy && (need_start || self.reload_requested || self.engine_config_changed);
-        let want_policy = self.current_policy.is_none()
-            || self.reload_requested
-            || self.policy_changed
-            || self.topology_changed;
+        let want_policy =
+            self.current_policy.is_none() || self.reload_requested || self.policy_changed;
 
         let retry_ssid_setup = self.policy_changed;
         let ssid_only_change = self.wifi_changed
             && !self.reload_requested
             && !self.policy_changed
-            && !self.engine_config_changed
-            && !self.topology_changed;
+            && !self.engine_config_changed;
         let was_active = self.dataplane.status().active
             && self.engine.is_some()
             && self.activation_role.is_none()
@@ -1775,12 +1837,10 @@ impl Reactor {
         }
 
         if !engine_busy && self.engine.is_none() && candidate_user.is_none() {
-            // Cold invalid input performs leftover cleanup only and cannot
-            // load the LOCAL_OUT module (§8.7).
+            // Cold invalid input leaves nothing in the kernel (§8.7).
             self.dataplane.converge(false);
             self.reload_requested = false;
             self.engine_config_changed = false;
-            self.topology_changed = false;
             return;
         }
 
@@ -1832,32 +1892,9 @@ impl Reactor {
                     }
                 }
             }
-        } else if refresh_self_addresses {
-            if let Some(desired) = self
-                .current_policy
-                .as_ref()
-                .map(|policy| policy.desired.clone())
-            {
-                if let Err(error) = self.dataplane.apply_policy(&desired) {
-                    self.set_policy_error(error.code.clone(), Some(error.detail.clone()));
-                    self.queue_policy_retry();
-                    self.record_dataplane_error("self-address refresh", error);
-                }
-            }
         }
         if self.subscription.schedule.is_none() && self.current_policy.is_some() {
             self.configure_subscription(false);
-        }
-        self.topology_changed = false;
-
-        // A socket-ready candidate can legitimately wait with active=0 while
-        // the module is not yet live. A later rtnetlink event must resume
-        // publication instead of being trapped behind `convergence_busy()`.
-        if self.activation_role.is_some() {
-            if let Some(params) = self.engine.as_ref().map(|child| child.params) {
-                self.publish_when_kmod_ready(params);
-            }
-            return;
         }
 
         if engine_busy {
@@ -1889,9 +1926,8 @@ impl Reactor {
             } else {
                 self.subscription.pending = None;
             }
-            if let Some(params) = self.engine.as_ref().map(|child| child.params) {
-                self.publish_when_kmod_ready(params);
-            }
+            // Arms capture if a running engine is not armed yet.
+            self.arm_capture();
             return;
         }
         let Some(user) = candidate_user else {
@@ -1907,16 +1943,19 @@ impl Reactor {
     }
 
     /// The one deactivation tail shared by the module switch and an SSID
-    /// pause (§29.5). It freezes capture, stops all engine work, and preserves
-    /// a complete authority-file recomputation for the next activation.
+    /// pause (§29.5). It takes Flux out of the kernel, stops all engine work,
+    /// and preserves a complete authority-file recomputation for the next
+    /// activation.
     fn deactivate_runtime(&mut self) {
         self.dataplane.converge(false);
+        if let Some(error) = self.dataplane.status().error.clone() {
+            self.logger.log(&format!("data-plane teardown: {error}"));
+        }
         self.engine_cancel_requested = true;
         self.cancel_engine_work();
         self.reload_requested = true;
         self.policy_changed = true;
         self.engine_config_changed = true;
-        self.topology_changed = false;
         self.cancel_backoff();
     }
 
@@ -2097,7 +2136,7 @@ impl Reactor {
                     } else if let Some(child) = self.engine.take() {
                         if let Err(error) = self.dataplane.publish_inactive() {
                             self.logger.log(&format!(
-                                "generation {}: cannot freeze capture before switch: {error}",
+                                "generation {}: cannot withdraw capture before switch: {error}",
                                 plan.generation
                             ));
                             let _ = fs::remove_file(&plan.candidate);
@@ -2485,15 +2524,14 @@ impl Reactor {
             return;
         }
         disarm_timer(&self.engine_timer);
-        let params = child.params;
         self.logger.log(&format!(
-            "generation {}: 4/4 sockets verified by pid+inode; waiting for kmod-ready publish (pid {}, starttime {})",
+            "generation {}: 4/4 sockets verified by pid+inode (pid {}, starttime {})",
             child.params.generation, child.pid, child.start_time
         ));
         self.engine = Some(child);
         self.activation_role = Some(role);
         self.engine_cancel_requested = false;
-        self.publish_when_kmod_ready(params);
+        self.arm_capture();
     }
 
     fn begin_candidate_failure(&mut self, mut plan: SwitchPlan, error: EngineError) {
@@ -2766,10 +2804,7 @@ impl Reactor {
     fn run_queued_convergence(&mut self) {
         if !self.shutdown_requested
             && !self.layout.disabled()
-            && (self.reload_requested
-                || self.policy_changed
-                || self.engine_config_changed
-                || self.topology_changed)
+            && (self.reload_requested || self.policy_changed || self.engine_config_changed)
         {
             self.converge("queued change");
         }
@@ -3354,9 +3389,18 @@ impl Reactor {
         let flux = self.flux_config_from_authority()?;
 
         let mut warnings = Vec::new();
-        if !flux.capture.wifi && !flux.capture.cellular && !flux.capture.hotspot {
+        if !flux.capture.wifi && !flux.capture.cellular {
             warnings.push(
-                "capture_all_off: [capture] wifi, cellular and hotspot are all false; selected apps stay Direct and miss_uplink will rise"
+                "capture_all_off: [capture] wifi and cellular are both false; selected apps are never proxied"
+                    .to_string(),
+            );
+        }
+        if flux.capture.hotspot {
+            // The key is part of the schema; the mechanism behind it is not
+            // built yet (§11.2). Saying so beats a switch that silently does
+            // nothing.
+            warnings.push(
+                "capture_hotspot_inert: [capture] hotspot = true has no effect yet; hotspot clients are not proxied"
                     .to_string(),
             );
         }
@@ -3405,7 +3449,7 @@ impl Reactor {
                         warnings.push(warning);
                     }
                     let siblings = index
-                        .shared_with(selection.uid % flux_core::abi::USER_ID_STRIDE)
+                        .shared_with(selection.uid % flux_core::selector::USER_ID_STRIDE)
                         .into_iter()
                         .filter(|&package| package != selector.package())
                         .collect::<Vec<_>>();
@@ -3420,32 +3464,11 @@ impl Reactor {
                 selected
             };
 
-        let (fixed_v4, fixed_v6) = FluxConfig::fixed_bypass();
-        // Insert user policy first so an exact duplicate in the mechanism set
-        // is forced back to RESERVED rather than weakening the invariant.
-        let bypass_v4 = flux
-            .bypass_v4
-            .iter()
-            .copied()
-            .map(flux_core::cidr::BypassEntry::policy)
-            .chain(fixed_v4.iter().copied())
-            .map(|entry| (entry.cidr.to_lpm_key(), entry.tag))
-            .collect();
-        let bypass_v6 = flux
-            .bypass_v6
-            .iter()
-            .copied()
-            .map(flux_core::cidr::BypassEntry::policy)
-            .chain(fixed_v6.iter().copied())
-            .map(|entry| (entry.cidr.to_lpm_key(), entry.tag))
-            .collect();
-
-        let desired = crate::dataplane::DesiredPolicy {
-            apps_mode: flux.apps_mode,
+        let desired = crate::dataplane::Policy {
+            uids: selected_uids,
             cidr_mode: flux.cidr_mode,
-            selected_uids,
-            bypass_v4,
-            bypass_v6,
+            cidrs_v4: flux.bypass_v4.clone(),
+            cidrs_v6: flux.bypass_v6.clone(),
             capture: flux.capture,
         };
         Ok(PolicyCandidate {
@@ -3518,12 +3541,6 @@ impl Reactor {
             }
             Presence::Absent => {
                 warnings.extend(self.dataplane.status().warnings.iter().cloned());
-                if state != State::Active && self.dataplane.status().kmod_ready {
-                    warnings.push(
-                    "traffic is NOT proxied yet: the LOCAL_OUT module is loaded and waiting for the engine"
-                        .to_string(),
-                    );
-                }
             }
         }
         if let Some(detail) = &self.last_error_detail {
@@ -3571,21 +3588,32 @@ impl Reactor {
         };
         let hints = counter_hints(state, &counters);
 
+        let dataplane = self.dataplane.status();
+        let policy = PolicyCounts {
+            apps_mode: self
+                .current_policy
+                .as_ref()
+                .map_or(ListMode::Whitelist, |policy| policy.flux.apps_mode),
+            cidr_mode: dataplane.cidr_mode,
+            selected: dataplane.selected,
+            cidrs_v4: dataplane.cidrs_v4,
+            cidrs_v6: dataplane.cidrs_v6,
+            self_addresses: dataplane.self_addresses,
+        };
+
         Response {
             ok,
             version: flux_core::VERSION.to_string(),
-            abi_magic: format!("{:#010X}", flux_core::abi::FLUX_ABI_MAGIC),
             state,
             generation: self.generations.committed(),
             backoff_seconds: self.backoff_seconds(),
             root_manager: self.root_manager.clone(),
             engine: engine_status,
-            policy: self.dataplane.status().policy,
+            policy,
             ssid: self.ssid_status,
-            capture: self.dataplane.status().capture,
-            uplinks: self.dataplane.status().uplinks.clone(),
+            capture: dataplane.capture,
+            uplinks: dataplane.uplinks.clone(),
             counters,
-            sysctl: self.dataplane.status().sysctl.clone(),
             warnings,
             hints,
             last_error: if self.ssid_paused {

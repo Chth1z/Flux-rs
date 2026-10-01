@@ -1,0 +1,113 @@
+#!/system/bin/sh
+# Flux-rs device suites. CHANGES STATE: read the blast radius before running.
+#
+# Runs, in order:
+#   plane          the data plane against this kernel, for a UID nobody holds
+#   daemon_device  the daemon with the installed official engine, for one
+#                  installed app's UID
+#
+# Blast radius:
+#   * A running Flux daemon is stopped for the duration and started again on
+#     every exit path, INT and TERM included. In between, selected apps are
+#     direct. The module switch (the `disable` file) is never touched.
+#   * Created and removed: Flux's own rules (pref 9000), table (20260), anchor
+#     (flux0) and steering link. Nothing of netd's is touched; no sysctl,
+#     iptables or SELinux state changes.
+#   * Traffic: documentation prefixes only, from UID 19990 / 19991 and from
+#     sockets given one installed app's UID.
+#   * Files: only under /data/local/tmp.
+#
+# A passing run prints no address of this device. A failing one may, inside
+# an assertion message, so a failure goes through the shared redactor unless
+# FLUX_PROBE_RAW=1. The device serial is never read.
+#
+# Usage, after tools/phase0/build-android.sh:
+#   adb shell mkdir -p /data/local/tmp/flux
+#   adb push scratch/device/fluxd scratch/device/plane scratch/device/daemon_device \
+#       tools/phase0/device-suites.sh /data/local/tmp/flux/
+#   adb shell su -c 'sh /data/local/tmp/flux/device-suites.sh'
+
+DIR=${0%/*}
+MOD=/data/adb/modules/Flux-rs
+PRODUCT="$MOD/bin/fluxd"
+ENGINE="$MOD/bin/sing-box"
+LOG=/data/adb/flux-rs/service.log
+ENVFILE="$DIR/.product-env"
+OUT="$DIR/.suite-output"
+
+for needed in "$DIR/fluxd" "$DIR/plane" "$DIR/daemon_device" "$ENGINE"; do
+	if [ ! -x "$needed" ]; then
+		echo "missing $needed"
+		exit 1
+	fi
+done
+
+was_running=0
+restored=0
+
+# The daemon is started the way service.sh starts it, with the manager
+# identity the stopped one had: that identity is only known at boot.
+restore() {
+	rm -f "$OUT"
+	if [ "$was_running" -eq 0 ] || [ "$restored" -eq 1 ]; then
+		rm -f "$ENVFILE"
+		return
+	fi
+	restored=1
+	while IFS='=' read -r name value; do
+		export "$name=$value"
+	done <"$ENVFILE"
+	rm -f "$ENVFILE"
+	echo "--- $(date '+%Y-%m-%d %H:%M:%S') device-suites restore" >>"$LOG"
+	setsid "$PRODUCT" daemon >>"$LOG" 2>&1 </dev/null &
+	echo "product daemon started again"
+}
+trap restore EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+pid=$(pidof -s fluxd 2>/dev/null)
+if [ -n "$pid" ]; then
+	was_running=1
+	tr '\0' '\n' <"/proc/$pid/environ" | grep '^FLUX_ROOT_MANAGER' >"$ENVFILE"
+	"$PRODUCT" stop >/dev/null 2>&1
+	waited=0
+	while pidof fluxd >/dev/null 2>&1; do
+		waited=$((waited + 1))
+		if [ "$waited" -gt 20 ]; then
+			echo "the product daemon did not stop"
+			exit 1
+		fi
+		sleep 1
+	done
+	echo "product daemon stopped"
+fi
+
+echo "kernel: $(uname -r)"
+echo "sdk: $(getprop ro.build.version.sdk)"
+echo "selinux: $(getenforce 2>/dev/null)"
+echo "fluxd: $("$DIR/fluxd" version)"
+echo "engine: $("$ENGINE" version 2>/dev/null | head -n 1)"
+
+run() {
+	name=$1
+	shift
+	echo "=== $name"
+	if "$@" >"$OUT" 2>&1; then
+		cat "$OUT"
+		return 0
+	fi
+	if [ "$FLUX_PROBE_RAW" = "1" ]; then
+		cat "$OUT"
+	else
+		"$DIR/fluxd" __redact-stdin <"$OUT"
+	fi
+	echo "$name FAILED"
+	exit 1
+}
+
+run plane env RUST_BACKTRACE=1 FLUX_PLANE_TEST=device "$DIR/plane"
+run daemon_device env RUST_BACKTRACE=1 FLUX_DAEMON_DEVICE_TEST=1 \
+	FLUX_DEVICE_FLUXD="$DIR/fluxd" FLUX_DEVICE_ENGINE_BIN="$ENGINE" "$DIR/daemon_device"
+
+echo DEVICE_SUITES_OK

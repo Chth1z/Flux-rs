@@ -70,11 +70,6 @@ pub fn work_dir(parent: &Path, name: &str) -> Result<PathBuf, String> {
     ))
 }
 
-/// The C compiler used for ABI offset computation and the BPF object.
-pub fn clang() -> String {
-    std::env::var("CLANG").unwrap_or_else(|_| "clang".to_string())
-}
-
 /// Run a command with inherited stdio and fail with a readable message.
 pub fn run(cmd: &mut Command, what: &str) -> Result<(), String> {
     let program = cmd.get_program().to_string_lossy().to_string();

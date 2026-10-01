@@ -1,31 +1,32 @@
-//! CIDR canonicalisation, the fixed bypass set, and LPM key encoding.
+//! CIDR canonicalisation and the reserved destination set.
 //!
-//! Implements blueprint §7.2, §11.2 and D7/D16/D21. The fixed bypass set below
-//! is not a convenience default: every entry is load-bearing.
+//! Implements blueprint §8.3 and §11.2. The reserved set below is not a
+//! convenience default: every entry is load-bearing.
 //!
-//! Nothing here does I/O; a caller hands in the text. Blueprint §15.2 test 2
-//! lives at the bottom: canonicalisation, fixed bypass injection, LPM key
-//! encoding and the capacity ceiling.
+//! Nothing here does I/O; a caller hands in the text.
 
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::sync::OnceLock;
 
-use crate::abi::{BypassTag, LpmV4Key, LpmV6Key, LISTEN_V4_STR, LISTEN_V6_STR, LPM_MAX_ENTRIES};
+use crate::engine_config::{LISTEN_V4, LISTEN_V6};
 
-/// Non-listener prefixes that are permanently in the bypass set, whatever the
-/// user config says. [`fixed_bypass_v4`] adds the listener host route from the
-/// ABI identity rather than duplicating its address here.
+/// Destinations that are never proxied, whatever the user config says.
+/// [`reserved_v4`] adds the listener host route from the engine identity
+/// rather than duplicating its address here.
 ///
-/// The listener address must be included because sing-box's TProxy UDP write-back
-/// binds the original destination with `IP_TRANSPARENT`; if a selected app could
-/// target the listener, the write-back would collide with the listener itself
-/// (blueprint D7, D16, upstream issue #3646).
-///
-/// Note it is the exact listener address, not its prefix. Reserving a whole
-/// prefix was overkill for self-loop prevention and it collided with sing-box's
-/// conventional fakeip range, which made fakeip fail silently and completely
-/// (blueprint D21, §9.0).
-const FIXED_BYPASS_V4_PREFIXES: &[&str] = &[
+/// * `0/8`, `127/8`, `169.254/16`, `224/4` and the limited broadcast cannot
+///   be delivered to a proxy at all: they are this host, this link, or a
+///   group.
+/// * RFC 1918 space is the local network. Proxying it is meaningless, and an
+///   engine rule would send it direct anyway.
+/// * The listener's own address is reserved because sing-box's TProxy UDP
+///   write-back binds the original destination with `IP_TRANSPARENT`; if a
+///   selected app could target the listener, the write-back would collide
+///   with the listener itself (blueprint D7, D16, upstream issue #3646). It
+///   is the exact address, never its prefix: reserving a whole prefix
+///   collided with sing-box's conventional fakeip range and made fakeip fail
+///   silently and completely (blueprint D21, §9.0).
+const RESERVED_V4_PREFIXES: &[&str] = &[
     "0.0.0.0/8",
     "10.0.0.0/8",
     "127.0.0.0/8",
@@ -36,9 +37,8 @@ const FIXED_BYPASS_V4_PREFIXES: &[&str] = &[
     "255.255.255.255/32",
 ];
 
-/// IPv6 counterpart of [`FIXED_BYPASS_V4_PREFIXES`].
-const FIXED_BYPASS_V6_PREFIXES: &[&str] =
-    &["::/128", "::1/128", "fc00::/7", "fe80::/10", "ff00::/8"];
+/// IPv6 counterpart of [`RESERVED_V4_PREFIXES`].
+const RESERVED_V6_PREFIXES: &[&str] = &["::/128", "::1/128", "fc00::/7", "fe80::/10", "ff00::/8"];
 
 /// Why a user-supplied prefix was rejected.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -50,8 +50,6 @@ pub enum CidrError {
     PrefixTooLong(u8),
     /// Host bits were set below `prefixlen`, so the text was not canonical.
     HostBitsSet(String),
-    /// Adding the prefix would exceed the LPM capacity.
-    CapacityExceeded,
 }
 
 /// A canonical IPv4 prefix: the address has no bits set below `prefix_len`.
@@ -67,38 +65,6 @@ pub struct Ipv6Cidr {
     addr: Ipv6Addr,
     prefix_len: u8,
 }
-
-/// A bypass prefix together with the semantic tag stored as its LPM value.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct BypassEntry<C> {
-    /// Canonical prefix used as the LPM key.
-    pub cidr: C,
-    /// Whether this is an invariant or user policy.
-    pub tag: BypassTag,
-}
-
-impl<C> BypassEntry<C> {
-    /// Tags a mechanism-owned prefix that is always direct.
-    pub const fn reserved(cidr: C) -> Self {
-        Self {
-            cidr,
-            tag: BypassTag::Reserved,
-        }
-    }
-
-    /// Tags a user-owned prefix interpreted according to `cidr_mode`.
-    pub const fn policy(cidr: C) -> Self {
-        Self {
-            cidr,
-            tag: BypassTag::Policy,
-        }
-    }
-}
-
-/// Tagged IPv4 bypass prefix.
-pub type Ipv4Bypass = BypassEntry<Ipv4Cidr>;
-/// Tagged IPv6 bypass prefix.
-pub type Ipv6Bypass = BypassEntry<Ipv6Cidr>;
 
 fn split_prefix(text: &str) -> Result<(&str, u8), CidrError> {
     let (addr, len) = text
@@ -158,18 +124,6 @@ impl Ipv4Cidr {
         Ok(Self { addr, prefix_len })
     }
 
-    /// Encodes this prefix as the LPM trie key the data plane expects.
-    ///
-    /// `addr` bytes are network byte order, which is exactly what
-    /// [`Ipv4Addr::octets`] returns, so they can be compared against packet
-    /// bytes directly (blueprint §6, `be` fields).
-    pub fn to_lpm_key(self) -> LpmV4Key {
-        LpmV4Key {
-            prefixlen: u32::from(self.prefix_len),
-            addr: self.addr.octets(),
-        }
-    }
-
     /// Whether every address in `other` is also in `self`.
     ///
     /// A shorter prefix cannot be contained in a longer one however the bits
@@ -177,6 +131,11 @@ impl Ipv4Cidr {
     pub fn contains_prefix(self, other: &Self) -> bool {
         other.prefix_len >= self.prefix_len
             && u32::from(other.addr) & mask32(self.prefix_len) == u32::from(self.addr)
+    }
+
+    /// Whether `address` is inside this prefix.
+    pub fn contains(self, address: Ipv4Addr) -> bool {
+        u32::from(address) & mask32(self.prefix_len) == u32::from(self.addr)
     }
 }
 
@@ -229,19 +188,16 @@ impl Ipv6Cidr {
         Ok(Self { addr, prefix_len })
     }
 
-    /// Encodes this prefix as the LPM trie key the data plane expects.
-    pub fn to_lpm_key(self) -> LpmV6Key {
-        LpmV6Key {
-            prefixlen: u32::from(self.prefix_len),
-            addr: self.addr.octets(),
-        }
-    }
-
     /// Whether every address in `other` is also in `self`. See
     /// [`Ipv4Cidr::contains_prefix`].
     pub fn contains_prefix(self, other: &Self) -> bool {
         other.prefix_len >= self.prefix_len
             && u128::from(other.addr) & mask128(self.prefix_len) == u128::from(self.addr)
+    }
+
+    /// Whether `address` is inside this prefix.
+    pub fn contains(self, address: Ipv6Addr) -> bool {
+        u128::from(address) & mask128(self.prefix_len) == u128::from(self.addr)
     }
 }
 
@@ -267,64 +223,39 @@ fn mask128(prefix_len: u8) -> u128 {
     }
 }
 
-/// The fixed IPv4 bypass prefixes, parsed once and tagged as mechanism-owned.
-/// The listener `/32` is derived from [`LISTEN_V4_STR`].
-pub fn fixed_bypass_v4() -> &'static [Ipv4Bypass] {
-    static CELL: OnceLock<Vec<Ipv4Bypass>> = OnceLock::new();
+/// The reserved IPv4 prefixes, parsed once. The listener `/32` is derived
+/// from [`LISTEN_V4`].
+pub fn reserved_v4() -> &'static [Ipv4Cidr] {
+    static CELL: OnceLock<Vec<Ipv4Cidr>> = OnceLock::new();
     CELL.get_or_init(|| {
-        let mut entries = FIXED_BYPASS_V4_PREFIXES
+        let mut entries: Vec<Ipv4Cidr> = RESERVED_V4_PREFIXES
             .iter()
-            .map(|s| {
-                BypassEntry::reserved(
-                    Ipv4Cidr::parse(s).expect("fixed bypass constant is a canonical prefix"),
-                )
-            })
-            .collect::<Vec<_>>();
-        entries.push(BypassEntry::reserved(Ipv4Cidr {
-            addr: LISTEN_V4_STR
-                .parse()
-                .expect("IPv4 listener ABI constant is an address"),
+            .map(|text| Ipv4Cidr::parse(text).expect("reserved constant is a canonical prefix"))
+            .collect();
+        entries.push(Ipv4Cidr {
+            addr: LISTEN_V4,
             prefix_len: 32,
-        }));
+        });
         entries
     })
 }
 
-/// The fixed IPv6 bypass prefixes, parsed once and tagged as mechanism-owned.
-/// The listener `/128` is derived from [`LISTEN_V6_STR`].
-pub fn fixed_bypass_v6() -> &'static [Ipv6Bypass] {
-    static CELL: OnceLock<Vec<Ipv6Bypass>> = OnceLock::new();
+/// The reserved IPv6 prefixes, parsed once. The listener `/128` is derived
+/// from [`LISTEN_V6`].
+pub fn reserved_v6() -> &'static [Ipv6Cidr] {
+    static CELL: OnceLock<Vec<Ipv6Cidr>> = OnceLock::new();
     CELL.get_or_init(|| {
-        let mut entries = FIXED_BYPASS_V6_PREFIXES
+        let mut entries: Vec<Ipv6Cidr> = RESERVED_V6_PREFIXES
             .iter()
-            .map(|s| {
-                BypassEntry::reserved(
-                    Ipv6Cidr::parse(s).expect("fixed bypass constant is a canonical prefix"),
-                )
-            })
-            .collect::<Vec<_>>();
-        entries.push(BypassEntry::reserved(Ipv6Cidr {
-            addr: LISTEN_V6_STR
-                .parse()
-                .expect("IPv6 listener ABI constant is an address"),
+            .map(|text| Ipv6Cidr::parse(text).expect("reserved constant is a canonical prefix"))
+            .collect();
+        entries.push(Ipv6Cidr {
+            addr: LISTEN_V6,
             prefix_len: 128,
-        }));
+        });
         entries
     })
 }
-
-/// Fixed safe bypass and listener prefixes, injected regardless of user config.
-///
-/// Does not include the device's own dynamic addresses: those are a runtime
-/// input from rtnetlink, not a compile-time constant (blueprint §11.2, D7/D20).
-pub fn fixed_bypass() -> (&'static [Ipv4Bypass], &'static [Ipv6Bypass]) {
-    (fixed_bypass_v4(), fixed_bypass_v6())
-}
-
-/// The most IPv4 prefixes the trie can hold, echoing [`LPM_MAX_ENTRIES`].
-pub const MAX_BYPASS_V4: u32 = LPM_MAX_ENTRIES;
-/// The most IPv6 prefixes the trie can hold.
-pub const MAX_BYPASS_V6: u32 = LPM_MAX_ENTRIES;
 
 #[cfg(test)]
 mod tests {
@@ -399,61 +330,46 @@ mod tests {
     }
 
     #[test]
-    fn lpm_key_encoding_is_network_order() {
-        let key = Ipv4Cidr::parse("172.16.0.0/12").unwrap().to_lpm_key();
-        assert_eq!(key.prefixlen, 12);
-        assert_eq!(key.addr, [172, 16, 0, 0]);
+    fn containment_follows_the_prefix_bits() {
+        let lan = Ipv4Cidr::parse("192.168.0.0/16").unwrap();
+        assert!(lan.contains(Ipv4Addr::new(192, 168, 255, 1)));
+        assert!(!lan.contains(Ipv4Addr::new(192, 169, 0, 1)));
+        assert!(lan.contains_prefix(&Ipv4Cidr::parse("192.168.4.0/24").unwrap()));
+        assert!(!lan.contains_prefix(&Ipv4Cidr::parse("192.0.0.0/8").unwrap()));
+        let everything = Ipv4Cidr::parse("0.0.0.0/0").unwrap();
+        assert!(everything.contains(Ipv4Addr::new(8, 8, 8, 8)));
 
-        let key6 = Ipv6Cidr::parse("fc00::/7").unwrap().to_lpm_key();
-        assert_eq!(key6.prefixlen, 7);
-        assert_eq!(key6.addr[0], 0xfc);
-        assert_eq!(key6.addr[1..], [0u8; 15]);
+        let ula = Ipv6Cidr::parse("fc00::/7").unwrap();
+        assert!(ula.contains("fd12:3456::1".parse().unwrap()));
+        assert!(!ula.contains("2001:db8::1".parse().unwrap()));
+        let host = Ipv6Cidr::parse("2001:db8::2/128").unwrap();
+        assert!(host.contains("2001:db8::2".parse().unwrap()));
+        assert!(!host.contains("2001:db8::3".parse().unwrap()));
     }
 
     #[test]
-    fn fixed_bypass_is_canonical_and_reserved() {
-        let (v4, v6) = fixed_bypass();
-        assert_eq!(v4.len(), FIXED_BYPASS_V4_PREFIXES.len() + 1);
-        assert_eq!(v6.len(), FIXED_BYPASS_V6_PREFIXES.len() + 1);
-        assert!(v4.iter().all(|entry| entry.tag == BypassTag::Reserved));
-        assert!(v6.iter().all(|entry| entry.tag == BypassTag::Reserved));
-
+    fn the_reserved_set_is_canonical_and_has_no_fakeip_collision() {
+        assert_eq!(reserved_v4().len(), RESERVED_V4_PREFIXES.len() + 1);
+        assert_eq!(reserved_v6().len(), RESERVED_V6_PREFIXES.len() + 1);
         // The old fakeip-colliding /15 must NOT be present (blueprint §9.0).
-        assert!(!v4.iter().any(|entry| entry.cidr.prefix_len == 15));
-
-        let user = BypassEntry::policy(Ipv4Cidr::parse("100.64.0.0/10").unwrap());
-        assert_eq!(user.tag, BypassTag::Policy);
+        assert!(!reserved_v4().iter().any(|cidr| cidr.prefix_len == 15));
+        assert!(!reserved_v4()
+            .iter()
+            .any(|cidr| cidr.contains(Ipv4Addr::new(198, 18, 0, 1))));
     }
 
     #[test]
-    fn fixed_bypass_listener_addresses_match_the_abi() {
-        let (v4, v6) = fixed_bypass();
-        let listen_v4: Ipv4Addr = LISTEN_V4_STR.parse().expect("IPv4 listener ABI address");
-        let listen_v6: Ipv6Addr = LISTEN_V6_STR.parse().expect("IPv6 listener ABI address");
-        let expected_v4 = Ipv4Cidr {
-            addr: listen_v4,
+    fn the_listener_is_reserved_as_an_exact_address() {
+        // A /32 and a /128, never a wider prefix (blueprint D21).
+        let v4 = Ipv4Cidr {
+            addr: LISTEN_V4,
             prefix_len: 32,
         };
-        let expected_v6 = Ipv6Cidr {
-            addr: listen_v6,
+        let v6 = Ipv6Cidr {
+            addr: LISTEN_V6,
             prefix_len: 128,
         };
-
-        // The listener is bypassed as an exact address, never a wider prefix
-        // (blueprint D21): a /32 and a /128, not the old /15 and /32.
-        assert_eq!(
-            v4.iter().filter(|entry| entry.cidr == expected_v4).count(),
-            1
-        );
-        assert_eq!(
-            v6.iter().filter(|entry| entry.cidr == expected_v6).count(),
-            1
-        );
-    }
-
-    #[test]
-    fn capacity_ceiling_matches_the_abi() {
-        assert_eq!(MAX_BYPASS_V4, 65_536);
-        assert_eq!(MAX_BYPASS_V6, 65_536);
+        assert_eq!(reserved_v4().iter().filter(|cidr| **cidr == v4).count(), 1);
+        assert_eq!(reserved_v6().iter().filter(|cidr| **cidr == v6).count(), 1);
     }
 }

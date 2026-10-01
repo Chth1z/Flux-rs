@@ -1,105 +1,64 @@
-use std::collections::BTreeSet;
-use std::ffi::CString;
+//! rtnetlink: the objects admission writes and the kernel facts it reads.
+//!
+//! Everything here is either one of `flux_core::admission`'s writes, a dump of
+//! what carries Flux's owner tag, or a question put to the kernel — "how
+//! would uid 0 reach a public address?", "which addresses does this device
+//! have?". Nothing is derived that the kernel can simply be asked.
+
 use std::io;
-use std::mem::size_of;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::os::fd::RawFd;
 
-#[cfg(test)]
-use super::wire::NdMsg;
+use flux_core::admission::{Family, Observed, Op, Prefix, Route, Rule, UidRange, Verdict, OWNER};
+use flux_core::cidr::{Ipv4Cidr, Ipv6Cidr};
+
 use super::wire::{
     as_bytes, attr_cstr, attr_u32, attrs, read_struct, DrainResult, FibRuleHdr, IfAddrMsg,
-    IfInfoMsg, MessageBuilder, NonblockingSocket, RequestSocket, RtMsg, TcMsg, NLM_F_ACK,
-    NLM_F_CREATE, NLM_F_DUMP, NLM_F_EXCL, NLM_F_REQUEST,
+    IfInfoMsg, MessageBuilder, NonblockingSocket, RequestSocket, RtMsg, NLM_F_ACK, NLM_F_CREATE,
+    NLM_F_EXCL, NLM_F_REPLACE, NLM_F_REQUEST,
 };
 
 const RTM_NEWLINK: u16 = 16;
-const RTM_DELLINK: u16 = 17;
 const RTM_GETLINK: u16 = 18;
 const RTM_NEWADDR: u16 = 20;
 const RTM_GETADDR: u16 = 22;
-#[cfg(test)]
-const RTM_NEWNEIGH: u16 = 28;
 const RTM_NEWROUTE: u16 = 24;
 const RTM_DELROUTE: u16 = 25;
 const RTM_GETROUTE: u16 = 26;
 const RTM_NEWRULE: u16 = 32;
 const RTM_DELRULE: u16 = 33;
 const RTM_GETRULE: u16 = 34;
-const RTM_NEWQDISC: u16 = 36;
-const RTM_GETQDISC: u16 = 38;
-const RTM_NEWTFILTER: u16 = 44;
-const RTM_DELTFILTER: u16 = 45;
-const RTM_GETTFILTER: u16 = 46;
 
-const IFLA_ADDRESS: u16 = 1;
 const IFLA_IFNAME: u16 = 3;
-const IFLA_MTU: u16 = 4;
-const IFLA_LINK: u16 = 5;
-const IFLA_MASTER: u16 = 10;
 const IFLA_LINKINFO: u16 = 18;
-const IFLA_IFALIAS: u16 = 20;
 const IFLA_INFO_KIND: u16 = 1;
-const IFLA_INFO_DATA: u16 = 2;
-#[cfg(test)]
-const VETH_INFO_PEER: u16 = 1;
 
 const IFA_ADDRESS: u16 = 1;
 const IFA_LOCAL: u16 = 2;
-const IFA_FLAGS: u16 = 8;
-
-#[cfg(test)]
-const NDA_DST: u16 = 1;
-#[cfg(test)]
-const NDA_LLADDR: u16 = 2;
 
 const RTA_DST: u16 = 1;
 const RTA_OIF: u16 = 4;
-const RTA_PRIORITY: u16 = 6;
-const RTA_CACHEINFO: u16 = 12;
+const RTA_PREFSRC: u16 = 7;
 const RTA_TABLE: u16 = 15;
-const RTA_PREF: u16 = 20;
+const RTA_UID: u16 = 25;
 
-const FRA_IIFNAME: u16 = 3;
 const FRA_PRIORITY: u16 = 6;
-const FRA_SUPPRESS_PREFIXLEN: u16 = 14;
 const FRA_TABLE: u16 = 15;
+const FRA_UID_RANGE: u16 = 20;
 const FRA_PROTOCOL: u16 = 21;
+const FRA_IP_PROTO: u16 = 22;
 
-const TCA_KIND: u16 = 1;
-const TCA_OPTIONS: u16 = 2;
-const TCA_CHAIN: u16 = 11;
-const TCA_INGRESS_BLOCK: u16 = 13;
-const TCA_EGRESS_BLOCK: u16 = 14;
-#[cfg(test)]
-const TCA_BPF_FD: u16 = 6;
-const TCA_BPF_NAME: u16 = 7;
-const TCA_BPF_FLAGS: u16 = 8;
-const TCA_BPF_FLAGS_GEN: u16 = 9;
-const TCA_BPF_TAG: u16 = 10;
-const TCA_BPF_ID: u16 = 11;
-const TCA_BPF_FLAG_ACT_DIRECT: u32 = 1;
-
-pub const IFF_UP: u32 = 1;
-pub const IFF_LOOPBACK: u32 = 1 << 3;
-pub const TC_H_CLSACT: u32 = 0xffff_fff1;
-pub const TC_H_INGRESS: u32 = 0xffff_fff2;
-pub const TC_H_EGRESS: u32 = 0xffff_fff3;
-pub const TC_CLSACT_HANDLE: u32 = 0xffff_0000;
-pub const ETH_P_ALL: u16 = 0x0003;
-
-const RT_TABLE_UNSPEC: u8 = 0;
-const RT_SCOPE_HOST: u8 = 254;
-const RTN_LOCAL: u8 = 2;
-#[cfg(test)]
-const NUD_PERMANENT: u16 = 0x80;
-#[cfg(test)]
 const RT_SCOPE_UNIVERSE: u8 = 0;
-#[cfg(test)]
+const RT_SCOPE_HOST: u8 = 254;
+const RT_SCOPE_NOWHERE: u8 = 255;
 const RTN_UNICAST: u8 = 1;
+const RTN_LOCAL: u8 = 2;
+const RTN_THROW: u8 = 9;
 const FR_ACT_TO_TBL: u8 = 1;
 
+/// Everything that can change an answer this module gives: links, addresses,
+/// routes and rules of both families.
 const EVENT_GROUPS: u32 = 1 // RTNLGRP_LINK
-    | (1 << 3) // RTNLGRP_TC
     | (1 << 4) // RTNLGRP_IPV4_IFADDR
     | (1 << 6) // RTNLGRP_IPV4_ROUTE
     | (1 << 7) // RTNLGRP_IPV4_RULE
@@ -107,156 +66,28 @@ const EVENT_GROUPS: u32 = 1 // RTNLGRP_LINK
     | (1 << 10) // RTNLGRP_IPV6_ROUTE
     | (1 << 18); // RTNLGRP_IPV6_RULE
 
+/// How many times a dump is read before an interruption is reported.
+const DUMP_ATTEMPTS: u32 = 16;
+
+/// One network device, as far as classifying an uplink needs it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Link {
     pub ifindex: u32,
     pub name: String,
-    pub alias: Option<String>,
+    /// `IFLA_INFO_KIND`, absent for most hardware devices.
     pub kind: Option<String>,
-    pub peer_ifindex: Option<u32>,
-    pub master_ifindex: Option<u32>,
-    pub arphrd: u16,
-    pub flags: u32,
-    pub mtu: u32,
-    pub address: Vec<u8>,
-    pub unknown_attrs: bool,
-    pub duplicate_attrs: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Address {
+/// The kernel's answer to "how would this uid reach that address?".
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Egress {
+    /// Outgoing interface.
     pub ifindex: u32,
-    pub family: u8,
-    pub prefix_len: u8,
-    pub scope: u8,
-    /// Full 32-bit IFA flag set. `IFA_FLAGS` overrides the legacy 8-bit
-    /// header field when present.
-    pub flags: u32,
-    pub bytes: Vec<u8>,
+    /// The source address an unbound socket would be given.
+    pub source: IpAddr,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Route {
-    pub family: u8,
-    pub dst_len: u8,
-    pub table: u32,
-    pub protocol: u8,
-    pub scope: u8,
-    pub kind: u8,
-    pub oif: Option<u32>,
-    pub has_dst: bool,
-    pub metric: Option<u32>,
-    pub preference: Option<u8>,
-    pub extra_attrs: bool,
-    pub extra_attr_kinds: Vec<u16>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Rule {
-    pub family: u8,
-    pub dst_len: u8,
-    pub src_len: u8,
-    pub table: u32,
-    pub action: u8,
-    pub priority: Option<u32>,
-    pub iif_name: Option<String>,
-    pub suppress_prefix_len: Option<u32>,
-    pub protocol: Option<u8>,
-    pub extra_attrs: bool,
-    /// Attribute type ids excluded from the exact ownership contract. Values
-    /// are intentionally not retained because a foreign rule may contain
-    /// addresses or marks that do not belong in diagnostics.
-    pub extra_attr_kinds: Vec<u16>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Qdisc {
-    pub ifindex: u32,
-    pub handle: u32,
-    pub parent: u32,
-    pub kind: Option<String>,
-    pub options_nonempty: bool,
-    pub ingress_block: bool,
-    pub egress_block: bool,
-    pub unknown_attrs: bool,
-    pub duplicate_attrs: bool,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Filter {
-    pub ifindex: u32,
-    pub parent: u32,
-    pub handle: u32,
-    pub chain: u32,
-    pub priority: u16,
-    pub protocol: u16,
-    pub kind: Option<String>,
-    pub direct_action: bool,
-    pub bpf_flags: Option<u32>,
-    pub prog_id: Option<u32>,
-    pub prog_tag: Option<[u8; 8]>,
-    pub prog_name: Option<String>,
-    pub flags_gen: Option<u32>,
-    pub unknown_attrs: bool,
-    pub duplicate_attrs: bool,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct FilterIdentity {
-    pub ifindex: u32,
-    pub parent: u32,
-    pub handle: u32,
-    pub chain: u32,
-    pub priority: u16,
-    pub protocol: u16,
-    pub prog_id: u32,
-    pub prog_tag: [u8; 8],
-    pub prog_name: String,
-    pub flags_gen: u32,
-}
-
-impl FilterIdentity {
-    pub fn matches(&self, filter: &Filter) -> bool {
-        !filter.unknown_attrs
-            && !filter.duplicate_attrs
-            && filter.ifindex == self.ifindex
-            && filter.parent == self.parent
-            && filter.handle == self.handle
-            && filter.chain == self.chain
-            && filter.priority == self.priority
-            && filter.protocol == self.protocol
-            && filter.kind.as_deref() == Some("bpf")
-            && filter.direct_action
-            && filter.bpf_flags == Some(TCA_BPF_FLAG_ACT_DIRECT)
-            && filter.flags_gen == Some(self.flags_gen)
-            && filter.prog_id == Some(self.prog_id)
-            && filter.prog_tag == Some(self.prog_tag)
-            && filter.prog_name.as_deref() == Some(self.prog_name.as_str())
-    }
-}
-
-#[cfg(test)]
-#[derive(Debug, Clone, Copy)]
-pub struct TcAttach<'a> {
-    pub ifindex: u32,
-    pub parent: u32,
-    pub handle: u32,
-    pub chain: u32,
-    pub priority: u16,
-    pub protocol: u16,
-    pub program_fd: RawFd,
-    pub program_name: &'a str,
-}
-
-#[derive(Debug, Clone, Default)]
-pub struct NetworkSnapshot {
-    pub links: Vec<Link>,
-    pub addresses: Vec<Address>,
-    pub routes: Vec<Route>,
-    pub rules: Vec<Rule>,
-    pub qdiscs: Vec<Qdisc>,
-}
-
+/// Subscription to everything that can invalidate a fact read here.
 pub struct EventSocket {
     socket: NonblockingSocket,
 }
@@ -275,750 +106,638 @@ impl EventSocket {
     }
 }
 
-pub struct RouteNetlink {
+/// The request side.
+pub struct Rtnl {
     socket: RequestSocket,
 }
 
-impl RouteNetlink {
+impl Rtnl {
     pub fn open() -> io::Result<Self> {
-        RequestSocket::open().map(|socket| Self { socket })
+        let socket = RequestSocket::open()?;
+        // Strict checking makes the kernel apply the protocol filter of a
+        // route dump itself, and refuse a request it would otherwise
+        // half-understand.
+        socket.set_strict_checking()?;
+        Ok(Self { socket })
     }
 
-    pub fn snapshot(&mut self) -> io::Result<NetworkSnapshot> {
-        Ok(NetworkSnapshot {
-            links: self.dump_links()?,
-            addresses: self.dump_addresses()?,
-            routes: self.dump_routes()?,
-            rules: self.dump_rules()?,
-            qdiscs: self.dump_qdiscs()?,
+    /// Every rule and route carrying the owner tag, both families.
+    ///
+    /// A dump the kernel reports as interrupted or incomplete is an error:
+    /// "not seen" must never be read as "absent".
+    pub fn observed(&mut self) -> io::Result<Observed> {
+        let mut observed = Observed::default();
+        for family in Family::ALL {
+            let header = FibRuleHdr {
+                family: af(family),
+                ..FibRuleHdr::default()
+            };
+            for message in self.dump(RTM_GETRULE, as_bytes(&header))? {
+                if message.kind != RTM_NEWRULE {
+                    continue;
+                }
+                if let Some(rule) = parse_rule(&message.payload)? {
+                    observed.rules.push(rule);
+                }
+            }
+            let header = RtMsg {
+                family: af(family),
+                protocol: OWNER,
+                ..RtMsg::default()
+            };
+            for message in self.dump(RTM_GETROUTE, as_bytes(&header))? {
+                if message.kind != RTM_NEWROUTE {
+                    continue;
+                }
+                if let Some(route) = parse_route(&message.payload)? {
+                    observed.routes.push(route);
+                }
+            }
+        }
+        Ok(observed)
+    }
+
+    /// Performs one admission write.
+    ///
+    /// Deleting something that is already gone succeeds: the kernel removes
+    /// capture routes by itself when their anchor or their source address
+    /// disappears, and that is the state the delete asked for.
+    pub fn apply(&mut self, op: Op) -> io::Result<()> {
+        match op {
+            Op::PutRoute(route) => {
+                let request = route_message(
+                    RTM_NEWROUTE,
+                    NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE | NLM_F_REPLACE,
+                    self.socket.next_seq(),
+                    &route,
+                    false,
+                );
+                self.ack(request)
+            }
+            Op::DelRoute(route) => {
+                let request = route_message(
+                    RTM_DELROUTE,
+                    NLM_F_REQUEST | NLM_F_ACK,
+                    self.socket.next_seq(),
+                    &route,
+                    true,
+                );
+                gone_is_done(self.ack(request))
+            }
+            Op::AddRule(rule) => {
+                let request = rule_message(
+                    RTM_NEWRULE,
+                    NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE | NLM_F_EXCL,
+                    self.socket.next_seq(),
+                    &rule,
+                );
+                match self.ack(request) {
+                    Err(error) if error.raw_os_error() == Some(libc::EEXIST) => Ok(()),
+                    result => result,
+                }
+            }
+            Op::DelRule(rule) => {
+                let request = rule_message(
+                    RTM_DELRULE,
+                    NLM_F_REQUEST | NLM_F_ACK,
+                    self.socket.next_seq(),
+                    &rule,
+                );
+                gone_is_done(self.ack(request))
+            }
+        }
+    }
+
+    /// Asks how `uid` would reach `destination`: the outgoing interface and
+    /// the source address the kernel would pick. `Ok(None)` means there is no
+    /// unicast route — no network in that family.
+    pub fn egress(&mut self, destination: IpAddr, uid: u32) -> io::Result<Option<Egress>> {
+        let (family, dst_len, dst): (u8, u8, Vec<u8>) = match destination {
+            IpAddr::V4(addr) => (libc::AF_INET as u8, 32, addr.octets().to_vec()),
+            IpAddr::V6(addr) => (libc::AF_INET6 as u8, 128, addr.octets().to_vec()),
+        };
+        let header = RtMsg {
+            family,
+            dst_len,
+            ..RtMsg::default()
+        };
+        let seq = self.socket.next_seq();
+        let mut request = MessageBuilder::new(RTM_GETROUTE, NLM_F_REQUEST, seq, as_bytes(&header));
+        request.attr(RTA_DST, &dst);
+        request.attr_u32(RTA_UID, uid);
+        let reply = match self.socket.request(request.finish(), seq) {
+            Ok(reply) => reply,
+            // What Android's final `unreachable` rule, a missing default
+            // route or a `prohibit` answers. Each is "no way out".
+            Err(error)
+                if matches!(
+                    error.raw_os_error(),
+                    Some(libc::ENETUNREACH | libc::EHOSTUNREACH | libc::EACCES)
+                ) =>
+            {
+                return Ok(None);
+            }
+            Err(error) => return Err(error),
+        };
+        if reply.kind != RTM_NEWROUTE {
+            return Err(invalid("unexpected reply to a route query"));
+        }
+        let header: RtMsg = read_struct(&reply.payload)?;
+        if header.kind != RTN_UNICAST {
+            return Ok(None);
+        }
+        let mut ifindex = None;
+        let mut source = None;
+        for attr in attrs(&reply.payload[std::mem::size_of::<RtMsg>()..])? {
+            match attr.kind {
+                RTA_OIF => ifindex = Some(attr_u32(attr)?),
+                RTA_PREFSRC => source = Some(address(header.family, attr.payload)?),
+                _ => {}
+            }
+        }
+        Ok(match (ifindex, source) {
+            (Some(ifindex), Some(source)) if !source.is_unspecified() => {
+                Some(Egress { ifindex, source })
+            }
+            _ => None,
         })
     }
 
-    pub fn dump_links(&mut self) -> io::Result<Vec<Link>> {
-        let body = IfInfoMsg::default();
-        let messages = self.dump(RTM_GETLINK, as_bytes(&body))?;
-        messages
+    /// Every address assigned to this device, whatever its state. A superset
+    /// is the safe direction for the steering program's "is this us" test.
+    pub fn addresses(&mut self) -> io::Result<Vec<IpAddr>> {
+        let header = IfAddrMsg::default();
+        let mut addresses = Vec::new();
+        for message in self.dump(RTM_GETADDR, as_bytes(&header))? {
+            if message.kind != RTM_NEWADDR {
+                continue;
+            }
+            let header: IfAddrMsg = read_struct(&message.payload)?;
+            let mut local = None;
+            let mut peer_or_address = None;
+            for attr in attrs(&message.payload[std::mem::size_of::<IfAddrMsg>()..])? {
+                match attr.kind {
+                    IFA_LOCAL => local = Some(address(header.family, attr.payload)?),
+                    IFA_ADDRESS => peer_or_address = Some(address(header.family, attr.payload)?),
+                    _ => {}
+                }
+            }
+            // On a point-to-point IPv4 link IFA_ADDRESS is the peer; the
+            // device's own address is IFA_LOCAL whenever it is present.
+            if let Some(address) = local.or(peer_or_address) {
+                addresses.push(address);
+            }
+        }
+        Ok(addresses)
+    }
+
+    pub fn links(&mut self) -> io::Result<Vec<Link>> {
+        let header = IfInfoMsg::default();
+        self.dump(RTM_GETLINK, as_bytes(&header))?
             .into_iter()
             .filter(|message| message.kind == RTM_NEWLINK)
             .map(|message| parse_link(&message.payload))
             .collect()
     }
 
-    pub fn dump_addresses(&mut self) -> io::Result<Vec<Address>> {
-        let body = IfAddrMsg::default();
-        let messages = self.dump(RTM_GETADDR, as_bytes(&body))?;
-        messages
-            .into_iter()
-            .filter(|message| message.kind == RTM_NEWADDR)
-            .map(|message| parse_address(&message.payload))
-            .collect()
-    }
-
-    pub fn dump_routes(&mut self) -> io::Result<Vec<Route>> {
-        let body = RtMsg::default();
-        let messages = self.dump(RTM_GETROUTE, as_bytes(&body))?;
-        messages
-            .into_iter()
-            .filter(|message| message.kind == RTM_NEWROUTE)
-            .map(|message| parse_route(&message.payload))
-            .collect()
-    }
-
-    pub fn dump_rules(&mut self) -> io::Result<Vec<Rule>> {
-        let body = FibRuleHdr::default();
-        let messages = self.dump(RTM_GETRULE, as_bytes(&body))?;
-        messages
-            .into_iter()
-            .filter(|message| message.kind == RTM_NEWRULE)
-            .map(|message| parse_rule(&message.payload))
-            .collect()
-    }
-
-    pub fn dump_qdiscs(&mut self) -> io::Result<Vec<Qdisc>> {
-        let body = TcMsg::default();
-        let messages = self.dump(RTM_GETQDISC, as_bytes(&body))?;
-        messages
-            .into_iter()
-            .filter(|message| message.kind == RTM_NEWQDISC)
-            .map(|message| parse_qdisc(&message.payload))
-            .collect()
-    }
-
-    pub fn dump_filters(&mut self, ifindex: u32, parent: u32) -> io::Result<Vec<Filter>> {
-        let body = TcMsg {
-            family: libc::AF_UNSPEC as u8,
-            ifindex: ifindex as i32,
-            parent,
-            ..TcMsg::default()
-        };
-        let messages = self.dump(RTM_GETTFILTER, as_bytes(&body))?;
-        messages
-            .into_iter()
-            .filter(|message| message.kind == RTM_NEWTFILTER)
-            .map(|message| parse_filter(&message.payload))
-            .collect()
-    }
-
-    // The two helpers below give the Phase 5 and 6 device tests, which include
-    // this module, an address and a neighbour on their test interface. The
-    // daemon never assigns addresses, so its own unit tests leave them unused.
-    #[cfg(test)]
-    #[allow(dead_code)]
-    pub fn add_ipv4_address(
-        &mut self,
-        ifindex: u32,
-        address: [u8; 4],
-        prefix_len: u8,
-    ) -> io::Result<()> {
-        let body = IfAddrMsg {
-            family: libc::AF_INET as u8,
-            prefix_len,
-            scope: RT_SCOPE_UNIVERSE,
-            index: ifindex,
-            ..IfAddrMsg::default()
-        };
-        self.mutate_flags_with_attrs(RTM_NEWADDR, true, as_bytes(&body), |request| {
-            request.attr(IFA_LOCAL, &address);
-            request.attr(IFA_ADDRESS, &address);
-        })
-    }
-
-    #[cfg(test)]
-    #[allow(dead_code)]
-    pub fn add_ipv4_neighbor(
-        &mut self,
-        ifindex: u32,
-        address: [u8; 4],
-        lladdr: &[u8],
-    ) -> io::Result<()> {
-        let body = NdMsg {
-            family: libc::AF_INET as u8,
-            ifindex: ifindex as i32,
-            state: NUD_PERMANENT,
-            kind: RTN_UNICAST,
-            ..NdMsg::default()
-        };
-        self.mutate_flags_with_attrs(RTM_NEWNEIGH, true, as_bytes(&body), |request| {
-            request.attr(NDA_DST, &address);
-            request.attr(NDA_LLADDR, lladdr);
-        })
-    }
-
-    #[cfg(test)]
-    #[allow(dead_code)]
-    pub fn create_veth(&mut self, host: &str, peer: &str, mtu: u32) -> io::Result<()> {
-        let seq = self.socket.next_seq();
-        let body = IfInfoMsg::default();
-        let mut request = MessageBuilder::new(
-            RTM_NEWLINK,
-            NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE | NLM_F_EXCL,
-            seq,
-            as_bytes(&body),
-        );
-        request.attr_cstr(IFLA_IFNAME, host);
-        request.attr_u32(IFLA_MTU, mtu);
-        request.begin_nested(IFLA_LINKINFO);
-        request.attr_cstr(IFLA_INFO_KIND, "veth");
-        request.begin_nested(IFLA_INFO_DATA);
-        request.begin_nested(VETH_INFO_PEER);
-        request.nested_payload(as_bytes(&IfInfoMsg::default()));
-        request.attr_cstr(IFLA_IFNAME, peer);
-        request.attr_u32(IFLA_MTU, mtu);
-        request.end_nested();
-        request.end_nested();
-        request.end_nested();
-        self.socket.ack(request.finish(), seq)
-    }
-
-    #[cfg(test)]
-    #[allow(dead_code)]
-    pub fn set_link_alias(&mut self, ifindex: u32, alias: &str) -> io::Result<()> {
-        let body = IfInfoMsg {
-            family: libc::AF_UNSPEC as u8,
-            index: ifindex as i32,
-            ..IfInfoMsg::default()
-        };
-        self.mutate_with_attrs(RTM_NEWLINK, as_bytes(&body), |request| {
-            request.attr_cstr(IFLA_IFALIAS, alias);
-        })
-    }
-
-    #[cfg(test)]
-    #[allow(dead_code)]
-    pub fn set_link_up(&mut self, ifindex: u32) -> io::Result<()> {
-        let body = IfInfoMsg {
-            family: libc::AF_UNSPEC as u8,
-            index: ifindex as i32,
-            flags: IFF_UP,
-            change: IFF_UP,
-            ..IfInfoMsg::default()
-        };
-        self.mutate(RTM_NEWLINK, as_bytes(&body))
-    }
-
-    pub fn delete_link(&mut self, ifindex: u32) -> io::Result<()> {
-        let body = IfInfoMsg {
-            family: libc::AF_UNSPEC as u8,
-            index: ifindex as i32,
-            ..IfInfoMsg::default()
-        };
-        self.mutate(RTM_DELLINK, as_bytes(&body))
-    }
-
-    #[cfg(test)]
-    #[allow(dead_code)]
-    pub fn add_local_route(
-        &mut self,
-        family: u8,
-        table: u32,
-        protocol: u8,
-        lo_ifindex: u32,
-    ) -> io::Result<()> {
-        self.local_route(RTM_NEWROUTE, true, family, table, protocol, lo_ifindex)
-    }
-
-    pub fn delete_local_route(
-        &mut self,
-        family: u8,
-        table: u32,
-        protocol: u8,
-        lo_ifindex: u32,
-    ) -> io::Result<()> {
-        self.local_route(RTM_DELROUTE, false, family, table, protocol, lo_ifindex)
-    }
-
-    fn local_route(
-        &mut self,
-        kind: u16,
-        create: bool,
-        family: u8,
-        table: u32,
-        protocol: u8,
-        lo_ifindex: u32,
-    ) -> io::Result<()> {
-        let body = RtMsg {
-            family,
-            table: RT_TABLE_UNSPEC,
-            protocol,
-            scope: RT_SCOPE_HOST,
-            kind: RTN_LOCAL,
-            ..RtMsg::default()
-        };
-        self.mutate_flags_with_attrs(kind, create, as_bytes(&body), |request| {
-            request.attr_u32(RTA_TABLE, table);
-            request.attr_u32(RTA_OIF, lo_ifindex);
-        })
-    }
-
-    #[cfg(test)]
-    #[allow(dead_code)]
-    pub fn add_rule(&mut self, family: u8, priority: u32, table: u32, iif: &str) -> io::Result<()> {
-        self.rule(RTM_NEWRULE, true, family, priority, table, iif)
-    }
-
-    pub fn delete_rule(
-        &mut self,
-        family: u8,
-        priority: u32,
-        table: u32,
-        iif: &str,
-    ) -> io::Result<()> {
-        self.rule(RTM_DELRULE, false, family, priority, table, iif)
-    }
-
-    fn rule(
-        &mut self,
-        kind: u16,
-        create: bool,
-        family: u8,
-        priority: u32,
-        table: u32,
-        iif: &str,
-    ) -> io::Result<()> {
-        let body = FibRuleHdr {
-            family,
-            table: RT_TABLE_UNSPEC,
-            action: FR_ACT_TO_TBL,
-            ..FibRuleHdr::default()
-        };
-        self.mutate_flags_with_attrs(kind, create, as_bytes(&body), |request| {
-            request.attr_u32(FRA_PRIORITY, priority);
-            request.attr_u32(FRA_TABLE, table);
-            request.attr_cstr(FRA_IIFNAME, iif);
-        })
-    }
-
-    #[cfg(test)]
-    #[allow(dead_code)]
-    pub fn create_clsact(&mut self, ifindex: u32) -> io::Result<()> {
-        let body = TcMsg {
-            family: libc::AF_UNSPEC as u8,
-            ifindex: ifindex as i32,
-            handle: TC_CLSACT_HANDLE,
-            parent: TC_H_CLSACT,
-            ..TcMsg::default()
-        };
-        self.mutate_flags_with_attrs(RTM_NEWQDISC, true, as_bytes(&body), |request| {
-            request.attr_cstr(TCA_KIND, "clsact");
-        })
-    }
-
-    #[cfg(test)]
-    #[allow(dead_code)]
-    pub fn attach_filter(&mut self, attach: TcAttach<'_>) -> io::Result<()> {
-        let body = TcMsg {
-            family: libc::AF_UNSPEC as u8,
-            ifindex: attach.ifindex as i32,
-            handle: attach.handle,
-            parent: attach.parent,
-            info: tc_info(attach.priority, attach.protocol),
-            ..TcMsg::default()
-        };
-        self.mutate_flags_with_attrs(RTM_NEWTFILTER, true, as_bytes(&body), |request| {
-            request.attr_cstr(TCA_KIND, "bpf");
-            request.attr_u32(TCA_CHAIN, attach.chain);
-            request.begin_nested(TCA_OPTIONS);
-            request.attr_u32(TCA_BPF_FD, attach.program_fd as u32);
-            request.attr_cstr(TCA_BPF_NAME, attach.program_name);
-            request.attr_u32(TCA_BPF_FLAGS, TCA_BPF_FLAG_ACT_DIRECT);
-            request.end_nested();
-        })
-    }
-
-    pub fn detach_filter(
-        &mut self,
-        ifindex: u32,
-        parent: u32,
-        handle: u32,
-        chain: u32,
-        priority: u16,
-        protocol: u16,
-    ) -> io::Result<()> {
-        let body = TcMsg {
-            family: libc::AF_UNSPEC as u8,
-            ifindex: ifindex as i32,
-            handle,
-            parent,
-            info: tc_info(priority, protocol),
-            ..TcMsg::default()
-        };
-        self.mutate_with_attrs(RTM_DELTFILTER, as_bytes(&body), |request| {
-            request.attr_cstr(TCA_KIND, "bpf");
-            request.attr_u32(TCA_CHAIN, chain);
-        })
-    }
-
-    pub fn if_nametoindex(name: &str) -> io::Result<u32> {
-        let name = CString::new(name)
-            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "interface name has NUL"))?;
-        // SAFETY: name is a valid NUL-terminated C string.
-        let index = unsafe { libc::if_nametoindex(name.as_ptr()) };
-        if index == 0 {
-            Err(io::Error::last_os_error())
-        } else {
-            Ok(index)
+    /// One complete dump.
+    ///
+    /// The kernel marks a dump interrupted when the table changed underneath
+    /// it. That is routine exactly when this is called most — a network
+    /// coming up is a burst of address, route and rule changes — so it is
+    /// answered by reading again, not by failing.
+    fn dump(&mut self, kind: u16, header: &[u8]) -> io::Result<Vec<super::wire::RawMessage>> {
+        let mut attempts_left = DUMP_ATTEMPTS;
+        loop {
+            let seq = self.socket.next_seq();
+            let request =
+                MessageBuilder::new(kind, NLM_F_REQUEST | super::wire::NLM_F_DUMP, seq, header)
+                    .finish();
+            attempts_left -= 1;
+            match self.socket.dump(request, seq) {
+                Err(error) if error.kind() == io::ErrorKind::Interrupted && attempts_left > 0 => {}
+                result => return result,
+            }
         }
     }
 
-    fn dump(&mut self, kind: u16, body: &[u8]) -> io::Result<Vec<super::wire::RawMessage>> {
-        let seq = self.socket.next_seq();
-        let request =
-            MessageBuilder::new(kind, NLM_F_REQUEST | NLM_F_ACK | NLM_F_DUMP, seq, body).finish();
-        self.socket.dump(request, seq)
-    }
-
-    fn mutate(&mut self, kind: u16, body: &[u8]) -> io::Result<()> {
-        self.mutate_with_attrs(kind, body, |_| {})
-    }
-
-    fn mutate_with_attrs(
-        &mut self,
-        kind: u16,
-        body: &[u8],
-        attrs: impl FnOnce(&mut MessageBuilder),
-    ) -> io::Result<()> {
-        self.mutate_flags_with_attrs(kind, false, body, attrs)
-    }
-
-    fn mutate_flags_with_attrs(
-        &mut self,
-        kind: u16,
-        create: bool,
-        body: &[u8],
-        attrs: impl FnOnce(&mut MessageBuilder),
-    ) -> io::Result<()> {
-        let seq = self.socket.next_seq();
-        let mut flags = NLM_F_REQUEST | NLM_F_ACK;
-        if create {
-            flags |= NLM_F_CREATE | NLM_F_EXCL;
-        }
-        let mut request = MessageBuilder::new(kind, flags, seq, body);
-        attrs(&mut request);
-        self.socket.ack(request.finish(), seq)
+    fn ack(&mut self, request: (Vec<u8>, u32)) -> io::Result<()> {
+        self.socket.ack(request.0, request.1)
     }
 }
 
-fn tc_info(priority: u16, protocol: u16) -> u32 {
-    (u32::from(priority) << 16) | u32::from(protocol.to_be())
+fn gone_is_done(result: io::Result<()>) -> io::Result<()> {
+    match result {
+        Err(error) if matches!(error.raw_os_error(), Some(libc::ESRCH | libc::ENOENT)) => Ok(()),
+        result => result,
+    }
+}
+
+fn invalid(message: &'static str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, message)
+}
+
+fn af(family: Family) -> u8 {
+    match family {
+        Family::V4 => libc::AF_INET as u8,
+        Family::V6 => libc::AF_INET6 as u8,
+    }
+}
+
+fn family_of(af: u8) -> Option<Family> {
+    match i32::from(af) {
+        libc::AF_INET => Some(Family::V4),
+        libc::AF_INET6 => Some(Family::V6),
+        _ => None,
+    }
+}
+
+fn address(family: u8, bytes: &[u8]) -> io::Result<IpAddr> {
+    match (i32::from(family), bytes.len()) {
+        (libc::AF_INET, 4) => {
+            let octets: [u8; 4] = bytes.try_into().expect("length checked");
+            Ok(IpAddr::V4(Ipv4Addr::from(octets)))
+        }
+        (libc::AF_INET6, 16) => {
+            let octets: [u8; 16] = bytes.try_into().expect("length checked");
+            Ok(IpAddr::V6(Ipv6Addr::from(octets)))
+        }
+        _ => Err(invalid("address attribute does not fit its family")),
+    }
+}
+
+fn prefix_bytes(prefix: Prefix) -> Vec<u8> {
+    match prefix {
+        Prefix::V4(cidr) => cidr.addr().octets().to_vec(),
+        Prefix::V6(cidr) => cidr.addr().octets().to_vec(),
+    }
+}
+
+/// `RTM_NEWROUTE` / `RTM_DELROUTE` for one admission route.
+fn route_message(kind: u16, flags: u16, seq: u32, route: &Route, deleting: bool) -> (Vec<u8>, u32) {
+    let (route_type, scope) = match route.verdict {
+        Verdict::Throw => (RTN_THROW, RT_SCOPE_UNIVERSE),
+        Verdict::Local { .. } => (RTN_LOCAL, RT_SCOPE_HOST),
+        Verdict::Other(route_type) => (route_type, RT_SCOPE_UNIVERSE),
+    };
+    let header = RtMsg {
+        family: af(route.dst.family()),
+        dst_len: route.dst.len(),
+        protocol: OWNER,
+        // A delete matches on scope only when one is named.
+        scope: if deleting { RT_SCOPE_NOWHERE } else { scope },
+        kind: route_type,
+        ..RtMsg::default()
+    };
+    let mut request = MessageBuilder::new(kind, flags, seq, as_bytes(&header));
+    request.attr_u32(RTA_TABLE, route.table);
+    request.attr(RTA_DST, &prefix_bytes(route.dst));
+    if let Verdict::Local { dev, source } = route.verdict {
+        request.attr_u32(RTA_OIF, dev);
+        match source {
+            Some(IpAddr::V4(addr)) => request.attr(RTA_PREFSRC, &addr.octets()),
+            Some(IpAddr::V6(addr)) => request.attr(RTA_PREFSRC, &addr.octets()),
+            None => {}
+        }
+    }
+    (request.finish(), seq)
+}
+
+/// `RTM_NEWRULE` / `RTM_DELRULE` for one admission rule. A delete names every
+/// selector the rule was observed with, so it can only match that rule.
+fn rule_message(kind: u16, flags: u16, seq: u32, rule: &Rule) -> (Vec<u8>, u32) {
+    let header = FibRuleHdr {
+        family: af(rule.family),
+        action: FR_ACT_TO_TBL,
+        ..FibRuleHdr::default()
+    };
+    let mut request = MessageBuilder::new(kind, flags, seq, as_bytes(&header));
+    request.attr_u32(FRA_PRIORITY, rule.priority);
+    request.attr_u32(FRA_TABLE, rule.table);
+    request.attr(FRA_PROTOCOL, &[OWNER]);
+    if let Some(range) = rule.uids {
+        let mut bytes = [0u8; 8];
+        bytes[..4].copy_from_slice(&range.first.to_ne_bytes());
+        bytes[4..].copy_from_slice(&range.last.to_ne_bytes());
+        request.attr(FRA_UID_RANGE, &bytes);
+    }
+    if let Some(transport) = rule.transport {
+        request.attr(FRA_IP_PROTO, &[transport]);
+    }
+    (request.finish(), seq)
+}
+
+/// One dumped rule, if it carries the owner tag.
+fn parse_rule(payload: &[u8]) -> io::Result<Option<Rule>> {
+    let header: FibRuleHdr = read_struct(payload)?;
+    let Some(family) = family_of(header.family) else {
+        return Ok(None);
+    };
+    let mut owner = None;
+    let mut rule = Rule {
+        family,
+        priority: 0,
+        table: u32::from(header.table),
+        uids: None,
+        transport: None,
+    };
+    for attr in attrs(&payload[std::mem::size_of::<FibRuleHdr>()..])? {
+        match attr.kind {
+            FRA_PRIORITY => rule.priority = attr_u32(attr)?,
+            FRA_TABLE => rule.table = attr_u32(attr)?,
+            FRA_PROTOCOL => owner = attr.payload.first().copied(),
+            FRA_IP_PROTO => rule.transport = attr.payload.first().copied(),
+            FRA_UID_RANGE if attr.payload.len() == 8 => {
+                rule.uids = Some(UidRange {
+                    first: u32::from_ne_bytes(attr.payload[..4].try_into().expect("length")),
+                    last: u32::from_ne_bytes(attr.payload[4..].try_into().expect("length")),
+                });
+            }
+            _ => {}
+        }
+    }
+    Ok((owner == Some(OWNER)).then_some(rule))
+}
+
+/// One dumped route, if it carries the owner tag.
+fn parse_route(payload: &[u8]) -> io::Result<Option<Route>> {
+    let header: RtMsg = read_struct(payload)?;
+    if header.protocol != OWNER {
+        return Ok(None);
+    }
+    let Some(family) = family_of(header.family) else {
+        return Ok(None);
+    };
+    let mut table = u32::from(header.table);
+    let mut dst: Vec<u8> = Vec::new();
+    let mut dev = None;
+    let mut source = None;
+    for attr in attrs(&payload[std::mem::size_of::<RtMsg>()..])? {
+        match attr.kind {
+            RTA_TABLE => table = attr_u32(attr)?,
+            RTA_DST => dst = attr.payload.to_vec(),
+            RTA_OIF => dev = Some(attr_u32(attr)?),
+            RTA_PREFSRC => source = Some(address(header.family, attr.payload)?),
+            _ => {}
+        }
+    }
+    // The default route is dumped without RTA_DST.
+    let dst = match family {
+        Family::V4 => {
+            let mut octets = [0u8; 4];
+            if dst.len() == 4 {
+                octets.copy_from_slice(&dst);
+            } else if !dst.is_empty() {
+                return Err(invalid("route destination does not fit its family"));
+            }
+            Ipv4Cidr::from_octets(octets, header.dst_len).map(Prefix::V4)
+        }
+        Family::V6 => {
+            let mut octets = [0u8; 16];
+            if dst.len() == 16 {
+                octets.copy_from_slice(&dst);
+            } else if !dst.is_empty() {
+                return Err(invalid("route destination does not fit its family"));
+            }
+            Ipv6Cidr::from_octets(octets, header.dst_len).map(Prefix::V6)
+        }
+    }
+    .map_err(|_| invalid("route destination is not a canonical prefix"))?;
+    let verdict = match header.kind {
+        RTN_THROW => Verdict::Throw,
+        RTN_LOCAL => Verdict::Local {
+            dev: dev.unwrap_or(0),
+            source,
+        },
+        other => Verdict::Other(other),
+    };
+    Ok(Some(Route {
+        table,
+        dst,
+        verdict,
+    }))
 }
 
 fn parse_link(payload: &[u8]) -> io::Result<Link> {
     let header: IfInfoMsg = read_struct(payload)?;
     let mut name = None;
-    let mut alias = None;
     let mut kind = None;
-    let mut peer_ifindex = None;
-    let mut master_ifindex = None;
-    let mut mtu = None;
-    let mut address = None;
-    let mut seen = BTreeSet::new();
-    let mut unknown = false;
-    let mut duplicate = false;
-    for attr in attrs(&payload[size_of::<IfInfoMsg>()..])? {
-        if !seen.insert(attr.kind) {
-            duplicate = true;
-        }
+    for attr in attrs(&payload[std::mem::size_of::<IfInfoMsg>()..])? {
         match attr.kind {
             IFLA_IFNAME => name = Some(attr_cstr(attr)?),
-            IFLA_IFALIAS => alias = Some(attr_cstr(attr)?),
-            IFLA_MTU => mtu = Some(attr_u32(attr)?),
-            IFLA_LINK => peer_ifindex = Some(attr_u32(attr)?),
-            IFLA_MASTER => master_ifindex = Some(attr_u32(attr)?),
-            IFLA_ADDRESS => address = Some(attr.payload.to_vec()),
             IFLA_LINKINFO => {
-                if !attr.nested {
-                    unknown = true;
-                }
-                for info in attrs(attr.payload)? {
-                    match info.kind {
-                        IFLA_INFO_KIND => kind = Some(attr_cstr(info)?),
-                        IFLA_INFO_DATA => {}
-                        _ => unknown = true,
+                for inner in attrs(attr.payload)? {
+                    if inner.kind == IFLA_INFO_KIND {
+                        // The kernel sends the kind with or without a NUL
+                        // depending on the driver.
+                        let text = inner
+                            .payload
+                            .split(|byte| *byte == 0)
+                            .next()
+                            .unwrap_or_default();
+                        kind = std::str::from_utf8(text).ok().map(str::to_owned);
                     }
                 }
             }
-            // The link dump contains many observational attributes. They are
-            // allowed but do not enter Flux's ownership predicate.
-            2 | 6..=9 | 11..=17 | 19 | 21..=64 => {}
-            _ => unknown = true,
-        }
-    }
-    Ok(Link {
-        ifindex: positive_index(header.index)?,
-        name: name.ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "link has no name"))?,
-        alias,
-        kind,
-        peer_ifindex,
-        master_ifindex,
-        arphrd: header.arphrd,
-        flags: header.flags,
-        mtu: mtu.unwrap_or_default(),
-        address: address.unwrap_or_default(),
-        unknown_attrs: unknown,
-        duplicate_attrs: duplicate,
-    })
-}
-
-fn parse_address(payload: &[u8]) -> io::Result<Address> {
-    let header: IfAddrMsg = read_struct(payload)?;
-    let mut address = None;
-    let mut flags = u32::from(header.flags);
-    for attr in attrs(&payload[size_of::<IfAddrMsg>()..])? {
-        match attr.kind {
-            IFA_LOCAL => address = Some(attr.payload.to_vec()),
-            IFA_ADDRESS if address.is_none() => address = Some(attr.payload.to_vec()),
-            IFA_FLAGS => flags = attr_u32(attr)?,
             _ => {}
         }
     }
-    Ok(Address {
-        ifindex: header.index,
-        family: header.family,
-        prefix_len: header.prefix_len,
-        scope: header.scope,
-        flags,
-        bytes: address
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "address has no bytes"))?,
-    })
-}
-
-fn parse_route(payload: &[u8]) -> io::Result<Route> {
-    let header: RtMsg = read_struct(payload)?;
-    let mut table = u32::from(header.table);
-    let mut oif = None;
-    let mut has_dst = false;
-    let mut metric = None;
-    let mut preference = None;
-    let mut extra = header.src_len != 0 || header.tos != 0 || header.flags != 0;
-    let mut extra_attr_kinds = Vec::new();
-    let mut seen = BTreeSet::new();
-    for attr in attrs(&payload[size_of::<RtMsg>()..])? {
-        if !seen.insert(attr.kind) {
-            extra = true;
-            extra_attr_kinds.push(attr.kind);
-        }
-        match attr.kind {
-            RTA_TABLE => table = attr_u32(attr)?,
-            RTA_OIF => oif = Some(attr_u32(attr)?),
-            RTA_DST => has_dst = true,
-            RTA_PRIORITY => metric = Some(attr_u32(attr)?),
-            // Kernel-generated route diagnostics. The fixed-size cacheinfo
-            // does not alter lookup semantics and its counters/timestamps are
-            // deliberately not part of ownership.
-            RTA_CACHEINFO if attr.payload.len() == 32 => {}
-            RTA_PREF => {
-                preference = match attr.payload {
-                    [value] => Some(*value),
-                    _ => {
-                        return Err(io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            "route preference attribute has the wrong size",
-                        ));
-                    }
-                }
-            }
-            _ => {
-                extra = true;
-                extra_attr_kinds.push(attr.kind);
-            }
-        }
-    }
-    Ok(Route {
-        family: header.family,
-        dst_len: header.dst_len,
-        table,
-        protocol: header.protocol,
-        scope: header.scope,
-        kind: header.kind,
-        oif,
-        has_dst,
-        metric,
-        preference,
-        extra_attrs: extra,
-        extra_attr_kinds,
-    })
-}
-
-fn parse_rule(payload: &[u8]) -> io::Result<Rule> {
-    let header: FibRuleHdr = read_struct(payload)?;
-    let mut table = u32::from(header.table);
-    let mut priority = None;
-    let mut iif_name = None;
-    let mut suppress_prefix_len = None;
-    let mut protocol = None;
-    let mut extra = header.tos != 0 || header.flags != 0;
-    let mut extra_attr_kinds = Vec::new();
-    let mut seen = BTreeSet::new();
-    for attr in attrs(&payload[size_of::<FibRuleHdr>()..])? {
-        if !seen.insert(attr.kind) {
-            extra = true;
-            extra_attr_kinds.push(attr.kind);
-        }
-        match attr.kind {
-            FRA_TABLE => table = attr_u32(attr)?,
-            FRA_PRIORITY => priority = Some(attr_u32(attr)?),
-            FRA_IIFNAME => iif_name = Some(attr_cstr(attr)?),
-            FRA_SUPPRESS_PREFIXLEN => {
-                suppress_prefix_len = Some(attr_u32(attr)?);
-            }
-            FRA_PROTOCOL => {
-                protocol = match attr.payload {
-                    [value] => Some(*value),
-                    _ => {
-                        return Err(io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            "rule protocol attribute has the wrong size",
-                        ));
-                    }
-                };
-            }
-            _ => {
-                extra = true;
-                extra_attr_kinds.push(attr.kind);
-            }
-        }
-    }
-    Ok(Rule {
-        family: header.family,
-        dst_len: header.dst_len,
-        src_len: header.src_len,
-        table,
-        action: header.action,
-        priority,
-        iif_name,
-        suppress_prefix_len,
-        protocol,
-        extra_attrs: extra,
-        extra_attr_kinds,
-    })
-}
-
-fn parse_qdisc(payload: &[u8]) -> io::Result<Qdisc> {
-    let header: TcMsg = read_struct(payload)?;
-    let mut kind = None;
-    let mut options_nonempty = false;
-    let mut ingress_block = false;
-    let mut egress_block = false;
-    let mut unknown = false;
-    let mut duplicate = false;
-    let mut seen = BTreeSet::new();
-    for attr in attrs(&payload[size_of::<TcMsg>()..])? {
-        if !seen.insert(attr.kind) {
-            duplicate = true;
-        }
-        match attr.kind {
-            TCA_KIND => kind = Some(attr_cstr(attr)?),
-            TCA_OPTIONS => options_nonempty = !attr.payload.is_empty(),
-            TCA_INGRESS_BLOCK => ingress_block = true,
-            TCA_EGRESS_BLOCK => egress_block = true,
-            3..=12 => {}
-            _ => unknown = true,
-        }
-    }
-    Ok(Qdisc {
-        ifindex: positive_index(header.ifindex)?,
-        handle: header.handle,
-        parent: header.parent,
+    Ok(Link {
+        ifindex: u32::try_from(header.index).map_err(|_| invalid("negative ifindex"))?,
+        name: name.ok_or_else(|| invalid("link without a name"))?,
         kind,
-        options_nonempty,
-        ingress_block,
-        egress_block,
-        unknown_attrs: unknown,
-        duplicate_attrs: duplicate,
     })
-}
-
-fn parse_filter(payload: &[u8]) -> io::Result<Filter> {
-    let header: TcMsg = read_struct(payload)?;
-    let mut kind = None;
-    let mut chain = 0;
-    let mut direct_action = false;
-    let mut bpf_flags = None;
-    let mut prog_id = None;
-    let mut prog_tag = None;
-    let mut prog_name = None;
-    let mut flags_gen = None;
-    let mut unknown = false;
-    let mut duplicate = false;
-    let mut seen = BTreeSet::new();
-    for attr in attrs(&payload[size_of::<TcMsg>()..])? {
-        if !seen.insert(attr.kind) {
-            duplicate = true;
-        }
-        match attr.kind {
-            TCA_KIND => kind = Some(attr_cstr(attr)?),
-            TCA_CHAIN => chain = attr_u32(attr)?,
-            TCA_OPTIONS => {
-                let mut option_seen = BTreeSet::new();
-                for option in attrs(attr.payload)? {
-                    if !option_seen.insert(option.kind) {
-                        duplicate = true;
-                    }
-                    match option.kind {
-                        TCA_BPF_FLAGS => {
-                            let flags = attr_u32(option)?;
-                            direct_action = flags & TCA_BPF_FLAG_ACT_DIRECT != 0;
-                            bpf_flags = Some(flags);
-                        }
-                        TCA_BPF_FLAGS_GEN => flags_gen = Some(attr_u32(option)?),
-                        TCA_BPF_TAG => {
-                            if option.payload.len() == 8 {
-                                prog_tag = Some(option.payload.try_into().expect("size checked"));
-                            } else {
-                                unknown = true;
-                            }
-                        }
-                        TCA_BPF_ID => prog_id = Some(attr_u32(option)?),
-                        TCA_BPF_NAME => prog_name = Some(attr_cstr(option)?),
-                        // ACT/POLICE/CLASSID/OPS/FD change identity or are not
-                        // expected in a dump of a direct-action Flux filter.
-                        _ => unknown = true,
-                    }
-                }
-            }
-            // Stats and hardware-offload diagnostics are allowed but never
-            // treated as ownership evidence.
-            3..=10 | 12 => {}
-            _ => unknown = true,
-        }
-    }
-    Ok(Filter {
-        ifindex: positive_index(header.ifindex)?,
-        parent: header.parent,
-        handle: header.handle,
-        chain,
-        priority: (header.info >> 16) as u16,
-        protocol: u16::from_be(header.info as u16),
-        kind,
-        direct_action,
-        bpf_flags,
-        prog_id,
-        prog_tag,
-        prog_name,
-        flags_gen,
-        unknown_attrs: unknown,
-        duplicate_attrs: duplicate,
-    })
-}
-
-fn positive_index(index: i32) -> io::Result<u32> {
-    u32::try_from(index)
-        .ok()
-        .filter(|index| *index != 0)
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "invalid interface index"))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use flux_core::admission::{RULE_PRIORITY, TABLE, TCP};
+    use std::mem::size_of;
 
-    #[test]
-    fn tc_info_keeps_priority_host_order_and_protocol_network_order() {
-        let info = tc_info(2, ETH_P_ALL);
-        assert_eq!(info >> 16, 2);
-        assert_eq!(u16::from_be(info as u16), ETH_P_ALL);
+    use super::super::wire::NlMsgHdr;
+
+    fn body<T>(message: &[u8]) -> &[u8] {
+        &message[size_of::<NlMsgHdr>() + size_of::<T>()..]
+    }
+
+    fn rule() -> Rule {
+        Rule {
+            family: Family::V6,
+            priority: RULE_PRIORITY,
+            table: TABLE,
+            uids: Some(UidRange {
+                first: 10_100,
+                last: 10_104,
+            }),
+            transport: Some(TCP),
+        }
     }
 
     #[test]
-    fn filter_identity_is_fail_closed() {
-        let filter = Filter {
-            ifindex: 7,
-            parent: TC_H_EGRESS,
-            handle: 1,
-            chain: 0,
-            priority: 2,
-            protocol: ETH_P_ALL,
-            kind: Some("bpf".to_string()),
-            direct_action: true,
-            bpf_flags: Some(TCA_BPF_FLAG_ACT_DIRECT),
-            prog_id: Some(42),
-            prog_tag: Some([1; 8]),
-            prog_name: Some("flx_cap_l2".to_string()),
-            flags_gen: Some(0),
-            unknown_attrs: false,
-            duplicate_attrs: false,
+    fn a_rule_round_trips_through_its_own_message() {
+        let (message, seq) = rule_message(RTM_NEWRULE, NLM_F_REQUEST, 9, &rule());
+        assert_eq!(seq, 9);
+        let payload = &message[size_of::<NlMsgHdr>()..];
+        let header: FibRuleHdr = read_struct(payload).unwrap();
+        assert_eq!(header.family, libc::AF_INET6 as u8);
+        assert_eq!(header.action, FR_ACT_TO_TBL);
+        // The table goes in FRA_TABLE: the header field is a single byte.
+        assert_eq!(header.table, 0);
+        assert_eq!(parse_rule(payload).unwrap(), Some(rule()));
+    }
+
+    #[test]
+    fn a_rule_without_the_owner_tag_is_not_ours() {
+        let header = FibRuleHdr {
+            family: libc::AF_INET as u8,
+            action: FR_ACT_TO_TBL,
+            ..FibRuleHdr::default()
         };
-        let identity = FilterIdentity {
-            ifindex: 7,
-            parent: TC_H_EGRESS,
-            handle: 1,
-            chain: 0,
-            priority: 2,
-            protocol: ETH_P_ALL,
-            prog_id: 42,
-            prog_tag: [1; 8],
-            prog_name: "flx_cap_l2".to_string(),
-            flags_gen: 0,
+        let mut request = MessageBuilder::new(RTM_NEWRULE, 0, 1, as_bytes(&header));
+        request.attr_u32(FRA_PRIORITY, RULE_PRIORITY);
+        request.attr_u32(FRA_TABLE, TABLE);
+        let untagged = request.finish();
+        assert_eq!(
+            parse_rule(&untagged[size_of::<NlMsgHdr>()..]).unwrap(),
+            None
+        );
+
+        let mut request = MessageBuilder::new(RTM_NEWRULE, 0, 1, as_bytes(&header));
+        request.attr_u32(FRA_PRIORITY, RULE_PRIORITY);
+        request.attr(FRA_PROTOCOL, &[OWNER + 1]);
+        let foreign = request.finish();
+        assert_eq!(parse_rule(&foreign[size_of::<NlMsgHdr>()..]).unwrap(), None);
+    }
+
+    #[test]
+    fn a_tagged_rule_of_another_shape_is_reported_as_it_is() {
+        // Whatever carries the tag is Flux's to delete, so it must be seen
+        // even when it is not something this build would write.
+        let header = FibRuleHdr {
+            family: libc::AF_INET as u8,
+            table: 99,
+            action: FR_ACT_TO_TBL,
+            ..FibRuleHdr::default()
         };
-        assert!(identity.matches(&filter));
-        let mut foreign = filter.clone();
-        foreign.chain = 7;
-        assert!(!identity.matches(&foreign));
-        let mut foreign = filter.clone();
-        foreign.flags_gen = Some(8);
-        assert!(!identity.matches(&foreign));
-        let mut foreign = filter;
-        foreign.unknown_attrs = true;
-        assert!(!identity.matches(&foreign));
+        let mut request = MessageBuilder::new(RTM_NEWRULE, 0, 1, as_bytes(&header));
+        request.attr_u32(FRA_PRIORITY, 100);
+        request.attr(FRA_PROTOCOL, &[OWNER]);
+        let message = request.finish();
+        assert_eq!(
+            parse_rule(&message[size_of::<NlMsgHdr>()..]).unwrap(),
+            Some(Rule {
+                family: Family::V4,
+                priority: 100,
+                table: 99,
+                uids: None,
+                transport: None,
+            })
+        );
+    }
+
+    #[test]
+    fn routes_round_trip_through_their_own_messages() {
+        let throw = Route {
+            table: TABLE,
+            dst: Prefix::V4(Ipv4Cidr::parse("10.0.0.0/8").unwrap()),
+            verdict: Verdict::Throw,
+        };
+        let local = Route {
+            table: TABLE,
+            dst: Prefix::default_of(Family::V6),
+            verdict: Verdict::Local {
+                dev: 77,
+                source: Some("2001:db8:1::5".parse().unwrap()),
+            },
+        };
+        for route in [throw, local] {
+            let (message, _) = route_message(RTM_NEWROUTE, NLM_F_REQUEST, 3, &route, false);
+            let payload = &message[size_of::<NlMsgHdr>()..];
+            assert_eq!(parse_route(payload).unwrap(), Some(route));
+        }
+    }
+
+    #[test]
+    fn a_local_route_is_host_scoped_and_a_delete_names_no_scope() {
+        let local = Route {
+            table: TABLE,
+            dst: Prefix::default_of(Family::V4),
+            verdict: Verdict::Local {
+                dev: 77,
+                source: Some(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 5))),
+            },
+        };
+        let (put, _) = route_message(RTM_NEWROUTE, NLM_F_REQUEST, 3, &local, false);
+        let header: RtMsg = read_struct(&put[size_of::<NlMsgHdr>()..]).unwrap();
+        assert_eq!(
+            (header.kind, header.scope, header.protocol, header.table),
+            (RTN_LOCAL, RT_SCOPE_HOST, OWNER, 0)
+        );
+        let kinds: Vec<u16> = attrs(body::<RtMsg>(&put))
+            .unwrap()
+            .iter()
+            .map(|attr| attr.kind)
+            .collect();
+        assert_eq!(kinds, [RTA_TABLE, RTA_DST, RTA_OIF, RTA_PREFSRC]);
+
+        let (del, _) = route_message(RTM_DELROUTE, NLM_F_REQUEST, 4, &local, true);
+        let header: RtMsg = read_struct(&del[size_of::<NlMsgHdr>()..]).unwrap();
+        assert_eq!(header.scope, RT_SCOPE_NOWHERE);
+    }
+
+    #[test]
+    fn a_dumped_default_route_has_no_destination_attribute() {
+        let header = RtMsg {
+            family: libc::AF_INET as u8,
+            protocol: OWNER,
+            kind: RTN_THROW,
+            ..RtMsg::default()
+        };
+        let mut message = MessageBuilder::new(RTM_NEWROUTE, 0, 1, as_bytes(&header));
+        message.attr_u32(RTA_TABLE, TABLE);
+        let bytes = message.finish();
+        assert_eq!(
+            parse_route(&bytes[size_of::<NlMsgHdr>()..]).unwrap(),
+            Some(Route {
+                table: TABLE,
+                dst: Prefix::default_of(Family::V4),
+                verdict: Verdict::Throw,
+            })
+        );
+    }
+
+    #[test]
+    fn a_route_of_another_owner_is_not_ours() {
+        let header = RtMsg {
+            family: libc::AF_INET as u8,
+            protocol: 3, // RTPROT_BOOT
+            kind: RTN_UNICAST,
+            ..RtMsg::default()
+        };
+        let bytes = MessageBuilder::new(RTM_NEWROUTE, 0, 1, as_bytes(&header)).finish();
+        assert_eq!(parse_route(&bytes[size_of::<NlMsgHdr>()..]).unwrap(), None);
+    }
+
+    #[test]
+    fn a_link_is_its_index_name_and_kind() {
+        let header = IfInfoMsg {
+            index: 42,
+            ..IfInfoMsg::default()
+        };
+        let mut message = MessageBuilder::new(RTM_NEWLINK, 0, 1, as_bytes(&header));
+        message.attr_cstr(IFLA_IFNAME, "v4-rmnet_data0");
+        message.begin_nested(IFLA_LINKINFO);
+        message.attr_cstr(IFLA_INFO_KIND, "tun");
+        message.end_nested();
+        let bytes = message.finish();
+        assert_eq!(
+            parse_link(&bytes[size_of::<NlMsgHdr>()..]).unwrap(),
+            Link {
+                ifindex: 42,
+                name: "v4-rmnet_data0".to_string(),
+                kind: Some("tun".to_string()),
+            }
+        );
     }
 }

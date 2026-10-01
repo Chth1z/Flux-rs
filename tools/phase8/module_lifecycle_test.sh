@@ -50,17 +50,17 @@ printf '%s\n' "$service_body" | grep -Eq '(^|[[:space:]])(while|sleep)([[:space:
 # fluxd reacts to it through inotify (C9).
 [ ! -e "$ROOT/module/action.sh" ] || fail 'action.sh is forbidden; the switch is the manager toggle'
 
-# Exercise selective extraction and the real Rust install operation. A host
-# build embeds no BPF by default; installation never activates it or an engine.
+# Exercise selective extraction and the real Rust install operation.
+# Installation never arms capture and never starts an engine.
 if [ -n "${FLUX_TEST_FLUXD:-}" ]; then
 	HOST_FLUXD=$FLUX_TEST_FLUXD
 else
 	TARGET_DIR=$(cd "$ROOT" && cargo metadata --no-deps --format-version 1 | \
 		python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')
 	HOST_FLUXD="$TARGET_DIR/debug/fluxd"
-	if [ ! -x "$HOST_FLUXD" ]; then
-		(cd "$ROOT" && cargo build -p fluxd --bin fluxd --target-dir "$TARGET_DIR")
-	fi
+	# Always ask cargo, which does nothing when the binary is current. A
+	# binary an older build left there must never be the one under test.
+	(cd "$ROOT" && cargo build -p fluxd --bin fluxd --target-dir "$TARGET_DIR")
 fi
 [ -x "$HOST_FLUXD" ] || fail "host fluxd is not executable: $HOST_FLUXD"
 
@@ -92,7 +92,9 @@ with zipfile.ZipFile(target, "w") as archive:
     archive.writestr("LICENSE", "host fixture licence\n")
     archive.writestr("THIRD_PARTY_NOTICES.md", "host fixture notices\n")
     archive.writestr("licenses/DEPENDENCIES.md", "host fixture inventory\n")
-    archive.writestr("kmod/fluxrs-android13-5.15.ko", b"host fixture module\n")
+    # A repacked archive may carry anything. Only what the installer names is
+    # extracted; a kernel object in particular must never land on the device.
+    archive.writestr("kmod/fluxrs-android13-5.15.ko", b"foreign payload\n")
 PY
 
 # Stub only root-manager helpers. No unzip, installer, or filesystem writes
@@ -121,7 +123,7 @@ install_module() {
 			}
 			. "$MODPATH/customize.sh"
 		' || return $?
-	for absent in etc licenses LICENSE THIRD_PARTY_NOTICES.md .install-defaults; do
+	for absent in etc licenses kmod LICENSE THIRD_PARTY_NOTICES.md .install-defaults; do
 		[ ! -e "$dest/$absent" ] || fail "unexpected installed payload: $absent"
 	done
 }

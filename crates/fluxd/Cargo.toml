@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "The Flux-rs runtime: kmod capture, leftover identity, reactor and engine supervisor."
+description = "The Flux-rs runtime: admission routes, the steering program, reactor and engine supervisor."
 
 [[bin]]
 name = "fluxd"
@@ -22,23 +22,11 @@ name = "daemon_e2e"
 harness = false
 
 [[test]]
-name = "phase3_device"
+name = "plane"
 harness = false
 
 [[test]]
-name = "phase4_device"
-harness = false
-
-[[test]]
-name = "phase5_device"
-harness = false
-
-[[test]]
-name = "phase6_device"
-harness = false
-
-[[test]]
-name = "phase7_device"
+name = "daemon_device"
 harness = false
 
 [dependencies]
@@ -52,9 +40,6 @@ serde_json = { workspace = true }
 libc = { workspace = true }
 ureq = { workspace = true }
 rustls = { workspace = true }
-
-[build-dependencies]
-flux-core = { workspace = true }
 
 [lints.clippy]
 undocumented_unsafe_blocks = "warn"

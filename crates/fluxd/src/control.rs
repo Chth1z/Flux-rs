@@ -403,7 +403,6 @@ mod tests {
         Response {
             ok: true,
             version: flux_core::VERSION.to_string(),
-            abi_magic: format!("{:#010X}", flux_core::abi::FLUX_ABI_MAGIC),
             state: State::Inactive,
             generation: 0,
             backoff_seconds: 0,
@@ -419,7 +418,6 @@ mod tests {
             capture: Default::default(),
             uplinks: vec![],
             counters: Counters::default(),
-            sysctl: Default::default(),
             warnings: vec![],
             hints: vec![],
             last_error: None,

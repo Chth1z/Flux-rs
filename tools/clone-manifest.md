@@ -46,15 +46,15 @@
 
 | 目录 | 支撑了什么 |
 |---|---|
-| `aosp-netd`、`aosp-Connectivity` | netd 的 `ip rule` 底线 10000、路由表偏移 1000、fwmark 位布局、netd 增删 `clsact`、AOSP TC 优先级占用、CLAT 是 `ARPHRD_NONE` |
+| `aosp-netd`、`aosp-Connectivity` | **现行数据面的平台事实**：netd 的 `ip rule` 底线 10000 与逐接口路由表、netd 初始化时 flush 所有非零优先级规则、netd 自己也用 `RTN_THROW`（蓝图 §3.1、§8.3）；cgroup 出口程序在 loopback 上豁免后台限制、按 socket UID 与接口计流量、25Q4 起的 loopback 访问检查（§2.2.3）。历史上还支撑过 fwmark 位布局、netd 增删 `clsact`、AOSP TC 优先级占用、CLAT 是 `ARPHRD_NONE`（已退役的 TC 数据面） |
 | `aosp-DnsResolver` | **D18 的源码链**：`fchown()` 把 DNS socket 归属改回 app |
 | `sing-box-official-1.13.19` | tproxy 合同四点逐行证实；全树零 `SO_REUSEPORT` |
-| `chizi-sing-box-ebpf-cilium` | 打补丁路线的对照（D19）；`TC_ACT_UNSPEC` 在 TCX 上同样必要；**LPM trie 在 6.6.0–6.6.46 的崩溃**（D20） |
-| `dae`、`honk` | TC → veth → `sk_assign` 原语；也反证了 `TC_ACT_OK` 在 Android 会遮挡系统 filter |
-| `asteriskd`、`bpf2socks` | 加载器加固清单；TC 槽位冲突的"fail closed"对照；legacy map 定义的适用边界 |
+| `chizi-sing-box-ebpf-cilium` | 打补丁路线的对照（D19）。历史：`TC_ACT_UNSPEC` 在 TCX 上同样必要、LPM trie 在 6.6.0–6.6.46 的崩溃（D20，现行数据面不建 trie） |
+| `dae`、`honk` | 自捕获排除的对照（§2.3）。历史：TC → veth → `sk_assign` 原语，也反证了 `TC_ACT_OK` 在 Android 会遮挡系统 filter |
+| `asteriskd`、`bpf2socks` | 加载器加固清单（§12.7）；「不 shell 出去调 `ip`」的反面对照（§12.8）。历史：TC 槽位冲突的 "fail closed" 对照 |
 | `Vector`、`NeoZygisk` | 发布工程与社区流程的研究样本；当前只采纳 GOV-7.1 与 §13 列出的最小路径，其余仍是候选 |
 | `Flux-original` | 订阅转换与节点精修的领域知识（URI 列表 → outbound、机场公告条目过滤、按地区分组）。**订阅已进入 0.9.5 范围**（C11，所有者 2026-08-30 确认），规范见 §28，本仓库是它的主要参考源 |
-| `kernel-src`、`gki` | §4 的内核机制清单与 config 核对；`v5.15/net/wireless/nl80211.c` 证实 `NL80211_CMD_GET_INTERFACE` 对已关联的 STATION 接口带 `NL80211_ATTR_SSID`（§29.2） |
+| `kernel-src`、`gki` | §4 的内核机制清单与 config 核对（现行数据面引用的 5.15 行号来自完整的 android13-5.15 树，不在这份按需抓取的集合里；蓝图开头写明了版本）；`v5.15/net/wireless/nl80211.c` 证实 `NL80211_CMD_GET_INTERFACE` 对已关联的 STATION 接口带 `NL80211_ATTR_SSID`（§29.2） |
 | `mihomo`、`tun2socks`、`hev-socks5-tunnel` | 反例：确认它们是 TUN/用户态栈方案，**没有 eBPF 数据面**，不必在那里花时间 |
 
 ## 引用规矩

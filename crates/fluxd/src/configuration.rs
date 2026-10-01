@@ -102,7 +102,7 @@ pub(crate) fn describe_selector_error(e: &SelectorError) -> String {
             format!("selector `{text}` is not `packageName` or `userId:packageName`")
         }
         SelectorError::UserIdOutOfRange(id) => {
-            format!("user id {id} is above {}", flux_core::abi::USER_ID_MAX)
+            format!("user id {id} is above {}", flux_core::selector::USER_ID_MAX)
         }
         SelectorError::AppIdOutOfRange(0) => "it runs as root, the same user the proxy engine \
              runs as; capturing it would feed the engine's own traffic back into itself, so no \
@@ -123,6 +123,5 @@ fn describe_cidr_error(e: &flux_core::cidr::CidrError) -> String {
         CidrError::HostBitsSet(text) => {
             format!("`{text}` has host bits set below the prefix length")
         }
-        CidrError::CapacityExceeded => "bypass capacity exceeded".to_string(),
     }
 }

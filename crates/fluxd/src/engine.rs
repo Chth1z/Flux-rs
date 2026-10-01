@@ -2,18 +2,16 @@
 //! §9.4 candidate switch and graceful stop.
 //!
 //! The engine is an **unmodified official release asset**, recorded in build-info.toml;
-//! Flux never patches it (blueprint §3.8, D19).
+//! Flux never patches it (blueprint §9.7, D19).
 //!
 //! Two ordering rules that are load-bearing, not style:
 //!
 //! * On a candidate switch the current generation file is **never renamed and
 //!   never overwritten**, so step 6 can always restart the old generation from
 //!   the exact bytes it was checked against (§9.4).
-//! * In later phases, `active = 0` is published **before** the old child is
-//!   terminated: kernels below 6.5 lack the unhashed-socket rejection in
-//!   `bpf_sk_assign()`, so ingress must stop assigning before the listener can
-//!   go away (§9.2, §9.4). Phase 2 has no data plane, so those reactor
-//!   transaction publish points are documented no-ops; their order is final.
+//! * Capture is withdrawn **before** the old child is terminated (§2.2.2,
+//!   §9.4). A flow admitted while no listener is registered is dropped, not
+//!   refused, so the routes that admit it must be gone first.
 //!
 //! Liveness is pidfd only. There is no heartbeat, no polling of any kind; the
 //! bounded readiness backoff exists only during candidate startup and dies
@@ -30,8 +28,9 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use flux_core::abi::{LISTEN_PORT_MAX, LISTEN_PORT_MIN, LISTEN_V4_STR, LISTEN_V6_STR};
-use flux_core::engine_config::{EngineConfigError, EngineParams};
+use flux_core::engine_config::{
+    EngineConfigError, EngineParams, LISTEN_PORT_MAX, LISTEN_PORT_MIN, LISTEN_V4, LISTEN_V6,
+};
 
 use crate::layout::Layout;
 use crate::netlink::sock_diag::{pid_owns_inode, SocketExpectation};
@@ -155,8 +154,8 @@ impl EngineCheck {
 
 /// How the engine is launched and which sockets prove it ready.
 ///
-/// Production uses the ABI listener addresses; tests substitute loopback so a
-/// fake engine can bind without `IP_TRANSPARENT` root privileges. This is
+/// Production uses the fixed listener addresses; tests substitute loopback so
+/// a fake engine can bind without `IP_TRANSPARENT` root privileges. This is
 /// parameterisation of the same code path, not a second implementation.
 #[derive(Debug, Clone)]
 pub struct EngineSpec {
@@ -173,23 +172,23 @@ pub struct EngineSpec {
 /// Environment overrides for the listener addresses. Test hooks with the same
 /// status as [`crate::layout::RUNTIME_ROOT_ENV`]: they let an integration test
 /// run the full daemon with a fake engine bound to loopback, where binding the
-/// ABI 198.18/16 addresses would need root. Production never sets them.
+/// production addresses would need root. Production never sets them.
 pub const LISTEN_V4_ENV: &str = "FLUX_LISTEN_V4";
 /// IPv6 counterpart of [`LISTEN_V4_ENV`].
 pub const LISTEN_V6_ENV: &str = "FLUX_LISTEN_V6";
 
 impl EngineSpec {
-    /// The production spec: module-shipped binary, ABI listener addresses
+    /// The production spec: module-shipped binary, fixed listener addresses
     /// (loopback overrides honoured only via the documented test hooks).
     pub fn product(layout: &Layout) -> Self {
         let listen_v4 = std::env::var(LISTEN_V4_ENV)
             .ok()
             .and_then(|s| s.parse().ok())
-            .unwrap_or_else(|| LISTEN_V4_STR.parse().expect("abi constant parses"));
+            .unwrap_or(LISTEN_V4);
         let listen_v6 = std::env::var(LISTEN_V6_ENV)
             .ok()
             .and_then(|s| s.parse().ok())
-            .unwrap_or_else(|| LISTEN_V6_STR.parse().expect("abi constant parses"));
+            .unwrap_or(LISTEN_V6);
         Self {
             binary: layout.engine_binary(),
             workdir: layout.root().to_path_buf(),
@@ -260,6 +259,9 @@ pub struct EngineChild {
     pub spawned_at: Instant,
     /// How many of the four sockets the last readiness pass verified.
     pub sockets_verified: u8,
+    /// Inodes of the four listeners, in slot order, once readiness has proven
+    /// this process owns all of them. What the steering program is given.
+    pub listeners: Option<[u32; 4]>,
 }
 
 /// Why an engine operation failed. `token()` yields the stable §24.2
@@ -774,6 +776,7 @@ pub fn spawn(
         output: out_read,
         spawned_at: Instant::now(),
         sockets_verified: 0,
+        listeners: None,
     })
 }
 
@@ -928,10 +931,12 @@ pub fn verify_listener_inodes(
         }
     }
     child.sockets_verified = verified;
-    if all_present && verified == 4 {
-        Ok(Readiness::Ready)
-    } else {
-        Ok(Readiness::Pending { verified })
+    match inodes {
+        [Some(tcp4), Some(udp4), Some(tcp6), Some(udp6)] if all_present && verified == 4 => {
+            child.listeners = Some([tcp4, udp4, tcp6, udp6]);
+            Ok(Readiness::Ready)
+        }
+        _ => Ok(Readiness::Pending { verified }),
     }
 }
 

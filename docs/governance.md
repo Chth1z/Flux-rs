@@ -69,7 +69,7 @@
 
 ### GOV-2.4 「无先例」要显式写下来
 
-查过同类项目、确认某个做法没人做过，**要在文档里写明**。宁可知道没有先例（于是自己承担风险、加倍验证），也不要以为有人解决过。动态选 TC pref、执行存活验证、TCX 相对定位的检索记录见 `history/review-log.md` §0.5；当前合同见 §8.5。
+查过同类项目、确认某个做法没人做过，**要在文档里写明**。宁可知道没有先例（于是自己承担风险、加倍验证），也不要以为有人解决过。现行的无先例项是「策略路由做准入 + `sk_lookup` 导向」这个组合，检索记录见 `history/review-log.md` §0.6.75；动态选 TC pref、执行存活验证、TCX 相对定位那三项随 TC 数据面退役，记录仍在 §0.5。
 
 ---
 
@@ -114,17 +114,17 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 ```
 
-Android-only Phase 3–8 suite 按对应 env flag/脚本在设备上执行，且必须通过 cleanup/residual check。适用门禁全绿才提交或合并。`clippy` 的告警不允许用 `#[allow]` 绕过，除非在同一处写清为什么这条规则在这里不适用。
+数据面还有两道门，都以 root 运行（§15.1）：`FLUX_PLANE_TEST=netns` 在自建的网络命名空间里跑 `crates/fluxd/tests/plane.rs`，Linux 主机与 CI 都跑；设备上由 `tools/phase0/device-suites.sh` 跑 `plane` 与 `daemon_device` 两个套件，结束时必须没有任何带 Flux 标记的规则、路由或锚残留。适用门禁全绿才提交或合并。`clippy` 的告警不允许用 `#[allow]` 绕过，除非在同一处写清为什么这条规则在这里不适用。
 
-### GOV-4.2 改了 ABI 之后
+### GOV-4.2 改了数据面之后
 
-活着的数据面 ABI：`kmod/fluxrs.h` 是唯一真相源，`crates/flux-core/src/kmod_uapi.rs` 是手写镜像。改任何一边必须：
+Flux 没有私有内核 ABI（§6）：导向程序与它用的 map 由同一份 Rust 常量在同一个进程里生成，不存在需要两边对齐的头文件，也就不存在核对工具。取代「两边同步」的是三条：
 
-1. 同步另一边。
-2. 结构布局或 ioctl 号变了 → 同步改镜像；没有独立 magic，ioctl 号就是契约。
-3. `cargo xtask abi-check` 必须用 clang 核对两边的 size/offset 与 ioctl 常量。`kmod_uapi.rs` 里另有单元测试守住镜像侧。真正的跨语言证据在 `abi-check`，不在镜像文件里。
+1. **程序的每一处改动先过宿主测试。** `flux-core/src/steer.rs` 里的解释器对寄存器、指针与 socket 引用的要求与 verifier 一样严；「不是 Flux 的流一律放行」必须对每一类流成立。
+2. **再过真实 verifier。** netns 套件在开发机内核上加载真实程序；设备套件在 5.15 基线上加载。**新内核通过不代表 5.15 通过**（§7.5.1 第 9 条），设备那一次不能省。
+3. **规则与路由的改动先过转移性质测试**（§10.5）：任何一次写入都不得让任何一条流得到「既不是旧也不是新」的判决。改了 `admission::transition` 而没让那条测试先红一次，等于没测。
 
-leftover 分类器身份仍以 `bpf/include/flux_abi.h` 为真相源，`crates/flux-core/src/abi.rs` 是手写镜像。改 leftover 布局必须 bump `FLUX_ABI_MAGIC`。`abi-check` 同时核对这一对。关系型不变量（`Counter::MAX <= COUNTER_SLOTS`、ringbuf 页对齐、handle 互异）仍写成 `abi.rs` 的编译期 `const _: ()`。
+内核里对象的身份只有一个常量：协议标记 202（`admission::OWNER`）。改它等于放弃对旧对象的所有权，必须同时说明旧对象由谁清。
 
 ### GOV-4.3 提交实测结果之前
 
@@ -200,7 +200,7 @@ Phase 0 的目的就是**证伪**。断言失败是它在工作，不是事故�
 | **精确归档 allowlist** | `xtask/src/package.rs` 从 §13.1 的发行清单构造归档；安装按职责选择提取的文件 | 避免工作区文件意外进入发行包；发行材料不自动成为设备运行依赖 |
 | **归档级 SHA-256** | 发布物生成 `SHA256SUMS`；engine 资产核对上游发布的 size + SHA-256，实际版本与摘要写入 `build-info.toml` | 校验本次输入，不限制下次解析的依赖版本；不生成包内逐文件 sidecar |
 | **最小安装检查** | `customize.sh` 检查 payload、arm64、5.15 courtesy floor，并识别 Magisk/KernelSU/APatch；真实能力留给 activation 操作验证 | 避免用管理器版本字符串猜测内核能力 |
-| **构建标识进入诊断面** | `fluxd version`、`bugreport` 与模块元数据提供版本、ABI 与构建信息 | 用户改名后仍能从运行产物确认身份 |
+| **构建标识进入诊断面** | `fluxd version`、`bugreport` 与模块元数据提供版本与构建提交 | 用户改名后仍能从运行产物确认身份 |
 | **`panic = "abort"`** | 已在 `Cargo.toml` | daemon 不带着可能损坏的内部状态继续运行 |
 
 ### GOV-7.2 以后再说

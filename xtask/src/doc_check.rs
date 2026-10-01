@@ -13,14 +13,11 @@
 //!    rule was written: `ux.md` numbered itself §1–§8 against the blueprint's
 //!    §1–§8, `philosophy.md` did the same, and a citation to a philosophy §8
 //!    outlived the section it named.
-//! 4. `flux_abi.h`'s `FLUX_SEC_*` and `abi.rs`'s `SEC_*` agree byte-for-byte
-//!    and every section name is in the set measured usable on the baseline
-//!    device (`docs/history/phase0.md` §16.8.2).
-//! 5. The overturn numbering in `docs/history/review-log.md` is continuous
+//! 4. The overturn numbering in `docs/history/review-log.md` is continuous
 //!    and consistent with the total the blueprint claims (the count once
 //!    existed in three contradictory versions: 5, 7 and 8).
 
-use crate::{cdefs, util};
+use crate::util;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
@@ -31,7 +28,6 @@ pub fn run() -> Result<(), String> {
     let map = check_chapter_map(&root, &mut failures)?;
     check_links(&root, &mut failures)?;
     check_identifiers(&root, &map, &mut failures)?;
-    check_sections(&root, &mut failures)?;
     check_overturns(&root, &mut failures)?;
     let commands = check_xtask_commands(&root, &mut failures)?;
     println!("doc-check: commands — {commands} `cargo xtask` citations resolved");
@@ -589,7 +585,7 @@ const R09X_GRAMMAR_FILES: [&str; 2] = ["xtask/src/fidelity.rs", "xtask/src/doc_c
 /// indirection the fold removed.
 fn check_code_citations(root: &Path, failures: &mut Vec<String>) -> Result<usize, String> {
     let mut checked = 0usize;
-    for dir in ["crates", "bpf", "module", "xtask", "tools"] {
+    for dir in ["crates", "module", "xtask", "tools"] {
         let mut files = Vec::new();
         collect_source(&root.join(dir), &mut files)?;
         for file in files {
@@ -682,6 +678,11 @@ fn check_agents_budget(root: &Path, failures: &mut Vec<String>) -> Result<usize,
 /// audit found CI calling a task that had been deleted while documents listed
 /// others that had been retired — the kind of drift that stays invisible until
 /// someone copies the command.
+///
+/// A record is the exception: `docs/history/` is append-only and the changelog
+/// describes past releases, so both may name a task in
+/// [`crate::RETIRED_TASKS`]. Nothing else may, and nothing at all may name a
+/// task that never existed.
 fn check_xtask_commands(root: &Path, failures: &mut Vec<String>) -> Result<usize, String> {
     let mut sources = collect_checked_markdown(root)?;
     let workflows = root.join(".github/workflows");
@@ -698,13 +699,18 @@ fn check_xtask_commands(root: &Path, failures: &mut Vec<String>) -> Result<usize
     let mut checked = 0usize;
     for source in &sources {
         let text = util::read_text(source)?;
-        let shown = source.strip_prefix(root).unwrap_or(source).display();
+        let shown = source
+            .strip_prefix(root)
+            .unwrap_or(source)
+            .display()
+            .to_string()
+            .replace('\\', "/");
         for (idx, line) in text.lines().enumerate() {
             for name in cited_xtask_tasks(line) {
                 checked += 1;
-                if !crate::TASKS.contains(&name.as_str()) {
+                if let Some(problem) = task_citation_problem(&shown, &name) {
                     failures.push(format!(
-                        "{shown}:{}: `cargo xtask {name}` is not a task",
+                        "{shown}:{}: `cargo xtask {name}` {problem}",
                         idx + 1
                     ));
                 }
@@ -712,6 +718,18 @@ fn check_xtask_commands(root: &Path, failures: &mut Vec<String>) -> Result<usize
         }
     }
     Ok(checked)
+}
+
+/// What is wrong with `file` naming the task `name`, if anything.
+fn task_citation_problem(file: &str, name: &str) -> Option<&'static str> {
+    if crate::TASKS.contains(&name) {
+        return None;
+    }
+    if !crate::RETIRED_TASKS.contains(&name) {
+        return Some("is not a task");
+    }
+    let record = file.starts_with("docs/history/") || file == "CHANGELOG.md";
+    (!record).then_some("was retired; only docs/history/ and CHANGELOG.md may still name it")
 }
 
 /// Task names following `cargo xtask` on one line.
@@ -791,94 +809,7 @@ fn link_targets(line: &str) -> Vec<&str> {
     targets
 }
 
-// ------------------------------------------------- 4. ELF section names
-
-/// The section names measured loadable AND attachable via legacy `tc` on the
-/// baseline device (`docs/history/phase0.md` §16.8.2). `action` loads
-/// but selects `SCHED_ACT` and cannot attach, so it is deliberately absent.
-const USABLE_SECTIONS: [&str; 5] = ["tc", "classifier", "tc/ingress", "tc/egress", "tcx/egress"];
-
-/// `FLUX_SEC_<X>` in the header and `SEC_<X>` in `abi.rs` must be the same
-/// set of suffixes with byte-identical values, all inside [`USABLE_SECTIONS`].
-fn check_sections(root: &Path, failures: &mut Vec<String>) -> Result<(), String> {
-    let header_path = root.join("bpf/include/flux_abi.h");
-    let header = util::read_text(&header_path)?;
-    let mut c_side: BTreeMap<String, String> = BTreeMap::new();
-    for define in cdefs::parse_defines(&header) {
-        if let Some(suffix) = define.name.strip_prefix("FLUX_SEC_") {
-            match define.string_value {
-                Some(value) => {
-                    c_side.insert(suffix.to_string(), value);
-                }
-                None => failures.push(format!(
-                    "flux_abi.h:{}: {} is not a string define",
-                    define.line, define.name
-                )),
-            }
-        }
-    }
-
-    let abi_path = root.join("crates/flux-core/src/abi.rs");
-    let abi = util::read_text(&abi_path)?;
-    let mut rust_side: BTreeMap<String, String> = BTreeMap::new();
-    for (idx, line) in abi.lines().enumerate() {
-        let Some(rest) = line.trim_start().strip_prefix("pub const SEC_") else {
-            continue;
-        };
-        let Some((name, tail)) = rest.split_once(':') else {
-            continue;
-        };
-        let value = tail
-            .split_once('"')
-            .and_then(|(_, v)| v.split('"').next())
-            .map(str::to_string);
-        match value {
-            Some(value) => {
-                rust_side.insert(name.trim().to_string(), value);
-            }
-            None => failures.push(format!(
-                "crates/flux-core/src/abi.rs:{}: SEC_{rest} has no string literal",
-                idx + 1
-            )),
-        }
-    }
-
-    for (suffix, value) in &c_side {
-        match rust_side.get(suffix) {
-            None => failures.push(format!(
-                "flux_abi.h has FLUX_SEC_{suffix} but abi.rs has no SEC_{suffix}"
-            )),
-            Some(rust_value) if rust_value != value => failures.push(format!(
-                "FLUX_SEC_{suffix} is \"{value}\" in flux_abi.h but SEC_{suffix} is \
-                 \"{rust_value}\" in abi.rs"
-            )),
-            Some(_) => {}
-        }
-        if !USABLE_SECTIONS.contains(&value.as_str()) {
-            failures.push(format!(
-                "FLUX_SEC_{suffix} = \"{value}\" is outside the measured-usable set \
-                 {USABLE_SECTIONS:?} (phase0.md §16.8.2)"
-            ));
-        }
-    }
-    for suffix in rust_side.keys() {
-        if !c_side.contains_key(suffix) {
-            failures.push(format!(
-                "abi.rs has SEC_{suffix} but flux_abi.h has no FLUX_SEC_{suffix}"
-            ));
-        }
-    }
-    if c_side.is_empty() {
-        failures.push("flux_abi.h contains no FLUX_SEC_* defines at all".into());
-    }
-    println!(
-        "doc-check: sections — {} FLUX_SEC_*/SEC_* pairs identical and inside the usable set",
-        c_side.len()
-    );
-    Ok(())
-}
-
-// ------------------------------------------------ 5. overturn numbering
+// ------------------------------------------------ 4. overturn numbering
 
 /// Cross-check every overturn count the documentation states:
 ///
@@ -1123,6 +1054,26 @@ mod tests {
         assert!(cited_sections("no sections").is_empty());
         // A lone sign with no number is prose, not a citation.
         assert!(cited_sections("the § symbol").is_empty());
+    }
+
+    #[test]
+    fn a_retired_task_may_be_named_by_a_record_and_by_nothing_else() {
+        assert_eq!(
+            task_citation_problem("docs/guide/dev-setup.md", "package"),
+            None
+        );
+        assert_eq!(
+            task_citation_problem("docs/history/handoff-batch-a.md", "abi-check"),
+            None
+        );
+        assert_eq!(task_citation_problem("CHANGELOG.md", "btf-check"), None);
+        assert!(task_citation_problem("docs/spec/blueprint.md", "abi-check").is_some());
+        assert!(task_citation_problem(".github/workflows/verify.yml", "btf-check").is_some());
+        // A record does not get to invent a task that never existed.
+        assert_eq!(
+            task_citation_problem("docs/history/review-log.md", "no-such-task"),
+            Some("is not a task")
+        );
     }
 
     #[test]

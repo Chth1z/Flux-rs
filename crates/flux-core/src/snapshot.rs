@@ -1,4 +1,4 @@
-//! Completeness evidence for kernel dumps (blueprint §8.5, §10.5).
+//! Completeness evidence for kernel dumps (blueprint §8.9.8, §10.5).
 //!
 //! An incomplete dump cannot become a [`TrustedSnapshot`]. "Not seen" is not
 //! "absent": two incomplete-but-equal views are not a deletion permit.

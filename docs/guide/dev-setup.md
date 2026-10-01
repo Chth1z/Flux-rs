@@ -9,15 +9,15 @@
 | 层 | 能跑 | 跑不了 |
 |---|---|---|
 | Windows 主机 | `cargo fmt`、`flux-core` 与 `xtask` 的全部单测、`fluxd --bin` 的宿主安全子集、`cargo xtask doc-check` | 任何 `fluxd` 的 Linux 代码、集成测试、aarch64 类型检查（`ring` 要交叉编译器） |
-| WSL / Linux | 上面全部，加 `cargo clippy --workspace -D warnings`、`cargo test --workspace`（含两套 fake-engine 集成套件）、aarch64 clippy、BPF 编译、`abi-check` / `btf-check` / `template-check`、`verify-package`、shellcheck、模块生命周期测试 | Phase 3–7 真机套件、nl80211 路径（WSL 内核没有 cfg80211） |
-| 真机（adb + root） | Phase 3–7 套件、`../plan/device-regression-0.9.5.md` 的整张表 | — |
+| WSL / Linux | 上面全部，加 `cargo clippy --workspace -D warnings`、`cargo test --workspace`（含两套 fake-engine 集成套件）、**以 root 在网络命名空间里跑真实数据面**（`plane` 套件）、aarch64 clippy、`template-check`、`verify-package`、shellcheck、模块生命周期测试 | 5.15 的 verifier、Android 的 netd 与 SELinux、nl80211 路径（WSL 内核没有 cfg80211） |
+| 真机（adb + root） | `plane` 与 `daemon_device` 两个设备套件，官方 sing-box | — |
 
-**Windows 的绿色不能替代 Linux CI，两者都不能替代真机**（§15.1）。
+**Windows 的绿色不能替代 Linux CI，两者都不能替代真机**（§15.1）。数据面尤其如此：导向程序在 6.x 内核上通过 verifier，不代表它在 5.15 上通过（§7.5.1 第 9 条）。
 
 ## Windows 主机
 
 1. 装 rustup。`rust-toolchain.toml` 跟随 `stable` 通道，包含 `rustfmt`、`clippy`、`aarch64-linux-android` target；不固定 Rust 版本。用 `rustup update stable` 更新已安装的通道。Cargo 依赖没有版本上界，`Cargo.lock` 是不提交的本地解析结果；已有工作区用 `cargo update` 更新依赖。
-2. 装 Git。仓库文件一律 LF、无 BOM；`.gitattributes` 已对脚本、`module/**`、BPF 源与 lock 文件强制 `eol=lf`。
+2. 装 Git。仓库文件一律 LF、无 BOM；`.gitattributes` 已对全部文本强制 `eol=lf`。
 3. 装 `rg`（ripgrep）。文档与代码里的章节引用靠它查。
 4. **不要用 PowerShell 读写含中文的文件**——5.1 版按 GBK 解释无 BOM 文件，写会毁字、读会数错行。用编辑器或 `rg`；`.ps1` 脚本保持纯 ASCII。提交说明用 `git commit -F <file>`，PowerShell 没有 heredoc。
 
@@ -36,24 +36,20 @@ cargo xtask doc-check
 ```sh
 # Rust：与 Windows 侧同一份 rust-toolchain.toml 生效
 curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
-# BPF 编译与 ABI 核对：带 bpf 后端的 clang；libbpf 头文件只用其 header-only 子集
-sudo apt-get install -y clang llvm libbpf-dev
-# clang -target bpf 不搜 x86_64 的多架构 include 目录，<linux/types.h> 找不到 <asm/types.h>
-sudo ln -sfn /usr/include/x86_64-linux-gnu/asm /usr/include/asm
 # 其余门禁工具
-sudo apt-get install -y shellcheck unzip curl bpftool
+sudo apt-get install -y shellcheck unzip curl iproute2
 ```
 
-`bpftool` 只用于验证器门（`bpftool prog loadall`）；Ubuntu 的 `/usr/sbin/bpftool` 在 WSL 内核上通常能用。开发 CI 从上游获取当前版本构建；发行工作流改读 freeze 清单里的 tag。本机不必装与 CI 相同的版本。
+**不需要 clang、libbpf 或 bpftool。** 构建里没有 C：导向程序是 `flux-core` 用 Rust 逐条指令组出来的（§12），宿主测试用同一个 crate 里的解释器检查它，真实内核里的 verifier 由 `plane` 套件去碰。
 
-**NDK**：Android 交叉构建使用 `ANDROID_NDK_HOME` 指向的安装，需提供 API 31 的 arm64 编译器；不检查固定修订号。开发 CI 获取最新稳定版；发行 CI 使用 freeze 清单里的修订。本机使用自己安装的版本。例如本机已有目录如下，按实际安装路径修改：
+**NDK**：Android 交叉构建使用 `ANDROID_NDK_HOME` 指向的安装，需提供 API 31 的 arm64 编译器（`ring` 要编译器，Rust 要 linker）；不检查固定修订号。开发 CI 获取最新稳定版；发行 CI 使用 freeze 清单里的修订。本机使用自己安装的版本。例如本机已有目录如下，按实际安装路径修改：
 
 ```sh
 export ANDROID_NDK_HOME=$HOME/Android/Sdk/ndk/27.3.13750724
 export PATH="$HOME/.cargo/bin:$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin:$PATH"
 ```
 
-顺序有讲究：`~/.cargo/bin` 在前（非登录 shell 不 source `~/.cargo/env`），NDK 的 clang 在后，别让它遮住宿主的 clang——BPF 目标要用宿主那个。`.cargo/config.toml` 已把 `aarch64-linux-android` 的 linker 指向 `aarch64-linux-android31-clang`，PATH 对了就能找到。
+`~/.cargo/bin` 放在前面：非登录 shell 不 source `~/.cargo/env`。`.cargo/config.toml` 已把 `aarch64-linux-android` 的 linker 指向 `aarch64-linux-android31-clang`，PATH 对了就能找到。
 
 **target 目录**：从 WSL 构建 `/mnt/d` 上的仓库时，用 `CARGO_TARGET_DIR=/tmp/flux-linux`（Linux）和 `/tmp/flux-android`（aarch64），避免和 Windows 的 `target/` 互相覆盖，也避开跨文件系统的构建开销。`verify-package` 同样尊重该设置；它在解析出的目标目录下创建两个独立、全新的构建目录，完成后只清理自己创建的目录。
 
@@ -65,17 +61,25 @@ CARGO_TARGET_DIR=/tmp/flux-linux   cargo clippy --workspace --all-targets -- -D 
 CARGO_TARGET_DIR=/tmp/flux-linux   cargo test --workspace
 CARGO_TARGET_DIR=/tmp/flux-android cargo clippy -p fluxd --target aarch64-linux-android --all-targets -- -D warnings
 shellcheck --shell=sh --severity=warning module/*.sh
-sh tools/phase8/module_lifecycle_test.sh
+CARGO_TARGET_DIR=/tmp/flux-linux   sh tools/phase8/module_lifecycle_test.sh
 ```
 
-`cargo test --workspace` 里 `daemon_e2e` 与 `engine_lifecycle` 会真的起一个 `fluxd daemon`（测试二进制自己冒充 sing-box），跑完应无残留：`pgrep -a fluxd` 为空。未设 `FLUX_PHASE{3..7}_DEVICE_TEST=1` 时 Phase 3–7 只打印 `skipped`。
+最后一行也要带上 target 目录：这个测试会自己 `cargo build` 一个宿主 `fluxd` 来跑真实的安装流程，不带就会建到 Windows 的 `target/` 里去。
 
-BPF 与 leftover 分类器 CI（不是日用/`package` 前提）：
+`cargo test --workspace` 里 `daemon_e2e` 与 `engine_lifecycle` 会真的起一个 `fluxd daemon`（测试二进制自己冒充 sing-box），跑完应无残留：`pgrep -a fluxd` 为空。这两套不需要 root，也不碰内核里的数据面。`plane` 与 `daemon_device` 在没设对应环境变量时只打印 `skipped`。
+
+**数据面，在自己造的网络命名空间里**（需要 root 和 `/dev/net/tun`）：
 
 ```sh
-cargo xtask abi-check        # clang 核对 fluxrs.h 与 leftover flux_abi.h
-cargo xtask btf-check        # 手写 BTF 对照 clang 的 .BTF（需 FLUX_BUILD_BPF 的 clang）
-FLUX_BUILD_BPF=1 cargo build -p fluxd --bin fluxd   # 编译 leftover 分类器对象，供 verifier
+CARGO_TARGET_DIR=/tmp/flux-linux cargo test -p fluxd --test plane --no-run
+sudo env FLUX_PLANE_TEST=netns /tmp/flux-linux/debug/deps/plane-<hash>
+```
+
+套件先 `unshare` 进一个新的网络命名空间，在里面造一条假上行，然后做产品做的每一件事：加载并挂上导向程序、写规则与路由、建锚，再用真实的 socket 断言内核把谁交给了谁。命名空间之外什么都不碰，进程退出后什么都不剩。最后一行是 `PLANE_OK`。CI 的 `verify.yml` 跑的是同一个二进制。
+
+其余任务：
+
+```sh
 cargo xtask template-check   # 官方 sing-box 校验默认模板
 cargo xtask freeze           # 写出 dist/freeze/；发行重建只消费这份清单
 cargo xtask verify-package   # 两次干净交叉构建，字节一致才算过；产物在 dist/
@@ -85,16 +89,30 @@ cargo xtask verify-package   # 两次干净交叉构建，字节一致才算过�
 
 ## 真机
 
-- 设备须 root（Magisk / KernelSU / APatch），内核 ≥ 5.15，arm64。全部实测结论目前来自一台 SM-S9180 / 5.15.211 / KernelSU；**第二台不同 SoC、不同 OEM 的设备是最缺的验证资源**（GOV-2.2）。
+- 设备须 root（Magisk / KernelSU / APatch），内核 ≥ 5.15，arm64。全部实测结论目前来自一台 SM-S9180 / 5.15.211 / KernelSU，而且那台机器跑的是第三方构建的内核；**一台 stock GKI 内核的设备是最缺的验证资源**（GOV-2.2，§20 第 15 条）。
 - Windows 侧装 platform-tools，`adb devices` 能看到设备；shell 命令用 `adb shell su -c '...'`。
 - 装卸模块、重启、开关 VPN 都是改所有者日用机的持久状态，**先取得授权**（GOV-1.2）。
-- Phase 3–7 套件用 `FLUX_PHASE{3..7}_DEVICE_TEST=1` 门控，测的是唯一 `LOCAL_OUT` 路径。与运行中的实例冲突：先 `fluxd disable`。Phase 3：无 `flxrs*` / pref 100 / table 20260，有 `/dev/fluxrs` 且 `steal_ready`。Phase 5：`SET_BYPASS` 四分组。Phase 6：origdst、UDP GSO、官方 sing-box。Phase 7：世代恢复与 SIGKILL 后 Direct（`GET_STATUS`），不以 leftover veth 缺席当成功。跑完残留检查为空，再 `fluxd enable`。`tools/phase0/device-phase-suites.sh` 按这个顺序执行。
-- 完整回归步骤见 `../plan/device-regression-0.9.5.md`。
+- 两个设备套件的构建与运行：
+
+  ```sh
+  # WSL：交叉构建 fluxd 与两个套件，产物在 scratch/device/
+  sh tools/phase0/build-android.sh
+  ```
+
+  ```
+  adb shell mkdir -p /data/local/tmp/flux
+  adb push scratch/device/fluxd scratch/device/plane scratch/device/daemon_device tools/phase0/device-suites.sh /data/local/tmp/flux/
+  adb shell su -c 'sh /data/local/tmp/flux/device-suites.sh'
+  ```
+
+  脚本的开头写明了它碰什么：只碰带 Flux 标记的规则、路由、锚与导向程序，只用一个没有任何包持有的探测 UID，目的地址只用文档保留前缀。产品 daemon 在运行时它会先 `fluxd stop`，结束或中断时原样拉起；它不改 `disable` 开关。`plane` 测内核里的每一条边界；`daemon_device` 用设备上已安装的官方 sing-box 走完整的 daemon 生命周期。全部通过时最后一行是 `DEVICE_SUITES_OK`，并且内核里没有任何 Flux 的对象残留。
+- 只读地看一台设备的现状（规则、表、netfilter、BPF 挂载点、sysctl）：`tools/phase0/observe.sh`。它不写任何东西，输出默认脱敏。
+- 把结果存进仓库之前先按 GOV-4.3 审一遍：不留序列号、地址、SSID、包名之外的身份信息。
 
 ## `scratch/`
 
-仓库根下的 `scratch/` 被 gitignore：存机场订阅链接、含凭据的设备配置、一次性脚本。**永远不要 `git add` 它，不要把它的内容引进任何文档。**
+仓库根下的 `scratch/` 被 gitignore：存机场订阅链接、含凭据的设备配置、一次性脚本、交叉构建出的设备二进制。**永远不要 `git add` 它，不要把它的内容引进任何文档。**
 
 ## 发布
 
-发布只由签名的 `v*` tag 触发（`.github/workflows/release.yml`），tag 去掉 `v` 后必须等于 `Cargo.toml` 的 `[workspace.package] version`。tag 树里必须带 `dist/freeze/`（`cargo xtask freeze` 的产物）。签名密钥归所有者，不在任何机器的仓库目录里。发布前的十四条门禁见 `../spec/blueprint.md` §20。
+发布只由签名的 `v*` tag 触发（`.github/workflows/release.yml`），tag 去掉 `v` 后必须等于 `Cargo.toml` 的 `[workspace.package] version`。tag 树里必须带 `dist/freeze/`（`cargo xtask freeze` 的产物）。签名密钥归所有者，不在任何机器的仓库目录里。发布前的门禁见 `../spec/blueprint.md` §20。

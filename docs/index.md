@@ -59,13 +59,13 @@
 | §3 | Android 平台事实 | `spec/blueprint.md` |
 | §4 | 内核机制依赖清单 | `spec/blueprint.md` |
 | §5 | crate 与模块结构 | `spec/blueprint.md` |
-| §6 | BPF ABI | `spec/blueprint.md` |
+| §6 | BPF 对象（map 集；无私有 ABI） | `spec/blueprint.md` |
 | §7 | 数据面算法 | `spec/blueprint.md` |
 | §8 | 网络对象与所有权 | `spec/blueprint.md` |
 | §9 | sing-box 集成 | `spec/blueprint.md` |
 | §10 | 控制面 | `spec/blueprint.md` |
 | §11 | 配置与持久状态 | `spec/blueprint.md` |
-| §12 | BPF 构建与最小加载器 | `spec/blueprint.md` |
+| §12 | 导向程序的加载器 | `spec/blueprint.md` |
 | §13 | 模块封装与构建 | `spec/blueprint.md` |
 | §14 | 性能与能效预算 | `spec/blueprint.md` |
 | §15 | 验证策略 | `spec/blueprint.md` |
@@ -94,8 +94,8 @@
 |---|---|
 | 产品合同 | `spec/blueprint.md`，唯一一份 |
 | 技术决策的判据 | `philosophy.md` |
-| 活着的数据面 ABI | `../kmod/fluxrs.h`（`crates/flux-core/src/kmod_uapi.rs` 是手写镜像；size/offset/ioctl 由 `cargo xtask abi-check` 用 clang 的 `_Static_assert` 核对） |
-| leftover 分类器身份 | `../bpf/include/flux_abi.h`（`crates/flux-core/src/abi.rs` 是手写镜像；`FLUX_ABI_MAGIC`；`abi-check` 同时核对） |
+| 准入对象（规则优先级、表号、所有权标记、锚名、容量） | `../crates/flux-core/src/admission.rs` 的常量。没有私有内核 ABI（§6） |
+| 导向程序与 map 形状 | `../crates/flux-core/src/steer.rs`：程序与 map 由同一份常量在同一进程里生成 |
 | engine 资产选择 | 上游最新稳定发布，解析规则在 §9.7；包内 `build-info.toml` 记录本次实际结果 |
 | 实测数据 | `../tools/phase0/results/`，只增不改 |
 | 研究引用的第三方源码 | `../tools/clone-manifest.md` + `../tools/reclone.sh` 重建 `clone/` |

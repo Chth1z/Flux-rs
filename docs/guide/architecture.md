@@ -6,25 +6,28 @@
 
 ## 形状
 
+**准入是一条路由。** 一条流要不要进代理，由内核自己的策略路由在它问「这个目的地怎么走」的那一刻决定。Flux 不在包的路径上放任何东西。
+
 ```text
 ┌──────────────────────────────────────────────────────────────┐
 │ 被选中的 app                                                  │
 └───────────────────────────┬──────────────────────────────────┘
-                            │ connect() / sendmsg()
+                            │ connect() / sendmsg()：内核查路由
 ┌───────────────────────────▼──────────────────────────────────┐
-│ NF_INET_LOCAL_OUT（GKI 代 fluxrs.ko）                         │
-│   sk_uid 二分；命中后再看旁路前缀 / 本机地址                   │
-│                                                               │
-│   未选中 / 旁路 / live=0 ──────────────► NF_ACCEPT（直连）     │
-│   选中 ────────────────────────────────► NF_STOLEN            │
+│ 策略路由（内核自己的规则表与 FIB）                              │
+│      0:  local 表 —— 目的是本机地址，到此为止                   │
+│   9000:  uidrange A-B ipproto tcp|udp → 表 20260     ← Flux    │
+│            throw <保留前缀 / 用户列出的直连前缀>  → 往下走      │
+│            local default dev flux0 src <上行地址> → 本机交付   │
+│  10000+: netd 的规则 —— Android 原本的答案                     │
 └───────────────────────────┬──────────────────────────────────┘
-                            │ workqueue（离开 LOCAL_OUT 栈）
-                            │ GSO → skb_gso_segment；linearize → skb_gso_reset
-                            │ checksum → scrub → loopback 本机 dst → nf_tproxy
+                            │ 判给本机的包走 loopback，头部一个字节不动
 ┌───────────────────────────▼──────────────────────────────────┐
-│ ip_local_deliver / ip6_input                                  │
-│   TCP SYN / UDP ─► 赋给官方 TPROXY listener                   │
-│   已建立 TCP ───► 内核按原四元组找到已 accept 的子套接字       │
+│ socket 查找处的 sk_lookup 程序 flux_steer                      │
+│   目的不是本机地址 ∧ 源是本机地址 → 这是 Flux 判进来的流        │
+│       slot 里有监听 socket → 交给它                            │
+│       slot 是空的          → 这条流得不到任何 socket，计数     │
+│   其它一切 → 放行，内核照常查找                                 │
 └───────────────────────────┬──────────────────────────────────┘
                             │
 ┌───────────────────────────▼──────────────────────────────────┐
@@ -32,33 +35,43 @@
 └──────────────────────────────────────────────────────────────┘
 ```
 
-没有 veth，没有物理口 TC 捕获，没有 pref 100 / table 20260。`[interfaces]` 已从 schema 删除，出现即解析失败。冷启动仍按身份删 leftover `flxrs*` / `flx_` 过滤，因为用户会从旧 ZIP 升级。
+内核里属于 Flux 的东西只有三样，每一样的生死都绑在 daemon 持有的描述符或一个标记上：
+
+| 对象 | 是什么 | 归属怎么认 |
+|---|---|---|
+| **准入** | 每段选中 UID 四条规则（两个地址族 × TCP/UDP），外加一张表：`throw` 表示「不归我管，往下走」，`local` 表示「交给本机」 | 每条规则与路由都带协议标记 202。Flux 只删内核报告带这个标记的对象，不按名字、不按位置、不按「我记得建过」 |
+| **锚** | 一个非持久的 TAP 设备 `flux0`。所有 `local` 路由都挂在它上面 | daemon 持有它的 fd。**持有就是武装，放手就是解除**——不管是主动放手还是被杀，内核都会连同路由一起收走 |
+| **导向** | 一段挂在网络命名空间上的 `sk_lookup` 程序和四个 map（本机地址 ×2、监听 socket、计数器） | 全部只由 fd 持有，没有 pin。引擎的监听 socket 关闭或进程死掉时，自己从 slot 里消失 |
+
+没有内核模块，没有 netfilter 钩子，没有 TC，没有 veth，没有 fwmark，没有 iptables，没有改任何 sysctl。未选中的应用付出的全部代价是它的路由查找多比较几条规则的 UID（实测每条规则 5.4–7.4 ns，每次查找一次，不是每个包一次）；ICMP 与其它协议连规则都匹配不上。
 
 ## 为什么是这个形状
 
-两条事实——都来自第一手源码和真机实测——排除了所有替代方案：
+三条事实排除了替代方案，前两条来自第一手源码和真机实测，第三条来自 2026-10-01 的复核：
 
-1. **UDP 的原始目的地址在 cgroup hook 里拿不回来。** `IP_RECVORIGDSTADDR` 这个 cmsg 是内核在 `udp*_recvmsg` 里读包自己的 IP 头产生的；`BPF_CGROUP_UDP4_RECVMSG` 程序只能改写交还给用户态的 sockaddr。所以任何"既保留真实目的地址、又不改引擎"的设计，都必须让真实的包头到达 listener。
-2. **一次性的 cgroup 快照建立不了安全的所有权边界。** Phase 0 的干净快照里 root cgroup 没有任何 `SOCK_ADDR` attach，尽管 AOSP 的程序已经加载；Android 可以动态 attach 它们，而一个 `flags=0` 的祖先会阻止后代共存。所以 Flux 从不 attach cgroup BPF，也不去争那些槽位。
+1. **UDP 的原始目的地址在 cgroup hook 里拿不回来。** `IP_RECVORIGDSTADDR` 这个 cmsg 是内核在 `udp*_recvmsg` 里读包自己的 IP 头产生的；`BPF_CGROUP_UDP4_RECVMSG` 程序只能改写交还给用户态的 sockaddr。所以任何「既保留真实目的地址、又不改引擎」的设计，都必须让真实的包头到达 listener。
+2. **一次性的 cgroup 快照建立不了安全的所有权边界。** Android 会动态 attach cgroup 程序，而一个 `flags=0` 的祖先会阻止后代共存。所以 Flux 从不 attach cgroup BPF，也不去争那些槽位。
+3. **内核模块在 GKI 上不是一条能走的路。** rc.4 到 rc.6 的数据面是一个 `LOCAL_OUT` 模块。复核时发现它需要八个不在 android13-5.15 KMI 清单里的符号（`ip6_input`、`in6addr_loopback` 和六个 `nf_tproxy_*`），而 GKI 构建默认裁掉清单外的导出。它在测试机上能加载，是因为那台机器跑的是一个没裁剪的第三方内核——这对 stock 内核什么也说明不了（`../history/review-log.md` §0.6.74）。
 
-内核 `nf_tproxy` 同时满足两条：它把 listener 赋给 skb，再从本机入口交给栈，一个 L3/L4 字节都不碰。捕获点在 `LOCAL_OUT`，身份是 socket UID，不是出接口上的 clsact。投递必须离开 `LOCAL_OUT` 调用栈（workqueue + 本机 dst）；在钩子里直接 `ip_local_deliver` 已证伪（§0.6.34）。
+把这三条放在一起，问题就变成：**内核自己有没有一个地方，已经在按「谁、去哪」做决定，而且允许 root 往里写？** 有，就是策略路由：规则能按 UID 段和传输协议选流，`local` 路由能把任意目的地判给本机，loopback 原样送达，`sk_lookup` 能在 socket 查找时指定接收者。这些全是稳定的用户态接口（rtnetlink 与 `bpf(2)`），不依赖任何内核符号。
 
-曾经的 TC egress → 专用 veth → `bpf_sk_assign` 是上一版唯一数据面。C13 把它换成这条路。算法正文标 superseded，编号不删。
+这个组合查过同类项目，没有先例（GOV-2.4，§0.6.75）：`clone/` 里没有任何项目挂 `sk_lookup` 程序，`uidrange` 规则和 `throw` 路由只在 AOSP netd 自己手里出现。没有先例意味着风险自担，所以每一条边界都有实测（§2.2.3、§7.5.1）。
+
+之前的两代数据面——TC egress → veth → `bpf_sk_assign`，以及 `LOCAL_OUT` 模块——为什么各自被换掉，记在 `../history/review-log.md` §0.6.30 与 §0.6.74；蓝图里只描述它们的章节保留编号，正文写明去向。
 
 ## crate
 
-| crate / 树 | 内容 | 约束 |
+| crate | 内容 | 约束 |
 |---|---|---|
-| `flux-core` | 配置、selector、CIDR、ABI 镜像、kmod UAPI、wire 类型、版本算术、节点解析/组装、订阅精修、SSID 判定、§26 Planner | 无 `libc`、无系统调用、`unsafe` 禁止。测试在任何主机上跑 |
-| `fluxd` | reactor、netlink、GKI 代模块加载、leftover 清理、引擎监督、监督进程 | 唯一碰内核的 crate |
-| `kmod/` | GKI 代 `fluxrs.ko`：`LOCAL_OUT`、sk_uid、`nf_tproxy`、`/dev/fluxrs` | 不是 crate；Ylarod DDK 按代编译；`fluxd` 用 `finit_module` 加载 |
+| `flux-core` | 配置、selector、CIDR 与保留集、**准入规划（`admission`）、导向程序与它的宿主解释器（`steer`、`bpf`）**、出口分类、wire 类型、版本算术、节点解析与组装、订阅精修、SSID 判定、§26 生命周期表（`runtime::step`） | 无 `libc`、无系统调用、`unsafe` 禁止。测试在任何主机上跑 |
+| `fluxd` | reactor、netlink、`bpf(2)`、数据面的唯一写入者（`dataplane::Manager`）、引擎监督、监督进程 | 唯一碰内核的 crate |
 | `xtask` | 构建、打包、冻结清单、发布、文档机检 | 只在开发主机上跑，不发布 |
 
-`fluxd → flux-core`，`xtask → flux-core`，永不反向。没有 platform、testkit、backend-registry 这类 crate，也没有为单一实现准备的 trait 抽象层。
+`fluxd → flux-core`，`xtask → flux-core`，永不反向。构建里没有一行 C。没有 platform、testkit、backend-registry 这类 crate，也没有为单一实现准备的 trait 抽象层。
 
-两条内部边界是承重的，继承自旧仓库的过度设计审查：原始 netlink 报文的构造只在 `fluxd/src/netlink/`，原始 `bpf(2)` 只在 `fluxd/src/bpf/`（leftover `flx_` 身份删除）。调用方看到的是 `load_module`、`set_uids`、`set_listeners`、按身份 `delete_link`，从来不是 `nlmsghdr`。热路径调不到 `create_veth`。
+**纯逻辑与内核之间的那条线是承重的。** 「应该存在哪些规则和路由」（`admission::plan`）与「按什么顺序写才不会让任何一条流得到第三种判决」（`admission::transition`）是纯函数，在宿主上用性质测试检查；导向程序的每一条指令由 `steer::program` 生成，宿主上的解释器对寄存器、指针和 socket 引用的要求与 verifier 一样严。`fluxd` 只负责把计划变成 netlink 报文和 `bpf(2)` 调用：原始 netlink 报文的构造只在 `fluxd/src/netlink/`，原始 `bpf(2)` 只在 `fluxd/src/bpf.rs`。
 
-模块接口与状态归属见蓝图 §10.2；不为单一实现引入公开 trait。加载器自己执行内核前置检查，所以 `fluxd check`、守护进程和设备测试走同一条规则。时间格式化由日志和诊断共用的 `time` 模块提供，诊断代码不再反向依赖 reactor。
+**数据面只有一个写入者，也只有一个函数。** `dataplane::Manager::reconcile` 读出内核里带 Flux 标记的全部对象，算出应该存在的，写入差异。冷启动、改策略、换网络、武装、解除、被别人 flush 之后的修复，都是这同一个函数——没有第二条需要保持正确的拆除路径（§8.7）。
 
 ## 节点来源共享一条生成路径
 
@@ -93,23 +106,29 @@ CLI 退出码把三件事拆开（`docs/spec/interaction.md` §27.3.4）：请�
 
 ## 失败语义
 
-整个系统最重要的一条规则：
+整个系统最重要的一条规则（§2.2）：
 
 | 时机 | 失败时 |
 |---|---|
-| 还没有 `NF_STOLEN`：未选中、旁路、`live=0`、无 listener ioctl | `NF_ACCEPT`——这条流 / 这个报文直连 |
-| 已经 `NF_STOLEN` | 必须投递给本机 TPROXY，或丢掉。禁止再从 App 的 socket 漏到原目的 |
+| 这条流还没被判给本机：未选中、目的在保留集或用户的直连名单里、该地址族没有上行、Flux 没有武装 | **直连**——Android 原本怎么走就怎么走 |
+| 这条流已经被判给本机 | 交给引擎，或者丢掉。**决不交给别的 socket，也决不回落到真实目的** |
 
-没有第三个产品选项。入场之后回落到真实目的地址会泄漏用户要求代理的流量。队列满时钩子 `NF_DROP` 并计入 `miss_queue`，选中流量不漏到 WAN。
+没有第三个产品选项。准入之后回落到真实目的地址会泄漏用户要求代理的流量；交给「恰好绑在那个端口上的别人」更糟。所以导向程序对自己的流找不到监听者时的判决是丢弃（`SK_DROP`），而对不是自己的流永远放行。
 
-关闭 `/dev/fluxrs`（含 `SIGKILL` fluxd）把 `live` 清零，钩子回到 `NF_ACCEPT`。
+三个结构性的保证，都不是靠检查实现的：
+
+- **daemon 被杀，捕获跟着消失。** 锚随 fd 一起被内核收走，挂在它上面的 `local` 路由一并消失；剩下的规则指向一张只有 `throw` 的表，意思是「往下走」。下次启动按标记把它们清掉。
+- **任何一次写入之后，每条流要么是旧判决要么是新判决。** 转移顺序是先收窄规则、再改表（先放 `throw` 再放 `local`，先删 `local` 再删 `throw`）、最后放宽规则（§10.5）。直觉上的「先加后删」会在中间制造第三种判决，这是性质测试找出来的（§0.6.76）。
+- **一条流不会中途换路。** 任何会把捕获从活着的 TCP 连接脚下撤走的写入之前，先用 `SOCK_DESTROY` 重置这些连接，让应用立刻重连，而不是挂在一条半截的路径上（§7.6）。
 
 ## 状态
 
-reactor 是单线程 epoll，没有周期性轮询。事件源：rtnetlink、inotify、pidfd、signalfd、控制 socket、timerfd、订阅工作线程的 eventfd，以及 `[ssid]` 非空时的 nl80211 generic netlink（§10.4）。
+reactor 是单线程 epoll，没有周期性轮询。事件源：rtnetlink、inotify、pidfd、signalfd、控制 socket、timerfd、订阅工作线程的 eventfd，以及 `[ssid]` 非空时的 nl80211 generic netlink（§10.4）。空闲时没有任何唤醒。
 
-三个顶层状态：`Disabled`、`Inactive`、`Active`。进入 `Active` 的唯一途径是引擎 4/4 套接字就绪、且 `/dev/fluxrs` 已打开、`steal_ready`、listener ioctl 已写。离开它的第一个动作永远是清 UID / `live` 语义上的停偷。连着 `[ssid]` 列出的 Wi-Fi 时，Flux 走的就是开关关掉时那一次转移——停引擎、留模块、等事件——只是状态报 `Inactive` 并说明原因（§29.5）。
+三个对外状态：`Disabled`、`Inactive`、`Active`。进入 `Active` 的唯一途径是引擎的四个监听 socket 经过身份核对、登记进 slot，然后锚建立、捕获路由挂上（§10.1）。离开它的第一个动作永远是解除武装。内部的六个阶段与十种刺激是一张表（§26，`flux_core::runtime::step`）：表里每一格都写了，三个不可能出现的组合返回「不存在」而不是随便挑一个动作。
 
-捕获不再挂在物理口 `clsact` 上，所以 netd 删 clsact **不再**是日用的捕获侧漂移。leftover `flx_` 过滤仍按身份删除，不按「我们记得建过」。
+**网络变化不是状态机的刺激。** 换网、断网、地址变化只让 `reconcile` 重新读一次事实并写入差异；`Active` 不因此离开。一个地址族没有上行，就没有它的捕获路由——和没装 Flux 时应用在那个地址族上没有路由是同一件事。连着 `[ssid]` 列出的 Wi-Fi 时，Flux 走的是开关关掉时那一次转移，只是状态报 `Inactive` 并说明原因（§29.5）。
+
+`[capture]` 的 `wifi` / `cellular` 按该地址族**默认网络**的类别判定：默认网络是蜂窝而 `cellular = false`，这个地址族就不挂捕获路由，`status` 会写明。`hotspot` 键已解析但机制未建，设为 `true` 只会得到一条警告（`../plan/rc7.md` 第 3 节）。
 
 **定时计划也有唯一来源。** 用户配置派生出订阅刷新计划，timer 直接执行这份计划；抓取失败不取消计划，重设间隔不回读旧策略。路由恢复可额外触发一次抓取，但路由状态不等于校园认证或互联网可达性。`Active` 只描述本地机制就绪；网络策略与可达性证据见 [`network-policy.md`](network-policy.md)。

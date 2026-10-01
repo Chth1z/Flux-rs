@@ -37,8 +37,7 @@ impl CheckReport {
 
 /// The full check: everything [`quick_check`] covers plus a real
 /// `sing-box check -c` subprocess run against a throwaway effective config.
-/// CLI-only; the daemon must use [`quick_check`]. Unique capture is the
-/// GKI-line `.ko`; this does not `BPF_PROG_LOAD` the leftover classifier.
+/// CLI-only; the daemon must use [`quick_check`].
 pub fn full_check(layout: &Layout, spec: &EngineSpec) -> CheckReport {
     let (mut report, generated) = quick_check_inner(layout, spec);
     run_engine_check(spec, generated.as_ref(), &mut report);
@@ -47,7 +46,8 @@ pub fn full_check(layout: &Layout, spec: &EngineSpec) -> CheckReport {
 
 /// The bounded-time check: `flux.toml`, `packages.list` resolution,
 /// `template.json` generation and §9 constraints, clash_api hardening
-/// (`docs/spec/interaction.md` §27.2.4), and engine binary presence. No subprocesses.
+/// (`docs/spec/interaction.md` §27.2.4), engine binary presence, and whether
+/// this kernel accepts the data plane. No subprocesses.
 pub fn quick_check(layout: &Layout, spec: &EngineSpec) -> CheckReport {
     quick_check_inner(layout, spec).0
 }
@@ -70,7 +70,7 @@ fn quick_check_inner(
             spec.binary.display()
         ));
     }
-    check_kmod(layout, &mut report);
+    check_kernel(&mut report);
     (report, generated)
 }
 
@@ -93,77 +93,23 @@ fn check_flux_toml(layout: &Layout, report: &mut CheckReport) -> Option<FluxConf
     Some(config)
 }
 
-/// Names the GKI-line `.ko` and its vermagic without calling `finit_module`.
+/// Proves this kernel accepts the data plane, without leaving anything
+/// behind: the steering program is verified and dropped, never attached.
 ///
-/// On a development Linux host `uname -r` is not a GKI line: that is a
-/// warning so `fluxd check` still diagnoses configuration. On Android it is
-/// an error (`lkm_unknown_release`). Same-line vermagic mismatch is a
-/// warning because SM-S9180 loaded a DDK vermagic that was not `uname -r`
-/// (`docs/history/review-log.md` §0.6.32).
-fn check_kmod(layout: &Layout, report: &mut CheckReport) {
-    let release = match crate::kmod::kernel_release() {
-        Ok(release) => release,
-        Err(error) => {
-            report.errors.push(format!("lkm_io: uname: {error}"));
-            return;
-        }
-    };
-    let Some(line) = flux_core::gki_line::from_uname_release(&release) else {
-        let token = format!("lkm_unknown_release:{release}");
-        if cfg!(target_os = "android") {
-            report.errors.push(token);
-        } else {
-            report.warnings.push(token);
-        }
+/// Without root nothing can be proven either way, so that is a warning — a
+/// development host must still be able to check a configuration.
+fn check_kernel(report: &mut CheckReport) {
+    // SAFETY: geteuid has no preconditions and cannot fail.
+    if unsafe { libc::geteuid() } != 0 {
+        report
+            .warnings
+            .push("kernel_unchecked: the data plane can only be probed as root".to_string());
         return;
-    };
-    let dir = layout.module_dir().join(crate::kmod::DIR_NAME);
-    let names = match std::fs::read_dir(&dir) {
-        Ok(entries) => entries
-            .filter_map(|entry| entry.ok())
-            .map(|entry| entry.file_name().to_string_lossy().into_owned())
-            .collect::<Vec<_>>(),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            report.errors.push("lkm_missing_module".to_string());
-            return;
-        }
-        Err(error) => {
-            report.errors.push(format!("lkm_io:{error}"));
-            return;
-        }
-    };
-    let Some(name) = flux_core::gki_line::pick_module_file(line, names.iter().map(String::as_str))
-    else {
-        report.errors.push("lkm_missing_module".to_string());
-        return;
-    };
-    let path = dir.join(name);
-    let bytes = match std::fs::read(&path) {
-        Ok(bytes) => bytes,
-        Err(error) => {
-            report.errors.push(format!("lkm_io:{error}"));
-            return;
-        }
-    };
-    let vermagic = match flux_core::modinfo::vermagic_from_elf(&bytes) {
-        Ok(vermagic) => vermagic.to_string(),
-        Err(error) => {
-            report.errors.push(format!("lkm_corrupt_module:{error}"));
-            return;
-        }
-    };
-    match flux_core::modinfo::relate(&vermagic, &release) {
-        flux_core::modinfo::VermagicRelation::Equal => {}
-        flux_core::modinfo::VermagicRelation::SameLine => {
-            report.warnings.push(format!(
-                "lkm_vermagic:{vermagic} kernel:{release} (same GKI line; finit_module is the gate)"
-            ));
-        }
-        flux_core::modinfo::VermagicRelation::Different => {
-            report
-                .errors
-                .push(format!("lkm_vermagic:{vermagic} kernel:{release}"));
-        }
+    }
+    if let Err(error) = crate::dataplane::Manager::probe() {
+        report
+            .errors
+            .push(format!("{}: {}", error.code, error.detail));
     }
 }
 
@@ -249,7 +195,7 @@ pub(crate) fn system_uid_warning(
     selector: &flux_core::selector::AppSelector,
     uid: u32,
 ) -> Option<String> {
-    let app_id = uid % flux_core::abi::USER_ID_STRIDE;
+    let app_id = uid % flux_core::selector::USER_ID_STRIDE;
     if !flux_core::selector::is_system_app_id(app_id) {
         return None;
     }
@@ -352,8 +298,8 @@ fn check_template_json(
     // uses. Dummy params: the ports only shape the injected inbounds.
     let params = EngineParams {
         generation: 0,
-        port_v4: flux_core::abi::LISTEN_PORT_MIN,
-        port_v6: flux_core::abi::LISTEN_PORT_MIN + 1,
+        port_v4: flux_core::engine_config::LISTEN_PORT_MIN,
+        port_v6: flux_core::engine_config::LISTEN_PORT_MIN + 1,
     };
     if let Err(e) = engine_config::build_effective(&generated, &params) {
         report.errors.push(format!(
@@ -447,13 +393,13 @@ pub fn sing_box_warnings(user: &serde_json::Value) -> Vec<String> {
 }
 
 /// Cross-file constraint from §9.0. A fakeip address is meaningful only if
-/// Flux captures it; placing its range in any fixed or user bypass silently
-/// turns every fakeip connection into a failed direct connection.
+/// Flux captures it; placing its range in the reserved set or a user bypass
+/// silently turns every fakeip connection into a failed direct connection.
 pub fn validate_fakeip_bypass(flux: &FluxConfig, user: &serde_json::Value) -> Result<(), String> {
     let mut fake_v4 = Vec::new();
     let mut fake_v6 = Vec::new();
     collect_fakeip_ranges(user, &mut fake_v4, &mut fake_v6);
-    let (fixed_v4, fixed_v6) = FluxConfig::fixed_bypass();
+    let (reserved_v4, reserved_v6) = FluxConfig::reserved();
     let policy_v4 = if flux.cidr_mode == flux_core::config::ListMode::Blacklist {
         flux.bypass_v4.as_slice()
     } else {
@@ -466,22 +412,14 @@ pub fn validate_fakeip_bypass(flux: &FluxConfig, user: &serde_json::Value) -> Re
     };
 
     for fake in &fake_v4 {
-        for bypass in fixed_v4
-            .iter()
-            .map(|entry| &entry.cidr)
-            .chain(policy_v4.iter())
-        {
+        for bypass in reserved_v4.iter().chain(policy_v4.iter()) {
             if overlaps_v4(*fake, *bypass) {
                 return Err(format!("fakeip_bypass_overlap:{fake} intersects {bypass}"));
             }
         }
     }
     for fake in &fake_v6 {
-        for bypass in fixed_v6
-            .iter()
-            .map(|entry| &entry.cidr)
-            .chain(policy_v6.iter())
-        {
+        for bypass in reserved_v6.iter().chain(policy_v6.iter()) {
             if overlaps_v6(*fake, *bypass) {
                 return Err(format!("fakeip_bypass_overlap:{fake} intersects {bypass}"));
             }
@@ -576,8 +514,8 @@ fn run_engine_check(spec: &EngineSpec, user: Option<&serde_json::Value>, report:
     };
     let params = EngineParams {
         generation: 0,
-        port_v4: flux_core::abi::LISTEN_PORT_MIN,
-        port_v6: flux_core::abi::LISTEN_PORT_MIN + 1,
+        port_v4: flux_core::engine_config::LISTEN_PORT_MIN,
+        port_v6: flux_core::engine_config::LISTEN_PORT_MIN + 1,
     };
     let Ok(effective) = engine_config::build_effective(user, &params) else {
         return;

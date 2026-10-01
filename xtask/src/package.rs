@@ -1,4 +1,4 @@
-//! `cargo xtask package` / `verify-package` / `build-bpf` — blueprint §13.4.
+//! `cargo xtask package` / `verify-package` — blueprint §13.4.
 //!
 //! `package` is the only packaging entry point, local and CI alike:
 //!
@@ -9,10 +9,10 @@
 //!    Everyday `package` / `verify-package` resolve `/releases/latest`.
 //!    `release` consumes `dist/freeze/` instead (§13.5).
 //! 3. Cross-build `fluxd` (`aarch64-linux-android`, 16 KiB max-page-size
-//!    link flags; no embedded TC classifier) and require `p_align >= 0x4000`.
+//!    link flags) and require `p_align >= 0x4000`. The daemon is the whole
+//!    data plane: there is no kernel object and no BPF object to ship.
 //! 4. Stage the §13.1 allowlist — never "everything except" — with LF line
-//!    endings and fixed modes, then the GKI-line `kmod/fluxrs-android*.ko`
-//!    files in sorted name order.
+//!    endings and fixed modes.
 //! 5. Write a deterministic STORE ZIP in allowlist order plus `SHA256SUMS`.
 //!
 //! `verify-package` runs the whole pipeline twice from clean cross-build
@@ -23,7 +23,7 @@ use crate::{elf, engine_release, freeze, sha256, util, zip};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-/// §13.1: the fixed ZIP prefix, in archive order. GKI-line modules follow.
+/// §13.1: every file of the ZIP, in archive order.
 const ALLOWLIST: [&str; 16] = [
     "module.prop",
     "skip_mount",
@@ -181,7 +181,7 @@ fn package_once(target: &Path, inputs: &Inputs) -> Result<(PathBuf, [u8; 32]), S
     let entries = collect_entries(&root, &module_prop, engine, &fluxd, &inputs.build_info)?;
     debug_assert!(
         names_follow_allowlist(&entries),
-        "ZIP names must be the §13.1 prefix plus sorted kmod/*.ko"
+        "ZIP names must be exactly the §13.1 allowlist, in order"
     );
 
     let stage = target.join("xtask/stage");
@@ -317,8 +317,7 @@ fn build_tools() -> Result<toml::Value, String> {
 // ------------------------------------------------------------------- fluxd
 
 /// Cross-build `fluxd` with the 16 KiB page-size link flags, then enforce
-/// `p_align >= 0x4000` on every LOAD segment. Unique capture is the GKI-line
-/// `.ko`; this build does not compile or embed the leftover TC classifier.
+/// `p_align >= 0x4000` on every LOAD segment.
 fn build_fluxd(root: &Path, target: &Path) -> Result<PathBuf, String> {
     let provenance = git_provenance(root)?;
     let mut cmd = Command::new(util::cargo());
@@ -565,105 +564,14 @@ fn collect_entries(
         0o644,
         dependencies_md(root)?.into_bytes(),
     );
-    for entry in collect_kmod_entries(root)? {
-        entries.push(entry);
-    }
     Ok(entries)
 }
 
 fn names_follow_allowlist(entries: &[zip::Entry]) -> bool {
-    if entries.len() <= ALLOWLIST.len() {
-        return false;
-    }
-    if !entries
+    entries
         .iter()
         .map(|entry| entry.name.as_str())
-        .take(ALLOWLIST.len())
         .eq(ALLOWLIST)
-    {
-        return false;
-    }
-    let kmods: Vec<&str> = entries[ALLOWLIST.len()..]
-        .iter()
-        .map(|entry| entry.name.as_str())
-        .collect();
-    kmods.windows(2).all(|pair| pair[0] < pair[1])
-        && kmods.iter().all(|name| {
-            name.strip_prefix("kmod/")
-                .and_then(flux_core::gki_line::GkiLine::from_module_filename)
-                .is_some()
-        })
-}
-
-fn kmod_stub_allowed() -> bool {
-    matches!(
-        std::env::var("FLUX_KMOD_STUB").as_deref(),
-        Ok("1") | Ok("true")
-    )
-}
-
-fn kmod_input_dir(root: &Path) -> PathBuf {
-    match std::env::var_os("FLUX_KMOD_DIR") {
-        Some(dir) if !dir.is_empty() => PathBuf::from(dir),
-        _ => root.join("dist/kmod"),
-    }
-}
-
-fn list_kmod_files(dir: &Path) -> Result<Vec<String>, String> {
-    if !dir.exists() {
-        return Ok(Vec::new());
-    }
-    let mut names = Vec::new();
-    let entries =
-        std::fs::read_dir(dir).map_err(|error| format!("read {}: {error}", dir.display()))?;
-    for entry in entries {
-        let entry = entry.map_err(|error| format!("read {}: {error}", dir.display()))?;
-        let name = entry.file_name();
-        let Some(name) = name.to_str() else {
-            continue;
-        };
-        if flux_core::gki_line::GkiLine::from_module_filename(name).is_some() {
-            names.push(name.to_string());
-        }
-    }
-    Ok(names)
-}
-
-fn collect_kmod_entries(root: &Path) -> Result<Vec<zip::Entry>, String> {
-    let dir = kmod_input_dir(root);
-    let mut names = list_kmod_files(&dir)?;
-    if names.is_empty() {
-        if kmod_stub_allowed() {
-            println!(
-                "package: stub kmod/fluxrs-android13-5.15.ko (FLUX_KMOD_STUB); \
-                 finit_module will Direct until a DDK .ko is copied into dist/kmod"
-            );
-            return Ok(vec![zip::Entry {
-                name: "kmod/fluxrs-android13-5.15.ko".into(),
-                mode: 0o644,
-                data: flux_core::modinfo::stub_android13_5_15(),
-            }]);
-        }
-        return Err(format!(
-            "no fluxrs-android*.ko in {}; DDK-build and copy, set FLUX_KMOD_DIR, \
-             or FLUX_KMOD_STUB=1 for an envelope-only stub",
-            dir.display()
-        ));
-    }
-    names.sort();
-    let mut entries = Vec::new();
-    for name in names {
-        let path = dir.join(&name);
-        let data = util::read_bytes(&path)?;
-        flux_core::modinfo::vermagic_from_elf(&data)
-            .map_err(|error| format!("{}: {error}", path.display()))?;
-        entries.push(zip::Entry {
-            name: format!("kmod/{name}"),
-            mode: 0o644,
-            data,
-        });
-    }
-    Ok(entries)
 }
 
 /// The Rust dependency inventory shipped under `licenses/`, generated from
@@ -700,46 +608,6 @@ fn dependencies_md(root: &Path) -> Result<String, String> {
         out.push_str(&format!("- {name} {version} (crates.io)\n"));
     }
     Ok(out)
-}
-
-// ---------------------------------------------------------------- build-bpf
-
-/// Compile the leftover classifier object on its own, mirroring what
-/// `fluxd`'s build script does when `FLUX_BUILD_BPF=1`.
-pub fn build_bpf() -> Result<(), String> {
-    let root = util::repo_root();
-    let out = util::target_dir(&root)?.join("xtask/flux.bpf.o");
-    let prefix_map = format!("{}=.", root.display());
-    if let Some(parent) = out.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| format!("create {}: {e}", parent.display()))?;
-    }
-    let mut command = Command::new(util::clang());
-    command
-        .args([
-            "-target",
-            "bpf",
-            "-O2",
-            "-g",
-            "-Wall",
-            "-Wextra",
-            "-Werror",
-            "-mcpu=v3",
-            "-D__TARGET_ARCH_arm64",
-        ])
-        .arg(format!("-ffile-prefix-map={prefix_map}"))
-        .arg(format!("-fdebug-prefix-map={prefix_map}"))
-        .arg(format!("-I{}", root.join("bpf/include").display()));
-    if let Some(system_include) = multiarch_include() {
-        command.arg(format!("-I{}", system_include.display()));
-    }
-    command
-        .arg("-c")
-        .arg(root.join("bpf/flux.bpf.c"))
-        .arg("-o")
-        .arg(&out);
-    util::run(&mut command, "bpf compile")?;
-    println!("build-bpf: OK — {}", out.display());
-    Ok(())
 }
 
 /// Shape constraints on the shipped bootstrap template.
@@ -831,54 +699,49 @@ fn validate_default_template_shape(template: &str) -> Result<(), String> {
     if !flux_core::engine_config::has_dns_hijack_rule(&user) {
         return Err("module/template.json has no hijack-dns route rule".into());
     }
-    validate_fakeip_outside_fixed_bypass(&user)?;
+    validate_fakeip_outside_reserved(&user)?;
 
     Ok(())
 }
 
-/// A fakeip range must not land inside a prefix Flux bypasses unconditionally.
+/// A fakeip range must not land inside a prefix Flux never proxies.
 ///
 /// Overlap is silent and total: every fakeip address would be routed direct, so
 /// IPv6 fakeip stops working with nothing logged. The v6 range is the one that
-/// bites, because `fc00::/7` is a fixed bypass and `fd00::/8` is the obvious
-/// place to put a private range.
+/// bites, because `fc00::/7` is reserved and `fd00::/8` is the obvious place to
+/// put a private range.
 ///
-/// This compares parsed prefixes against `flux_core::cidr::fixed_bypass`. The
+/// This compares parsed prefixes against `flux_core::cidr::reserved_v*`. The
 /// string test it replaced — reject anything starting `fc` or `fd` — matched
 /// the right addresses for the wrong reason and missed uppercase entirely.
-fn validate_fakeip_outside_fixed_bypass(
-    user: &flux_core::engine_config::Value,
-) -> Result<(), String> {
-    use flux_core::cidr::{fixed_bypass, Ipv4Cidr, Ipv6Cidr};
+fn validate_fakeip_outside_reserved(user: &flux_core::engine_config::Value) -> Result<(), String> {
+    use flux_core::cidr::{reserved_v4, reserved_v6, Ipv4Cidr, Ipv6Cidr};
     use flux_core::engine_config::Value;
-    let (bypass_v4, bypass_v6) = fixed_bypass();
 
     for fakeip in fakeip_sources(user) {
         if let Some(range) = fakeip.get("inet6_range").and_then(Value::as_str) {
             let parsed = Ipv6Cidr::parse(range)
                 .map_err(|e| format!("module/template.json fakeip inet6_range `{range}`: {e:?}"))?;
-            if let Some(hit) = bypass_v6
+            if let Some(hit) = reserved_v6()
                 .iter()
-                .find(|entry| entry.cidr.contains_prefix(&parsed))
+                .find(|reserved| reserved.contains_prefix(&parsed))
             {
                 return Err(format!(
-                    "module/template.json fakeip inet6_range {range} lies inside the fixed \
-                     bypass {}; every fakeip address would be routed direct",
-                    hit.cidr
+                    "module/template.json fakeip inet6_range {range} lies inside the \
+                     reserved prefix {hit}; every fakeip address would be routed direct"
                 ));
             }
         }
         if let Some(range) = fakeip.get("inet4_range").and_then(Value::as_str) {
             let parsed = Ipv4Cidr::parse(range)
                 .map_err(|e| format!("module/template.json fakeip inet4_range `{range}`: {e:?}"))?;
-            if let Some(hit) = bypass_v4
+            if let Some(hit) = reserved_v4()
                 .iter()
-                .find(|entry| entry.cidr.contains_prefix(&parsed))
+                .find(|reserved| reserved.contains_prefix(&parsed))
             {
                 return Err(format!(
-                    "module/template.json fakeip inet4_range {range} lies inside the fixed \
-                     bypass {}; every fakeip address would be routed direct",
-                    hit.cidr
+                    "module/template.json fakeip inet4_range {range} lies inside the \
+                     reserved prefix {hit}; every fakeip address would be routed direct"
                 ));
             }
         }
@@ -952,8 +815,8 @@ fn check_template_with_binary(root: &Path, binary: &Path, version: &str) -> Resu
     }
     let params = flux_core::engine_config::EngineParams {
         generation: 1,
-        port_v4: flux_core::abi::LISTEN_PORT_MIN,
-        port_v6: flux_core::abi::LISTEN_PORT_MIN + 1,
+        port_v4: flux_core::engine_config::LISTEN_PORT_MIN,
+        port_v6: flux_core::engine_config::LISTEN_PORT_MIN + 1,
     };
     let effective = flux_core::engine_config::build_effective(&generated, &params)
         .map_err(|e| format!("build default effective config: {e:?}"))?;
@@ -998,16 +861,6 @@ fn synthetic_nodes() -> Result<Vec<flux_core::engine_config::RefinedNode>, Strin
         .collect()
 }
 
-fn multiarch_include() -> Option<PathBuf> {
-    let output = Command::new("cc").arg("-print-multiarch").output().ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    let triple = std::str::from_utf8(&output.stdout).ok()?.trim();
-    let include = PathBuf::from("/usr/include").join(triple);
-    include.is_dir().then_some(include)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1018,35 +871,7 @@ mod tests {
     }
 
     #[test]
-    fn kmod_entries_are_sorted_gki_line_files() {
-        let dir = std::env::temp_dir().join(format!("xtask-kmod-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(
-            dir.join("fluxrs-android14-6.1.ko"),
-            flux_core::modinfo::reloc_elf_with_modinfo(b"vermagic=6.1.0-android14-stub\0"),
-        )
-        .unwrap();
-        std::fs::write(
-            dir.join("fluxrs-android13-5.15.ko"),
-            flux_core::modinfo::stub_android13_5_15(),
-        )
-        .unwrap();
-        std::fs::write(dir.join("readme.txt"), b"ignore").unwrap();
-        let mut names = list_kmod_files(&dir).unwrap();
-        names.sort();
-        assert_eq!(
-            names,
-            vec![
-                "fluxrs-android13-5.15.ko".to_string(),
-                "fluxrs-android14-6.1.ko".to_string()
-            ]
-        );
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn allowlist_prefix_then_sorted_kmod() {
+    fn the_archive_is_exactly_the_allowlist() {
         let mut entries: Vec<zip::Entry> = ALLOWLIST
             .iter()
             .map(|name| zip::Entry {
@@ -1055,13 +880,17 @@ mod tests {
                 data: Vec::new(),
             })
             .collect();
-        assert!(!names_follow_allowlist(&entries));
+        assert!(names_follow_allowlist(&entries));
+        // Nothing may ride along, least of all a kernel object.
         entries.push(zip::Entry {
             name: "kmod/fluxrs-android13-5.15.ko".into(),
             mode: 0o644,
             data: Vec::new(),
         });
-        assert!(names_follow_allowlist(&entries));
+        assert!(!names_follow_allowlist(&entries));
+        entries.pop();
+        entries.swap(0, 1);
+        assert!(!names_follow_allowlist(&entries));
     }
 
     #[test]
@@ -1081,12 +910,12 @@ mod tests {
     }
 
     #[test]
-    fn fakeip_inside_the_fixed_bypass_is_rejected() {
-        // fc00::/7 is bypassed unconditionally, so a fakeip range inside it
-        // would be routed direct with nothing logged.
+    fn fakeip_inside_the_reserved_set_is_rejected() {
+        // fc00::/7 is never proxied, so a fakeip range inside it would be
+        // routed direct with nothing logged.
         let error = validate_default_template_shape(&template_with_fakeip_v6("fd00::/8"))
             .expect_err("a fakeip range inside fc00::/7 must not pass");
-        assert!(error.contains("fixed bypass"), "{error}");
+        assert!(error.contains("reserved prefix"), "{error}");
     }
 
     #[test]

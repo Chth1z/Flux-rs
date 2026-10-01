@@ -17,6 +17,7 @@ pub(crate) const NLM_F_ROOT: u16 = 0x0100;
 pub(crate) const NLM_F_MATCH: u16 = 0x0200;
 pub(crate) const NLM_F_DUMP: u16 = NLM_F_ROOT | NLM_F_MATCH;
 pub(crate) const NLM_F_DUMP_INTR: u16 = 0x0010;
+pub(crate) const NLM_F_REPLACE: u16 = 0x0100;
 pub(crate) const NLM_F_EXCL: u16 = 0x0200;
 pub(crate) const NLM_F_CREATE: u16 = 0x0400;
 
@@ -26,6 +27,10 @@ const MAX_DATAGRAM: usize = 1024 * 1024;
 /// Level-triggered drain budget. Exhaustion is treated as overrun so the
 /// reactor returns to epoll with a resync dirty bit (rc.3 R08).
 const DRAIN_MESSAGE_BUDGET: usize = 64;
+/// Bound on one drain of an event socket, in datagrams. The receive buffer
+/// holds far fewer; the bound only guarantees a return to epoll.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+const EVENT_DRAIN_LIMIT: usize = 65_536;
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -60,19 +65,6 @@ pub(crate) struct IfAddrMsg {
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
-#[cfg(test)]
-pub(crate) struct NdMsg {
-    pub family: u8,
-    pub pad1: u8,
-    pub pad2: u16,
-    pub ifindex: i32,
-    pub state: u16,
-    pub flags: u8,
-    pub kind: u8,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy, Default)]
 pub(crate) struct RtMsg {
     pub family: u8,
     pub dst_len: u8,
@@ -97,18 +89,6 @@ pub(crate) struct FibRuleHdr {
     pub reserved2: u8,
     pub action: u8,
     pub flags: u32,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy, Default)]
-pub(crate) struct TcMsg {
-    pub family: u8,
-    pub pad1: u8,
-    pub pad2: u16,
-    pub ifindex: i32,
-    pub handle: u32,
-    pub parent: u32,
-    pub info: u32,
 }
 
 #[derive(Debug, Clone)]
@@ -204,11 +184,6 @@ impl MessageBuilder {
     }
 
     #[cfg(test)]
-    pub fn nested_payload(&mut self, payload: &[u8]) {
-        self.bytes.extend_from_slice(payload);
-    }
-
-    #[cfg(test)]
     pub fn end_nested(&mut self) {
         let start = self.nested.pop().expect("balanced nested attributes");
         let len = self.bytes.len() - start;
@@ -228,7 +203,6 @@ impl MessageBuilder {
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Attr<'a> {
     pub kind: u16,
-    pub nested: bool,
     pub payload: &'a [u8],
 }
 
@@ -251,7 +225,6 @@ pub(crate) fn attrs(mut bytes: &[u8]) -> io::Result<Vec<Attr<'_>>> {
         }
         out.push(Attr {
             kind: raw_kind & NLA_TYPE_MASK,
-            nested: raw_kind & NLA_F_NESTED != 0,
             payload: &bytes[4..len],
         });
         let advance = align4(len);
@@ -420,6 +393,29 @@ impl RequestSocket {
         self.fd.as_raw_fd()
     }
 
+    /// `NETLINK_GET_STRICT_CHK`: the kernel validates dump requests in full
+    /// and applies the filters their headers name, instead of ignoring what
+    /// it does not understand.
+    pub fn set_strict_checking(&self) -> io::Result<()> {
+        const SOL_NETLINK: libc::c_int = 270;
+        const NETLINK_GET_STRICT_CHK: libc::c_int = 12;
+        let on: libc::c_int = 1;
+        // SAFETY: `on` is a live c_int of the stated size.
+        let rc = unsafe {
+            libc::setsockopt(
+                self.fd.as_raw_fd(),
+                SOL_NETLINK,
+                NETLINK_GET_STRICT_CHK,
+                (&on as *const libc::c_int).cast(),
+                size_of::<libc::c_int>() as libc::socklen_t,
+            )
+        };
+        if rc != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
     pub fn next_seq(&mut self) -> u32 {
         self.seq = self.seq.wrapping_add(1).max(1);
         self.seq
@@ -576,15 +572,45 @@ impl NonblockingSocket {
         self.fd.as_raw_fd()
     }
 
+    /// Empties the queue and says whether anything was in it.
+    ///
+    /// The events are not read. A subscriber to these groups answers every
+    /// one of them the same way, by asking the kernel for the facts again,
+    /// so all that matters is that something arrived. The queue is emptied
+    /// in one call, so a burst — a handover, or the echo of this daemon's
+    /// own writes — costs one reconciliation rather than one per slice of
+    /// it. `ENOBUFS` is the kernel saying it dropped events: one more reason
+    /// to ask again, and the rest of the queue is still emptied.
     pub fn drain(&self) -> io::Result<DrainResult> {
-        let (messages, resync) = drain_messages(self.fd.as_raw_fd())?;
-        if resync {
-            Ok(DrainResult::Resync)
-        } else if messages.is_empty() {
-            Ok(DrainResult::Quiet)
-        } else {
-            Ok(DrainResult::Changed)
+        let mut result = DrainResult::Quiet;
+        let mut scratch = [0u8; 16];
+        for _ in 0..EVENT_DRAIN_LIMIT {
+            // SAFETY: `scratch` is a writable buffer of the stated length. A
+            // datagram longer than it is cut short, which is intended.
+            let read = unsafe {
+                libc::recv(
+                    self.fd.as_raw_fd(),
+                    scratch.as_mut_ptr().cast(),
+                    scratch.len(),
+                    0,
+                )
+            };
+            if read >= 0 {
+                if result == DrainResult::Quiet {
+                    result = DrainResult::Changed;
+                }
+                continue;
+            }
+            let error = io::Error::last_os_error();
+            match error.raw_os_error() {
+                Some(libc::EAGAIN) => return Ok(result),
+                Some(libc::ENOBUFS) => result = DrainResult::Resync,
+                Some(libc::EINTR) => {}
+                _ => return Err(error),
+            }
         }
+        // Still not empty: the socket stays readable and epoll comes back.
+        Ok(DrainResult::Resync)
     }
 }
 
@@ -645,7 +671,7 @@ fn wait_fd(fd: RawFd, events: libc::c_short) -> io::Result<()> {
     }
 }
 
-/// One datagram via `recvmsg` so `MSG_TRUNC` is visible (blueprint §8.5).
+/// One datagram via `recvmsg` so `MSG_TRUNC` is visible (blueprint §8.9.8).
 #[cfg(any(target_os = "linux", target_os = "android"))]
 fn recv_datagram(fd: RawFd, bytes: &mut [u8]) -> io::Result<(usize, bool)> {
     let mut iov = libc::iovec {
@@ -731,7 +757,7 @@ fn parse_done_status(payload: &[u8]) -> i32 {
 }
 
 /// Incremental dump assembly. A datagram without `NLMSG_DONE` is not a
-/// successful empty dump: "not seen" is not "absent" (blueprint §8.5, §9.5).
+/// successful empty dump: "not seen" is not "absent" (blueprint §8.9.8, §9.5).
 #[derive(Debug)]
 pub(crate) enum DumpFeed {
     NeedMore(Vec<RawMessage>),
@@ -779,7 +805,22 @@ fn finish_dump(
         done_status,
     )
     .map(flux_core::snapshot::TrustedSnapshot::into_inner)
-    .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error.to_string()))
+    .map_err(|incomplete| {
+        // A dump that was only interrupted is the kernel saying "the table
+        // changed while you were reading it". That is an invitation to read
+        // again, and it is told apart from a dump that cannot be trusted at
+        // all.
+        let kind = if incomplete.interrupted
+            && !incomplete.truncated
+            && !incomplete.overrun
+            && incomplete.done_status == 0
+        {
+            io::ErrorKind::Interrupted
+        } else {
+            io::ErrorKind::InvalidData
+        };
+        io::Error::new(kind, incomplete.to_string())
+    })
 }
 
 fn overrun() -> io::Error {
@@ -808,18 +849,17 @@ mod tests {
     fn nested_attributes_round_trip() {
         let payload = IfInfoMsg::default();
         let mut message = MessageBuilder::new(16, NLM_F_REQUEST, 7, as_bytes(&payload));
-        message.attr_cstr(3, "flxrs0");
+        message.attr_cstr(3, "flux0");
         message.begin_nested(18);
-        message.attr_cstr(1, "veth");
+        message.attr_cstr(1, "tun");
         message.end_nested();
         let bytes = message.finish();
         let header: NlMsgHdr = read_struct(&bytes).unwrap();
         assert_eq!(header.len as usize, bytes.len());
         let top = attrs(&bytes[size_of::<NlMsgHdr>() + size_of::<IfInfoMsg>()..]).unwrap();
-        assert_eq!(attr_cstr(top[0]).unwrap(), "flxrs0");
-        assert!(top[1].nested);
+        assert_eq!(attr_cstr(top[0]).unwrap(), "flux0");
         let inner = attrs(top[1].payload).unwrap();
-        assert_eq!(attr_cstr(inner[0]).unwrap(), "veth");
+        assert_eq!(attr_cstr(inner[0]).unwrap(), "tun");
     }
 
     #[test]
@@ -872,6 +912,11 @@ mod tests {
     fn dump_intr_flag_is_incomplete() {
         let error = finish_dump(Vec::new(), &done_message(NLM_F_DUMP_INTR, 0), false).unwrap_err();
         assert!(error.to_string().contains("interrupted=true"));
+        // Interrupted and nothing else: worth reading again.
+        assert_eq!(error.kind(), io::ErrorKind::Interrupted);
+        // Interrupted and failed: not.
+        let error = finish_dump(Vec::new(), &done_message(NLM_F_DUMP_INTR, -2), false).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
     }
 
     #[test]

@@ -3,9 +3,11 @@
 ## What this is
 
 A Magisk/KernelSU/APatch module that proxies **the traffic of apps you picked**
-through an unmodified official sing-box, classifying packets in the kernel on
-socket UID. No VPN, no address rewriting, nothing touched for apps not picked.
-Rust daemon (`fluxd`) + GKI-line `LOCAL_OUT` module; arm64 Android, kernel 5.15+.
+through an unmodified official sing-box. Admission is the kernel's own policy
+routing on socket UID; one `sk_lookup` program hands the flow to the engine.
+No VPN, no address rewriting, no kernel module, no netfilter or TC hook,
+nothing touched for apps not picked. One Rust daemon (`fluxd`), no C built;
+arm64 Android, kernel 5.15+.
 
 ## Where things live
 
@@ -27,7 +29,7 @@ is wrong?**
 |---|---|
 | Proposing or reviewing a design | `docs/philosophy.md` — run its review checklist |
 | Implementing anything | `docs/spec/blueprint.md` for the part you touch |
-| RC7 delivery path (until it lands in spec) | `docs/plan/rc7.md` |
+| What is left of rc.7, and what awaits the owner | `docs/plan/rc7.md` |
 | Citing a section, allocating a number | `docs/index.md` |
 | Changing user-visible behaviour | `docs/spec/interaction.md` (§27) |
 | Deciding what needs the owner's approval | `docs/governance.md` GOV-1 |
@@ -46,9 +48,13 @@ is wrong?**
   stage it, never quote its contents into a document.
 - **`§` belongs to the blueprint alone.** Other documents use `PHIL-`, `GOV-`,
   `AUTH-`. Section numbers are never reused or renumbered: hundreds of them
-  are cited from code under `crates bpf module xtask` (`rg '§' crates bpf
-  module xtask` counts the current number).
+  are cited from code under `crates module xtask` (`rg '§' crates module
+  xtask` counts the current number). A retired section keeps its number.
 - **`git commit -F <file>`**, because PowerShell has no heredoc.
+- **The data plane is proven in three places, and each proves something the
+  others cannot**: host tests (the planner and the program, on any OS), a
+  network namespace (a real kernel, as root), a device (the 5.15 verifier,
+  netd, SELinux). `docs/governance.md` GOV-4.2 says what a change to it owes.
 
 ## Gates
 
@@ -60,12 +66,14 @@ cargo test -p flux-core && cargo test -p xtask && cargo test -p fluxd --bin flux
 cargo xtask doc-check
 ```
 
-Linux CI additionally runs `cargo clippy --workspace --all-targets -- -D warnings`
-and `cargo test --workspace`; the Phase 3–8 suites run on a device. A Windows
-pass never substitutes for either (`docs/spec/blueprint.md` §15.1).
+Linux CI additionally runs `cargo clippy --workspace --all-targets -- -D warnings`,
+`cargo test --workspace`, and the `plane` suite as root in a network namespace
+(`FLUX_PLANE_TEST=netns`). `tools/phase0/device-suites.sh` runs the two device
+suites. A Windows pass never substitutes for either (`docs/spec/blueprint.md`
+§15.1).
 
-To type-check the Linux-only data plane from Windows:
+To type-check the Linux-only code from Windows:
 `cargo clippy -p fluxd --target aarch64-linux-android --all-targets`. Since
 `ureq` brought `ring`, this needs an NDK clang on `PATH`; this host has none,
-so run it in WSL (NDK 27.3 under `~/Android/Sdk/ndk`), where the two Linux CI
-gates above can run too. Use a `CARGO_TARGET_DIR` under `/tmp`, not `target/`.
+so run it in WSL (NDK 27.3 under `~/Android/Sdk/ndk`), where the Linux gates
+above run too. Use a `CARGO_TARGET_DIR` under `/tmp`, not `target/`.

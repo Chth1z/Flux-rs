@@ -1,6 +1,6 @@
 //! `fluxd bugreport`: one self-contained diagnostic zip.
 //!
-//! Rules from `docs/spec/interaction.md` §27.6:
+//! Rules from `docs/spec/interaction.md` §27.4:
 //!
 //! * Default output is REDACTED: IPv4 addresses keep only their first octet;
 //!   IPv6-looking strings, MAC addresses and NFLOG cookies are masked. These
@@ -14,7 +14,7 @@
 //!
 //! The zip writer is deliberately minimal (stored entries, one central
 //! directory, no compression): a bug report is small and a zip dependency is
-//! not worth a governance §1.2 exception.
+//! not worth a GOV-1.2 exception.
 
 use std::fs;
 use std::fs::OpenOptions;
@@ -37,7 +37,7 @@ const CAPTURE_DEADLINE: Duration = Duration::from_secs(10);
 /// Options parsed from the CLI.
 #[derive(Debug, Default)]
 pub struct BugreportOptions {
-    /// Include filtered logcat output (opt-in, `docs/spec/interaction.md` §27.6).
+    /// Include filtered logcat output (opt-in, `docs/spec/interaction.md` §27.4).
     pub with_logcat: bool,
     /// Disable redaction.
     pub raw: bool,
@@ -86,14 +86,10 @@ pub fn run(layout: &Layout, options: &BugreportOptions) -> io::Result<PathBuf> {
         maybe_redact(&log_tail, redact_on).as_bytes(),
     );
 
-    // Kernel and sysctl facts, read-only.
+    // Kernel facts, read-only.
     let proc_version =
         fs::read_to_string("/proc/version").unwrap_or_else(|e| format!("(unreadable: {e})\n"));
     zip.add("proc-version.txt", proc_version.as_bytes());
-    let rp_filter = fs::read_to_string("/proc/sys/net/ipv4/conf/all/rp_filter")
-        .map(|v| format!("net.ipv4.conf.all.rp_filter = {}\n", v.trim()))
-        .unwrap_or_else(|e| format!("(rp_filter unreadable: {e})\n"));
-    zip.add("sysctl.txt", rp_filter.as_bytes());
 
     // Installed Magisk/KernelSU modules: id/name/version plus flag files.
     // No redaction needed — module.prop carries no addresses.
@@ -162,10 +158,9 @@ pub fn run(layout: &Layout, options: &BugreportOptions) -> io::Result<PathBuf> {
 fn meta_text(commit: &str, now: SystemTime) -> String {
     let uname = read_uname();
     format!(
-        "product: flux-rs\nversion: {}\ncommit: {commit}\nabi_magic: {:#010X}\n\
+        "product: flux-rs\nversion: {}\ncommit: {commit}\n\
          debug_build: {}\ntimestamp: {}\nkernel: {uname}\n",
         flux_core::VERSION,
-        flux_core::abi::FLUX_ABI_MAGIC,
         cfg!(debug_assertions),
         crate::time::format_utc(now),
     )
@@ -291,9 +286,14 @@ fn capture_network_observation() -> String {
             "ip",
             &["-6", "route", "show", "table", "20260"][..],
         ),
-        ("tc-qdisc", "tc", &["qdisc", "show"][..]),
-        ("tc-filter", "tc", &["filter", "show"][..]),
-        ("bpf-net", "bpftool", &["net", "show"][..]),
+        (
+            "link-anchor",
+            "ip",
+            &["-details", "link", "show", "flux0"][..],
+        ),
+        // A netns sk_lookup attachment is a link; `bpftool net` does not
+        // list it.
+        ("bpf-links", "bpftool", &["link", "show"][..]),
     ] {
         output.push_str(&format!("########## {heading}\n"));
         match capture_command(program, args, CAPTURE_DEADLINE) {
@@ -325,7 +325,7 @@ fn filter_kernel_lines(text: &str) -> String {
     let mut out = String::new();
     for line in text.lines() {
         let lower = line.to_ascii_lowercase();
-        if ["flux", "flx_", "bpf", "verifier", "sched_cls"]
+        if ["flux", "bpf", "verifier", "sk_lookup"]
             .iter()
             .any(|needle| lower.contains(needle))
         {
@@ -359,7 +359,7 @@ fn readme_text(options: &BugreportOptions) -> String {
         "logcat: NOT included (default). Re-run with --with-logcat to opt in.\n"
     });
     text.push_str(
-        "\nobserve.txt includes read-only ip, rule, reserved-table, tc and\n\
+        "\nobserve.txt includes read-only ip, rule, capture-table, anchor and\n\
          bpftool diagnostics. Missing device tools are recorded as findings.\n",
     );
     text

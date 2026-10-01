@@ -13,7 +13,6 @@ jobs:
       contents: read
     outputs:
       ndk_revision: ${{ steps.read.outputs.ndk_revision }}
-      bpftool_tag: ${{ steps.read.outputs.bpftool_tag }}
     steps:
       - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # 2026-09-17
       - id: read
@@ -23,11 +22,7 @@ jobs:
           test -f dist/freeze/manifest.toml
           test -f dist/freeze/Cargo.lock
           test -f dist/freeze/ndk-revision
-          test -f dist/freeze/bpftool-tag
-          {
-            printf 'ndk_revision=%s\n' "$(tr -d '\r\n' < dist/freeze/ndk-revision)"
-            printf 'bpftool_tag=%s\n' "$(tr -d '\r\n' < dist/freeze/bpftool-tag)"
-          } >> "$GITHUB_OUTPUT"
+          printf 'ndk_revision=%s\n' "$(tr -d '\r\n' < dist/freeze/ndk-revision)" >> "$GITHUB_OUTPUT"
 
   verify:
     needs: freeze
@@ -36,7 +31,6 @@ jobs:
     uses: ./.github/workflows/verify.yml
     with:
       ndk_revision: ${{ needs.freeze.outputs.ndk_revision }}
-      bpftool_tag: ${{ needs.freeze.outputs.bpftool_tag }}
 
   publish:
     name: signed tag / reproducible release
@@ -72,12 +66,6 @@ jobs:
         env:
           FLUX_NDK_REVISION: ${{ needs.freeze.outputs.ndk_revision }}
         run: sh tools/ci/setup-ndk.sh
-
-      - name: Install BPF build inputs
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y clang llvm libbpf-dev
-          sudo ln -sfn /usr/include/x86_64-linux-gnu/asm /usr/include/asm
 
       - name: Build release and Corresponding Source
         env:

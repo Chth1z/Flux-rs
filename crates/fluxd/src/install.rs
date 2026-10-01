@@ -490,7 +490,6 @@ mod tests {
             .send_response(&Response {
                 ok: false,
                 version: flux_core::VERSION.into(),
-                abi_magic: String::new(),
                 state: State::Inactive,
                 generation: 0,
                 backoff_seconds: 0,
@@ -506,7 +505,6 @@ mod tests {
                 capture: Default::default(),
                 uplinks: vec![],
                 counters: Counters::default(),
-                sysctl: Default::default(),
                 warnings: vec![],
                 hints: vec![],
                 last_error: Some("stop_refused".into()),

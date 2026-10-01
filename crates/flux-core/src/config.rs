@@ -14,8 +14,8 @@ use crate::subscription::{NodePolicy, NodeSource, RemoteSource};
 
 use serde::{Deserialize, Serialize};
 
-use crate::abi::{LPM_MAX_ENTRIES, UID_SELECTED_MAX};
-use crate::cidr::{fixed_bypass, CidrError, Ipv4Bypass, Ipv4Cidr, Ipv6Bypass, Ipv6Cidr};
+use crate::admission::{MAX_CIDRS, MAX_UIDS};
+use crate::cidr::{reserved_v4, reserved_v6, CidrError, Ipv4Cidr, Ipv6Cidr};
 use crate::selector::{compose_uid, AppSelector, PackageIndex, SelectorError};
 
 /// Largest accepted flux.toml or referenced list file, in bytes (§11.2.3).
@@ -128,19 +128,18 @@ impl Default for LogConfig {
     }
 }
 
-/// Role booleans for the three capture identities (`docs/plan/rc7.md` §1.2).
+/// Role booleans for the three capture identities (§27.2).
 ///
 /// Table absence uses these defaults. Names and ifindexes are not keys.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CaptureConfig {
-    /// Steal selected LOCAL_OUT packets whose egress class is Wi-Fi.
+    /// Proxy selected apps while the default network is Wi-Fi.
     #[serde(default = "default_true")]
     pub wifi: bool,
-    /// Steal selected LOCAL_OUT packets whose egress class is cellular.
+    /// Proxy selected apps while the default network is cellular.
     #[serde(default = "default_true")]
     pub cellular: bool,
-    /// Arm the FORWARD hotspot identity when the probe has proven it.
-    /// Stored here as one policy fact; the kernel sees it as a different ioctl.
+    /// Proxy what this device forwards for its hotspot clients.
     #[serde(default)]
     pub hotspot: bool,
 }
@@ -152,13 +151,6 @@ impl Default for CaptureConfig {
             cellular: true,
             hotspot: false,
         }
-    }
-}
-
-impl CaptureConfig {
-    /// Both local uplinks steal: H2b does not look up the class map.
-    pub const fn capture_all_local(self) -> bool {
-        self.wifi && self.cellular
     }
 }
 
@@ -415,15 +407,15 @@ impl FluxConfig {
                 selected
             }
         };
-        if selected.len() > UID_SELECTED_MAX as usize {
+        if selected.len() > MAX_UIDS as usize {
             return Err(ConfigError::TooManyApps(selected.len()));
         }
         Ok(selected)
     }
 
-    /// The fixed safe bypass and listener prefixes (blueprint §11.2.3, D21).
-    pub fn fixed_bypass() -> (&'static [Ipv4Bypass], &'static [Ipv6Bypass]) {
-        fixed_bypass()
+    /// The reserved destinations, never proxied (blueprint §11.2.3, D21).
+    pub fn reserved() -> (&'static [Ipv4Cidr], &'static [Ipv6Cidr]) {
+        (reserved_v4(), reserved_v6())
     }
 }
 
@@ -528,7 +520,7 @@ fn validate_list_path(path: &str) -> Result<(), ConfigError> {
 }
 
 fn parse_apps(raw: &[String]) -> Result<Vec<AppSelector>, ConfigError> {
-    if raw.len() > UID_SELECTED_MAX as usize {
+    if raw.len() > MAX_UIDS as usize {
         return Err(ConfigError::TooManyApps(raw.len()));
     }
     let mut apps = Vec::with_capacity(raw.len());
@@ -572,10 +564,10 @@ fn parse_cidrs(raw: &[String]) -> Result<(Vec<Ipv4Cidr>, Vec<Ipv6Cidr>), ConfigE
             Err(_) => return Err(ConfigError::Cidr(CidrError::Malformed(entry.clone()))),
         }
     }
-    if v4.len() + crate::cidr::fixed_bypass_v4().len() > LPM_MAX_ENTRIES as usize {
+    if v4.len() > MAX_CIDRS as usize {
         return Err(ConfigError::TooManyBypassV4(v4.len()));
     }
-    if v6.len() + crate::cidr::fixed_bypass_v6().len() > LPM_MAX_ENTRIES as usize {
+    if v6.len() > MAX_CIDRS as usize {
         return Err(ConfigError::TooManyBypassV6(v6.len()));
     }
     Ok((v4, v6))
@@ -1153,7 +1145,6 @@ max_tag_length = 48
         assert!(!config.capture.wifi);
         assert!(config.capture.cellular);
         assert!(config.capture.hotspot);
-        assert!(!config.capture.capture_all_local());
         assert_eq!(
             FluxConfig::parse(b"[capture]\nvpn = false\n").unwrap_err(),
             ConfigError::UnknownKey {
@@ -1299,13 +1290,13 @@ max_tag_length = 48
     /// is a policy the user never wrote and cannot see (§11.2.3).
     #[test]
     fn over_capacity_is_rejected_rather_than_truncated() {
-        let apps = (0..=UID_SELECTED_MAX)
+        let apps = (0..=MAX_UIDS)
             .map(|i| format!("\"0:com.e{i}\""))
             .collect::<Vec<_>>()
             .join(", ");
         assert_eq!(
             FluxConfig::parse(format!("[apps]\nlist = [{apps}]").as_bytes()),
-            Err(ConfigError::TooManyApps(UID_SELECTED_MAX as usize + 1))
+            Err(ConfigError::TooManyApps(MAX_UIDS as usize + 1))
         );
 
         assert!(matches!(
@@ -1317,23 +1308,18 @@ max_tag_length = 48
         ));
     }
 
-    /// The fixed prefixes are reachable without being mixed into the user's
-    /// list, and they carry RESERVED so inverting the list cannot invert them.
+    /// The reserved prefixes are reachable without being mixed into the
+    /// user's list, so inverting the list cannot invert them.
     #[test]
-    fn fixed_bypass_is_separate_from_user_entries_and_always_reserved() {
+    fn the_reserved_set_is_separate_from_user_entries() {
         let config =
             FluxConfig::parse(b"[cidr]\nlist = [\"203.0.113.0/24\"]").expect("user cidr parses");
-        let (v4, v6) = FluxConfig::fixed_bypass();
+        let (v4, v6) = FluxConfig::reserved();
 
         assert!(!v4.is_empty() && !v6.is_empty());
-        assert!(v4.iter().all(|e| e.tag == crate::abi::BypassTag::Reserved));
-        assert!(v6.iter().all(|e| e.tag == crate::abi::BypassTag::Reserved));
         assert!(
-            !config
-                .bypass_v4
-                .iter()
-                .any(|u| v4.iter().any(|f| f.cidr == *u)),
-            "the user list must not absorb the fixed prefixes"
+            !config.bypass_v4.iter().any(|user| v4.contains(user)),
+            "the user list must not absorb the reserved prefixes"
         );
     }
 }

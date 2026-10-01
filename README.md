@@ -1,13 +1,13 @@
 # Flux-rs
 
-Flux-rs is transparent per-app proxying for rooted Android: a GKI-line
-`LOCAL_OUT` kernel module classifies packets by socket UID and hands the apps
-you picked to an **unmodified** official
-[sing-box](https://github.com/SagerNet/sing-box) binary. It does not create a
-VPN, alter packets' IP addresses or ports, or take over traffic from apps you
-did not select.
+Flux-rs is transparent per-app proxying for rooted Android. The apps you picked
+are handed to an **unmodified** official
+[sing-box](https://github.com/SagerNet/sing-box) binary by the kernel's own
+routing tables; every other app is left exactly as Android routes it. It does
+not create a VPN, does not load a kernel module, and does not alter a packet's
+addresses or ports.
 
-> **Status:** workspace is **1.0.0-rc.6**. Preparing the 1.0.0 candidate for
+> **Status:** workspace is **1.0.0-rc.7**. Preparing the 1.0.0 candidate for
 > owner review. The normative
 > contract lives in `docs/spec/`; the workspace manifest is the version source.
 > A signed release tag is the only release channel. Development packages carry
@@ -16,27 +16,43 @@ did not select.
 
 ## What it does
 
-For each packet leaving a local socket (`NF_INET_LOCAL_OUT`), Flux reads the
-owning socket UID. A selected app is redirected, without L3/L4 rewriting, to
-four sing-box TProxy listeners. Unselected apps and fixed or user bypass
-destinations stay `NF_ACCEPT`: Android continues as if Flux were not installed.
+Before a connection leaves a device, the kernel asks its routing policy where
+the destination is. Flux adds rules to that policy for the UIDs you selected,
+and for them the answer is "deliver it on this device": the packet crosses
+loopback with its headers untouched, and one small `sk_lookup` program hands
+the flow to four sing-box TProxy listeners. For an app you did not select, for
+ICMP, and for a destination that is private or that you listed as direct, the
+rules do not match or the table says "carry on", and Android answers as if Flux
+were not installed.
+
+Nothing of Flux's runs on a packet. An unselected app pays a UID comparison per
+rule when its route is looked up, and nothing per packet.
 
 The failure boundary is deliberately exact:
 
-- Before `NF_STOLEN`, a missing live flag, UID miss, bypass hit, missing
-  listener, unsupported packet layout, or a `[capture]` uplink turned off
-  means **Direct** (`NF_ACCEPT`).
-- After a TCP socket has been stolen, an internal failure drops that packet
-  instead of silently leaking the connection to its real destination.
-  Already-stolen TCP is therefore not promised fail-open.
+- Until a flow has been admitted — the app is not selected, the destination is
+  private or listed as direct, that address family has no network, `[capture]`
+  turned the network's class off, or Flux is not armed — it is **Direct**.
+- Once admitted, a flow is delivered to the engine or dropped. It is never
+  handed to another socket on the device and never falls back to its real
+  destination. Already-admitted TCP is therefore not promised fail-open.
+- Before capture is taken away from a live TCP connection — you deselect the
+  app, disable Flux, or the engine is replaced — that connection is reset, so
+  the app reconnects at once instead of hanging on a path that changed.
+- If the daemon is killed, capture goes with it: the capture routes hang on a
+  network device that exists only while the daemon holds it open. Selected
+  apps are Direct until it is restarted.
 - An engine event-loop livelock while its listeners remain present cannot be
   detected. There is no heartbeat or active connectivity probe.
 
-Flux does not occupy the system VPN slot, attach cgroup hooks, rewrite
-addresses, flush system qdiscs/rules, inject broad SELinux policy, or ship a
-Flux WebUI. Hotspot / tethering capture is off by default (`[capture] hotspot`).
-Selected packets are stolen before they would enter a system VPN TUN; that
-composition has no switch.
+Flux does not occupy the system VPN slot, load a kernel module, attach
+netfilter, TC or cgroup hooks, use fwmarks or iptables, touch Android's own
+rules and routes, change a system-wide sysctl, inject SELinux policy, or ship a
+Flux WebUI. Everything it puts in the kernel carries its own tag, and it
+removes only what carries that tag. Hotspot / tethering capture is not
+implemented yet: `[capture] hotspot` is reserved, off by default, and turning
+it on only produces a warning. A selected app's flow is answered before
+Android's VPN rules are consulted; that composition has no switch.
 
 ## Requirements
 
@@ -46,31 +62,43 @@ composition has no switch.
 | CPU | arm64/aarch64 |
 | Kernel floor | 5.15 |
 | Base page | exactly 4096 bytes |
-| Runtime | initial Android network namespace; `finit_module` of the GKI-line `.ko` |
+| Runtime | initial Android network namespace; policy routing, TUN/TAP and `bpf(2)`, all of which a GKI kernel has |
 
 The version and kernel floor are courtesy filters, not capability proof.
 Activation performs the real operations and stays `Inactive`/Direct on the
-first unsupported capability or ownership conflict. A 16 KiB base-page device
-is currently unsupported; the previously tested sing-box 1.13.19 ELF has 4 KiB
-`PT_LOAD` alignment; `fluxd` itself is built with at least 16 KiB alignment so
-it can report the refusal cleanly.
+first unsupported capability or ownership conflict. Flux uses stock kernel
+interfaces only and depends on no exported kernel symbol, so it does not care
+whose build of the kernel it is. A 16 KiB base-page device is currently
+unsupported; the previously tested sing-box 1.13.19 ELF has 4 KiB `PT_LOAD`
+alignment; `fluxd` itself is built with at least 16 KiB alignment so it can
+report the refusal cleanly.
+
+All device measurements so far come from one phone, an SM-S9180 on a
+third-party 5.15 kernel under KernelSU. A stock GKI kernel, Magisk and APatch
+are not yet measured; `docs/plan/implementation.md` lists what is open.
 
 ## Per-app DNS boundaries
 
 Android normally `fchown()`s plaintext system-resolver sockets to the requesting
 app. Flux therefore captures a selected app's UDP/TCP port-53 queries with the
-same per-app boundary as its other traffic. Four qualifications are part of
+same per-app boundary as its other traffic. Five qualifications are part of
 the product contract:
 
 1. System Private DNS (DoT/strict encrypted DNS) uses the system DNS UID and is
    not captured. Flux does not turn it off. sing-box cannot apply its domain
    rules to those resolutions.
 2. On an OEM configuration with `enforce_dns_uid`, even plaintext system DNS is
-   attributed to the system DNS UID. It remains Direct and `status` reports the
-   degradation.
-3. mDNS (`224.0.0.251:5353` and `[ff02::fb]:5353`) is in the fixed multicast
-   bypass and remains Direct.
-4. Capturing port 53 is not enough to activate sing-box domain routing. The
+   attributed to the system DNS UID and remains Direct. Flux has no view from
+   which to detect it; the symptom is that domain rules stop applying to
+   system-resolver lookups while the app's own traffic is still proxied.
+3. mDNS (`224.0.0.251:5353` and `[ff02::fb]:5353`) is multicast, which is never
+   captured, and remains Direct.
+4. A resolver at a private address is not captured. On a Wi-Fi network whose
+   DHCP names the router (`192.168.1.1`, say) as the resolver, a selected app's
+   system DNS query leaves directly while its connections are proxied; domain
+   rules then act on what `sniff` recovers from each connection, and fakeip
+   does not come into play on that network.
+5. Capturing port 53 is not enough to activate sing-box domain routing. The
    user config needs a `sniff` rule and a `hijack-dns` rule. The shipped default
    contains both; `fluxd check` warns, but does not reject, if equivalent DNS
    handling is absent.
@@ -81,9 +109,9 @@ captured traffic is routed.
 
 ## Other published boundaries
 
-- Android records both the selected app's leg and sing-box's outbound leg.
-  Per-app/system traffic statistics can therefore be roughly doubled; Flux does
-  not falsify those counters.
+- A proxied app's traffic reaches the network on the engine's socket, which
+  root owns, so Android accounts those bytes to the system rather than to the
+  app. Flux does not falsify the counters to move them back.
 - Traffic sent on an app's behalf by `DownloadManager`, a media/system service,
   or another delegated process belongs to that process and is not captured for
   the requesting app. System DNS is the documented `fchown()` exception.
@@ -92,8 +120,10 @@ captured traffic is routed.
 - An app's explicit Android network identity is not inherited by sing-box's
   new root-owned outbound socket. Official sing-box outbound controls remain
   the user's responsibility.
-- Unsupported packet layouts stay Direct (`miss_prepare`). Support is proven at
-  runtime, not by a device-model whitelist.
+- A socket an app has bound to a network device is not captured; it goes where
+  the app bound it.
+- `[capture] wifi` / `cellular` follow the class of the device's default
+  network, not the interface an individual packet would have left on.
 
 ## Install and first use
 
@@ -114,11 +144,13 @@ This reports local capture readiness, not Internet connectivity.
 Configuration responsibilities are separate:
 
 - `/data/adb/flux-rs/config/flux.toml` — which apps, which destinations and
-  which Wi-Fi networks, each as a mode plus a list; which uplinks to capture
-  (`[capture]` wifi / cellular / hotspot); and the ordered `nodes.sources`
-  list. Apps, CIDR and SSID default to an empty blacklist; use an explicit
-  whitelist to select only named apps. Capture defaults to wifi and cellular
-  on, hotspot off.
+  which Wi-Fi networks, each as a mode plus a list; which classes of network
+  to proxy on (`[capture]` wifi / cellular; hotspot is reserved); and the
+  ordered `nodes.sources` list. Apps, CIDR and SSID default to an empty
+  blacklist; use an explicit whitelist to select only named apps. Capture
+  defaults to wifi and cellular on. The destination list may be large: each
+  entry is a route in the kernel's own table, so a list of tens of thousands
+  of prefixes costs nothing per packet.
 - `/data/adb/flux-rs/config/advanced.toml` — optional fetch, refinement, group
   matching and daemon-log retention policy. Omitted settings use built-in defaults.
 - `/data/adb/flux-rs/config/template.json` — the sing-box configuration
@@ -211,8 +243,9 @@ and `--raw` disables address redaction with a warning.
 Dependency versions are not pinned. Rust follows `stable`, Cargo requirements
 are open, and `Cargo.lock` is a local generated resolution; `cargo update`
 refreshes it. Packaging resolves the latest stable official sing-box once per
-operation and uses the configured NDK. The leftover BPF ABI remains the identity contract for deleting old `flx_`
-objects on upgrade. Packaging has one entry point and an explicit file allowlist.
+operation and uses the configured NDK. Nothing in the build is C, and it needs
+no BPF toolchain: the one kernel program is assembled by the Rust code that
+loads it. Packaging has one entry point and an explicit file allowlist.
 
 ```sh
 cargo test --workspace
@@ -236,10 +269,9 @@ including upstream build scripts and dependency manifests.
 
 The implementation contract is `docs/spec/blueprint.md`, one document, complete
 on its own; **where it and the code disagree, the code is wrong.**
-`docs/guide/architecture.md` is the short engineering orientation. The
-data-plane ABI source of truth is `kmod/fluxrs.h`, mirrored in
-`flux-core::kmod_uapi`. Leftover classifier identity remains
-`bpf/include/flux_abi.h` / `flux-core::abi`.
+`docs/guide/architecture.md` is the short engineering orientation. There is no
+private kernel ABI: what Flux writes to the kernel is planned in
+`flux-core::admission` and `flux-core::steer`.
 
 Flux-rs is GPL-3.0-only. The unmodified sing-box binary is
 GPL-3.0-or-later; see `THIRD_PARTY_NOTICES.md` and the release's corresponding

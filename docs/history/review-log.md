@@ -64,17 +64,28 @@
 
 | # | 状态 | 取代者 |
 |---|---|---|
-| D1–D6 | current | — |
+| D1 | superseded | C14（包的路径上不再有分类器；选流是 §8.3 的规则，§0.6.75） |
+| D2 | current | — |
+| D3 | superseded | C14（没有 veth，也没有内部以太头，§2.4） |
+| D4 | superseded | §8.7、§8.8（「启动时按身份清除再重建」保留为按标记的同一次收敛；TC 程序与 map 的回收不复存在） |
+| D5 | superseded | §10.5（「不动 `active`、不回滚、幂等收敛」保留；「先加后减」被 §0.6.76 证伪） |
+| D6 | superseded | §2.4（Flux 不解析包；分片与整条流同路，由本机交付重组） |
 | D7 | superseded | D20、D21（地址前缀方案作废；防自环结论保留） |
 | D8 | current | — |
 | D9 | superseded | §1.4（经 §0.6.5 第 30 条放宽：只拒绝 uid 0，平台 uid 显式写名字可选并告警；黑名单展开仍限 `[10000, 19999]`） |
-| D10–D12 | current | — |
+| D10 | superseded | §12.1（「不链接 libbpf」保留并更进一步：构建里没有 C、没有 clang、没有 ELF，程序由 Rust 逐条指令组出） |
+| D11 | current | — |
+| D12 | superseded | §6.1（「计数只在事件边沿、不记 PII」保留；现在是十二格的导向计数） |
 | D13 | executed | 清库重建已完成（C1），是一次性动作而非持续约束 |
-| D14–D15 | current | — |
+| D14 | current | — |
+| D15 | superseded | C14（Flux 不写任何包，§2.1） |
 | D16 | superseded | D21（收窄为 listener 精确 /32 与 /128） |
-| D17–D21 | current | — |
+| D17 | superseded | C14（§8.2 已退役：没有 veth，也就没有 `pkt_type` 要修） |
+| D18–D19 | current | — |
+| D20 | superseded | §1.6.4、§1.6.3a（「本机地址用专用 HASH」保留；LPM trie 的版本门随 trie 一起退役） |
+| D21 | current | — |
 | D22 | superseded | §11.2（容量结论保留；`.srs` 输入方案未进入 schema） |
-| D23 | current | — |
+| D23 | superseded | §1.6.6（包的路径上没有可以计数的程序；按应用的用量是引擎的事） |
 
 ### 0.3.1 D1–D18：与旧蓝图的实质差异
 
@@ -1181,3 +1192,113 @@ SM-S9180 / `5.15.211-Qkernel-g7a72da9438` / KernelSU 3.3.0。安装前生产为 
 **实测：** SM-S9180 热点开着，`ip_forward=1` / `ip6_forward=1`，下游 `swlan0` UP，WAN 是蜂窝（`wlan0` DOWN，`rmnet_ipa0` + `rmnet_data0`）。`/sys/fs/bpf/tethering/` 仍钉着 22 个 AOSP offload 对象。客户端（Lineage lilac，user，无 su）已关联 SoftAP。时钟原为 2024-02-18，用 `IAlarmManager.setTime` 校到 2026-09-19 CST，并打开 `auto_time`。随后 `ping -c 15 1.1.1.1` 15/15、`ping6` 8/7、`curl -I http://example.com` HTTP 200。同一窗口内主机 `tetherctrl_FORWARD` IPv4 与 ip6tables FORWARD 随 `swlan0` / `rmnet_data0` 上升（IPv4 ping 窗 +76 包，IPv6 ping 窗 ip6 +31 包，HTTP 窗 IPv4 +30 包）。swlan `/24` 在 `nf_conntrack` 里约 352 条。未关 offload、未 `dumpsys` 主机、未挂钩子。数字见 `tools/phase0/results/2026-09-19-sm-s9180-tether-forward-increment.txt`。
 
 **处置：** 批 1 通过判据成立：客户端包到达 `NF_INET_FORWARD`。offload 钉存在但没有把包从 netfilter FORWARD 抽空。批 3 写第二只 `nf_hook_ops` 与两个 tether inbound，不写永久边界，不占「假钩子」。不需要只计数探针钩子。不为造出 FORWARD 而关 offload。不实现 TCX。不回退 iptables。
+
+### 0.6.74 交接；rc.4–rc.6 的 `.ko` 依赖 KMI 之外的符号（2026-10-01）
+
+**原说法：** §0.6.31、§0.6.32：模块「按 GKI 代通用」；DDK 对 android13-5.15 编出的 `.ko` 在 SM-S9180 上 `finit_module` 成功，由此把「同一 GKI 代都能加载」当作已证，C13 据此把它定为唯一数据面。
+
+**实际：** 所有者 2026-10-01 移交项目，授权接手者全面接管并大幅修改、自由使用 adb；不 push。接手当天对照 android13-5.15 common（5.15.202）的 KMI 清单复核那个 `.ko`：55 个未定义符号里，`ip6_input`、`in6addr_loopback` 不在 GKI 构建使用的 38 份符号清单的并集（8589 个符号）里；经 `__symbol_get` 在运行期解析的六个 `nf_tproxy_*`（`get_sock_v4/v6`、`handle_time_wait4/6`、`laddr4/6`）也不在。`build.config.gki.aarch64:59` 默认 `TRIM_NONLISTED_KMI=1`，清单外的导出会被裁掉；构建所用 DDK kdir 的 `CONFIG_TRIM_UNUSED_KSYMS` 未设，所以编译和 `modpost` 都不报错。测试机跑的是第三方构建的内核（`/proc/version` 是 CI runner 构建；同机 vendor 模块带的是 `5.15.189-android13-8`），`/proc/kallsyms` 有 19102 个 `__ksymtab_` 项，是 GKI 并集的两倍多。**所以 §0.6.32 证明的是「这台没裁剪的内核能加载」，对 stock GKI 什么也没证明。** stock GKI 上未实测：没有这样的设备。数字见 `tools/phase0/results/2026-10-01-sm-s9180-route-admission.txt` 第 1 节。
+
+同一次复核另见一处与 KMI 无关的缺陷：`fluxrs_set_uids` 先 `WRITE_ONCE(uid_n, 0)`，再 `memcpy` 覆盖 `uid_sorted`，最后写回 `uid_n`，而钩子里的 `uid_selected` 对同一张表无锁二分。每次改 UID 名单都有一段所有选中 UID 都查不中的窗口；窗口里已被偷的 TCP 流的后续包按 `NF_ACCEPT` 发往真实目的。这正是 §7.6 禁止的「流中途换路」。
+
+**处置：** 内核模块这条路退役，不修补：补上八个符号的唯一办法是让用户换内核，那不是这个产品。C13 由 C14 取代（§0.6.75）。§0.6.31、§0.6.32 的结论作废，记录保留。不回退 TC + veth（§0.6.30 的理由仍成立），不回退 iptables。
+
+### 0.6.75 数据面换成「准入即路由」+ `sk_lookup` 导向（C14，2026-10-01）
+
+**原说法：** §19 拒绝过 `BPF_PROG_TYPE_SK_LOOKUP`（「netns 级 hook，会介入设备上所有入站 socket 查找」）和「SOCKMAP / `pidfd_getfd` listener handoff」（「把官方 engine 的生命周期变成 Flux 私有 ABI」），并断言「重定向到 `lo` ingress + `iif lo` 规则机制上根本不成立」。历次设计都默认捕获必须有一个在包路径上的分类器：先是 TC egress，后是 `LOCAL_OUT` 钩子。
+
+**实际：** 这三条各自都对，但都只对它当时评估的那个用法成立。
+
+- 那条 `lo` 的否决针对的是「把一个本应出网的包事后重定向到 `lo`」：包带着出网的 dst 进入接收路径，被按 `dst->input` 丢弃。如果**路由查找本身**就回答 `local`，包从一开始拿到的就是本机交付的 dst（`net/ipv4/route.c:2812-2830`、`:1662`），`loopback_xmit` 保留它，接收侧不再路由（`drivers/net/loopback.c:83`、`net/ipv4/ip_input.c:362`）。同一个事实，从拦路变成了铺路。
+- `sk_lookup` 确实对每次监听 socket 查找都运行。风险面由程序的形状决定：判据只有「目的不是本机 ∧ 源是本机」，不属于 Flux 的流在至多两次哈希查找后放行，放行以外的判决只留给已经判定属于 Flux 的流（§7.1）。这一条由宿主上的解释器对每一类流断言。
+- 被拒绝的 handoff 是「让引擎配合交出 fd」。现在引擎什么都不知道：daemon 对已经核对过身份的四个 socket 各取一个引用放进 SOCKMAP，socket 关闭时内核自己把它移出（§7.4）。
+
+内核自己的策略路由就是那个「按谁、去哪做决定」的地方：`uidrange` + `ipproto` 规则选流，表里 `throw` 表示不归我管、`local` 表示交给本机。分类不需要 Flux 的任何代码在包的路径上。
+
+**实测：** 证伪探针 `tools/phase0/route-admit-prove.c` 在 SM-S9180（5.15.211）上用它自己的对象（探测 UID、文档前缀、自己的表与优先级）逐条验证：规则与路由的判定、TAP 锚随 fd 生灭、loopback 交付保留原始头与整个 GSO 超帧、`sk_lookup` + SOCKMAP 选择、`TIME_WAIT` 复用、从另一进程取监听 socket、`SIGKILL` 后路由随锚消失。`ROUTE_ADMIT_OK`，零失败。探针自己的两处错误预期记在结果文件第 5 节：不带协议的 `route get` 被内核按 UDP 回答；没有监听者时 SYN 是被丢弃而不是被拒绝。每多一条规则，每次路由查找多 5.4–7.4 ns（16 到 1024 条）。结果：`tools/phase0/results/2026-10-01-sm-s9180-route-admission.txt`。
+
+**先例检索（GOV-2.4）：** `clone/` 里没有任何项目挂 `sk_lookup` 程序；`uidrange` 规则与 `RTN_THROW` 路由只在 AOSP netd 自己的代码里出现（`clone/aosp-netd/server/RouteController.cpp`）。这个组合没有先例，风险自担，所以每条边界要么有实测，要么明确标为推理（§2.2.3、§2.4）。
+
+**处置：** C14 取代 C13。删除 `kmod/`、`bpf/`、ioctl UAPI、leftover 身份与清理、手写 BTF、ELF 段名表，以及 `flux-core` 的 `abi`、`btf`、`gki_line`、`kmod_uapi`、`modinfo`、`parse_bounds`、`policy_epoch`；`xtask` 的 ABI 与 BTF 核对任务和 CI 的 `bpf` job 随之退役。新增 `flux-core::admission`（规划与转移）、`flux-core::bpf` 与 `flux-core::steer`（程序与宿主解释器）；`fluxd::dataplane` 是唯一写入者。构建里不再有 C；`tools/phase0/route-admit-prove.c` 是独立的探针，不参与构建。§19、§22 加了现行处置。`[capture] wifi/cellular` 的判定依据从「每个包的出接口」变为「该地址族默认网络的类别」（§2.2.3(5)），已在 `plan/rc7.md` 向所有者说明；`hotspot` 键保留、未实现、会警告。工作区版本改为 `1.0.0-rc.7`：从这个提交打出的包里没有 `.ko`，不能再叫 rc.6。不回退 iptables。
+
+### 0.6.76 转移顺序：「先加后删」会制造第三种判决（2026-10-01）
+
+**原说法：** D5：策略热更新「先加后减」——先写入新的选中项与新旁路，再移除旧的；窗口内新连接看到混合策略是良性的。新数据面最初的转移顺序照此写成六段：加规则 → 放 `throw` → 放 `local` → 删 `local` → 删 `throw` → 删规则。
+
+**实际：** 性质测试 `admission::tests::no_write_ever_gives_a_flow_a_third_verdict`（2000 组随机的新旧状态，每写一步对 6 个 UID × 2 种传输 × 18 个目的地重新求值）第一次运行就失败。反例的形状：一个 UID 正在被选中，同时名单从黑名单换成白名单。规则先加，于是这个 UID 在表还是旧内容（`local default`）时就被选中，它去往白名单之外目的地的流被捕获——旧状态下它不被捕获（没选中），新状态下也不被捕获（不在白名单里）。「混合策略」不是良性的：它是新旧两份配置都没有授权的判决。反向同样成立：离开的 UID 在规则还在时看到新表。
+
+**处置：** 转移改为三段（§10.5，`admission::transition`）：**收窄**——规则先缩到新旧都选中的 UID；**改表**——先放 `throw` 再放 `local`，先删 `local` 再删 `throw`；**放宽**——规则再扩到新的选择。离开的 UID 在表有新含义之前就不再被选中；到来的 UID 在表已经是新内容之后才被选中；留下的 UID 看每个目的地至多变一次。同一条测试现在通过；另一条（`reaching_the_plan_from_nothing_never_overshoots_it`）断言冷启动途中不会捕获到最终计划不捕获的流。D5 的「先加后减」作废，「不动 `active`、失败不回滚、幂等收敛」保留。GOV-4.2 把「改了 `transition` 而没让这条测试先红一次，等于没测」写成规则。
+
+### 0.6.77 slot 为空时的判决：`SK_PASS` 改为 `SK_DROP`（2026-10-02）
+
+**原说法：** 导向程序对任何流都返回 `SK_PASS`：找不到监听者时只计一次 miss，交还给内核的普通查找，理由是「这样程序不可能弄坏任何流量」。蓝图草稿据此写「被准入的流在没有监听者时被丢弃」，证据是探针里 IPv4 TCP 的 SYN 无人应答。
+
+**实际：** 写合同时问了一句「普通查找会找到什么」。答案是任何绑在该端口、所有地址上的 socket——任何 App 都可以开一个。先写下预期「旁观者会收到这条流」再去测（GOV-2.3）：
+
+- IPv4 TCP：**预期落空**，旁观者没有收到。原因不在程序：Flux 的 `local` 路由在自己的表里，不在内核的 `local` 表里，被捕获的目的地址不算本机地址，非透明 socket 发不出以它为源的 SYN-ACK（`net/ipv4/devinet.c:150-168`、`net/ipv4/inet_connection_sock.c:618-632`）。
+- IPv4 UDP：**交付给了旁观者**（网络命名空间，6.18）：`v4: an admitted datagram was handed to a bystander`。UDP 不需要回包。
+- IPv6 没有等价的源地址检查，同样只靠程序的判决。
+
+所以「没有监听者就没有 socket」在 `SK_PASS` 下只对 IPv4 TCP 成立，而且是靠一个与程序无关的事实碰巧成立。
+
+**处置：** S4（slot 为空）与 S5（`bpf_sk_assign` 被拒）的判决改为 `SK_DROP`；不属于 Flux 的流仍然只可能得到 `SK_PASS`，由宿主解释器在 slot 全空时对九类流断言（`only_a_flow_of_its_own_is_ever_denied_a_socket`）。多个程序并存时，`SK_DROP` 只在没有任何程序选中 socket 时生效（`include/linux/filter.h:1433-1464`）。`plane` 套件在两个地址族上各放 TCP 与 UDP 旁观者，断言它们什么也收不到；6.18 上通过。§1.5、§2.2.2、§2.4、§7 就地改写：§1.5 现在可以说「无特权的本地进程收不到被捕获的流」，此前不能。5.15 设备上尚未用这一版程序重跑（§0.6.81）。
+
+### 0.6.78 网络切换会打断 dump；同步失败不再解除武装（2026-10-02）
+
+**原说法：** 新数据面最初的规则：任何一次同步失败都解除武装（放掉锚），理由是「状态不明时回到 Direct 最安全」。rtnetlink dump 带 `NLM_F_DUMP_INTR` 视为失败。
+
+**实测：** SM-S9180，蜂窝在线时打开 Wi-Fi。切换期间地址表在变，`RTM_GETADDR` 的 dump 被内核标记为中断：`network sync failed: address_dump:InvalidData (… interrupted=true …)`。daemon 随即解除武装，`status` 变 `Inactive`，三秒后的下一个事件才重新武装。也就是说每次换网，所有选中的应用都直连几秒——恰好是用户最不希望直连的时刻。
+
+**实际：** 两个判断都错。被打断的 dump 在网络切换时是常态，不是故障，重读即可。同步失败也不意味着内核状态不明：转移的每一步之后，每条流都是「被代理」或「未被触碰」之一（§0.6.76），停在半路是安全的；主动解除武装反而把一次瞬时的 netlink 错误放大成全体直连。
+
+**处置：** 被标记中断的 dump 重读，至多 16 次，之后才算失败。同步失败不再改变任何东西：内核保持已到达的状态，错误上报，下一个事件或重试再收敛（§8.7）。武装是唯一的例外，它全有或全无：武装那一次收敛失败就放掉锚并告知调用者。数据面事件不走 1500 ms 去抖，到达即同步（§10.4.1）。修正后在同一台设备上两个方向各切换一次：全程 `Active`，日志里没有新的 `network sync failed`，离开的 TCP 流被 `SOCK_DESTROY` 重置（`destroyed=2`、`destroyed=8`）。切换后引擎自己的上游连接要十几秒才恢复（引擎日志 `context deadline exceeded`），这是引擎的行为，与上一代数据面相同。
+
+### 0.6.79 `main` 上的两个既有缺陷；§26 表按真实词汇重写（2026-10-02）
+
+**原说法：** rc.6 的验收记录（§0.6.68）称宿主门禁全绿。§26 的 Planner「驱动 reactor」（§0.6.23）：`plan` 返回带身份的 Command，适配器执行。
+
+**实测（WSL，提交 `19c526f`，未改动）：**
+
+- `cargo test -p fluxd --test daemon_e2e` 失败于冷启动场景的断言：`daemon_e2e.rs:220:13: engine must be running`。后面的场景——包括 disable/enable——从未执行到。Linux 上的 `cargo test --workspace` 因此是红的；Windows 宿主门禁不跑这个套件，所以没人看见。
+- `fluxd disable` 完成后再 `fluxd enable`：六秒后仍是 `Inactive`、`engine: not running`。Planner 的阶段停在 `Stopping` 没有回到 `Disabled`，而 `Enable` 在 `Stopping` 下是「保持」。从管理器里关掉再打开模块，代理不会回来，直到重启 daemon。
+
+**实际：** 表与适配器之间隔着一层只有一部分被用到的词汇（`CommandId`、`Model`、`CommandKind` 的若干变体、`freezes_capture`、`needs_converge`、`fault_is_current`）。reactor 实际使用的刺激与命令比表里定义的少，多出来的是为已经删除的 TC 附着状态机与 fault ring 准备的。第二个缺陷就藏在这层间接里。
+
+**处置：** §26 重写为一张六个阶段 × 十种刺激的表，`flux_core::runtime::step(phase, stimulus) -> Option<Step>`：每一格都写出，三个不可能出现的组合返回 `None`，适配器记录并忽略。命令只有五个：`Converge`、`Disarm`、`StopEngine`、`RestartEngine`、`Exit`。网络变化不是刺激——它只让数据面重新收敛，`Active` 不因此离开。引擎退出把 `Stopping` 带回 `Disabled`，`Enable` 从那里起步。`daemon_e2e` 的期望改到现行模型，全部场景通过；`daemon_device` 取代 Phase 3–7 的五个设备套件。两个缺陷都与被替换的数据面无关，记在这里是因为它们在同一次工作里被发现并修掉。
+
+### 0.6.80 蓝图按新数据面重发；保真核对与一并发现的失实之处（2026-10-02）
+
+**原说法：** 蓝图 1.0.0-rc.6 版：数据面是 `LOCAL_OUT` `.ko`，§6 是 BPF ABI，§7 是出入口算法，§8 是 veth、TC 身份与 `rp_filter`，§12 是 BPF 构建与加载器。
+
+**处置：** 蓝图就地重写为 1.0.0-rc.7（AUTH-7.2），4519 行变为 3991 行，章节号一个没动。只描述已删除机制的章节保留编号、写明去向：§1.6.3a、§1.6.6、§3.3、§3.3.1、§6.2–§6.4、§7.2、§7.3、§7.5、§8.2、§8.4、§8.4.1、§8.5（含 §8.5.0–§8.5.4）、§8.9.1、§8.9.4、§8.9.5、§12.3、§12.5.1、§12.6。旧文本在 `git show 19c526f:docs/spec/blueprint.md`。`spec/failures.md` 重写，`spec/interaction.md` 就地改。
+
+**保真核对（AUTH-7.3）：** `cargo xtask fidelity` 报告 114 项只在旧版出现：证据引用 34、交叉引用 25、标识符 12、常量 43。逐项按它所在的旧章节归类：
+
+- **随章节退役，主题不复存在。** §3.3.1 的 L3 分支（`ClatCoordinator.java:471`、`clatd.c:248-270`、`tcutils.cpp:478-512`、`net/core/filter.c:2144-2165` 与 `:3729-3758`、`net/core/dev.c:4170`、`include/linux/if_arp.h:44-60`、`attach.rs:657-690`）；§8.5–§8.5.4 的 TC 身份、netd 删 `clsact`、AOSP 占用的 pref（`ClatCoordinator.java:107-109` 与 `:473-479`、`ConnectivityService.java:974` 与 `:12231-12240`、`BpfUtils.java:57-61`、`TcUtils.h:28-37`、`NetworkController.cpp:152-164`、`RouteController.cpp:1201-1229`、三处 `asteriskd_tc_netlink.c`、`bpf_util.c:411-454`，以及 `0x1` / `0x2` / `0x3` 句柄和一组行号常量）；§8.4、§8.4.1 的 `rp_filter`（`netns_utils.go:433-473`、`tproxy.sh:1414-1415`、两个示例地址）；§7.5 的 ingress 算法（`ip_input.c:538-540`、D3、Q3）；§8.9.4、§8.9.5 的 qdisc 与 filter 报文（一组 `0xffff…` 常量）；§12.3 的 BTF 魔数 `0xeb9f`；§12.5 的 TC attach；§2.4 旧版对 `LOCAL_OUT` 交付不变量的历史引用（§0.6.34–§0.6.56 中的九条）与 `4 µs`；§6.1.1 的 `bpf/flux.bpf.c:420-439`；§1.6.6 的 D23 及其两处治理引用；C13、D15、D17。
+- **章节还在，所支撑的事实没了。** §10.4.1 的「每次 TC 操作前重新解析 `if_nametoindex`」（`asteriskd_runtime.c:3806`、`:3818`）：Flux 不再按名字操作任何接口。§12.7 的七行加载器加固（ELF 完整性门、重定位、`GET_FD_BY_ID` 后复核 id、截断的枚举、名字前缀过滤、pin、`tc_checksum_flags.h`）：没有 ELF、没有按 id 取对象、没有枚举、没有 pin；留下的七行是仍然适用的。§9.2 的 `bpf_sk_assign` 拒绝 `SO_REUSEPORT`（`net/core/filter.c:7167-7186`）：那是 TC helper 的限制，查找 helper 没有，§9.2 写明了为什么不再是约束。§9.0.1 的 ABI 魔数 `0xF10C0903`；§1.6.3 的 `uid_policy` 预分配 `256 KB`；§7.5.0 引用的旧程序 verifier 日志（`limit 1000000`）；§8.3 旧规则与路由的三个常量；§3.4、§3.8 里的 TC 句柄；§9.1 的 RFC 2544——顺手纠正：监听地址所在的文档段是 `198.51.100.0/24`（RFC 5737），旧文写的是 D21 之前的段。
+- **写法变了，值没变。** `65536` 现在写作 `65 536`。
+- **结论反转，正文里说明了。** §1.6.4：旧文要求本机地址按标志过滤（不收 `tentative`、`dadfailed`），那是给「旁路集」定的规则。现在这张表回答的问题是「这是不是本机的地址」，漏掉一个地址才是不安全的方向，所以原样收下内核报告的全部地址。已知代价：DAD 失败的地址仍在表里，选中应用去往真正持有该地址的那台主机的流会被放行给普通查找而不是交给引擎，随后被拒绝。未实测。
+
+没有一项是不小心丢的。
+
+**重写时发现的失实之处**，逐一按「错的是代码还是合同」处置：
+
+- 合同要求而代码没做：§3.9 的网络命名空间身份检查（已实现，`netns_mismatch`）；`fluxd reload` 在停用时「重新校验并报告」，实际丢弃了结果（现在返回 `check` 的报告）。
+- 代码与合同措辞不一：`module.prop` 的四条状态文案与 §27.1.3 逐字不同（代码改到与合同一致）。
+- 合同自己的错：§10.3 的请求语法漏了 `subscribe`；§29.6.1 引用「§8.3 拒绝过」，实际在 §2.2.3(3)。
+- 代码里的引用指向不存在或已退役的章节：`§1.5.3`（应为 §1.6.3）、三处 `§27.6`（诊断包是 §27.4）、四处 `§8.5`（dump 完整性现在是 §8.9.8）、`§7.2`、`§7.4`、`§9.2` 各一处。已全部改到现行章节。
+- 回归：删掉网络刺激之后，一次失败的导向程序加载不再随网络事件重试（已修：数据面有错时，rtnetlink 事件会排一次策略重试）。
+- 此前任何版本都没写的边界：发往保留地址的 DNS 不被捕获（§1.3.3 ④）。它不是新数据面带来的，是「保留目的永不捕获」一直以来的推论。
+- 用户文档里的一句旧话：「系统流量统计会翻倍」。那是 TC 数据面的性质（应用那一段也在物理接口上被计数）。现在应用那一段在 loopback 上，物理接口上只有引擎的 root socket，所以被代理的流量记在系统头上而不在应用头上（§2.2.3(4)，推理，未实测）。README 与指南已改。
+
+### 0.6.81 新数据面的设备回归：测了什么，是哪一版（2026-10-02）
+
+**原说法：** 设备套件通过，即视为这个数据面在 5.15 上成立。
+
+**实测（SM-S9180 / 5.15.211 / KernelSU，构建 A——判决还是 `SK_PASS` 的那一版）：** `plane` 套件 `PLANE_OK`：双栈 TCP 与 UDP 被捕获，源地址与原目的不变；名单内的目的、别的 UID、uid 0 都不被触碰；本机地址上的服务照常可达；选中项增减、黑白名单互换；解除与重新武装；引擎被杀后被准入的流不再到达引擎；武装中的 daemon 被 `SIGKILL` 后锚与捕获路由消失、四条规则留下、探测 UID 直连。`daemon_device` 用官方 sing-box：`DAEMON_DEVICE_OK`——引擎按包名归属了流（即它看到的源是应用自己的地址），reload 之后旧流不再传数据，引擎被杀后捕获撤回、世代恢复，退出后无残留。新 `fluxd` 随后作为日用数据面启动：18 个选中 UID，每个地址族 30 条规则，表里是保留前缀的 `throw` 与一条 `local default`；选中 UID 的 HTTPS 经代理返回 204，同一 UID 的 ICMP 直连；`fluxd stop` 之后规则 0、路由 0、锚不存在。空闲 60 秒：没有 rtnetlink 事件，reactor 的 CPU 时间没有前进一个 tick。上下文切换次数只读了一次，没有取差值，所以**不能**据此说「零唤醒」。
+
+**实测（网络命名空间，6.18，构建 B——提交的这一版）：** `PLANE_OK`，含 §0.6.77 的旁观者断言。一万条前缀的名单：加载约 180 ms，撤销约 170 ms；名单在时，每次收敛重读一遍表约 30 ms。这个场景还找出一个缺陷：事件 socket 每次只读 64 条就返回，加载与撤销产生的两万条回声要分很多次读完，每一次都触发一次收敛。改为一次读空且不解析消息之后，一次收敛了结；套件对此有断言。
+
+**没有测到的：** 构建 B 没有上过设备——它准备好时手机已经断开。所以 5.15 的 verifier 是否接受改了判决的程序、旁观者断言、大名单在手机上的耗时，都还没有设备结果。两版程序的差别是两条退出路径上放进 R0 的常量，这是「预期能过」的理由，不是证据（§7.5.1 第 9 条）。stock GKI、Magisk、APatch、CLAT 网络同样未测。原始记录：`tools/phase0/results/2026-10-02-sm-s9180-route-admission-product.txt`，其中标明了每一节对应哪一版构建。
+
+**处置：** 设备重跑列为 rc.7 剩余工作的第一项（`plan/rc7.md` 第 3 节），在它通过之前 §20 不签。手机上目前运行的是构建 A 的 `fluxd`；模块目录里还留着 rc.6 的 `kmod/` 与 `module.prop`，如何重装等所有者决定（GOV-1.2）。

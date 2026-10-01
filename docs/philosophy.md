@@ -49,11 +49,11 @@ Pulling the value back inside removes all six at once. It does not turn them int
 
 `box4magisk/box/scripts/net.inotify:15-22` inserts the device's own addresses into `BYPASS_IP` as an *anti-loopback rule*, on a separate path from the user's `cn.zone` list. Same distinction, made by a different project, independently.
 
-This project has already made the split once without naming it: D20 moved local addresses out of the bypass LPM into a dedicated `self_addr_*` hash. The stated reason was that full-length prefixes waste a trie, but the real reason is that they are a different kind of thing. `bpf/flux.bpf.c:420-439` is therefore already two-tier.
+This project has already made the split once without naming it: D20 moved local addresses out of the bypass LPM into a dedicated `self_addr_*` hash. The stated reason was that full-length prefixes waste a trie, but the real reason is that they are a different kind of thing. The split has outlived two data planes: today the reserved destinations and the user's list are separate inputs to the route plan, and the device's own addresses are a pair of maps only the mechanism writes (`crates/flux-core/src/admission.rs`, `steer.rs`).
 
 ### This rules out
 
-- Letting the user configure the listener address, the veth names, TC handle numbers, or map names.
+- Letting the user configure the listener address, the rule priority, the table number, the anchor's name, or map names.
 - Mixing reserved ranges and user preferences in one set that a `mode` flag can invert.
 - Using "check that the user did not get it wrong" where "the user cannot express it wrong" was available.
 

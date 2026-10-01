@@ -1,12 +1,18 @@
-//! Phase 7 root-device acceptance: generation recovery and crash backoff
-//! through the production daemon/reactor on the unique LOCAL_OUT path.
+//! Root-device acceptance of the production daemon with the official engine.
 //!
-//! Blast radius while `FLUX_PHASE7_DEVICE_TEST=1` is set: starts a private
-//! daemon plus engine child, loads `fluxrs.ko`, and sends TEST-NET traffic
-//! from sockets owned by one installed app UID. Success is origdst plus
-//! SIGKILL Direct via `GET_STATUS`. Missing leftover `flxrs*` is a cleanup
-//! check, not the pass criterion. Cleanup restarts the daemon Disabled so
-//! leftover identities are deleted, then removes the private runtime tree.
+//! What a user's phone does, end to end: the daemon reads a policy naming one
+//! installed app, starts the unmodified sing-box, registers its listeners and
+//! arms capture; sockets owned by that app's UID are then proxied, and
+//! sing-box attributes them to the package by itself. The suite follows one
+//! flow through a configuration reload, kills the engine, and checks that
+//! capture is withdrawn at once and comes back with the next generation.
+//!
+//! Blast radius while `FLUX_DAEMON_DEVICE_TEST=1` is set: a private daemon
+//! and engine under `/data/local/tmp`, Flux's own rules, table, anchor and
+//! steering program, and TEST-NET traffic from sockets given one installed
+//! app's UID. Stop the product daemon first: both would own one tag. Cleanup
+//! restarts the private daemon Disabled, which takes everything out of the
+//! kernel, then removes the private runtime tree.
 
 #[cfg(target_os = "android")]
 #[path = "common/fake_engine.rs"]
@@ -14,14 +20,14 @@ mod fake_engine;
 
 #[cfg(not(target_os = "android"))]
 fn main() {
-    println!("phase7 device test: skipped (Android-only)");
+    println!("daemon device test: skipped (Android-only)");
 }
 
 #[cfg(target_os = "android")]
 fn main() {
     fake_engine::maybe_run();
-    if std::env::var_os("FLUX_PHASE7_DEVICE_TEST").as_deref() != Some(std::ffi::OsStr::new("1")) {
-        println!("phase7 device test: skipped (set FLUX_PHASE7_DEVICE_TEST=1)");
+    if std::env::var_os("FLUX_DAEMON_DEVICE_TEST").as_deref() != Some(std::ffi::OsStr::new("1")) {
+        println!("daemon device test: skipped (set FLUX_DAEMON_DEVICE_TEST=1)");
         return;
     }
     tests::run();
@@ -39,8 +45,8 @@ mod tests {
     use std::process::{Child, Command, Stdio};
     use std::time::{Duration, Instant};
 
-    use flux_core::abi::{APP_ID_MAX, APP_ID_MIN, USER_ID_STRIDE};
     use flux_core::control_wire::{Response, State};
+    use flux_core::selector::{APP_ID_MAX, APP_ID_MIN, USER_ID_STRIDE};
 
     const DESTINATION: Ipv4Addr = Ipv4Addr::new(203, 0, 113, 77);
     const DESTINATION_PORT: u16 = 46_007;
@@ -50,34 +56,49 @@ mod tests {
     pub fn run() {
         // SAFETY: geteuid has no arguments and cannot fail.
         let euid = unsafe { libc::geteuid() };
-        assert_eq!(euid, 0, "Phase 7 device test needs root");
+        assert_eq!(euid, 0, "the daemon device test needs root");
         let fluxd = PathBuf::from(
-            std::env::var_os("FLUX_PHASE7_FLUXD")
-                .expect("FLUX_PHASE7_FLUXD must name the Android fluxd binary"),
+            std::env::var_os("FLUX_DEVICE_FLUXD")
+                .expect("FLUX_DEVICE_FLUXD must name the Android fluxd binary"),
         );
         let official_engine = PathBuf::from(
-            std::env::var_os("FLUX_PHASE7_ENGINE_BIN")
-                .expect("FLUX_PHASE7_ENGINE_BIN must name the pinned official sing-box"),
+            std::env::var_os("FLUX_DEVICE_ENGINE_BIN")
+                .expect("FLUX_DEVICE_ENGINE_BIN must name the pinned official sing-box"),
         );
         let (package, uid) = network_app();
         let run_id = std::process::id();
-        add_lo_route();
+        assert_nothing_in_the_kernel("before the suite");
 
         official_generation_scenario(
             &fluxd,
             &official_engine,
             &package,
             uid,
-            PathBuf::from(format!("/data/local/tmp/flux-phase7-engine-{run_id}")),
+            PathBuf::from(format!("/data/local/tmp/flux-daemon-device-{run_id}")),
         );
-        assert!(
-            !Path::new("/sys/class/net/flxrs0").exists()
-                && !Path::new("/sys/class/net/flxrs1").exists(),
-            "Phase 7 leftover cleanup left a Flux veth"
-        );
+        assert_nothing_in_the_kernel("after the suite");
         println!(
-            "phase7 device test: PASS (origdst, inactive-before-restart, stale-flow isolation, SIGKILL Direct via GET_STATUS, backoff recovery)"
+            "DAEMON_DEVICE_OK (origdst via package attribution, stale-flow reset on reload, capture withdrawn on engine SIGKILL, backoff recovery, clean teardown)"
         );
+    }
+
+    /// No anchor, and no rule pointing at Flux's table.
+    fn assert_nothing_in_the_kernel(when: &str) {
+        assert!(
+            !Path::new("/sys/class/net/flux0").exists(),
+            "{when}: the anchor exists"
+        );
+        for family in ["-4", "-6"] {
+            let output = Command::new("ip")
+                .args([family, "rule", "show"])
+                .output()
+                .expect("ip rule show");
+            let rules = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                !rules.contains("lookup 20260"),
+                "{when}: a rule still points at Flux's table:\n{rules}"
+            );
+        }
     }
 
     fn official_generation_scenario(
@@ -123,9 +144,9 @@ mod tests {
 
         let engine_path = daemon.root.join("config/template.json");
         let mut user: serde_json::Value = serde_json::from_str(
-            &fs::read_to_string(&engine_path).expect("read Phase 7 engine template"),
+            &fs::read_to_string(&engine_path).expect("read the engine template"),
         )
-        .expect("parse Phase 7 engine template");
+        .expect("parse the engine template");
         // Identical generated bytes skip EngineCandidateSwitch (idempotent
         // reload). Change the template so a new generation is required.
         user["log"] = serde_json::json!({ "level": "error", "timestamp": false });
@@ -182,8 +203,15 @@ mod tests {
         });
         assert_eq!(backoff.backoff_seconds, 1);
 
-        let seen_before_kill = before_kill.counters.selected_seen;
-        let stolen_before_kill = before_kill.counters.stolen;
+        // The daemon has seen the exit, so capture is withdrawn: the anchor
+        // is gone and with it every capture route. New flows of the selected
+        // UID take Android's own route and never reach socket lookup here, so
+        // no counter may move — neither steered nor missed.
+        assert!(
+            !Path::new("/sys/class/net/flux0").exists(),
+            "the anchor outlived the engine"
+        );
+        let withdrawn = backoff.counters;
         let mut tcp_probes = Vec::new();
         for _ in 0..DIRECT_TCP_PROBES {
             tcp_probes.push(start_tcp_probe(uid).expect("start direct TCP probe"));
@@ -192,12 +220,8 @@ mod tests {
         std::thread::sleep(Duration::from_millis(200));
         let direct = daemon.status().expect("status after Direct probes");
         assert_eq!(
-            direct.counters.selected_seen, seen_before_kill,
-            "a post-SIGKILL probe was still classified selected"
-        );
-        assert_eq!(
-            direct.counters.stolen, stolen_before_kill,
-            "a post-SIGKILL probe was stolen"
+            direct.counters, withdrawn,
+            "a probe sent after the engine died still reached socket lookup"
         );
         drop(tcp_probes);
 
@@ -211,7 +235,7 @@ mod tests {
         round_trip(&mut recovered_client, &mut recovered_server, b"recovered");
 
         daemon.stop_and_cleanup();
-        println!("phase7 engine SIGKILL: PASS (all new probes Direct, generation recovered)");
+        println!("engine SIGKILL: capture withdrawn, new probes Direct, generation recovered");
     }
 
     struct DeviceDaemon {
@@ -231,7 +255,7 @@ mod tests {
             listen_override: Option<(Ipv4Addr, &'static str)>,
         ) -> Self {
             let child = spawn_daemon(&fluxd, &root, &engine, listen_override)
-                .expect("start Phase 7 daemon");
+                .expect("start the private daemon");
             let daemon = Self {
                 fluxd,
                 root,
@@ -279,12 +303,7 @@ mod tests {
                 status.state == State::Disabled
             });
             self.stop_best_effort();
-            assert!(
-                !Path::new("/sys/class/net/flxrs0").exists()
-                    && !Path::new("/sys/class/net/flxrs1").exists(),
-                "disabled cleanup daemon left a Flux veth"
-            );
-            fs::remove_dir_all(&self.root).expect("remove private Phase 7 runtime");
+            fs::remove_dir_all(&self.root).expect("remove the private runtime");
             self.cleaned = true;
         }
 
@@ -377,34 +396,13 @@ mod tests {
                  [cidr]\nmode = \"blacklist\"\nlist = []\n"
             ),
         )
-        .expect("write Phase 7 policy");
+        .expect("write the policy");
         let engine_path = root.join("config/template.json");
-        fs::write(&engine_path, engine.to_string()).expect("write Phase 7 engine config");
+        fs::write(&engine_path, engine.to_string()).expect("write the engine template");
         for path in [policy_path, engine_path] {
             fs::set_permissions(path, fs::Permissions::from_mode(0o600))
                 .expect("set private config mode");
         }
-        copy_product_kmod(root);
-    }
-
-    fn copy_product_kmod(root: &Path) {
-        let src_dir = Path::new("/data/adb/modules/Flux-rs/kmod");
-        let dst_dir = root.join("kmod");
-        fs::create_dir_all(&dst_dir).expect("create private kmod dir");
-        let mut copied = 0usize;
-        let entries = fs::read_dir(src_dir).expect("read product kmod dir");
-        for entry in entries.flatten() {
-            let name = entry.file_name();
-            let name_str = name.to_string_lossy();
-            if name_str.starts_with("fluxrs-") && name_str.ends_with(".ko") {
-                fs::copy(entry.path(), dst_dir.join(&name)).expect("copy GKI-line ko");
-                copied += 1;
-            }
-        }
-        assert!(
-            copied > 0,
-            "Phase 7 needs fluxrs-*.ko under /data/adb/modules/Flux-rs/kmod"
-        );
     }
 
     fn wait_status(
@@ -439,22 +437,10 @@ mod tests {
                     .rev()
                     .collect::<Vec<_>>()
                     .join(" | ");
-                panic!("Phase 7 status convergence timed out: {last:?}; log={log_tail}");
+                panic!("status convergence timed out: {last:?}; log={log_tail}");
             }
             std::thread::sleep(Duration::from_millis(20));
         }
-    }
-
-    fn add_lo_route() {
-        let output = Command::new("ip")
-            .args(["route", "add", "203.0.113.77/32", "dev", "lo"])
-            .output()
-            .expect("ip route add");
-        let err = String::from_utf8_lossy(&output.stderr);
-        assert!(
-            output.status.success() || err.contains("File exists") || err.contains("exists"),
-            "TEST-NET lo route: {err}"
-        );
     }
 
     fn network_app() -> (String, u32) {
@@ -476,7 +462,7 @@ mod tests {
             .collect::<Vec<_>>();
         assert!(
             !candidates.is_empty(),
-            "Phase 7 needs one network-enabled application UID"
+            "the suite needs one network-enabled application UID"
         );
         let index = candidates
             .iter()
@@ -601,8 +587,9 @@ mod tests {
     }
 
     fn prepare_owned_socket(fd: RawFd, uid: u32) -> io::Result<()> {
-        // SAFETY: valid socket; changing the socket inode owner is the same
-        // Android test mechanism already used by the Phase 6 acceptance test.
+        // SAFETY: valid socket. Changing the socket inode's owner changes
+        // the UID the kernel routes and attributes it by, which is how netd
+        // hands a resolver socket to the app that asked.
         if unsafe { libc::fchown(fd, uid, u32::MAX) } != 0 {
             return Err(io::Error::last_os_error());
         }

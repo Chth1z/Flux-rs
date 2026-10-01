@@ -19,14 +19,14 @@ unreadable  = not enabled: capture MUST NOT start; `status` reports the observat
 
 `fluxd` watches the module directory with the existing inotify source:
 
-- File appears: first publish `active=0`, then stop the engine; the daemon remains in the event loop and waits;
+- File appears: disarm, take every rule and route of Flux's out of the kernel, then stop the engine; the daemon remains in the event loop and waits;
 - File disappears: reread the authority files and converge.
 
 The result is that **turning off the module in the manager takes effect immediately, without a reboot**. The manager's original semantics—do not load it on the next boot—remain intact; Flux also gives the switch effect during the current boot.
 
 `fluxd enable` / `fluxd disable` write the same file, so the command line and manager UI always agree; there is no state in which "the command line says enabled while the manager shows disabled."
 
-"Disable immediately" means immediately stop admitting new flows and terminate the engine. It does not mean immediately detach TC or delete veth/rule/route/map objects. Keeping those objects avoids accidentally deleting system state on stop/uninstall paths; non-persistent objects disappear naturally after a device reboot.
+"Disable immediately" means all of it: the flows being proxied are reset, capture is withdrawn, every rule and route carrying Flux's tag is deleted, the steering program is detached, and the engine is terminated (§8.7). A disabled Flux has nothing in the kernel. Nothing that is not Flux's is touched on the way: what Flux deletes it identifies by its own tag as the kernel reports it, never by a position or a name (§8.3).
 
 ### 27.1.2 Flux touches only two files in the module directory
 
@@ -58,7 +58,7 @@ state machine. RUNNING requires the Active evidence of §10.1, not merely a live
 PID, and makes no claim about Internet reachability. Whitelist mode renders
 `白名单 · 选择清单 N 项`; blacklist renders `黑名单 · 排除清单 N 项`. N counts
 expanded configuration entries, not selected UIDs or every package sharing a
-UID. Actual selection and draining counts remain available from `status`.
+UID. The number of selected UIDs remains available from `status`.
 An Active generation with a rejected update keeps RUNNING and adds the update's
 stable error token. Generation identifiers belong in detailed diagnostics.
 
@@ -134,8 +134,9 @@ Rules:
 - Unknown keys are rejected, with the closest valid key reported.
 - `[capture]` accepts only `wifi`, `cellular` and `hotspot` as booleans.
   A missing table is `true` / `true` / `false`. A name (`wlan0`) or extra
-  role (`vpn`) is a parse failure. All three false is not a parse failure:
-  `miss_uplink` rises and `status` warns.
+  role (`vpn`) is a parse failure. `wifi` and `cellular` both false is not a
+  parse failure: nothing is proxied and `status` warns. `hotspot = true` is
+  accepted and warns that it has no effect yet (§1.3).
 - Packages and CIDRs MUST be canonical, deduplicated and within capacity.
 - A missing package, or a shared-UID expansion, MUST be shown explicitly by
   `check`.
@@ -161,7 +162,7 @@ Four properties MUST hold for the defaults (`cargo xtask template-check` checks 
 | No `inbounds` | Flux injects two tproxy inbounds at runtime; a template inbound would compete for their listeners |
 | No **active** `experimental.clash_api` | The default opens no control port. The original's block is carried in the file **commented out**, so the panel is discoverable without being enabled behind the user's back; §27.2.4 defines the rules once they uncomment it |
 | The five regional groups start empty; `PROXY` and `GLOBAL` keep their written menus | Generation fills empty groups and appends nodes (§28.2); it never replaces a nonempty menu. With no nodes to fill the groups, Flux reports the incomplete candidate |
-| fakeip ranges avoid the fixed bypasses | Flux unconditionally bypasses the entire ULA `fc00::/7`; a fakeip inside it is sent Direct, silently breaking all IPv6 fakeip. Determine containment from parsed prefixes and `flux_core::cidr::fixed_bypass`, not string prefixes—both `fd00::/8` and `FD00::/8` MUST be rejected |
+| fakeip ranges avoid the reserved destinations | Flux never captures the entire ULA `fc00::/7`; a fakeip inside it is sent Direct, silently breaking all IPv6 fakeip. Determine containment from parsed prefixes and the reserved set of `flux_core::cidr`, not string prefixes—both `fd00::/8` and `FD00::/8` MUST be rejected |
 
 The template ships with no server, no subscription and no credential: its five
 regional groups are empty, waiting for manual nodes or a subscription (§28.2).
@@ -210,13 +211,13 @@ make Flux the arbiter of a decision inside sing-box's own authority (§9.6).
 |---|---|
 | `fluxd daemon` | Foreground supervisor that runs and, after a crash, restarts the reactor (§13.2.2); `start` and `run` are aliases |
 | `fluxd status [--json]` | Human-readable or raw JSON status |
-| `fluxd check` | Read-only validation of configuration, package resolution, and engine configuration |
+| `fluxd check` | Read-only validation of configuration, package resolution, engine configuration and, as root, whether this kernel accepts the data plane |
 | `fluxd enable` | Delete the module-directory `disable` and request convergence |
-| `fluxd disable` | Create `disable`, publish inactive, and stop the engine |
-| `fluxd reload` | Process the policy and engine candidate separately |
-| `fluxd stop` | Publish inactive, stop the child, and exit the daemon |
+| `fluxd disable` | Create `disable`, take Flux out of the kernel, and stop the engine |
+| `fluxd reload` | Process the policy and engine candidate separately. While disabled, report what `check` reports |
+| `fluxd stop` | Take Flux out of the kernel, stop the child, and exit the daemon |
 | `fluxd bugreport` | Generate a diagnostic ZIP |
-| `fluxd version` | Version, ABI magic, and build information |
+| `fluxd version` | Version and the commit it was built from |
 | `fluxd subscribe` | Refresh the configured remote sources once and rotate if the combined result differs (§28.7) |
 
 There is no `explain` and no `watch`: `status` is made complete and honest first, and an explainer built on an incomplete status would explain the wrong thing. **Documentation MUST NOT show a command that does not exist.**
@@ -227,7 +228,7 @@ There is no `explain` and no `watch`: `status` is made complete and honest first
 
 Idempotence is load-bearing rather than incidental: because replaying a request produces the same result as issuing it once, the protocol needs no request-id deduplication cache (§10.3). **A new command MUST preserve that property.**
 
-There is no separate `wire_version`. Responses already carry the product `version` and `abi_magic`, and the CLI is the only real client; a compatibility policy gets designed when a second independent client exists, not in anticipation of one.
+There is no separate `wire_version`. Responses already carry the product `version`, and the CLI is the only real client; a compatibility policy gets designed when a second independent client exists, not in anticipation of one.
 
 ### 27.3.3 The minimum `status` must report
 
@@ -237,15 +238,15 @@ Human-readable output MUST include at least:
 - generation and backoff;
 - root manager/runtime mode;
 - engine PID, readiness of the 4 sockets, and effective file;
-- selected/draining/bypass/self-address counts;
+- the modes in force and the counts: selected UIDs, the user's prefixes per family, the addresses of this device the steering program knows;
 - when `[ssid]` has entries: whether Wi-Fi is connected and whether the dimension is pausing Flux, without the network's name (§29.5);
-- `[capture]` three booleans and the glue `uplinks` list (`ifindex` / name / class), so a misclassified `rmnet_data0` is visible without becoming a writable key;
-- `GET_STATUS` counters (`selected_seen`, `stolen`, `miss_listener`, `miss_queue`, `miss_prepare`, `miss_dst`, `miss_uplink`) when the kmod is observed;
+- the `[capture]` booleans and, per family, the engine's uplink — interface name and class, and "not proxied" when `[capture]` turned that class off — so a misclassified `rmnet_data0` is visible without becoming a writable key. A family with no uplink is absent, which is itself the information;
+- the counters of §24.1 once anything has been counted: lookups steered per slot, and misses and errors;
 - current warnings, hints, and the first concrete error.
 
-Unique capture does not attach on a physical name. Human-readable output MUST NOT print per-interface `flx_cap_*` / `pref` / `reachable` rows, and MUST NOT print an `[interfaces]` mode. A `flux.toml` that still contains `[interfaces]` fails to parse (§2.2.3(5)).
+Capture is by app, never by interface. Human-readable output MUST NOT print per-interface attachment rows — there are none — and MUST NOT print an `[interfaces]` mode. A `flux.toml` that still contains `[interfaces]` fails to parse (§2.2.3(5)). The source address of an uplink MUST NOT be printed.
 
-`Active` requires the engine generation to be committed, userspace `active=1`, `/dev/fluxrs` open, and `steal_ready`. When the module is missing or `steal_ready=0`, the top-level state is `Inactive` with a `lkm_*` reason. Losing a physical interface does **not** leave Active: glue republishes the class map.
+`Active` requires capture to be armed for an engine generation whose four listeners were verified and registered (§10.1). The network changing does **not** leave `Active`: the capture route follows the default network, and a family with no uplink simply has none (§8.7).
 
 ### 27.3.4 Exit codes
 
@@ -265,7 +266,7 @@ The process exit code is not `Response.ok`. Three outcomes stay distinct:
 
 By default, `fluxd bugreport` generates a redacted ZIP:
 
-- Includes status, version/ABI, root manager, a limited log tail, network/BPF enumeration, and configuration shape;
+- Includes status, version, root manager, a limited log tail, the rules, Flux's table, the anchor and the BPF links as the kernel lists them, and configuration shape;
 - Does not include raw `flux.toml`, `advanced.toml`, node-list files, source caches, migration backups, `template.json`, or generated `sing-box.<gen>.json`;
 - Applies stable redaction to sensitive address and interface values by default;
 - Excludes logcat by default; only `--with-logcat` explicitly includes it and emits a warning;
@@ -288,7 +289,7 @@ A fresh install follows this deterministic order:
 3. The user edits `config/flux.toml` and `config/template.json`;
 4. Enable the module in the manager (or run `fluxd enable`; both write the same file), then reboot once after the first installation;
 5. The daemon assembles the available manual and remote nodes, and checks the complete generated candidate before activation (§28.6). It fetches a subscription only when one is configured. A failed fetch does not prevent an independently complete candidate from running; an incomplete or invalid first candidate stays Inactive with its reason;
-6. Use `fluxd status` or the manager description to confirm the engine and per-interface coverage; use `fluxd check` for configuration and capability diagnostics.
+6. Use `fluxd status` or the manager description to confirm the engine and, per family, the uplink being proxied; use `fluxd check` for configuration and capability diagnostics.
 
 `check` is a diagnostic command, not a prerequisite for enabling: the activation
 transaction owns validation. It is read-only and cannot fetch a subscription.
