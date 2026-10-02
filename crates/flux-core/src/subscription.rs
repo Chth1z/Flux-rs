@@ -752,7 +752,7 @@ fn parse_shadowsocks(line: &str) -> Result<Value, String> {
     if let Some(plugin_spec) = query_value(&endpoint_url, &["plugin"]) {
         let (plugin, options) = plugin_spec
             .split_once(';')
-            .map_or((plugin_spec.as_str(), ""), |parts| parts);
+            .unwrap_or((plugin_spec.as_str(), ""));
         if !plugin.is_empty() {
             outbound.insert("plugin".to_string(), Value::String(plugin.to_string()));
         }
@@ -1187,7 +1187,7 @@ fn truncate_tag(tag: &str, max_length: usize) -> String {
 
 #[cfg(test)]
 mod tests {
-    use base64::{engine::general_purpose::STANDARD, Engine as _};
+    use base64::engine::general_purpose::STANDARD;
     use serde_json::json;
 
     use super::*;
