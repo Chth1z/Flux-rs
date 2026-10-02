@@ -241,3 +241,14 @@ What a watch on a file reports on this device (f2fs) when another file is
 renamed over it, with toybox inotifyd on a scratch file:
   event: e   (IN_ATTRIB: the link count changed)
   event: x   (IN_IGNORED: the watch went with the inode)
+
+########## 10. how to repeat sections 3 to 6 and 9
+tools/phase0/device-measure.sh carries the probes these sections used, as
+subcommands: switch (3), idle (4, 9), account (5), dns (6), watches (9).
+Run with the daemon of commit bf9d32410f6e installed, 15:20 to 15:25:
+  switch: Active -> Disabled (rules 0/0, routes 0/0, anchor absent, links 0,
+          engine gone) -> Active after 0s on generation 2, objects back
+  idle 60: voluntary +0, nonvoluntary +0, ticks 2 10 -> 2 10, rtnetlink 0,
+          log lines 0, six file events in /data/system
+  watches: the three watches of section 9; a rename over a watched file
+          reports e (IN_ATTRIB), D (IN_DELETE_SELF), x (IN_IGNORED)

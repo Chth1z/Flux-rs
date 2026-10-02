@@ -3294,7 +3294,7 @@ packet the engine reads is the one the app's stack built.
 
 ## 14.3 What counts as evidence of efficiency
 
-The evidence is static path counts, algorithmic complexity, allocation lifetimes, copy and wakeup boundaries, and the measurements above with their spread. Phase 0 and pre-release each run **one** short sanity check: unselected traffic does not enter userspace, idle produces no periodic wakeups, and the selection path contains no obvious loop or upload. No multi-day A/B, no per-device performance catalogue, and **no advertised percentage improvement that was never measured.**
+The evidence is static path counts, algorithmic complexity, allocation lifetimes, copy and wakeup boundaries, and the measurements above with their spread. Phase 0 and pre-release each run **one** short sanity check: unselected traffic does not enter userspace, idle produces no wakeup at all (`tools/phase0/device-measure.sh idle`), and the selection path contains no obvious loop or upload. No multi-day A/B, no per-device performance catalogue, and **no advertised percentage improvement that was never measured.**
 
 ---
 

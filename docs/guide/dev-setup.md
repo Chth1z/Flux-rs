@@ -107,6 +107,7 @@ cargo xtask verify-package   # 两次干净交叉构建，字节一致才算过�
 
   脚本的开头写明了它碰什么：只碰带 Flux 标记的规则、路由、锚与导向程序，只用一个没有任何包持有的探测 UID，目的地址只用文档保留前缀。产品 daemon 在运行时它会先 `fluxd stop`，结束或中断时原样拉起；它不改 `disable` 开关。`plane` 测内核里的每一条边界；`daemon_device` 用设备上已安装的官方 sing-box 走完整的 daemon 生命周期。全部通过时最后一行是 `DEVICE_SUITES_OK`，并且内核里没有任何 Flux 的对象残留。
 - 只读地看一台设备的现状（规则、表、netfilter、BPF 挂载点、sysctl）：`tools/phase0/observe.sh`。它不写任何东西，输出默认脱敏。
+- 量已安装的 daemon 本身：`tools/phase0/device-measure.sh`。空闲时有没有被唤醒、被什么唤醒（`idle`），inotify 挂在哪些 inode 上（`watches`），被代理的流量 Android 记在谁头上（`account`），当前网络的解析器是不是私网地址（`dns`），开关前后内核里剩什么（`switch`，唯一会改状态的子命令）。蓝图里这几条带数字的结论都能用它在下一台设备上复测。
 - 把结果存进仓库之前先按 GOV-4.3 审一遍：不留序列号、地址、SSID、包名之外的身份信息。
 
 ## `scratch/`

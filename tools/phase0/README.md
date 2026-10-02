@@ -9,6 +9,7 @@ to check it against a kernel, never to state it.
 | `observe.sh` | Describes a device: kernel config, policy routing, netfilter on the loopback hop, links, BPF already attached, DNS posture | **no** |
 | `build-android.sh` | Cross-builds `fluxd` and the two device suites into `scratch/device/` | build host only |
 | `device-suites.sh` | Runs `plane` and `daemon_device` on a device | **yes** — see its header |
+| `device-measure.sh` | Measures the installed daemon: idle wakeups and what causes them, its inotify watches, whom Android charges for proxied bytes, the class of each network's resolvers, what the module switch leaves in the kernel | only its `switch` subcommand |
 | `route-admit-prove.c` | The falsification probe that preceded the data plane: every mechanism it relies on, exercised with objects of its own | yes — see its header |
 | `tether-forward-observe.sh`, `tether-forward-snap.sh` | Hotspot inventory: is a downstream up, do forwarded packets pass `FORWARD` | **no** |
 
@@ -58,6 +59,29 @@ touches nothing outside it (`FLUX_PLANE_TEST=netns`, as root). That is the run
 CI does. It proves the logic against a real kernel; it does not prove the 5.15
 verifier, Android's netd or SELinux, which is why the device run is not
 optional (blueprint §15.1).
+
+## `device-measure.sh`
+
+The suites prove behaviour with objects of their own. This measures the
+daemon that is actually installed, and each subcommand exists because the
+blueprint states a number or a boundary that should be checkable on the next
+device:
+
+| Subcommand | The claim it checks |
+|---|---|
+| `idle [SECONDS]` | §14.2 — an idle daemon is never scheduled. Counts the reactor's context switches, rtnetlink events and log lines, and lists what was written into `/data/system` meanwhile, which is what woke it before §11.3 rule 5 |
+| `watches` | §11.3 — the inotify instance watches `packages.list` itself, and this filesystem reports a rename over a watched file on the replaced inode |
+| `account UID` | §2.2.3(4) — run before and after a transfer of a few hundred kilobytes by a selected UID: the bytes land on (uid 0, uplink) and (the UID, `lo`). A larger transfer makes Android poll and clear these maps mid-measurement |
+| `dns` | §1.3.3 — whether a network's resolver is at a reserved address, in which case a selected app's system DNS is direct there |
+| `switch` | §8.7 — **changes state**: disables and enables through the module switch, listing Flux's rules, routes, anchor, link and engine at each step |
+
+```bash
+adb push tools/phase0/device-measure.sh /data/local/tmp/flux-suites/
+```
+
+```bash
+adb shell su -c 'sh /data/local/tmp/flux-suites/device-measure.sh idle 300'
+```
 
 ## `observe.sh`
 
