@@ -35,9 +35,12 @@ LOG=/data/adb/flux-rs/service.log
 ENVFILE="$DIR/.product-env"
 OUT="$DIR/.suite-output"
 
+# A push from a Windows host does not carry the executable bit.
+chmod 755 "$DIR/fluxd" "$DIR/plane" "$DIR/daemon_device" 2>/dev/null
+
 for needed in "$DIR/fluxd" "$DIR/plane" "$DIR/daemon_device" "$ENGINE"; do
 	if [ ! -x "$needed" ]; then
-		echo "missing $needed"
+		echo "missing or not executable: $needed"
 		exit 1
 	fi
 done

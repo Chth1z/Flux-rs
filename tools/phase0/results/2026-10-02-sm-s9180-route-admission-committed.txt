@@ -205,4 +205,39 @@ play on that network.
   a stock GKI kernel; Magisk and APatch; a CLAT network; a 16 KiB kernel;
   forwarded (hotspot) traffic, which is not implemented;
   what a settings screen shows for section 5 (inferred from the rows);
-  the idle figure after the fix for section 4, which is the next build's.
+  a replacement of the real packages.list while the daemon watches it: no
+  package was installed or removed for the sake of this run. Section 9 shows
+  where the watch is and what a rename-over reports on this filesystem; the
+  replacement itself is exercised by the host tests on a real filesystem.
+
+########## 9. after the fix for section 4 (commit bf9d32410f6e)
+The daemon watches packages.list itself instead of /data/system.
+tools/phase0/device-suites.sh with this build, 15:01 to 15:04:
+  fluxd: fluxd 1.0.0-rc.7 (commit bf9d32410f6e)
+  engine: sing-box version 1.14.1
+  10000 prefixes: loaded in 665 ms, re-checked in 22 ms, dropped in 639 ms
+  uid 19990 v4, bystanders bound to the port: nothing delivered to them
+  uid 19990 v6, bystanders bound to the port: nothing delivered to them
+  PLANE_OK
+  DAEMON_DEVICE_OK
+  DEVICE_SUITES_OK
+Installed as the device's daemon (after `stop` of the previous one: rules
+0/0, routes 0/0, anchor absent; Active one second after the start).
+The daemon's inotify instance, from /proc/<pid>/fdinfo:
+  packages.list inode: d90c    /data/system inode: 9a
+  module dir inode: 3528f      config dir inode: 66011
+  wd 3 ino d90c  mask c0c      (the file: ATTRIB, CLOSE_WRITE, *_SELF)
+  wd 2 ino 66011 mask fc8      (config/)
+  wd 1 ino 3528f mask fc0      (the module directory)
+  /data/system is not watched.
+Idle, capture armed for 18 selected UIDs, cellular:
+  120 s: reactor voluntary switches +0; rtnetlink events 0;
+         file events in /data/system matching the old mask: 20
+         (package-dex-usage, screen_on_time, monotonic_clock.xml,
+         batterystats.bin, a vendor database, locksettings.db)
+  300 s: voluntary +0, nonvoluntary +0, utime/stime ticks 0 4 -> 0 4,
+         rtnetlink events 0, daemon log lines written 0
+What a watch on a file reports on this device (f2fs) when another file is
+renamed over it, with toybox inotifyd on a scratch file:
+  event: e   (IN_ATTRIB: the link count changed)
+  event: x   (IN_IGNORED: the watch went with the inode)
