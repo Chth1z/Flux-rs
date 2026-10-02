@@ -12,21 +12,23 @@
 /data/adb/modules/Flux-rs/disable
 present     = desired disabled (MAY briefly be Inactive during convergence; Disabled on completion)
 absent      = desired enabled (then MAY be Inactive or Active)
-unreadable  = not enabled: capture MUST NOT start; `status` reports the observation failure
+unreadable  = not enabled: no policy is put or kept in force; `status` reports the observation failure
 ```
 
 **This is the same file that Magisk / KernelSU / APatch creates and deletes when you toggle the module switch.** Flux no longer maintains a second switch: `/data/adb/flux-rs/disable` does not exist, and `flux.toml` has no `enabled` key.
 
 `fluxd` watches the module directory with the existing inotify source:
 
-- File appears: disarm, take every rule and route of Flux's out of the kernel, then stop the engine; the daemon remains in the event loop and waits;
+- File appears: withdraw the policy — reset what was being proxied and take every rule and route of Flux's out of the kernel — then stop the engine; the daemon remains in the event loop and waits;
 - File disappears: reread the authority files and converge.
 
 The result is that **turning off the module in the manager takes effect immediately, without a reboot**. The manager's original semantics—do not load it on the next boot—remain intact; Flux also gives the switch effect during the current boot.
 
 `fluxd enable` / `fluxd disable` write the same file, so the command line and manager UI always agree; there is no state in which "the command line says enabled while the manager shows disabled."
 
-"Disable immediately" means all of it: the flows being proxied are reset, capture is withdrawn, every rule and route carrying Flux's tag is deleted, the steering program is detached, and the engine is terminated (§8.7). A disabled Flux has nothing in the kernel. Nothing that is not Flux's is touched on the way: what Flux deletes it identifies by its own tag as the kernel reports it, never by a position or a name (§8.3).
+"Disable immediately" means all of it: the flows being proxied are reset, every rule and route carrying Flux's tag is deleted — the floor with them —, the anchor is released, the steering program is detached, and the engine is terminated (§8.7). A disabled Flux has nothing in the kernel. Nothing that is not Flux's is touched on the way: what Flux deletes it identifies by its own tag as the kernel reports it, never by a position or a name (§8.3).
+
+**The switch is the only thing that lets a selected app out.** While it is on, an app the configuration sends to the proxy is proxied or offline (§2.2), and no failure changes that. Turning the switch off is therefore also the answer to "my proxy is broken and I need the network now": it is one tap and it is immediate. The tap needs a daemon to act on it; a daemon that crashed is restarted by its supervisor and obeys the switch as the first thing it does (§13.2.2), and if the supervisor is gone as well, `fluxd disable` from a root shell removes what was left in the kernel by itself (§27.3.1, §8.8).
 
 ### 27.1.2 Flux touches only two files in the module directory
 
@@ -47,7 +49,7 @@ description=Seamlessly redirect your network Flux.\n🥰 [RUNNING] PID: 1234 · 
 | State | Display |
 |---|---|
 | Active | `🥰 [RUNNING] PID: N · <app mode and list meaning>` |
-| Inactive, with a concrete error | `🤯 [FAILED] <stable error token>` |
+| Inactive, with a concrete error | `🤯 [FAILED] <stable error token>`, followed by ` · 选中的应用已断网` when `traffic` is `held` (§24.1) |
 | Inactive, converging | `🤔 [STARTING] 正在应用配置` |
 | Inactive, paused by `[ssid]` on the current Wi-Fi network (§29.5) | `😴 [PAUSED] 当前 Wi-Fi 不符合启用条件` — never the network's name |
 | Disabled, engine stopped | `😴 [STOPPED] 已停用` |
@@ -55,7 +57,11 @@ description=Seamlessly redirect your network Flux.\n🥰 [RUNNING] PID: 1234 · 
 
 These labels project the existing three-state model; they do not create another
 state machine. RUNNING requires the Active evidence of §10.1, not merely a live
-PID, and makes no claim about Internet reachability. Whitelist mode renders
+PID, and makes no claim about Internet reachability. **A failure line says what
+it costs**: under §2.2 a failure with a policy in force means the selected apps
+are offline, and the manager's list is where a user who has just lost their
+network will look. The suffix is absent when the failure left no policy in
+force, because then the apps are direct and nothing needs saying. Whitelist mode renders
 `白名单 · 选择清单 N 项`; blacklist renders `黑名单 · 排除清单 N 项`. N counts
 expanded configuration entries, not selected UIDs or every package sharing a
 UID. The number of selected UIDs remains available from `status`.
@@ -146,6 +152,11 @@ Rules:
   would turn one mistyped CIDR into a silent filename.
 - `mode = "blacklist"` with an empty list is the automatic mode. There is no
   third enum value, because a state reachable two ways drifts.
+- `[cidr]` absent, or a blacklist with an empty list, sends every destination
+  that can be delivered to a proxy into the engine, private address space
+  included. The shipped file lists the four private prefixes as direct
+  (§11.2.3); they are configuration, not a built-in. A name lookup — port 53 —
+  enters the engine whatever the list says (§8.3).
 - **`status` MUST print the mode in force, not merely the entry count.** In
   whitelist mode a single mistyped entry sends everything Direct, silently.
 - There is no `apps`, `bypass_cidrs`, `bypass_v4`, `bypass_v6`, `bypass.files`
@@ -162,7 +173,7 @@ Four properties MUST hold for the defaults (`cargo xtask template-check` checks 
 | No `inbounds` | Flux injects two tproxy inbounds at runtime; a template inbound would compete for their listeners |
 | No **active** `experimental.clash_api` | The default opens no control port. The original's block is carried in the file **commented out**, so the panel is discoverable without being enabled behind the user's back; §27.2.4 defines the rules once they uncomment it |
 | The five regional groups start empty; `PROXY` and `GLOBAL` keep their written menus | Generation fills empty groups and appends nodes (§28.2); it never replaces a nonempty menu. With no nodes to fill the groups, Flux reports the incomplete candidate |
-| fakeip ranges avoid the reserved destinations | Flux never captures the entire ULA `fc00::/7`; a fakeip inside it is sent Direct, silently breaking all IPv6 fakeip. Determine containment from parsed prefixes and the reserved set of `flux_core::cidr`, not string prefixes—both `fd00::/8` and `FD00::/8` MUST be rejected |
+| fakeip ranges avoid the reserved destinations and the private prefixes the shipped `flux.toml` lists as direct | The shipped configuration sends the entire ULA `fc00::/7` direct; a fakeip inside it is sent Direct, silently breaking all IPv6 fakeip. Determine containment from parsed prefixes against the reserved set and `PRIVATE_PREFIXES` of `flux_core::cidr`, not string prefixes—both `fd00::/8` and `FD00::/8` MUST be rejected |
 
 The template ships with no server, no subscription and no credential: its five
 regional groups are empty, waiting for manual nodes or a subscription (§28.2).
@@ -213,9 +224,9 @@ make Flux the arbiter of a decision inside sing-box's own authority (§9.6).
 | `fluxd status [--json]` | Human-readable or raw JSON status |
 | `fluxd check` | Read-only validation of configuration, package resolution, engine configuration and, as root, whether this kernel accepts the data plane |
 | `fluxd enable` | Delete the module-directory `disable` and request convergence |
-| `fluxd disable` | Create `disable`, take Flux out of the kernel, and stop the engine |
+| `fluxd disable` | Create `disable`, take Flux out of the kernel, and stop the engine. With no daemon running, remove what a killed one left in the kernel (§8.8) |
 | `fluxd reload` | Process the policy and engine candidate separately. While disabled, report what `check` reports |
-| `fluxd stop` | Take Flux out of the kernel, stop the child, and exit the daemon |
+| `fluxd stop` | Take Flux out of the kernel, stop the child, and exit the daemon. With no daemon running, remove what a killed one left in the kernel |
 | `fluxd bugreport` | Generate a diagnostic ZIP |
 | `fluxd version` | Version and the commit it was built from |
 | `fluxd subscribe` | Refresh the configured remote sources once and rotate if the combined result differs (§28.7) |
@@ -235,6 +246,7 @@ There is no separate `wire_version`. Responses already carry the product `versio
 Human-readable output MUST include at least:
 
 - `Disabled | Inactive | Active`;
+- what a flow the policy sends to the proxy gets right now: `proxied`, `held` or `direct` (§24.1). `Inactive` alone does not say;
 - generation and backoff;
 - root manager/runtime mode;
 - engine PID, readiness of the 4 sockets, and effective file;
@@ -246,7 +258,7 @@ Human-readable output MUST include at least:
 
 Capture is by app, never by interface. Human-readable output MUST NOT print per-interface attachment rows — there are none — and MUST NOT print an `[interfaces]` mode. A `flux.toml` that still contains `[interfaces]` fails to parse (§2.2.3(5)). The source address of an uplink MUST NOT be printed.
 
-`Active` requires capture to be armed for an engine generation whose four listeners were verified and registered (§10.1). The network changing does **not** leave `Active`: the capture route follows the default network, and a family with no uplink simply has none (§8.7).
+`Active` requires the steering program and the anchor to be in place and an engine generation whose four listeners were verified and registered (§10.1). The network changing does **not** leave `Active`: the capture route follows the default network, and a family with no uplink has none and is answered by its floor (§8.7).
 
 ### 27.3.4 Exit codes
 
@@ -254,11 +266,11 @@ The process exit code is not `Response.ok`. Three outcomes stay distinct:
 
 | Result | Typical exit | Meaning |
 |---|---|---|
-| Request never reached the daemon | 1 | Socket missing, timeout, or protocol error. `stop` is 0 only when `daemon.lock` is **not** held |
+| Request never reached the daemon | 1 | Socket missing, timeout, or protocol error. `stop` is 0 only when `daemon.lock` is **not** held and what a dead daemon left in the kernel has been removed; `disable` likewise fails if that removal does |
 | Authority file updated | 0, with a warning if the runtime is not yet at the target | `enable`/`disable` wrote the C9 file; Active/Disabled may still be converging |
 | Runtime at the requested target | 0 | `reload`/`subscribe`/`check`/`status` follow `Response.ok` |
 
-`status` success is not Internet reachability. `stop` must not treat a communication failure as idempotent success while the lock is held.
+`status` success is not Internet reachability. `stop` must not treat a communication failure as idempotent success while the lock is held, and MUST NOT remove anything from the kernel then: a daemon that holds the lock would put it back.
 
 ---
 
@@ -286,9 +298,9 @@ A fresh install follows this deterministic order:
 
 1. The installer creates the state root and the two missing bootstrap configuration files;
 2. It creates `disable` in the module directory, so **the module appears off in the manager immediately after installation**, and installation itself captures no traffic;
-3. The user edits `config/flux.toml` and `config/template.json`;
+3. The user edits `config/flux.toml` and `config/template.json`. **A node source comes before the switch**: the shipped `[apps]` selects every app, and a policy that selects apps and has no working proxy for them keeps them offline (§2.2);
 4. Enable the module in the manager (or run `fluxd enable`; both write the same file), then reboot once after the first installation;
-5. The daemon assembles the available manual and remote nodes, and checks the complete generated candidate before activation (§28.6). It fetches a subscription only when one is configured. A failed fetch does not prevent an independently complete candidate from running; an incomplete or invalid first candidate stays Inactive with its reason;
+5. The daemon puts the policy in force, assembles the available manual and remote nodes, and checks the complete generated candidate before activation (§28.6). It fetches a subscription only when one is configured, as itself — the fetch is not a selected app's and is not held. A failed fetch does not prevent an independently complete candidate from running; an incomplete or invalid first candidate stays Inactive with its reason, and with the selected apps offline until it is fixed or the switch is turned off;
 6. Use `fluxd status` or the manager description to confirm the engine and, per family, the uplink being proxied; use `fluxd check` for configuration and capability diagnostics.
 
 `check` is a diagnostic command, not a prerequisite for enabling: the activation
@@ -309,6 +321,6 @@ $FLUXD status
 $FLUXD check       # Configuration and capability diagnostics, when needed
 ```
 
-If there are no selected apps, the configuration MAY still be valid, but status MUST explicitly show selected=0; it MUST NOT describe the state as "proxied."
+If there are no selected apps, the configuration MAY still be valid, but status MUST explicitly show selected=0; it MUST NOT describe the state as "proxied": `traffic` is `direct` then, whatever the engine is doing.
 
 ---

@@ -13,7 +13,18 @@
 //! The suite plays both ends. A forked child is the engine: four transparent
 //! listeners that report, for every flow, who it came from and where it was
 //! going. Other forked children are apps: they take a UID and connect. What
-//! is asserted is what the kernel did, never what the planner intended.
+//! is asserted is what the kernel did and what the kernel says it would do,
+//! never what the planner intended.
+//!
+//! A flow has one of four fates here, and each has its own evidence:
+//!
+//! * captured — the engine answers, naming the app's address and the
+//!   original destination;
+//! * held — the kernel still delivers it to this device, nobody receives
+//!   it, and the steering program counts a miss;
+//! * no route — the connect is refused at once with `EHOSTUNREACH`, which
+//!   only an `unreachable` route produces;
+//! * direct — the kernel's answer is one Flux's table had no part in.
 
 #![allow(dead_code, unused_imports)]
 
@@ -33,13 +44,15 @@ use std::process::{self, Command};
 use std::time::{Duration, Instant};
 
 use flux_core::admission::{
-    Family, Observed, Policy, Prefix, Verdict, ANCHOR, RULE_PRIORITY, TABLE,
+    Family, Observed, Outcome, Policy, Prefix, Verdict, ANCHOR, ANSWER_METRIC, FLOOR_METRIC,
+    LOOKUP_RULE_PRIORITY, LOOKUP_TABLE, RULE_PRIORITY, TABLE,
 };
 use flux_core::cidr::{Ipv4Cidr, Ipv6Cidr};
 use flux_core::config::ListMode;
 use flux_core::engine_config::{LISTEN_V4, LISTEN_V6};
 
 use netlink::sock_diag::{find_inode, SocketExpectation};
+use netlink::Answer;
 
 /// A UID no Android package holds, and nothing on a Linux host runs as.
 const PROBE_UID: u32 = 19_990;
@@ -52,6 +65,8 @@ const PORT_V6: u16 = 61_702;
 const DST_V4: &str = "203.0.113.9:443";
 const DST_V4_BYPASSED: &str = "203.0.113.200:443";
 const DST_V6: &str = "[2001:db8:ffff::9]:443";
+/// A resolver inside the prefix the suite's policy lists as direct.
+const RESOLVER_V4_BYPASSED: &str = "203.0.113.200:53";
 
 /// Roughly the size of the `chnroute` IPv4 list (§1.6.1).
 const LARGE_LIST: usize = 10_000;
@@ -77,33 +92,25 @@ fn main() {
         enter_fresh_netns();
     }
 
-    let engine = Engine::spawn();
-    let _engine_guard = KillOnDrop(engine.pid);
-
     let mut manager = dataplane::Manager::open().expect("open manager");
     // Whatever an earlier, interrupted run left under the tag.
-    manager.converge(false);
+    manager.withdraw().expect("clear what an earlier run left");
     assert_clean("before the suite");
 
+    in_force_before_any_engine(&mut manager);
+    let engine = Engine::spawn();
     capture_and_boundaries(&mut manager, &engine);
     policy_edits(&mut manager);
     a_large_destination_list(&mut manager);
-    arming(&mut manager, &engine);
     if netns {
         network_changes(&mut manager);
     }
-    a_dead_engine_is_a_counted_miss(&mut manager, &engine);
-
-    manager.converge(false);
-    assert!(
-        manager.status().error.is_none(),
-        "{:?}",
-        manager.status().error
-    );
-    assert_clean("after teardown");
+    let engine = the_engine_is_replaced(&mut manager, engine);
+    withdrawal(&mut manager);
     drop(manager);
+    drop(engine);
 
-    a_killed_daemon_leaves_nothing_that_captures();
+    a_killed_daemon_leaves_its_floor();
     assert_clean("after the suite");
     println!("PLANE_OK");
 }
@@ -120,24 +127,46 @@ fn base_policy() -> Policy {
     }
 }
 
-fn start(manager: &mut dataplane::Manager, engine: &Engine, policy: &Policy) {
-    manager.converge(true);
-    assert!(
-        manager.status().error.is_none(),
-        "steering program: {:?}",
-        manager.status().error
-    );
-    manager.apply_policy(policy).expect("apply policy");
+fn register(manager: &mut dataplane::Manager, engine: &Engine) {
     manager
         .register_listeners(engine.pid, engine.pidfd.as_raw_fd(), engine.inodes)
         .expect("register listeners");
-    manager.publish_active().expect("arm");
+}
+
+/// A policy is in force from the moment it is enforced, with no engine in
+/// sight. What it sends to the proxy is held; what it does not is direct.
+fn in_force_before_any_engine(manager: &mut dataplane::Manager) {
+    println!("# in force before any engine");
+    manager.enforce(&base_policy()).expect("enforce");
+    let status = manager.status();
+    assert!(status.in_force && status.armed, "{status:?}");
+    assert_ne!(if_index(ANCHOR), 0, "the anchor exists");
+    let network = manager.network_for_test().clone();
+
+    let before = manager.counters().expect("counters");
+    let mut held = 0;
+    if network.v4.is_some() {
+        expect_held(PROBE_UID, DST_V4);
+        expect_direct(PROBE_UID, DST_V4_BYPASSED);
+        expect_direct(OTHER_UID, DST_V4);
+        held += 1;
+    }
+    if network.v6.is_some() {
+        expect_held(PROBE_UID, DST_V6);
+        expect_direct(OTHER_UID, DST_V6);
+        held += 1;
+    }
+    let after = manager.counters().expect("counters");
+    assert!(
+        after.miss.total() >= before.miss.total() + held,
+        "a held flow is a counted miss: {before:?} then {after:?}"
+    );
+    assert_eq!(after.steered.total(), 0, "{after:?}");
 }
 
 fn capture_and_boundaries(manager: &mut dataplane::Manager, engine: &Engine) {
     println!("# capture and its boundaries");
-    start(manager, engine, &base_policy());
-    assert!(manager.status().active);
+    register(manager, engine);
     let network = manager.network_for_test().clone();
     let anchor = manager.anchor_ifindex_for_test().expect("anchor exists");
     assert_eq!(if_index(ANCHOR), anchor);
@@ -157,56 +186,107 @@ fn capture_and_boundaries(manager: &mut dataplane::Manager, engine: &Engine) {
         "the suite needs an uplink in at least one family"
     );
 
-    // What the kernel holds is exactly the plan.
+    // What the kernel holds is exactly the plan: one range, selected for
+    // each of its two questions, per transport and family.
     let observed = manager.observed_for_test().expect("dump");
-    assert_eq!(observed.rules.len(), 4, "{:?}", observed.rules);
+    assert_eq!(observed.rules.len(), 8, "{:?}", observed.rules);
     assert!(observed
         .rules
         .iter()
-        .all(|rule| rule.priority == RULE_PRIORITY
-            && rule.table == TABLE
-            && rule
-                .uids
-                .is_some_and(|range| (range.first, range.last) == (PROBE_UID, PROBE_UID))));
-    let locals: Vec<_> = observed
+        .all(|rule| rule
+            .uids
+            .is_some_and(|range| (range.first, range.last) == (PROBE_UID, PROBE_UID))));
+    assert_plan_settled(manager);
+    let mut locals: Vec<_> = observed
         .routes
         .iter()
         .filter_map(|route| match route.verdict {
-            Verdict::Local { dev, source } => Some((route.dst, dev, source)),
+            Verdict::Local { dev, source } => {
+                Some((route.table, route.dst, route.metric, dev, source))
+            }
             _ => None,
         })
         .collect();
     let mut expected = Vec::new();
-    if let Some(uplink) = &network.v4 {
-        expected.push((
-            Prefix::default_of(Family::V4),
-            anchor,
-            Some(IpAddr::V4(uplink.source)),
-        ));
+    for table in [TABLE, LOOKUP_TABLE] {
+        if let Some(uplink) = &network.v4 {
+            expected.push((
+                table,
+                Prefix::default_of(Family::V4),
+                ANSWER_METRIC,
+                anchor,
+                Some(IpAddr::V4(uplink.source)),
+            ));
+        }
+        if let Some(uplink) = &network.v6 {
+            expected.push((
+                table,
+                Prefix::default_of(Family::V6),
+                ANSWER_METRIC,
+                anchor,
+                Some(IpAddr::V6(uplink.source)),
+            ));
+        }
     }
-    if let Some(uplink) = &network.v6 {
-        expected.push((
-            Prefix::default_of(Family::V6),
-            anchor,
-            Some(IpAddr::V6(uplink.source)),
-        ));
-    }
+    locals.sort();
+    expected.sort();
     assert_eq!(locals, expected);
+    // The floor is under both families whether or not there is an uplink:
+    // it is what a family without one is answered by.
+    let mut floors: Vec<_> = observed
+        .routes
+        .iter()
+        .filter(|route| route.verdict == Verdict::Unreachable)
+        .map(|route| (route.table, route.dst, route.metric))
+        .collect();
+    let mut expected: Vec<_> = [TABLE, LOOKUP_TABLE]
+        .into_iter()
+        .flat_map(|table| {
+            Family::ALL.map(|family| (table, Prefix::default_of(family), FLOOR_METRIC))
+        })
+        .collect();
+    floors.sort();
+    expected.sort();
+    assert_eq!(floors, expected);
 
+    match &network.v4 {
+        Some(uplink) => {
+            let source = IpAddr::V4(uplink.source);
+            expect_tcp_captured(PROBE_UID, DST_V4, source);
+            expect_udp_captured(PROBE_UID, DST_V4, source, 3);
+            // The listed prefix, another UID, and root — which is the engine.
+            expect_direct(PROBE_UID, DST_V4_BYPASSED);
+            expect_direct(OTHER_UID, DST_V4);
+            expect_direct(0, DST_V4);
+        }
+        None => expect_blocked(PROBE_UID, DST_V4),
+    }
+    match &network.v6 {
+        Some(uplink) => {
+            let source = IpAddr::V6(uplink.source);
+            expect_tcp_captured(PROBE_UID, DST_V6, source);
+            expect_udp_captured(PROBE_UID, DST_V6, source, 3);
+            expect_direct(OTHER_UID, DST_V6);
+        }
+        None => expect_blocked(PROBE_UID, DST_V6),
+    }
+
+    // A name lookup enters the engine wherever it is addressed: here, to a
+    // resolver inside the prefix the policy lists as direct. Anything else
+    // sent to that address is direct, and so is another UID's lookup.
     if let Some(uplink) = &network.v4 {
         let source = IpAddr::V4(uplink.source);
-        expect_tcp_captured(PROBE_UID, DST_V4, source);
-        expect_udp_captured(PROBE_UID, DST_V4, source, 3);
-        // The listed prefix, another UID, and root — which is the engine.
-        expect_tcp_untouched(PROBE_UID, DST_V4_BYPASSED);
-        expect_tcp_untouched(OTHER_UID, DST_V4);
-        expect_tcp_untouched(0, DST_V4);
-    }
-    if let Some(uplink) = &network.v6 {
-        let source = IpAddr::V6(uplink.source);
-        expect_tcp_captured(PROBE_UID, DST_V6, source);
-        expect_udp_captured(PROBE_UID, DST_V6, source, 3);
-        expect_tcp_untouched(OTHER_UID, DST_V6);
+        expect_udp_captured(PROBE_UID, RESOLVER_V4_BYPASSED, source, 2);
+        expect_tcp_captured(PROBE_UID, RESOLVER_V4_BYPASSED, source);
+        expect_direct(PROBE_UID, DST_V4_BYPASSED);
+        expect_direct(OTHER_UID, RESOLVER_V4_BYPASSED);
+        assert!(
+            !matches!(
+                kernel_answer_over(OTHER_UID, 17, RESOLVER_V4_BYPASSED),
+                Answer::Local(_)
+            ),
+            "another UID's lookup was delivered here"
+        );
     }
 
     // Local traffic is not Flux's: the probe UID reaches a listener on this
@@ -227,7 +307,6 @@ fn capture_and_boundaries(manager: &mut dataplane::Manager, engine: &Engine) {
     if network.v6.is_some() {
         assert!(counters.steered.tcp6 >= 1 && counters.steered.udp6 >= 3);
     }
-    assert_eq!(counters.miss.total(), 0, "{counters:?}");
     assert_eq!(counters.error.total(), 0, "{counters:?}");
 }
 
@@ -243,32 +322,32 @@ fn policy_edits(manager: &mut dataplane::Manager) {
     // A second, adjacent UID joins: the range grows, nobody loses a rule.
     let mut policy = base_policy();
     policy.uids.insert(OTHER_UID);
-    manager.apply_policy(&policy).expect("grow selection");
+    manager.enforce(&policy).expect("grow selection");
     let observed = manager.observed_for_test().expect("dump");
-    assert_eq!(observed.rules.len(), 4, "one range: {:?}", observed.rules);
+    assert_eq!(observed.rules.len(), 8, "one range: {:?}", observed.rules);
     expect_tcp_captured(PROBE_UID, DST_V4, source);
     expect_tcp_captured(OTHER_UID, DST_V4, source);
 
     // The first leaves.
     policy.uids.remove(&PROBE_UID);
-    manager.apply_policy(&policy).expect("shrink selection");
-    expect_tcp_untouched(PROBE_UID, DST_V4);
+    manager.enforce(&policy).expect("shrink selection");
+    expect_direct(PROBE_UID, DST_V4);
     expect_tcp_captured(OTHER_UID, DST_V4, source);
 
-    // Whitelist: only the listed prefix is proxied.
+    // Whitelist: only the listed prefix is proxied, and only it has a floor.
+    // A lookup is not a destination: it enters wherever it was addressed.
     let mut policy = base_policy();
     policy.cidr_mode = ListMode::Whitelist;
-    manager.apply_policy(&policy).expect("whitelist");
+    manager.enforce(&policy).expect("whitelist");
     expect_tcp_captured(PROBE_UID, DST_V4_BYPASSED, source);
-    expect_tcp_untouched(PROBE_UID, DST_V4);
-    expect_tcp_untouched(OTHER_UID, DST_V4_BYPASSED);
+    expect_direct(PROBE_UID, DST_V4);
+    expect_direct(OTHER_UID, DST_V4_BYPASSED);
+    expect_udp_captured(PROBE_UID, "203.0.113.9:53", source, 1);
 
     // And back. The table is rewritten under a rule that never went away.
-    manager
-        .apply_policy(&base_policy())
-        .expect("blacklist again");
+    manager.enforce(&base_policy()).expect("blacklist again");
     expect_tcp_captured(PROBE_UID, DST_V4, source);
-    expect_tcp_untouched(PROBE_UID, DST_V4_BYPASSED);
+    expect_direct(PROBE_UID, DST_V4_BYPASSED);
     assert_plan_settled(manager);
 }
 
@@ -295,7 +374,7 @@ fn a_large_destination_list(manager: &mut dataplane::Manager) {
     assert_eq!(policy.cidrs_v4.len(), LARGE_LIST);
 
     let started = Instant::now();
-    manager.apply_policy(&policy).expect("load the list");
+    manager.enforce(&policy).expect("load the list");
     let loaded = started.elapsed();
 
     let observed = manager.observed_for_test().expect("dump");
@@ -309,19 +388,20 @@ fn a_large_destination_list(manager: &mut dataplane::Manager) {
     assert_eq!(listed(&observed), LARGE_LIST - 1, "every /24 is a route");
     // Inside the list, not proxied; outside it, proxied. The dumped state
     // says the same of destinations the suite does not send to.
-    expect_tcp_untouched(PROBE_UID, DST_V4_BYPASSED);
+    expect_direct(PROBE_UID, DST_V4_BYPASSED);
     expect_tcp_captured(PROBE_UID, DST_V4, source);
-    assert!(!observed.admits(PROBE_UID, 6, "100.99.7.9".parse().unwrap()));
-    assert!(observed.admits(PROBE_UID, 6, "100.79.255.9".parse().unwrap()));
+    assert!(!observed.admits(PROBE_UID, 6, 443, "100.99.7.9".parse().unwrap()));
+    assert!(observed.admits(PROBE_UID, 6, 443, "100.79.255.9".parse().unwrap()));
+    assert!(observed.admits(PROBE_UID, 17, 53, "100.99.7.9".parse().unwrap()));
 
     // What every later network event pays while the list is loaded: a dump
     // of the table and a plan that finds nothing to write.
     let started = Instant::now();
-    manager.apply_policy(&policy).expect("nothing to write");
+    manager.enforce(&policy).expect("nothing to write");
     let settled = started.elapsed();
 
     let started = Instant::now();
-    manager.apply_policy(&base_policy()).expect("drop the list");
+    manager.enforce(&base_policy()).expect("drop the list");
     let dropped = started.elapsed();
     println!(
         "  {LARGE_LIST} prefixes: loaded in {} ms, re-checked in {} ms, dropped in {} ms",
@@ -333,7 +413,7 @@ fn a_large_destination_list(manager: &mut dataplane::Manager) {
     let observed = manager.observed_for_test().expect("dump");
     assert_eq!(listed(&observed), 0, "the list is gone");
     expect_tcp_captured(PROBE_UID, DST_V4, source);
-    expect_tcp_untouched(PROBE_UID, DST_V4_BYPASSED);
+    expect_direct(PROBE_UID, DST_V4_BYPASSED);
     assert_plan_settled(manager);
 
     // Twenty thousand writes echo back as events, more than the socket can
@@ -345,52 +425,16 @@ fn a_large_destination_list(manager: &mut dataplane::Manager) {
     );
 }
 
-fn arming(manager: &mut dataplane::Manager, engine: &Engine) {
-    println!("# disarm and re-arm");
-    let network = manager.network_for_test().clone();
-    let before = manager.anchor_ifindex_for_test().expect("armed");
-
-    manager.publish_inactive().expect("disarm");
-    assert!(!manager.status().active);
-    assert_eq!(if_index(ANCHOR), 0, "the anchor is gone");
-    let observed = manager.observed_for_test().expect("dump");
-    assert!(
-        !observed
-            .routes
-            .iter()
-            .any(|route| matches!(route.verdict, Verdict::Local { .. })),
-        "no capture route survives the anchor"
-    );
-    // The rules stay prepared; without a `local` answer they mean nothing.
-    assert_eq!(observed.rules.len(), 4);
-    if network.v4.is_some() {
-        expect_tcp_untouched(PROBE_UID, DST_V4);
-    }
-    if network.v6.is_some() {
-        expect_tcp_untouched(PROBE_UID, DST_V6);
-    }
-
-    manager
-        .register_listeners(engine.pid, engine.pidfd.as_raw_fd(), engine.inodes)
-        .expect("register listeners again");
-    manager.publish_active().expect("re-arm");
-    let after = manager.anchor_ifindex_for_test().expect("armed again");
-    assert_ne!(before, after, "a new anchor is a new netdev");
-    if let Some(uplink) = &network.v4 {
-        expect_tcp_captured(PROBE_UID, DST_V4, IpAddr::V4(uplink.source));
-    }
-    if let Some(uplink) = &network.v6 {
-        expect_tcp_captured(PROBE_UID, DST_V6, IpAddr::V6(uplink.source));
-    }
-    assert_plan_settled(manager);
-}
-
-/// Namespace only: this rearranges the uplink.
+/// Namespace only: this rearranges the uplink and deletes Flux's own objects
+/// from outside.
 fn network_changes(manager: &mut dataplane::Manager) {
     println!("# the uplink changes underneath");
-    // The IPv4 address goes away. The kernel drops the capture route with
-    // its source; the daemon learns there is no IPv4 uplink at all.
+    // The IPv4 address goes away. Before the daemon has heard anything the
+    // capture route is still there, naming a source this device no longer
+    // has, and the kernel will not send from an address that is not its
+    // own: a selected flow goes nowhere, and in particular not out.
     ip(&["-4", "addr", "flush", "dev", UPLINK]);
+    expect_held(PROBE_UID, DST_V4);
     assert!(
         manager.on_network_event().expect("sync"),
         "events were pending"
@@ -400,12 +444,13 @@ fn network_changes(manager: &mut dataplane::Manager) {
     assert!(!observed.routes.iter().any(|route| {
         route.dst.family() == Family::V4 && matches!(route.verdict, Verdict::Local { .. })
     }));
-    // Exactly what an app sees without Flux when there is no network: an
-    // immediate refusal to route, not a connection to a proxy.
-    let report = as_uid(PROBE_UID, || tcp_probe(DST_V4, Duration::from_millis(600)));
-    assert!(
-        report.contains("NetworkUnreachable") || report.contains("HostUnreachable"),
-        "without an uplink the flow has no route: {report}"
+    // The daemon learned there is no IPv4 uplink, and that changes nothing:
+    // a selected flow has no route, as it would have none without Flux. An
+    // unselected one is told the same thing by the kernel's own tables.
+    expect_blocked(PROBE_UID, DST_V4);
+    assert_eq!(
+        kernel_answer(OTHER_UID, DST_V4),
+        Answer::Refused(libc::ENETUNREACH)
     );
     // IPv6 is a separate family with its own uplink, and is untouched.
     let v6_source = IpAddr::V6(manager.network_for_test().v6.as_ref().unwrap().source);
@@ -422,18 +467,38 @@ fn network_changes(manager: &mut dataplane::Manager) {
         "dev",
         UPLINK,
     ]);
+    // Between the network coming back and the daemon reacting, the floor
+    // still answers: the new network is not a way round the proxy.
+    expect_blocked(PROBE_UID, DST_V4);
     assert!(manager.on_network_event().expect("sync"));
     let uplink = manager.network_for_test().v4.clone().expect("IPv4 is back");
     assert_eq!(uplink.source, Ipv4Addr::new(100, 64, 7, 3));
     expect_tcp_captured(PROBE_UID, DST_V4, IpAddr::V4(uplink.source));
 
     // A foreign flush — what netd does when it restarts — removes every rule
-    // above priority 0. The next event puts them back.
+    // above priority 0. Nothing selects the flow until the next event, which
+    // the flush itself is, puts them back.
     ip(&["rule", "del", "pref", &RULE_PRIORITY.to_string()]);
     ip(&["rule", "del", "pref", &RULE_PRIORITY.to_string()]);
-    expect_tcp_untouched(PROBE_UID, DST_V4);
+    expect_direct(PROBE_UID, DST_V4);
     assert!(manager.on_network_event().expect("sync"));
     expect_tcp_captured(PROBE_UID, DST_V4, IpAddr::V4(uplink.source));
+    assert_plan_settled(manager);
+
+    // Someone deletes the anchor. Every capture route goes with it and the
+    // floor answers; the next event, which the deletion is, makes a new
+    // anchor and hangs the routes on it.
+    let before = manager.anchor_ifindex_for_test().expect("anchor");
+    ip(&["link", "del", ANCHOR]);
+    assert_eq!(if_index(ANCHOR), 0);
+    expect_blocked(PROBE_UID, DST_V4);
+    expect_blocked(PROBE_UID, DST_V6);
+    assert!(manager.on_network_event().expect("sync"));
+    let after = manager.anchor_ifindex_for_test().expect("a new anchor");
+    assert_ne!(before, after, "a new anchor is a new netdev");
+    assert_eq!(if_index(ANCHOR), after);
+    expect_tcp_captured(PROBE_UID, DST_V4, IpAddr::V4(uplink.source));
+    expect_tcp_captured(PROBE_UID, DST_V6, v6_source);
     assert_plan_settled(manager);
 
     // A quiet socket reports that nothing changed. The writes above echo
@@ -442,13 +507,17 @@ fn network_changes(manager: &mut dataplane::Manager) {
     assert!(!manager.on_network_event().expect("quiet"));
 }
 
-fn a_dead_engine_is_a_counted_miss(manager: &mut dataplane::Manager, engine: &Engine) {
-    println!("# the engine dies");
+/// The engine dies and another takes its place, as in a crash or a switch of
+/// generation. In between nothing is taken out of the kernel: a selected flow
+/// is delivered to nobody, and is never anyone else's.
+fn the_engine_is_replaced(manager: &mut dataplane::Manager, engine: Engine) -> Engine {
+    println!("# the engine is replaced");
     let network = manager.network_for_test().clone();
+    let anchor = manager.anchor_ifindex_for_test().expect("anchor");
     let before = manager.counters().expect("counters");
-    // SAFETY: killing this process's own child.
-    unsafe { libc::kill(engine.pid, libc::SIGKILL) };
-    reap(engine.pid);
+    let rules_and_routes = manager.observed_for_test().expect("dump");
+    drop(engine);
+
     // Its sockets left their slots by themselves. An admitted flow now finds
     // nobody: dropped, counted, and never handed to anything else.
     let mut families = Vec::new();
@@ -460,7 +529,7 @@ fn a_dead_engine_is_a_counted_miss(manager: &mut dataplane::Manager, engine: &En
     }
     let mut expected_misses = 0;
     for (family, dst, any) in families {
-        expect_tcp_untouched(PROBE_UID, dst);
+        expect_held(PROBE_UID, dst);
         expected_misses += 1;
 
         // Sockets bound to every address of this device, on the very port
@@ -511,21 +580,78 @@ fn a_dead_engine_is_a_counted_miss(manager: &mut dataplane::Manager, engine: &En
         "the misses were not counted"
     );
     assert_eq!(after.steered.total(), before.steered.total());
+
+    // Nothing in the kernel moved while there was no engine.
+    let status = manager.status();
+    assert!(status.in_force && status.armed, "{status:?}");
+    assert_eq!(manager.anchor_ifindex_for_test(), Some(anchor));
+    assert_eq!(if_index(ANCHOR), anchor);
+    assert_eq!(manager.observed_for_test().expect("dump"), rules_and_routes);
+
+    // An IPv4 connection attempted now is neither refused nor released: its
+    // SYN is dropped here, and the app's own stack sends it again.
+    let waiting = network
+        .v4
+        .is_some()
+        .then(|| spawn_as_uid(PROBE_UID, || tcp_probe(DST_V4, Duration::from_secs(8))));
+    std::thread::sleep(Duration::from_millis(300));
+
+    // The next generation registers and receives, on the same anchor.
+    let engine = Engine::spawn();
+    register(manager, &engine);
+    if let (Some(waiting), Some(uplink)) = (waiting, &network.v4) {
+        let report = waiting.collect();
+        let fields: Vec<&str> = report.split(' ').collect();
+        assert_eq!(
+            fields.len(),
+            3,
+            "a connection begun without an engine must be carried by the next one: {report}"
+        );
+        let local: SocketAddr = fields[0].parse().expect("local address");
+        assert_eq!(local.ip(), IpAddr::V4(uplink.source));
+        assert_eq!(fields[2], DST_V4);
+        println!("  uid {PROBE_UID} tcp {DST_V4}: begun without an engine, carried by the next");
+    }
+    if let Some(uplink) = &network.v4 {
+        expect_tcp_captured(PROBE_UID, DST_V4, IpAddr::V4(uplink.source));
+        expect_udp_captured(PROBE_UID, DST_V4, IpAddr::V4(uplink.source), 2);
+    }
+    if let Some(uplink) = &network.v6 {
+        expect_tcp_captured(PROBE_UID, DST_V6, IpAddr::V6(uplink.source));
+    }
+    assert_eq!(manager.anchor_ifindex_for_test(), Some(anchor));
+    engine
 }
 
-/// The daemon is killed while armed. Nothing it held may go on capturing.
-fn a_killed_daemon_leaves_nothing_that_captures() {
-    println!("# the daemon is killed while armed");
-    let (mut armed, mut signal) = pipe();
+/// The one way a policy stops being in force while its daemon lives.
+fn withdrawal(manager: &mut dataplane::Manager) {
+    println!("# the policy is withdrawn");
+    let network = manager.network_for_test().clone();
+    manager.withdraw().expect("withdraw");
+    let status = manager.status();
+    assert!(!status.in_force && !status.armed, "{status:?}");
+    assert_clean("after withdrawal");
+    if network.v4.is_some() {
+        expect_direct(PROBE_UID, DST_V4);
+    }
+    if network.v6.is_some() {
+        expect_direct(PROBE_UID, DST_V6);
+    }
+}
+
+/// The daemon is killed with a policy in force. Its capture routes die with
+/// it; its rules and its floor do not. What it would have proxied has no
+/// route until a daemon is back or someone says "off".
+fn a_killed_daemon_leaves_its_floor() {
+    println!("# the daemon is killed with a policy in force");
+    let (mut ready, mut signal) = pipe();
     let pid = child(|| {
         let listeners = Engine::listeners();
         let mut manager = dataplane::Manager::open().expect("open");
-        manager.converge(true);
-        manager.apply_policy(&base_policy()).expect("policy");
+        manager.enforce(&base_policy()).expect("enforce");
         manager
             .register_own_listeners_for_test(listeners.map(|socket| socket.into_raw_fd()))
             .expect("register");
-        manager.publish_active().expect("arm");
         signal.write_all(b"1").expect("signal");
         loop {
             // SAFETY: waiting to be killed.
@@ -533,15 +659,18 @@ fn a_killed_daemon_leaves_nothing_that_captures() {
         }
     });
     let mut byte = [0u8; 1];
-    assert_eq!(armed.read(&mut byte).expect("child armed"), 1);
+    assert_eq!(ready.read(&mut byte).expect("child ready"), 1);
 
     let mut rtnl = netlink::Rtnl::open().expect("rtnl");
     assert_ne!(if_index(ANCHOR), 0);
-    let armed = rtnl.observed().expect("dump");
-    assert!(armed
-        .routes
-        .iter()
-        .any(|route| matches!(route.verdict, Verdict::Local { .. })));
+    let in_force = rtnl.observed().expect("dump");
+    let captures = |observed: &Observed| {
+        observed
+            .routes
+            .iter()
+            .any(|route| matches!(route.verdict, Verdict::Local { .. }))
+    };
+    assert!(captures(&in_force));
 
     // SAFETY: killing this process's own child.
     unsafe { libc::kill(pid, libc::SIGKILL) };
@@ -549,21 +678,41 @@ fn a_killed_daemon_leaves_nothing_that_captures() {
     assert_eq!(if_index(ANCHOR), 0, "the anchor died with its holder");
     let left = rtnl.observed().expect("dump");
     assert!(
-        !left
-            .routes
-            .iter()
-            .any(|route| matches!(route.verdict, Verdict::Local { .. })),
+        !captures(&left),
         "no capture route outlives the daemon: {:?}",
         left.routes
     );
-    // What is left is inert: rules that point at a table of `throw`s.
-    assert_eq!(left.rules.len(), 4);
-    assert!(!left.admits(PROBE_UID, 6, "203.0.113.9".parse().unwrap()));
+    // Everything that does not hang on the anchor is still there.
+    assert_eq!(left.rules, in_force.rules);
+    let standing = |observed: &Observed| -> Vec<_> {
+        observed
+            .routes
+            .iter()
+            .filter(|route| !matches!(route.verdict, Verdict::Local { .. }))
+            .copied()
+            .collect()
+    };
+    assert_eq!(standing(&left), standing(&in_force));
+    assert_eq!(
+        left.outcome(PROBE_UID, 6, 443, "203.0.113.9".parse().unwrap()),
+        Outcome::Blocked
+    );
 
-    // The next start finds it by its tag and removes it.
-    let mut manager = dataplane::Manager::open().expect("open");
-    manager.converge(false);
-    assert!(manager.status().error.is_none());
+    // And the kernel does what that state says: refused at once, in both
+    // families, for the selected UID and what its policy sends to the proxy
+    // only — its traffic, and its lookups wherever they are addressed.
+    expect_blocked(PROBE_UID, DST_V4);
+    expect_blocked(PROBE_UID, DST_V6);
+    expect_blocked(PROBE_UID, RESOLVER_V4_BYPASSED);
+    expect_direct(PROBE_UID, DST_V4_BYPASSED);
+    expect_direct(OTHER_UID, DST_V4);
+
+    // "Off" without a daemon: what `stop` and `disable` fall back on.
+    let removed = dataplane::sweep().expect("sweep");
+    assert_eq!(removed, left.rules.len() + left.routes.len());
+    assert_clean("after the sweep");
+    expect_direct(PROBE_UID, DST_V4);
+    assert_eq!(dataplane::sweep().expect("sweep again"), 0);
 }
 
 // --------------------------------------------------------------- assertions
@@ -604,17 +753,84 @@ fn expect_udp_captured(uid: u32, dst: &'static str, source: IpAddr, datagrams: u
     println!("  uid {uid} udp {dst}: captured x{datagrams}");
 }
 
-fn expect_tcp_untouched(uid: u32, dst: &'static str) {
+/// Where the kernel itself says a TCP flow of `uid` to `dst` would go.
+fn kernel_answer(uid: u32, dst: &str) -> Answer {
+    kernel_answer_over(uid, 6, dst)
+}
+
+fn kernel_answer_over(uid: u32, transport: u8, dst: &str) -> Answer {
+    let dst: SocketAddr = dst.parse().unwrap();
+    netlink::Rtnl::open()
+        .and_then(|mut rtnl| rtnl.answer_for_test(dst.ip(), uid, transport, dst.port()))
+        .expect("route query")
+}
+
+/// Flux is not on this flow's path. It reaches no engine, and the kernel's
+/// answer for it is neither delivery on this device nor Flux's floor: it is
+/// whatever the tables that are not Flux's say.
+fn expect_direct(uid: u32, dst: &'static str) {
     let report = as_uid(uid, move || tcp_probe(dst, Duration::from_millis(500)));
     assert!(
         report.starts_with("unreachable"),
         "uid {uid} tcp {dst} must not reach the engine: {report}"
     );
-    println!("  uid {uid} tcp {dst}: untouched");
+    let answer = kernel_answer(uid, dst);
+    assert!(
+        !matches!(
+            answer,
+            Answer::Local(_) | Answer::Refused(libc::EHOSTUNREACH)
+        ),
+        "uid {uid} tcp {dst} must be left to the system: {answer:?}"
+    );
+    println!("  uid {uid} tcp {dst}: direct");
+}
+
+/// The flow is delivered on this device and finds no engine. It goes nowhere
+/// else: the kernel's answer is still "here".
+fn expect_held(uid: u32, dst: &'static str) {
+    let report = as_uid(uid, move || tcp_probe(dst, Duration::from_millis(500)));
+    assert!(
+        report.starts_with("unreachable"),
+        "uid {uid} tcp {dst} must reach nobody: {report}"
+    );
+    let answer = kernel_answer(uid, dst);
+    assert!(
+        matches!(answer, Answer::Local(_)),
+        "uid {uid} tcp {dst} must still be delivered here: {answer:?}"
+    );
+    println!("  uid {uid} tcp {dst}: held");
+}
+
+/// The flow has no route, and is told so at once: the floor.
+fn expect_blocked(uid: u32, dst: &'static str) {
+    let started = Instant::now();
+    let report = as_uid(uid, move || tcp_probe(dst, Duration::from_secs(3)));
+    let took = started.elapsed();
+    assert_eq!(
+        report, "unreachable HostUnreachable",
+        "uid {uid} tcp {dst} must have no route"
+    );
+    assert!(
+        took < Duration::from_secs(1),
+        "uid {uid} tcp {dst}: refused only after {took:?}"
+    );
+    assert_eq!(
+        kernel_answer(uid, dst),
+        Answer::Refused(libc::EHOSTUNREACH),
+        "uid {uid} tcp {dst}"
+    );
+    // A datagram socket asks for a route when it connects, and is told the
+    // same.
+    let report = as_uid(uid, move || udp_probe(dst, 1));
+    assert_eq!(
+        report, "unreachable HostUnreachable",
+        "uid {uid} udp {dst} must have no route"
+    );
+    println!("  uid {uid} tcp+udp {dst}: no route");
 }
 
 /// A listener on one of this device's own addresses is found by the ordinary
-/// lookup, from the selected UID, while capture is armed.
+/// lookup, from the selected UID, while its flows are being captured.
 fn expect_local_service_reachable(address: IpAddr) {
     let listener = std::net::TcpListener::bind(SocketAddr::new(address, 0)).expect("bind own");
     let target = listener.local_addr().unwrap();
@@ -634,15 +850,23 @@ fn expect_local_service_reachable(address: IpAddr) {
     );
 }
 
+/// Nothing carries Flux's tag but its two tables and the rules that point at
+/// them, each kind at its own priority.
 fn assert_plan_settled(manager: &mut dataplane::Manager) {
     let observed = manager.observed_for_test().expect("dump");
     let mut tables: Vec<u32> = observed.routes.iter().map(|route| route.table).collect();
+    tables.sort();
     tables.dedup();
-    assert_eq!(tables, [TABLE], "one table");
-    assert!(observed
-        .rules
-        .iter()
-        .all(|rule| rule.priority == RULE_PRIORITY && rule.table == TABLE));
+    assert_eq!(tables, [TABLE, LOOKUP_TABLE], "two tables");
+    assert!(observed.rules.iter().all(|rule| {
+        match rule.dport {
+            Some(ports) => {
+                (ports.first, ports.last) == (53, 53)
+                    && (rule.priority, rule.table) == (LOOKUP_RULE_PRIORITY, LOOKUP_TABLE)
+            }
+            None => (rule.priority, rule.table) == (RULE_PRIORITY, TABLE),
+        }
+    }));
 }
 
 fn assert_clean(when: &str) {
@@ -696,11 +920,28 @@ fn pipe() -> (File, File) {
     }
 }
 
-/// Runs `work` in a child process that has taken `uid`, and returns what it
-/// reports. A socket's UID is fixed when it is created, so the identity has
-/// to be taken first.
-fn as_uid(uid: u32, work: impl FnOnce() -> String) -> String {
-    let (mut reader, mut writer) = pipe();
+/// A child that has taken a UID and is doing its work.
+struct Working {
+    pid: i32,
+    reader: File,
+}
+
+impl Working {
+    /// Waits for the child and returns what it reported.
+    fn collect(mut self) -> String {
+        let mut report = String::new();
+        self.reader
+            .read_to_string(&mut report)
+            .expect("read report");
+        reap(self.pid);
+        report
+    }
+}
+
+/// Starts `work` in a child process that has taken `uid`. A socket's UID is
+/// fixed when it is created, so the identity has to be taken first.
+fn spawn_as_uid(uid: u32, work: impl FnOnce() -> String) -> Working {
+    let (reader, mut writer) = pipe();
     let pid = child(|| {
         if uid != 0 {
             // SAFETY: dropping to an unprivileged identity in a child.
@@ -713,10 +954,13 @@ fn as_uid(uid: u32, work: impl FnOnce() -> String) -> String {
         writer.write_all(report.as_bytes()).expect("report");
     });
     drop(writer);
-    let mut report = String::new();
-    reader.read_to_string(&mut report).expect("read report");
-    reap(pid);
-    report
+    Working { pid, reader }
+}
+
+/// Runs `work` in a child process that has taken `uid`, and returns what it
+/// reports.
+fn as_uid(uid: u32, work: impl FnOnce() -> String) -> String {
+    spawn_as_uid(uid, work).collect()
 }
 
 /// Connects and returns `"<own address> <what the engine said>"`, or why not.
@@ -781,17 +1025,13 @@ struct Engine {
     inodes: [u32; 4],
 }
 
-struct KillOnDrop(i32);
-
-impl Drop for KillOnDrop {
+impl Drop for Engine {
+    /// Killed and reaped: when this returns its sockets are closed, so they
+    /// have left the steering map and their ports are free again.
     fn drop(&mut self) {
-        // SAFETY: signalling and reaping this process's own child; both are
-        // harmless if it is already gone.
-        unsafe {
-            libc::kill(self.0, libc::SIGKILL);
-            let mut status = 0;
-            libc::waitpid(self.0, &mut status, libc::WNOHANG);
-        }
+        // SAFETY: signalling this process's own child.
+        unsafe { libc::kill(self.pid, libc::SIGKILL) };
+        reap(self.pid);
     }
 }
 
@@ -810,7 +1050,10 @@ impl Engine {
 
     fn spawn() -> Self {
         let listeners = Self::listeners();
-        let pid = child(|| serve(&listeners));
+        let pid = child(|| {
+            close_inherited(&listeners);
+            serve(&listeners)
+        });
         drop(listeners);
         // SAFETY: raw pidfd_open(2) on this process's own child.
         let pidfd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0u32) };
@@ -834,6 +1077,30 @@ impl Engine {
                 expect(libc::IPPROTO_TCP, IpAddr::V6(LISTEN_V6), PORT_V6),
                 expect(libc::IPPROTO_UDP, IpAddr::V6(LISTEN_V6), PORT_V6),
             ],
+        }
+    }
+}
+
+/// Closes everything a forked engine inherited except its listeners and the
+/// standard three.
+///
+/// A fork copies every descriptor the suite had open — the anchor and the
+/// steering link among them — and a copy keeps the object alive after the
+/// daemon lets go of it. The real engine is exec'd and inherits none of
+/// them, so neither may this one.
+fn close_inherited(keep: &[OwnedFd; 4]) {
+    let Ok(entries) = std::fs::read_dir("/proc/self/fd") else {
+        return;
+    };
+    let open: Vec<RawFd> = entries
+        .flatten()
+        .filter_map(|entry| entry.file_name().to_str()?.parse().ok())
+        .collect();
+    for fd in open {
+        if fd > 2 && !keep.iter().any(|kept| kept.as_raw_fd() == fd) {
+            // SAFETY: this child uses nothing but its listeners and the
+            // standard three; a number that is no longer open is harmless.
+            unsafe { libc::close(fd) };
         }
     }
 }

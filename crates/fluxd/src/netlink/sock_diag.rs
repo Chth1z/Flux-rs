@@ -222,14 +222,14 @@ pub struct DestroyReport {
     pub already_gone: u32,
 }
 
-/// Resets every live TCP connection for which `leaving(uid, destination)`
-/// holds.
+/// Resets every live TCP connection for which `leaving(uid, destination,
+/// port)` holds.
 ///
 /// Dumps IPv4 and IPv6 TCP, then destroys only the sockets the predicate
 /// names. Incomplete dumps return `Err` and destroy nothing. uid 0 and
 /// overflowuid are never targeted. Listen / TIME_WAIT / CLOSE are skipped.
 /// Does not invoke `ss`.
-pub fn destroy_tcp_where(leaving: impl Fn(u32, IpAddr) -> bool) -> io::Result<DestroyReport> {
+pub fn destroy_tcp_where(leaving: impl Fn(u32, IpAddr, u16) -> bool) -> io::Result<DestroyReport> {
     let mut targets = Vec::new();
     for family in [libc::AF_INET as u8, libc::AF_INET6 as u8] {
         let items = match dump_tcp_family(family) {
@@ -246,7 +246,7 @@ pub fn destroy_tcp_where(leaving: impl Fn(u32, IpAddr) -> bool) -> io::Result<De
             }
             if diag
                 .destination()
-                .is_some_and(|destination| leaving(diag.uid, destination))
+                .is_some_and(|destination| leaving(diag.uid, destination, diag.destination_port()))
             {
                 targets.push(diag);
             }
@@ -352,6 +352,12 @@ struct DiagTcp {
 }
 
 impl DiagTcp {
+    /// The remote port. `struct inet_diag_sockid` opens with sport and dport,
+    /// both big-endian.
+    fn destination_port(&self) -> u16 {
+        u16::from_be_bytes([self.sockid[2], self.sockid[3]])
+    }
+
     /// The remote address, as the family the flow uses on the wire: a
     /// dual-stack socket talking IPv4 reports a mapped address.
     fn destination(&self) -> Option<IpAddr> {
@@ -607,7 +613,7 @@ mod tests {
 
     #[test]
     fn a_predicate_that_names_nothing_destroys_nothing() {
-        match destroy_tcp_where(|_, _| false) {
+        match destroy_tcp_where(|_, _, _| false) {
             Ok(report) => assert_eq!(report, DestroyReport::default()),
             // No TCP sock_diag handler on this kernel: nothing was dumped,
             // so nothing was destroyed either.
@@ -622,11 +628,14 @@ mod tests {
         payload[1] = TCP_ESTABLISHED;
         // sockid starts at 4: sport, dport, src[16], dst[16].
         payload[4 + 20..4 + 24].copy_from_slice(&[203, 0, 113, 9]);
+        payload[4 + 2..4 + 4].copy_from_slice(&853u16.to_be_bytes());
         let diag = parse_diag_tcp(&payload).expect("ipv4");
         assert_eq!(
             diag.destination(),
             Some(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 9)))
         );
+        // The port is the second big-endian field of the socket id.
+        assert_eq!(diag.destination_port(), 853);
 
         let v6: Ipv6Addr = "2001:db8::9".parse().unwrap();
         payload[0] = libc::AF_INET6 as u8;

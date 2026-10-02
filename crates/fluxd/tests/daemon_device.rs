@@ -1,11 +1,13 @@
 //! Root-device acceptance of the production daemon with the official engine.
 //!
 //! What a user's phone does, end to end: the daemon reads a policy naming one
-//! installed app, starts the unmodified sing-box, registers its listeners and
-//! arms capture; sockets owned by that app's UID are then proxied, and
-//! sing-box attributes them to the package by itself. The suite follows one
-//! flow through a configuration reload, kills the engine, and checks that
-//! capture is withdrawn at once and comes back with the next generation.
+//! installed app, puts it in force, starts the unmodified sing-box and
+//! registers its listeners; sockets owned by that app's UID are then proxied,
+//! and sing-box attributes them to the package by itself. The suite follows
+//! one flow through a configuration reload, kills the engine, and checks that
+//! nothing is released while there is no engine: every probe is delivered to
+//! this device and to nobody, and a connection attempted in the gap is
+//! proxied by the next generation.
 //!
 //! Blast radius while `FLUX_DAEMON_DEVICE_TEST=1` is set: a private daemon
 //! and engine under `/data/local/tmp`, Flux's own rules, table, anchor and
@@ -45,13 +47,13 @@ mod tests {
     use std::process::{Child, Command, Stdio};
     use std::time::{Duration, Instant};
 
-    use flux_core::control_wire::{Response, State};
+    use flux_core::control_wire::{Response, State, Traffic};
     use flux_core::selector::{APP_ID_MAX, APP_ID_MIN, USER_ID_STRIDE};
 
     const DESTINATION: Ipv4Addr = Ipv4Addr::new(203, 0, 113, 77);
     const DESTINATION_PORT: u16 = 46_007;
-    const DIRECT_TCP_PROBES: usize = 8;
-    const DIRECT_UDP_PROBES: usize = 32;
+    const HELD_TCP_PROBES: usize = 8;
+    const HELD_UDP_PROBES: usize = 32;
 
     pub fn run() {
         // SAFETY: geteuid has no arguments and cannot fail.
@@ -78,11 +80,11 @@ mod tests {
         );
         assert_nothing_in_the_kernel("after the suite");
         println!(
-            "DAEMON_DEVICE_OK (origdst via package attribution, stale-flow reset on reload, capture withdrawn on engine SIGKILL, backoff recovery, clean teardown)"
+            "DAEMON_DEVICE_OK (origdst via package attribution, stale-flow reset on reload, selected flows held across an engine SIGKILL, backoff recovery, clean teardown)"
         );
     }
 
-    /// No anchor, and no rule pointing at Flux's table.
+    /// No anchor, and no rule pointing at either of Flux's tables.
     fn assert_nothing_in_the_kernel(when: &str) {
         assert!(
             !Path::new("/sys/class/net/flux0").exists(),
@@ -95,8 +97,8 @@ mod tests {
                 .expect("ip rule show");
             let rules = String::from_utf8_lossy(&output.stdout);
             assert!(
-                !rules.contains("lookup 20260"),
-                "{when}: a rule still points at Flux's table:\n{rules}"
+                !rules.contains("lookup 20260") && !rules.contains("lookup 20261"),
+                "{when}: a rule still points at one of Flux's tables:\n{rules}"
             );
         }
     }
@@ -136,6 +138,7 @@ mod tests {
         let active = wait_status(&daemon, Duration::from_secs(60), |status| {
             status.state == State::Active && status.engine.sockets_verified == 4
         });
+        assert_eq!(active.traffic, Traffic::Proxied);
 
         let mut old_client = connect_selected(uid, Duration::from_secs(8))
             .expect("connect captured pre-switch flow");
@@ -203,39 +206,67 @@ mod tests {
         });
         assert_eq!(backoff.backoff_seconds, 1);
 
-        // The daemon has seen the exit, so capture is withdrawn: the anchor
-        // is gone and with it every capture route. New flows of the selected
-        // UID take Android's own route and never reach socket lookup here, so
-        // no counter may move — neither steered nor missed.
+        // The daemon has seen the exit and has taken nothing out of the
+        // kernel: the policy is in force, the anchor and its capture routes
+        // are where they were. New flows of the selected UID are still
+        // delivered to this device, where nobody is listening. Each one is a
+        // counted miss, and a datagram that is counted here did not leave.
+        assert_eq!(backoff.traffic, Traffic::Held);
         assert!(
-            !Path::new("/sys/class/net/flux0").exists(),
-            "the anchor outlived the engine"
+            Path::new("/sys/class/net/flux0").exists(),
+            "the anchor went away with the engine"
         );
-        let withdrawn = backoff.counters;
+        let before_probes = backoff.counters;
         let mut tcp_probes = Vec::new();
-        for _ in 0..DIRECT_TCP_PROBES {
-            tcp_probes.push(start_tcp_probe(uid).expect("start direct TCP probe"));
+        for _ in 0..HELD_TCP_PROBES {
+            tcp_probes.push(start_tcp_probe(uid).expect("start a TCP probe"));
         }
-        send_udp_burst(uid, DIRECT_UDP_PROBES).expect("send direct UDP probes");
+        send_udp_burst(uid, HELD_UDP_PROBES).expect("send UDP probes");
         std::thread::sleep(Duration::from_millis(200));
-        let direct = daemon.status().expect("status after Direct probes");
+        let held = daemon.status().expect("status after the probes");
         assert_eq!(
-            direct.counters, withdrawn,
-            "a probe sent after the engine died still reached socket lookup"
+            held.counters.steered, before_probes.steered,
+            "a probe was handed to an engine that is not there"
+        );
+        assert_eq!(
+            held.counters.miss.udp4,
+            before_probes.miss.udp4 + HELD_UDP_PROBES as u64,
+            "every datagram must be delivered here and find nobody; one that is not counted left"
+        );
+        assert!(
+            held.counters.miss.tcp4 >= before_probes.miss.tcp4 + HELD_TCP_PROBES as u64,
+            "every SYN must be delivered here and find nobody: {:?} then {:?}",
+            before_probes.miss,
+            held.counters.miss
         );
         drop(tcp_probes);
+
+        // A connection attempted in the gap is neither refused nor released.
+        // Its SYN is dropped here and sent again until an engine is back, and
+        // the next generation proxies it like any other.
+        let mut waiting_client = connect_selected(uid, Duration::from_secs(40))
+            .expect("a connection started without an engine is proxied by the next one");
+        let mut waiting_server = accept_until(&listener, Duration::from_secs(8));
+        round_trip(
+            &mut waiting_client,
+            &mut waiting_server,
+            b"held-then-proxied",
+        );
 
         let recovered = wait_status(&daemon, Duration::from_secs(30), |status| {
             status.state == State::Active && status.generation > before_kill.generation
         });
         assert_eq!(recovered.backoff_seconds, 0);
+        assert_eq!(recovered.traffic, Traffic::Proxied);
         let mut recovered_client =
             connect_selected(uid, Duration::from_secs(8)).expect("connect recovered flow");
         let mut recovered_server = accept_until(&listener, Duration::from_secs(8));
         round_trip(&mut recovered_client, &mut recovered_server, b"recovered");
 
         daemon.stop_and_cleanup();
-        println!("engine SIGKILL: capture withdrawn, new probes Direct, generation recovered");
+        println!(
+            "engine SIGKILL: selected flows held and counted, none released, generation recovered"
+        );
     }
 
     struct DeviceDaemon {

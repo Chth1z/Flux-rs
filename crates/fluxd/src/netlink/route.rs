@@ -9,7 +9,9 @@ use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::os::fd::RawFd;
 
-use flux_core::admission::{Family, Observed, Op, Prefix, Route, Rule, UidRange, Verdict, OWNER};
+use flux_core::admission::{
+    Family, Observed, Op, PortRange, Prefix, Route, Rule, UidRange, Verdict, OWNER,
+};
 use flux_core::cidr::{Ipv4Cidr, Ipv6Cidr};
 
 use super::wire::{
@@ -38,21 +40,26 @@ const IFA_LOCAL: u16 = 2;
 
 const RTA_DST: u16 = 1;
 const RTA_OIF: u16 = 4;
+const RTA_PRIORITY: u16 = 6;
 const RTA_PREFSRC: u16 = 7;
 const RTA_TABLE: u16 = 15;
 const RTA_UID: u16 = 25;
+const RTA_IP_PROTO: u16 = 27;
+const RTA_DPORT: u16 = 29;
 
 const FRA_PRIORITY: u16 = 6;
 const FRA_TABLE: u16 = 15;
 const FRA_UID_RANGE: u16 = 20;
 const FRA_PROTOCOL: u16 = 21;
 const FRA_IP_PROTO: u16 = 22;
+const FRA_DPORT_RANGE: u16 = 24;
 
 const RT_SCOPE_UNIVERSE: u8 = 0;
 const RT_SCOPE_HOST: u8 = 254;
 const RT_SCOPE_NOWHERE: u8 = 255;
 const RTN_UNICAST: u8 = 1;
 const RTN_LOCAL: u8 = 2;
+const RTN_UNREACHABLE: u8 = 7;
 const RTN_THROW: u8 = 9;
 const FR_ACT_TO_TBL: u8 = 1;
 
@@ -85,6 +92,22 @@ pub struct Egress {
     pub ifindex: u32,
     /// The source address an unbound socket would be given.
     pub source: IpAddr,
+}
+
+/// What the kernel answers when asked where a flow would go. A seam for the
+/// device suites, which compile this module into their own binaries by path
+/// and assert on the kernel's own word rather than on what was planned.
+#[cfg(test)]
+#[allow(dead_code)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Answer {
+    /// Delivered on this device, by a route on this interface.
+    Local(u32),
+    /// Sent out of this interface.
+    Unicast(u32),
+    /// Refused with this errno: `EHOSTUNREACH` is an `unreachable` route,
+    /// `ENETUNREACH` is no route at all.
+    Refused(i32),
 }
 
 /// Subscription to everything that can invalidate a fact read here.
@@ -160,8 +183,8 @@ impl Rtnl {
     /// Performs one admission write.
     ///
     /// Deleting something that is already gone succeeds: the kernel removes
-    /// capture routes by itself when their anchor or their source address
-    /// disappears, and that is the state the delete asked for.
+    /// capture routes by itself when their anchor disappears, and that is
+    /// the state the delete asked for.
     pub fn apply(&mut self, op: Op) -> io::Result<()> {
         match op {
             Op::PutRoute(route) => {
@@ -212,20 +235,7 @@ impl Rtnl {
     /// the source address the kernel would pick. `Ok(None)` means there is no
     /// unicast route — no network in that family.
     pub fn egress(&mut self, destination: IpAddr, uid: u32) -> io::Result<Option<Egress>> {
-        let (family, dst_len, dst): (u8, u8, Vec<u8>) = match destination {
-            IpAddr::V4(addr) => (libc::AF_INET as u8, 32, addr.octets().to_vec()),
-            IpAddr::V6(addr) => (libc::AF_INET6 as u8, 128, addr.octets().to_vec()),
-        };
-        let header = RtMsg {
-            family,
-            dst_len,
-            ..RtMsg::default()
-        };
-        let seq = self.socket.next_seq();
-        let mut request = MessageBuilder::new(RTM_GETROUTE, NLM_F_REQUEST, seq, as_bytes(&header));
-        request.attr(RTA_DST, &dst);
-        request.attr_u32(RTA_UID, uid);
-        let reply = match self.socket.request(request.finish(), seq) {
+        let reply = match self.query(destination, uid, None) {
             Ok(reply) => reply,
             // What Android's final `unreachable` rule, a missing default
             // route or a `prohibit` answers. Each is "no way out".
@@ -260,6 +270,73 @@ impl Rtnl {
                 Some(Egress { ifindex, source })
             }
             _ => None,
+        })
+    }
+
+    /// One route query, put the way a socket of `uid` puts it. Without a
+    /// transport the kernel answers as for UDP to port 0.
+    fn query(
+        &mut self,
+        destination: IpAddr,
+        uid: u32,
+        flow: Option<(u8, u16)>,
+    ) -> io::Result<super::wire::RawMessage> {
+        let (family, dst_len, dst): (u8, u8, Vec<u8>) = match destination {
+            IpAddr::V4(addr) => (libc::AF_INET as u8, 32, addr.octets().to_vec()),
+            IpAddr::V6(addr) => (libc::AF_INET6 as u8, 128, addr.octets().to_vec()),
+        };
+        let header = RtMsg {
+            family,
+            dst_len,
+            ..RtMsg::default()
+        };
+        let seq = self.socket.next_seq();
+        let mut request = MessageBuilder::new(RTM_GETROUTE, NLM_F_REQUEST, seq, as_bytes(&header));
+        request.attr(RTA_DST, &dst);
+        request.attr_u32(RTA_UID, uid);
+        if let Some((transport, port)) = flow {
+            request.attr(RTA_IP_PROTO, &[transport]);
+            request.attr(RTA_DPORT, &port.to_be_bytes());
+        }
+        self.socket.request(request.finish(), seq)
+    }
+
+    /// Where the kernel says a flow of `uid` over `transport` to `port` at
+    /// `destination` would go.
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub fn answer_for_test(
+        &mut self,
+        destination: IpAddr,
+        uid: u32,
+        transport: u8,
+        port: u16,
+    ) -> io::Result<Answer> {
+        let reply = match self.query(destination, uid, Some((transport, port))) {
+            Ok(reply) => reply,
+            Err(error) => {
+                return match error.raw_os_error() {
+                    Some(errno @ (libc::ENETUNREACH | libc::EHOSTUNREACH | libc::EACCES)) => {
+                        Ok(Answer::Refused(errno))
+                    }
+                    _ => Err(error),
+                }
+            }
+        };
+        if reply.kind != RTM_NEWROUTE {
+            return Err(invalid("unexpected reply to a route query"));
+        }
+        let header: RtMsg = read_struct(&reply.payload)?;
+        let mut ifindex = 0;
+        for attr in attrs(&reply.payload[std::mem::size_of::<RtMsg>()..])? {
+            if attr.kind == RTA_OIF {
+                ifindex = attr_u32(attr)?;
+            }
+        }
+        Ok(match header.kind {
+            RTN_LOCAL => Answer::Local(ifindex),
+            RTN_UNREACHABLE => Answer::Refused(libc::EHOSTUNREACH),
+            _ => Answer::Unicast(ifindex),
         })
     }
 
@@ -378,6 +455,7 @@ fn route_message(kind: u16, flags: u16, seq: u32, route: &Route, deleting: bool)
     let (route_type, scope) = match route.verdict {
         Verdict::Throw => (RTN_THROW, RT_SCOPE_UNIVERSE),
         Verdict::Local { .. } => (RTN_LOCAL, RT_SCOPE_HOST),
+        Verdict::Unreachable => (RTN_UNREACHABLE, RT_SCOPE_UNIVERSE),
         Verdict::Other(route_type) => (route_type, RT_SCOPE_UNIVERSE),
     };
     let header = RtMsg {
@@ -392,6 +470,9 @@ fn route_message(kind: u16, flags: u16, seq: u32, route: &Route, deleting: bool)
     let mut request = MessageBuilder::new(kind, flags, seq, as_bytes(&header));
     request.attr_u32(RTA_TABLE, route.table);
     request.attr(RTA_DST, &prefix_bytes(route.dst));
+    // The metric is part of which route this is: a put replaces, and a
+    // delete removes, the route to this destination of this metric only.
+    request.attr_u32(RTA_PRIORITY, route.metric);
     if let Verdict::Local { dev, source } = route.verdict {
         request.attr_u32(RTA_OIF, dev);
         match source {
@@ -424,6 +505,13 @@ fn rule_message(kind: u16, flags: u16, seq: u32, rule: &Rule) -> (Vec<u8>, u32) 
     if let Some(transport) = rule.transport {
         request.attr(FRA_IP_PROTO, &[transport]);
     }
+    if let Some(ports) = rule.dport {
+        // `struct fib_rule_port_range`: two host-order u16.
+        let mut bytes = [0u8; 4];
+        bytes[..2].copy_from_slice(&ports.first.to_ne_bytes());
+        bytes[2..].copy_from_slice(&ports.last.to_ne_bytes());
+        request.attr(FRA_DPORT_RANGE, &bytes);
+    }
     (request.finish(), seq)
 }
 
@@ -440,6 +528,7 @@ fn parse_rule(payload: &[u8]) -> io::Result<Option<Rule>> {
         table: u32::from(header.table),
         uids: None,
         transport: None,
+        dport: None,
     };
     for attr in attrs(&payload[std::mem::size_of::<FibRuleHdr>()..])? {
         match attr.kind {
@@ -451,6 +540,12 @@ fn parse_rule(payload: &[u8]) -> io::Result<Option<Rule>> {
                 rule.uids = Some(UidRange {
                     first: u32::from_ne_bytes(attr.payload[..4].try_into().expect("length")),
                     last: u32::from_ne_bytes(attr.payload[4..].try_into().expect("length")),
+                });
+            }
+            FRA_DPORT_RANGE if attr.payload.len() == 4 => {
+                rule.dport = Some(PortRange {
+                    first: u16::from_ne_bytes(attr.payload[..2].try_into().expect("length")),
+                    last: u16::from_ne_bytes(attr.payload[2..].try_into().expect("length")),
                 });
             }
             _ => {}
@@ -470,12 +565,15 @@ fn parse_route(payload: &[u8]) -> io::Result<Option<Route>> {
     };
     let mut table = u32::from(header.table);
     let mut dst: Vec<u8> = Vec::new();
+    // An IPv4 route of metric 0 is dumped without the attribute.
+    let mut metric = 0;
     let mut dev = None;
     let mut source = None;
     for attr in attrs(&payload[std::mem::size_of::<RtMsg>()..])? {
         match attr.kind {
             RTA_TABLE => table = attr_u32(attr)?,
             RTA_DST => dst = attr.payload.to_vec(),
+            RTA_PRIORITY => metric = attr_u32(attr)?,
             RTA_OIF => dev = Some(attr_u32(attr)?),
             RTA_PREFSRC => source = Some(address(header.family, attr.payload)?),
             _ => {}
@@ -509,11 +607,13 @@ fn parse_route(payload: &[u8]) -> io::Result<Option<Route>> {
             dev: dev.unwrap_or(0),
             source,
         },
+        RTN_UNREACHABLE => Verdict::Unreachable,
         other => Verdict::Other(other),
     };
     Ok(Some(Route {
         table,
         dst,
+        metric,
         verdict,
     }))
 }
@@ -552,7 +652,10 @@ fn parse_link(payload: &[u8]) -> io::Result<Link> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use flux_core::admission::{RULE_PRIORITY, TABLE, TCP};
+    use flux_core::admission::{
+        ANSWER_METRIC, DNS_PORT, FLOOR_METRIC, LOOKUP_RULE_PRIORITY, LOOKUP_TABLE, RULE_PRIORITY,
+        TABLE, TCP, UDP,
+    };
     use std::mem::size_of;
 
     use super::super::wire::NlMsgHdr;
@@ -571,7 +674,38 @@ mod tests {
                 last: 10_104,
             }),
             transport: Some(TCP),
+            dport: None,
         }
+    }
+
+    #[test]
+    fn a_lookup_rule_round_trips_with_its_port() {
+        let lookup = Rule {
+            priority: LOOKUP_RULE_PRIORITY,
+            table: LOOKUP_TABLE,
+            transport: Some(UDP),
+            dport: Some(PortRange::only(DNS_PORT)),
+            ..rule()
+        };
+        let (message, _) = rule_message(RTM_NEWRULE, NLM_F_REQUEST, 9, &lookup);
+        let payload = &message[size_of::<NlMsgHdr>()..];
+        assert_eq!(parse_rule(payload).unwrap(), Some(lookup));
+        // The range is two host-order ports, the way the kernel reads them.
+        let sent = attrs(body::<FibRuleHdr>(&message)).unwrap();
+        let ports = sent
+            .iter()
+            .find(|attr| attr.kind == FRA_DPORT_RANGE)
+            .expect("the port range is sent");
+        assert_eq!(
+            ports.payload,
+            [DNS_PORT.to_ne_bytes(), DNS_PORT.to_ne_bytes()].concat()
+        );
+        // A traffic rule names no port at all.
+        let (message, _) = rule_message(RTM_NEWRULE, NLM_F_REQUEST, 9, &rule());
+        assert!(attrs(body::<FibRuleHdr>(&message))
+            .unwrap()
+            .iter()
+            .all(|attr| attr.kind != FRA_DPORT_RANGE));
     }
 
     #[test]
@@ -632,6 +766,7 @@ mod tests {
                 table: 99,
                 uids: None,
                 transport: None,
+                dport: None,
             })
         );
     }
@@ -640,18 +775,25 @@ mod tests {
     fn routes_round_trip_through_their_own_messages() {
         let throw = Route {
             table: TABLE,
-            dst: Prefix::V4(Ipv4Cidr::parse("10.0.0.0/8").unwrap()),
+            dst: Prefix::V4(Ipv4Cidr::parse("127.0.0.0/8").unwrap()),
+            metric: ANSWER_METRIC,
             verdict: Verdict::Throw,
         };
         let local = Route {
             table: TABLE,
             dst: Prefix::default_of(Family::V6),
+            metric: ANSWER_METRIC,
             verdict: Verdict::Local {
                 dev: 77,
                 source: Some("2001:db8:1::5".parse().unwrap()),
             },
         };
-        for route in [throw, local] {
+        let floor = Route {
+            metric: FLOOR_METRIC,
+            verdict: Verdict::Unreachable,
+            ..local
+        };
+        for route in [throw, local, floor] {
             let (message, _) = route_message(RTM_NEWROUTE, NLM_F_REQUEST, 3, &route, false);
             let payload = &message[size_of::<NlMsgHdr>()..];
             assert_eq!(parse_route(payload).unwrap(), Some(route));
@@ -663,6 +805,7 @@ mod tests {
         let local = Route {
             table: TABLE,
             dst: Prefix::default_of(Family::V4),
+            metric: ANSWER_METRIC,
             verdict: Verdict::Local {
                 dev: 77,
                 source: Some(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 5))),
@@ -679,11 +822,57 @@ mod tests {
             .iter()
             .map(|attr| attr.kind)
             .collect();
-        assert_eq!(kinds, [RTA_TABLE, RTA_DST, RTA_OIF, RTA_PREFSRC]);
+        assert_eq!(
+            kinds,
+            [RTA_TABLE, RTA_DST, RTA_PRIORITY, RTA_OIF, RTA_PREFSRC]
+        );
 
         let (del, _) = route_message(RTM_DELROUTE, NLM_F_REQUEST, 4, &local, true);
         let header: RtMsg = read_struct(&del[size_of::<NlMsgHdr>()..]).unwrap();
         assert_eq!(header.scope, RT_SCOPE_NOWHERE);
+    }
+
+    #[test]
+    fn a_floor_is_an_unreachable_route_of_its_own_metric() {
+        let floor = Route {
+            table: TABLE,
+            dst: Prefix::default_of(Family::V4),
+            metric: FLOOR_METRIC,
+            verdict: Verdict::Unreachable,
+        };
+        let (put, _) = route_message(RTM_NEWROUTE, NLM_F_REQUEST, 3, &floor, false);
+        let header: RtMsg = read_struct(&put[size_of::<NlMsgHdr>()..]).unwrap();
+        assert_eq!(
+            (header.kind, header.scope, header.protocol),
+            (RTN_UNREACHABLE, RT_SCOPE_UNIVERSE, OWNER)
+        );
+        // No device and no source: nothing takes it away but a write.
+        let sent = attrs(body::<RtMsg>(&put)).unwrap();
+        let kinds: Vec<u16> = sent.iter().map(|attr| attr.kind).collect();
+        assert_eq!(kinds, [RTA_TABLE, RTA_DST, RTA_PRIORITY]);
+        assert_eq!(attr_u32(sent[2]).unwrap(), FLOOR_METRIC);
+    }
+
+    #[test]
+    fn a_dumped_route_without_a_metric_has_metric_zero() {
+        // IPv4 leaves the attribute out for metric 0, which is what a build
+        // that named no metric wrote.
+        let header = RtMsg {
+            family: libc::AF_INET as u8,
+            dst_len: 8,
+            protocol: OWNER,
+            kind: RTN_THROW,
+            ..RtMsg::default()
+        };
+        let mut message = MessageBuilder::new(RTM_NEWROUTE, 0, 1, as_bytes(&header));
+        message.attr_u32(RTA_TABLE, TABLE);
+        message.attr(RTA_DST, &[127, 0, 0, 0]);
+        let bytes = message.finish();
+        let route = parse_route(&bytes[size_of::<NlMsgHdr>()..])
+            .unwrap()
+            .unwrap();
+        assert_eq!(route.metric, 0);
+        assert_eq!(route.verdict, Verdict::Throw);
     }
 
     #[test]
@@ -702,6 +891,7 @@ mod tests {
             Some(Route {
                 table: TABLE,
                 dst: Prefix::default_of(Family::V4),
+                metric: 0,
                 verdict: Verdict::Throw,
             })
         );

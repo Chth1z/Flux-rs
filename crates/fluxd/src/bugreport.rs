@@ -287,6 +287,16 @@ fn capture_network_observation() -> String {
             &["-6", "route", "show", "table", "20260"][..],
         ),
         (
+            "lookup-table-v4",
+            "ip",
+            &["-4", "route", "show", "table", "20261"][..],
+        ),
+        (
+            "lookup-table-v6",
+            "ip",
+            &["-6", "route", "show", "table", "20261"][..],
+        ),
+        (
             "link-anchor",
             "ip",
             &["-details", "link", "show", "flux0"][..],

@@ -704,44 +704,56 @@ fn validate_default_template_shape(template: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// A fakeip range must not land inside a prefix Flux never proxies.
+/// A fakeip range must not land inside a prefix the shipped configuration
+/// never proxies.
 ///
 /// Overlap is silent and total: every fakeip address would be routed direct, so
 /// IPv6 fakeip stops working with nothing logged. The v6 range is the one that
-/// bites, because `fc00::/7` is reserved and `fd00::/8` is the obvious place to
-/// put a private range.
+/// bites, because the shipped `flux.toml` lists `fc00::/7` as direct and
+/// `fd00::/8` is the obvious place to put a private range.
 ///
-/// This compares parsed prefixes against `flux_core::cidr::reserved_v*`. The
+/// This compares parsed prefixes against the reserved set and the private
+/// prefixes the shipped `flux.toml` is pinned to (`flux_core::cidr`). The
 /// string test it replaced — reject anything starting `fc` or `fd` — matched
 /// the right addresses for the wrong reason and missed uppercase entirely.
 fn validate_fakeip_outside_reserved(user: &flux_core::engine_config::Value) -> Result<(), String> {
-    use flux_core::cidr::{reserved_v4, reserved_v6, Ipv4Cidr, Ipv6Cidr};
+    use flux_core::cidr::{reserved_v4, reserved_v6, Ipv4Cidr, Ipv6Cidr, PRIVATE_PREFIXES};
     use flux_core::engine_config::Value;
+
+    let mut direct_v4 = reserved_v4().to_vec();
+    let mut direct_v6 = reserved_v6().to_vec();
+    for text in PRIVATE_PREFIXES {
+        match (Ipv4Cidr::parse(text), Ipv6Cidr::parse(text)) {
+            (Ok(prefix), _) => direct_v4.push(prefix),
+            (_, Ok(prefix)) => direct_v6.push(prefix),
+            _ => return Err(format!("private prefix `{text}` is not canonical")),
+        }
+    }
 
     for fakeip in fakeip_sources(user) {
         if let Some(range) = fakeip.get("inet6_range").and_then(Value::as_str) {
             let parsed = Ipv6Cidr::parse(range)
                 .map_err(|e| format!("module/template.json fakeip inet6_range `{range}`: {e:?}"))?;
-            if let Some(hit) = reserved_v6()
+            if let Some(hit) = direct_v6
                 .iter()
-                .find(|reserved| reserved.contains_prefix(&parsed))
+                .find(|direct| direct.contains_prefix(&parsed))
             {
                 return Err(format!(
-                    "module/template.json fakeip inet6_range {range} lies inside the \
-                     reserved prefix {hit}; every fakeip address would be routed direct"
+                    "module/template.json fakeip inet6_range {range} lies inside {hit}, which the \
+                     shipped configuration never proxies; every fakeip address would be routed direct"
                 ));
             }
         }
         if let Some(range) = fakeip.get("inet4_range").and_then(Value::as_str) {
             let parsed = Ipv4Cidr::parse(range)
                 .map_err(|e| format!("module/template.json fakeip inet4_range `{range}`: {e:?}"))?;
-            if let Some(hit) = reserved_v4()
+            if let Some(hit) = direct_v4
                 .iter()
-                .find(|reserved| reserved.contains_prefix(&parsed))
+                .find(|direct| direct.contains_prefix(&parsed))
             {
                 return Err(format!(
-                    "module/template.json fakeip inet4_range {range} lies inside the \
-                     reserved prefix {hit}; every fakeip address would be routed direct"
+                    "module/template.json fakeip inet4_range {range} lies inside {hit}, which the \
+                     shipped configuration never proxies; every fakeip address would be routed direct"
                 ));
             }
         }
@@ -910,12 +922,16 @@ mod tests {
     }
 
     #[test]
-    fn fakeip_inside_the_reserved_set_is_rejected() {
-        // fc00::/7 is never proxied, so a fakeip range inside it would be
-        // routed direct with nothing logged.
+    fn fakeip_inside_what_the_shipped_configuration_sends_direct_is_rejected() {
+        // The shipped flux.toml lists fc00::/7 as direct, so a fakeip range
+        // inside it would be routed direct with nothing logged.
         let error = validate_default_template_shape(&template_with_fakeip_v6("fd00::/8"))
             .expect_err("a fakeip range inside fc00::/7 must not pass");
-        assert!(error.contains("reserved prefix"), "{error}");
+        assert!(error.contains("never proxies"), "{error}");
+        // And inside the reserved set proper.
+        let error = validate_default_template_shape(&template_with_fakeip_v6("fe80:1::/32"))
+            .expect_err("a fakeip range inside fe80::/10 must not pass");
+        assert!(error.contains("fe80::/10"), "{error}");
     }
 
     #[test]

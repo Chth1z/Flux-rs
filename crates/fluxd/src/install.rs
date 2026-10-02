@@ -16,11 +16,20 @@ use crate::subscription::MAX_SUBSCRIPTION_BYTES;
 
 /// Stops this runtime's daemon, holds its lock and installs configuration.
 /// No engine execution, network access, or changes to the manager toggle occur.
+/// What a daemon that had been killed left in the kernel is taken out of it.
 /// `legacy_app_default` is true only for a positively identified installation
 /// of the previous Rust module id, preserving its implicit whitelist default.
 pub fn run(layout: &Layout, defaults: &Path, legacy_app_default: bool) -> Result<(), String> {
     layout.ensure().map_err(|error| error.to_string())?;
     let _lock = stop_and_lock(layout)?;
+    // Installation runs with Flux stopped, and stopped means out of the
+    // kernel. A daemon that stopped on request took its policy with it; one
+    // that had been killed earlier left its floor in force. Failing to
+    // remove that is reported and does not fail the installation: the files
+    // are what this command is for, and a reboot clears the kernel.
+    if let Err(error) = crate::dataplane::sweep() {
+        eprintln!("fluxd install: cannot remove what was left in force: {error}");
+    }
     install_locked(layout, defaults, legacy_app_default)
 }
 
@@ -491,6 +500,7 @@ mod tests {
                 ok: false,
                 version: flux_core::VERSION.into(),
                 state: State::Inactive,
+                traffic: flux_core::control_wire::Traffic::Direct,
                 generation: 0,
                 backoff_seconds: 0,
                 root_manager: RootManagerStatus::default(),

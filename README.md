@@ -21,29 +21,47 @@ the destination is. Flux adds rules to that policy for the UIDs you selected,
 and for them the answer is "deliver it on this device": the packet crosses
 loopback with its headers untouched, and one small `sk_lookup` program hands
 the flow to four sing-box TProxy listeners. For an app you did not select, for
-ICMP, and for a destination that is private or that you listed as direct, the
-rules do not match or the table says "carry on", and Android answers as if Flux
-were not installed.
+ICMP, and for a destination you listed as direct — the shipped list is the
+private address ranges — the rules do not match or the table says "carry on",
+and Android answers as if Flux were not installed.
 
 Nothing of Flux's runs on a packet. An unselected app pays a UID comparison per
 rule when its route is looked up, and nothing per packet.
 
-The failure boundary is deliberately exact:
+**Flux obeys the configuration: a selected app is proxied, or it is offline.**
+While the switch is on, what your configuration sends to the proxy never goes
+direct because something failed:
 
-- Until a flow has been admitted — the app is not selected, the destination is
-  private or listed as direct, that address family has no network, `[capture]`
-  turned the network's class off, or Flux is not armed — it is **Direct**.
-- Once admitted, a flow is delivered to the engine or dropped. It is never
-  handed to another socket on the device and never falls back to its real
-  destination. Already-admitted TCP is therefore not promised fail-open.
+- **Direct is what the configuration says is direct**: the app is not
+  selected, the destination is on your direct list, or `[capture]` turned the
+  default network's class off. That traffic is routed by Android as if Flux
+  were not installed.
+- **Everything else the selected apps send is proxied or does not leave the
+  device.** While the engine is starting, being replaced, crashed, or refusing
+  its configuration, a selected app's connection is held: it gets no socket,
+  neither the real destination nor another program on the phone. A TCP
+  connection attempted in that gap is carried by the next engine if it arrives
+  in time.
+- **If the daemon itself is killed, the selected apps have no route.** The
+  capture routes hang on a network device that exists only while the daemon
+  holds it open, and under each of them is a route that says "unreachable" and
+  hangs on nothing. The supervisor restarts the daemon one second later.
+- **The switch always lets everything out.** Turning the module off removes
+  every rule, route and program of Flux's from the kernel at once, with or
+  without a living daemon to ask (`fluxd disable` does it by itself when there
+  is none).
 - Before capture is taken away from a live TCP connection — you deselect the
-  app, disable Flux, or the engine is replaced — that connection is reset, so
-  the app reconnects at once instead of hanging on a path that changed.
-- If the daemon is killed, capture goes with it: the capture routes hang on a
-  network device that exists only while the daemon holds it open. Selected
-  apps are Direct until it is restarted.
+  app or disable Flux — that connection is reset, so the app reconnects at
+  once instead of hanging on a path that changed.
 - An engine event-loop livelock while its listeners remain present cannot be
   detected. There is no heartbeat or active connectivity probe.
+
+`fluxd status` says which of the three it is — `proxied`, `held` or `direct` —
+and the manager's module description ends a failure line with
+`选中的应用已断网` whenever the selected apps are being held. The shipped
+`[apps]` selects every ordinary app, so with no working node the whole phone is
+offline until the configuration is fixed or the switch is turned off: **fill
+in a node source before you enable the module.**
 
 Flux does not occupy the system VPN slot, load a kernel module, attach
 netfilter, TC or cgroup hooks, use fwmarks or iptables, touch Android's own
@@ -65,8 +83,9 @@ Android's VPN rules are consulted; that composition has no switch.
 | Runtime | initial Android network namespace; policy routing, TUN/TAP and `bpf(2)`, all of which a GKI kernel has |
 
 The version and kernel floor are courtesy filters, not capability proof.
-Activation performs the real operations and stays `Inactive`/Direct on the
-first unsupported capability or ownership conflict. Flux uses stock kernel
+Activation performs the real operations and stays `Inactive` on the first
+unsupported capability or ownership conflict, with the selected apps held and
+the reason in `status`. Flux uses stock kernel
 interfaces only and depends on no exported kernel symbol, so it does not care
 whose build of the kernel it is. A 16 KiB base-page device is currently
 unsupported; the previously tested sing-box 1.13.19 ELF has 4 KiB `PT_LOAD`
@@ -81,8 +100,10 @@ are not yet measured; `docs/plan/implementation.md` lists what is open.
 
 Android normally `fchown()`s plaintext system-resolver sockets to the requesting
 app. Flux therefore captures a selected app's UDP/TCP port-53 queries with the
-same per-app boundary as its other traffic. Five qualifications are part of
-the product contract:
+same per-app boundary as its other traffic, **wherever the resolver is**: a
+name lookup is selected by its port and ignores your direct list, so a router
+that names itself as the resolver does not decide whether the proxy is asked.
+Five qualifications are part of the product contract:
 
 1. System Private DNS (DoT/strict encrypted DNS) uses the system DNS UID and is
    not captured. Flux does not turn it off. sing-box cannot apply its domain
@@ -93,11 +114,13 @@ the product contract:
    system-resolver lookups while the app's own traffic is still proxied.
 3. mDNS (`224.0.0.251:5353` and `[ff02::fb]:5353`) is multicast, which is never
    captured, and remains Direct.
-4. A resolver at a private address is not captured. On a Wi-Fi network whose
-   DHCP names the router (`192.168.1.1`, say) as the resolver, a selected app's
-   system DNS query leaves directly while its connections are proxied; domain
-   rules then act on what `sniff` recovers from each connection, and fakeip
-   does not come into play on that network.
+4. A resolver at a link-local or loopback address is not captured; such a
+   query cannot be delivered to a proxy at all. And because every other lookup
+   now reaches the engine, a name only the local resolver knows — a router's
+   own hostname, an intranet domain, a captive portal's sign-in page — is
+   resolved only if the engine's DNS rules send it to a resolver that knows
+   it. Sign in to a captive network with the module off, or with the sign-in
+   app excluded from `[apps]`.
 5. Capturing port 53 is not enough to activate sing-box domain routing. The
    user config needs a `sniff` rule and a `hijack-dns` rule. The shipped default
    contains both; `fluxd check` warns, but does not reject, if equivalent DNS
@@ -124,6 +147,14 @@ captured traffic is routed.
   the app bound it.
 - `[capture] wifi` / `cellular` follow the class of the device's default
   network, not the interface an individual packet would have left on.
+- A peer cannot connect *into* a selected app from an address the
+  configuration sends to the proxy: the app's reply is routed like any other
+  flow of that app. The shipped direct list covers the private ranges, so
+  devices on your local network still can.
+- Private address space is direct because the shipped `flux.toml` lists it,
+  not because it is built in. Take the four prefixes off the list and local
+  traffic enters the engine like any other, to be routed by the template's
+  rules; it is then also held whenever the engine is down.
 
 ## Install and first use
 
@@ -146,8 +177,9 @@ Configuration responsibilities are separate:
 - `/data/adb/flux-rs/config/flux.toml` — which apps, which destinations and
   which Wi-Fi networks, each as a mode plus a list; which classes of network
   to proxy on (`[capture]` wifi / cellular; hotspot is reserved); and the
-  ordered `nodes.sources` list. Apps, CIDR and SSID default to an empty
-  blacklist; use an explicit whitelist to select only named apps. Capture
+  ordered `nodes.sources` list. Apps and SSID default to an empty blacklist;
+  use an explicit whitelist to select only named apps. The shipped CIDR
+  blacklist holds the four private ranges. Capture
   defaults to wifi and cellular on. The destination list may be large: each
   entry is a route in the kernel's own table, so a list of tens of thousands
   of prefixes costs nothing per packet.
@@ -186,9 +218,11 @@ it persists across reboot and upgrade. Never unlink a live daemon lock or socket
 A missing main configuration is an error, not a request to select more apps.
 
 After editing the configuration, enable the module in the manager and reboot
-once. Flux validates the complete configuration before activation and fetches a
-subscription when configured. Valid manual nodes can run while an optional
-subscription is unavailable; the fetch error remains visible. Later toggles
+once. Flux puts your selection in force, validates the complete configuration
+and fetches a subscription when configured — as itself, so the fetch is not
+held. Valid manual nodes can run while an optional subscription is
+unavailable; the fetch error remains visible. Until an engine is running the
+selected apps are offline, and the module description says why. Later toggles
 and saved configuration edits take effect without rebooting.
 
 For details or diagnostics after that first reboot:

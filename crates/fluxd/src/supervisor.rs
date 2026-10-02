@@ -3,6 +3,11 @@
 //! The supervisor deliberately owns no Flux state. Its complete interface to
 //! the reactor is spawning `/proc/self/exe`, waiting for it, and forwarding
 //! signals.
+//!
+//! That includes what a reactor leaves in the kernel when it has to be
+//! killed: its rules and its floor stay in force on purpose (blueprint
+//! §8.8), the next reactor reconciles from them, and when there is to be no
+//! next reactor it is `fluxd stop` that removes them, not this process.
 
 use std::io::{self, Write};
 use std::os::unix::process::CommandExt;

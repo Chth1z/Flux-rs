@@ -1046,7 +1046,7 @@ retain = 0
                 |_| unreachable!()
             )
             .unwrap(),
-            super::FluxConfig::default()
+            super::tests::shipped_default()
         );
     }
 
@@ -1279,11 +1279,34 @@ max_tag_length = 48
         );
     }
 
+    /// What a fresh installation is configured as: every default, plus
+    /// private address space listed as direct.
+    pub(super) fn shipped_default() -> FluxConfig {
+        let mut config = FluxConfig::default();
+        for text in crate::cidr::PRIVATE_PREFIXES {
+            match (Ipv4Cidr::parse(text), Ipv6Cidr::parse(text)) {
+                (Ok(prefix), _) => config.bypass_v4.push(prefix),
+                (_, Ok(prefix)) => config.bypass_v6.push(prefix),
+                _ => panic!("{text} is not a canonical prefix"),
+            }
+        }
+        config
+    }
+
     #[test]
     fn shipped_default_uses_the_live_schema() {
         let config = FluxConfig::parse(include_bytes!("../../../module/flux.toml"))
             .expect("shipped default must parse");
-        assert_eq!(config, FluxConfig::default());
+        // The one thing the shipped file says that an empty one does not:
+        // the local network is direct. It says so as configuration, in the
+        // list the user edits, and with exactly the prefixes the code calls
+        // private.
+        assert_eq!(config, shipped_default());
+        assert_eq!(config.cidr_mode, ListMode::Blacklist);
+        assert_eq!(
+            config.bypass_v4.len() + config.bypass_v6.len(),
+            crate::cidr::PRIVATE_PREFIXES.len()
+        );
     }
 
     /// Over capacity is an error, never a truncation: a silently trimmed list

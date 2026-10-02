@@ -10,9 +10,13 @@
 #   * A running Flux daemon is stopped for the duration and started again on
 #     every exit path, INT and TERM included. In between, selected apps are
 #     direct. The module switch (the `disable` file) is never touched.
-#   * Created and removed: Flux's own rules (pref 9000), table (20260), anchor
-#     (flux0) and steering link. Nothing of netd's is touched; no sysctl,
-#     iptables or SELinux state changes.
+#   * Created and removed: Flux's own rules (pref 8999 and 9000), tables
+#     (20260 and 20261), anchor (flux0) and steering link. Nothing of netd's
+#     is touched; no sysctl, iptables or SELinux state changes.
+#   * One scenario kills a daemon with a policy in force, on purpose, and
+#     then removes what it left. If the run is cut short in between, the
+#     probe UIDs have no route until `fluxd stop` or the restored daemon's
+#     first reconciliation removes it; no installed app is affected.
 #   * Traffic: documentation prefixes only, from UID 19990 / 19991 and from
 #     sockets given one installed app's UID.
 #   * Files: only under /data/local/tmp.

@@ -12,8 +12,8 @@
 use std::io;
 
 use crate::configuration::{describe_flux_error, describe_selector_error};
-use flux_core::cidr::{Ipv4Cidr, Ipv6Cidr};
-use flux_core::config::FluxConfig;
+use flux_core::cidr::{Ipv4Cidr, Ipv6Cidr, PRIVATE_PREFIXES};
+use flux_core::config::{FluxConfig, ListMode};
 use flux_core::engine_config::{self, EngineParams, MAX_ENGINE_CONFIG_BYTES};
 use flux_core::selector::{PackageIndex, SelectorError};
 
@@ -63,6 +63,9 @@ fn quick_check_inner(
         if let Err(error) = validate_fakeip_bypass(flux, generated) {
             report.errors.push(error);
         }
+        report
+            .warnings
+            .extend(private_space_warning(flux, generated));
     }
     if !spec.binary.exists() {
         report.errors.push(format!(
@@ -390,6 +393,43 @@ pub fn sing_box_warnings(user: &serde_json::Value) -> Vec<String> {
         }
     }
     warnings
+}
+
+/// What becomes of private address space, when the configuration hands it to
+/// an engine that has no rule about it.
+///
+/// Private space is direct only where `[cidr]` lists it, as the shipped
+/// default does (§11.2.3). Off that list it is a destination like any other
+/// and the engine's rules decide; the shipped template sends it direct. A
+/// template that never mentions it sends it wherever `route.final` points,
+/// which is a consequence the user may want and should be told of.
+pub fn private_space_warning(flux: &FluxConfig, user: &serde_json::Value) -> Option<String> {
+    if flux.cidr_mode != ListMode::Blacklist {
+        return None;
+    }
+    let direct =
+        PRIVATE_PREFIXES.iter().all(
+            |text| match (Ipv4Cidr::parse(text), Ipv6Cidr::parse(text)) {
+                (Ok(private), _) => flux
+                    .bypass_v4
+                    .iter()
+                    .any(|listed| listed.contains_prefix(&private)),
+                (_, Ok(private)) => flux
+                    .bypass_v6
+                    .iter()
+                    .any(|listed| listed.contains_prefix(&private)),
+                _ => true,
+            },
+        );
+    if direct || engine_config::has_private_rule(user) {
+        return None;
+    }
+    Some(
+        "private_follows_final: private address space is not listed as direct in [cidr] and \
+         template.json has no ip_is_private rule; a selected app's local-network traffic \
+         follows the engine's final outbound"
+            .to_string(),
+    )
 }
 
 /// Cross-file constraint from §9.0. A fakeip address is meaningful only if
@@ -822,13 +862,53 @@ mod tests {
         let error = validate_fakeip_bypass(&overlapping, &user).unwrap_err();
         assert!(error.starts_with("fakeip_bypass_overlap:198.18.0.0/15"));
 
+        // ULA is private, not reserved: a fakeip range inside it collides
+        // only where the configuration lists it as direct, which the shipped
+        // one does.
         let ula = serde_json::json!({
             "dns": { "servers": [{
                 "type": "fakeip", "inet6_range": "fc00::/18"
             }]}
         });
-        let error = validate_fakeip_bypass(&flux, &ula).unwrap_err();
+        assert!(validate_fakeip_bypass(&flux, &ula).is_ok());
+        let shipped = FluxConfig::parse(include_bytes!("../../../module/flux.toml")).unwrap();
+        let error = validate_fakeip_bypass(&shipped, &ula).unwrap_err();
         assert!(error.contains("intersects fc00::/7"));
+        assert!(validate_fakeip_bypass(&shipped, &user).is_ok());
+    }
+
+    #[test]
+    fn private_space_off_the_direct_list_needs_an_engine_rule_or_a_warning() {
+        let ruled = serde_json::json!({ "route": { "rules": [
+            { "ip_is_private": true, "outbound": "direct" }
+        ]}});
+        let unruled = serde_json::json!({ "route": { "rules": [{ "action": "sniff" }] } });
+        let shipped = FluxConfig::parse(include_bytes!("../../../module/flux.toml")).unwrap();
+        let everything = FluxConfig::parse(b"[cidr]\nmode = \"blacklist\"\nlist = []").unwrap();
+        let partly = FluxConfig::parse(
+            b"[cidr]\nmode = \"blacklist\"\nlist = [\"192.168.0.0/16\", \"10.0.0.0/8\"]",
+        )
+        .unwrap();
+        let wider = FluxConfig::parse(
+            b"[cidr]\nmode = \"blacklist\"\nlist = [\"0.0.0.0/0\", \"fc00::/6\"]",
+        )
+        .unwrap();
+        let whitelist =
+            FluxConfig::parse(b"[cidr]\nmode = \"whitelist\"\nlist = [\"198.18.0.0/15\"]").unwrap();
+
+        // Listed as direct, by the shipped prefixes or by wider ones: the
+        // engine never sees it, so its rules do not matter.
+        assert_eq!(private_space_warning(&shipped, &unruled), None);
+        assert_eq!(private_space_warning(&wider, &unruled), None);
+        // Handed to an engine that has a rule for it.
+        assert_eq!(private_space_warning(&everything, &ruled), None);
+        // Handed, wholly or partly, to an engine that has none.
+        for flux in [&everything, &partly] {
+            let warning = private_space_warning(flux, &unruled).expect("warned");
+            assert!(warning.starts_with("private_follows_final:"), "{warning}");
+        }
+        // A whitelist proxies only what it lists.
+        assert_eq!(private_space_warning(&whitelist, &unruled), None);
     }
 
     #[test]

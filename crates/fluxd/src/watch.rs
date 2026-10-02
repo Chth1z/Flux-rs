@@ -174,7 +174,7 @@ pub struct WatchSet {
 impl WatchSet {
     /// Creates the fd and installs the initial watches.
     pub fn open(layout: &Layout) -> io::Result<Self> {
-        Self::open_with(layout, Path::new(crate::packages::PACKAGES_LIST_PATH))
+        Self::open_with(layout, &crate::packages::path())
     }
 
     fn open_with(layout: &Layout, packages_path: &Path) -> io::Result<Self> {

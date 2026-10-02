@@ -20,8 +20,9 @@
 //!   handling appear ONLY inside `netlink`.
 //! * Raw `bpf(2)` appears ONLY inside `bpf`.
 //!
-//! `reactor` sees the data plane as a policy to put in force and a switch to
-//! arm; `dataplane` sees typed writes and facts and never an `nlmsghdr`.
+//! `reactor` sees the data plane as a policy to put in force and to take
+//! out again; `dataplane` sees typed writes and facts and never an
+//! `nlmsghdr`.
 //!
 //! The daemon itself is Linux/Android-only; on other targets only `version`
 //! and `help` work, so `cargo check` stays green on any development host.
@@ -63,9 +64,10 @@ mod watch;
 use std::process::ExitCode;
 
 /// `stop` after a socket or protocol failure (`docs/spec/interaction.md` §27.3.4).
-/// Success requires proof the daemon is gone: `daemon.lock` is not held.
-fn stop_unreachable_exit(lock_held: bool) -> u8 {
-    if lock_held {
+/// Success requires proof the daemon is gone — `daemon.lock` is not held —
+/// and that nothing it left in the kernel is still there.
+fn stop_unreachable_exit(lock_held: bool, swept: bool) -> u8 {
+    if lock_held || !swept {
         1
     } else {
         0
@@ -95,7 +97,7 @@ COMMANDS:
     check      Validate configuration and engine without changing anything
     reload     Ask the daemon to re-read configuration and converge
     subscribe  Fetch the subscription once and rotate only when output changes
-    stop       Ask the daemon to publish inactive, stop the engine, and exit
+    stop       Take Flux out of the kernel, stop the engine and the daemon
     enable     Remove the disable file (the daemon reacts via inotify)
     disable    Create the disable file (the daemon reacts via inotify)
     bugreport  Write a diagnostic zip (--with-logcat, --raw, -o <dir>)
@@ -140,7 +142,7 @@ fn dispatch(command: &str, rest: &[String]) -> ExitCode {
     use std::io::{Read, Write};
     use std::time::Duration;
 
-    use flux_core::control_wire::{Request, Response, State};
+    use flux_core::control_wire::{Request, Response, State, Traffic};
 
     use crate::engine::EngineSpec;
     use crate::layout::Layout;
@@ -170,6 +172,14 @@ fn dispatch(command: &str, rest: &[String]) -> ExitCode {
             State::Active => "Active",
         };
         println!("state:      {state}");
+        println!(
+            "traffic:    {}",
+            match response.traffic {
+                Traffic::Proxied => "proxied",
+                Traffic::Held => "held (selected apps are offline until the proxy is back)",
+                Traffic::Direct => "direct (Flux is not in the path)",
+            }
+        );
         println!("generation: {}", response.generation);
         println!(
             "manager:    {} {} ({})",
@@ -253,6 +263,23 @@ fn dispatch(command: &str, rest: &[String]) -> ExitCode {
         }
         for hint in &response.hints {
             println!("hint:       {hint}");
+        }
+    }
+
+    /// With no daemon to ask, takes out of the kernel what a killed one left
+    /// in force. A daemon that dies leaves its floor on purpose; `stop` and
+    /// `disable` are how a user says the floor should go too.
+    fn sweep_leftovers() -> bool {
+        match dataplane::sweep() {
+            Ok(0) => true,
+            Ok(count) => {
+                println!("fluxd: removed {count} rule(s) and route(s) left in force");
+                true
+            }
+            Err(error) => {
+                eprintln!("fluxd: cannot remove what was left in force: {error}");
+                false
+            }
         }
     }
 
@@ -420,12 +447,14 @@ fn dispatch(command: &str, rest: &[String]) -> ExitCode {
             }
             Err(message) => {
                 let lock_held = layout.instance_lock_held();
-                if lock_held {
+                let swept = if lock_held {
                     eprintln!("{message}");
+                    false
                 } else {
                     println!("fluxd: daemon is not running");
-                }
-                ExitCode::from(stop_unreachable_exit(lock_held))
+                    sweep_leftovers()
+                };
+                ExitCode::from(stop_unreachable_exit(lock_held, swept))
             }
         },
 
@@ -479,6 +508,11 @@ fn dispatch(command: &str, rest: &[String]) -> ExitCode {
                 Err(_) => match layout.set_disabled() {
                     Ok(()) => {
                         println!("fluxd: disabled (switch persisted; daemon did not reply)");
+                        // A live daemon acts on the file. Without one, off
+                        // still has to mean off.
+                        if !layout.instance_lock_held() && !sweep_leftovers() {
+                            return ExitCode::FAILURE;
+                        }
                         ExitCode::SUCCESS
                     }
                     Err(e) => {
@@ -540,9 +574,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn stop_is_failure_while_the_instance_lock_is_held() {
-        assert_eq!(stop_unreachable_exit(true), 1);
-        assert_eq!(stop_unreachable_exit(false), 0);
+    fn stop_succeeds_only_once_the_daemon_and_what_it_left_are_both_gone() {
+        assert_eq!(stop_unreachable_exit(true, false), 1);
+        assert_eq!(stop_unreachable_exit(false, false), 1);
+        assert_eq!(stop_unreachable_exit(false, true), 0);
     }
 
     #[test]

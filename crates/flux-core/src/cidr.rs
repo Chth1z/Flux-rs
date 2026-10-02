@@ -1,7 +1,10 @@
 //! CIDR canonicalisation and the reserved destination set.
 //!
 //! Implements blueprint §8.3 and §11.2. The reserved set below is not a
-//! convenience default: every entry is load-bearing.
+//! convenience default: every entry names something that cannot be delivered
+//! to a proxy at all. What merely should not be — the local network — is the
+//! configuration's to say, and [`PRIVATE_PREFIXES`] is what a fresh
+//! installation says.
 //!
 //! Nothing here does I/O; a caller hands in the text.
 
@@ -17,8 +20,6 @@ use crate::engine_config::{LISTEN_V4, LISTEN_V6};
 /// * `0/8`, `127/8`, `169.254/16`, `224/4` and the limited broadcast cannot
 ///   be delivered to a proxy at all: they are this host, this link, or a
 ///   group.
-/// * RFC 1918 space is the local network. Proxying it is meaningless, and an
-///   engine rule would send it direct anyway.
 /// * The listener's own address is reserved because sing-box's TProxy UDP
 ///   write-back binds the original destination with `IP_TRANSPARENT`; if a
 ///   selected app could target the listener, the write-back would collide
@@ -26,19 +27,28 @@ use crate::engine_config::{LISTEN_V4, LISTEN_V6};
 ///   is the exact address, never its prefix: reserving a whole prefix
 ///   collided with sing-box's conventional fakeip range and made fakeip fail
 ///   silently and completely (blueprint D21, §9.0).
+///
+/// Private address space is deliberately absent. Nothing about `10/8` makes
+/// it undeliverable; whether the local network is direct is a decision, and
+/// decisions are the configuration's (§11.2.3).
 const RESERVED_V4_PREFIXES: &[&str] = &[
     "0.0.0.0/8",
-    "10.0.0.0/8",
     "127.0.0.0/8",
     "169.254.0.0/16",
-    "172.16.0.0/12",
-    "192.168.0.0/16",
     "224.0.0.0/4",
     "255.255.255.255/32",
 ];
 
 /// IPv6 counterpart of [`RESERVED_V4_PREFIXES`].
-const RESERVED_V6_PREFIXES: &[&str] = &["::/128", "::1/128", "fc00::/7", "fe80::/10", "ff00::/8"];
+const RESERVED_V6_PREFIXES: &[&str] = &["::/128", "::1/128", "fe80::/10", "ff00::/8"];
+
+/// Private address space: RFC 1918 and unique local addresses.
+///
+/// This is not a reserved set. It is what the shipped `flux.toml` lists as
+/// direct, so that a fresh installation leaves the local network alone, and
+/// what `check` looks for when it explains what leaving it out means.
+pub const PRIVATE_PREFIXES: &[&str] =
+    &["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "fc00::/7"];
 
 /// Why a user-supplied prefix was rejected.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -356,6 +366,29 @@ mod tests {
         assert!(!reserved_v4()
             .iter()
             .any(|cidr| cidr.contains(Ipv4Addr::new(198, 18, 0, 1))));
+    }
+
+    #[test]
+    fn private_space_is_canonical_and_is_not_reserved() {
+        for text in PRIVATE_PREFIXES {
+            match (Ipv4Cidr::parse(text), Ipv6Cidr::parse(text)) {
+                (Ok(private), _) => assert!(
+                    !reserved_v4()
+                        .iter()
+                        .any(|reserved| reserved.contains_prefix(&private)
+                            || private.contains_prefix(reserved)),
+                    "{text}"
+                ),
+                (_, Ok(private)) => assert!(
+                    !reserved_v6()
+                        .iter()
+                        .any(|reserved| reserved.contains_prefix(&private)
+                            || private.contains_prefix(reserved)),
+                    "{text}"
+                ),
+                _ => panic!("{text} is not a canonical prefix"),
+            }
+        }
     }
 
     #[test]

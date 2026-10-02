@@ -12,6 +12,9 @@
   flow to the engine's listener (§7). Flux ships no kernel module, attaches no
   netfilter or TC hook, and runs no code of its own on a packet of an
   established flow.
+- The product in one sentence: **while a policy is in force, a flow it sends
+  to the proxy is proxied or does not leave the device** (§2.2). Direct is
+  something the configuration says, never something a failure produces.
 - Two earlier data planes are retired: TC egress into a veth (0.9.0 to rc.3)
   and a `LOCAL_OUT` kernel module (rc.4 to rc.6). Why each went is
   `../history/review-log.md` §0.6.30 and §0.6.74; their text is
@@ -109,7 +112,7 @@ does not (`../governance.md` GOV-6.2).
 | ABI / target | `arm64-v8a` / `aarch64-linux-android`, API 31 |
 | Build API level | `aarch64-linux-android` API 31 — a compile target, not a runtime gate |
 | Kernel baseline | **5.15** (owner, 2026-08-25). The real gate is a successful load, attach and behaviour at run time; admitting a device by version string is forbidden. Consequence: devices that shipped with Android 12 (GKI 5.10 at most) are out of scope, so the supportable set is roughly devices that shipped with Android 13 or later |
-| Base page | `4096` only; any other value means Inactive/Direct |
+| Base page | `4096` only. On any other value no engine is started, and what the policy sends to the proxy is held (§3.8) |
 | Root manager | one module envelope shared by Magisk, KernelSU and APatch |
 | Engine | unmodified official sing-box; builds resolve the latest stable release (§9.7) |
 | Licence | Flux-rs's own code is `GPL-3.0-only`; third parties keep theirs |
@@ -126,11 +129,13 @@ does not (`../governance.md` GOV-6.2).
    its live TCP is reset before capture is withdrawn (§7.6).
 3. Never capture the reserved destinations or the device's own addresses,
    and apply the user's destination list in the direction `cidr.mode` says
-   (§11.2.3). Resolve no domain names.
+   (§11.2.3). The reserved set is what cannot be delivered to a proxy at all;
+   private address space is not in it, and is direct where the configuration
+   lists it, as the shipped one does. Resolve no domain names.
 4. **Per-app DNS, precisely.** A selected app's plaintext DNS — including the
-   part the system resolver sends on its behalf — enters the engine with the
-   rest of its traffic, and an unselected app's DNS is untouched. Mechanism and
-   boundaries in §1.3.
+   part the system resolver sends on its behalf — enters the engine wherever
+   the resolver is, at a private or a listed-direct address included (§8.3),
+   and an unselected app's DNS is untouched. Mechanism and boundaries in §1.3.
 5. Preserve the original L3/L4 headers end to end and hand the flow to the
    official sing-box TProxy inbound.
 6. Manage the engine's `check`, start, candidate switch, exit and crash
@@ -138,8 +143,12 @@ does not (`../governance.md` GOV-6.2).
 7. Drive every state change from rtnetlink, inotify, pidfd, signalfd, the
    control socket and timerfd. **No periodic polling** (§29.3 records the one
    deliberate exception and why it is not polling).
-8. Stay Direct on missing capabilities, object conflicts and unsupported
-   paths, and give the reason in `status`.
+8. **Obey the configuration.** While a policy is in force, a flow it sends to
+   the proxy is proxied or does not leave the device: no failure of the
+   engine, of the daemon or of a capability turns it into a direct one.
+   Direct is what the configuration says is direct, and the state in which
+   there is no valid configuration to obey. `status` gives the reason either
+   way (§2.2).
 9. Produce a single clean module ZIP that installs under all three managers.
 10. Generate the engine configuration from a user-owned template and an
     optional subscription (§28), never by editing a user-owned file.
@@ -215,11 +224,14 @@ requesting app's plaintext DNS as well.** A rule compares the flow's
 `flowi_uid` (`net/core/fib_rules.c:280-281`), and every output route lookup
 fills that field from `sk->sk_uid`: UDP at `net/ipv4/udp.c:1242` and
 `net/ipv6/udp.c:1476`, TCP connect at `include/net/route.h:303` and
-`net/ipv6/tcp_ipv6.c:277` (**Verified**). The rules of §8.3 cover system DNS
-**for free** — no port special case, no reading of a private AOSP map, no
-change to the engine's UID, no device-wide `:53` hijack. That is per-app DNS
-routing with zero additional mechanism. netd uses the same selector for its own
-per-UID routing, which is why it exists.
+`net/ipv6/tcp_ipv6.c:277` (**Verified**). The rules of §8.3 therefore reach
+system DNS with no reading of a private AOSP map, no change to the engine's
+UID and no device-wide `:53` hijack. The one thing DNS gets of its own is a
+second rule of the same shape that also names port 53 and points at a table
+the user's destination list is not in (§8.3). It selects by the same UID, so
+it reaches nobody else's lookups, and it exists so that where a resolver
+happens to be cannot decide whether the proxy is asked. netd uses the same
+selector for its own per-UID routing, which is why it exists.
 
 Note what the last row of the table below means for self-capture: **the engine
 excludes itself structurally.** sing-box runs as root, its own upstream DNS
@@ -235,7 +247,7 @@ place; here it comes for nothing.
 | An unselected app's DNS | that app, which no rule selects | no — which is the point |
 | Private DNS (DoT/DoH) | `AID_DNS` (1051) | no, see §1.3.3 |
 | sing-box's own upstream DNS | root (0) | no — self-capture is structurally impossible |
-| Any of the above, addressed to a reserved destination | — | no, see §1.3.3 ④ |
+| Any of the above, addressed to a link-local or loopback resolver | — | no, see §1.3.3 ④ |
 
 **Capturing system DNS device-wide instead** — option B of Q2 in
 `../history/rejected-and-deferred.md` §21.1 — costs three things that must be
@@ -334,21 +346,29 @@ through the system resolver while the app's own traffic is still proxied.
 `[FF02::FB]:5353`, which fall inside the reserved prefixes `224.0.0.0/4` and
 `ff00::/8`, and is therefore direct. That is the correct behaviour.
 
-**④ A resolver at a reserved address is not captured.** RFC 1918, link-local and
-ULA destinations are reserved (§11.2.3), and a query is a packet like any other.
-On a Wi-Fi network whose DHCP names the router itself — `192.168.1.1`, say — as
-the resolver, the system resolver's plaintext query is addressed to a reserved
-destination and leaves directly, with the app's connections still proxied.
-Domain rules then act on what `sniff` recovers from each connection (§1.3.4),
-and fakeip never comes into play on that network. This is a consequence of
-"reserved destinations are never captured", it predates this data plane, and
-earlier revisions of this section did not say it. **Measured** on SM-S9180,
-2026-10-02: on a Wi-Fi network whose resolver is at a reserved address, a
-selected UID's lookups returned real addresses and the UDP steering counter did
-not move, while its connections were steered and proxied; on the cellular
-network, whose resolvers are public, the same UID's lookups returned the
-engine's fakeip addresses. Whether DNS should be an exception to the reserved
-set is an open product question (`../plan/implementation.md` §17.0.2).
+**④ A resolver at a link-local or loopback address is not captured.** Those
+are reserved destinations (§11.2.3). A query to `fe80::1%wlan0`, which some
+routers advertise as their resolver, or to a stub on `127.0.0.53`, cannot be
+delivered to the engine, and goes where it would go without Flux.
+
+Private address space used to be part of this boundary and no longer is.
+While RFC 1918 and ULA were reserved, a Wi-Fi network whose DHCP names the
+router itself as the resolver — the common case — had the system resolver's
+query leave directly: fakeip never came into play there, and domain rules
+acted only on what `sniff` recovered from each connection. **Measured** on
+SM-S9180, 2026-10-02, on that revision: a selected UID's lookups returned real
+addresses on such a network and the engine's fakeip addresses on cellular,
+whose resolvers are public. A name lookup is now selected by its port, into a
+table that knows neither the user's list nor any private exception (§8.3).
+**Measured** in a network namespace on 6.18, 2026-10-02: a selected UID's UDP
+and TCP to port 53 of an address inside a listed-direct prefix are delivered
+to the engine, port 443 to the same address is direct, and another UID's
+lookup is untouched. Not yet measured on a device (§20 item 12).
+
+What that costs is one thing, and it belongs to the engine's configuration:
+a name only the local resolver knows — the router's own hostname, a NAS on the
+LAN — is now put to the engine's DNS, which resolves it only if a `dns.rules`
+entry sends that name to a resolver that knows it (§9.6).
 
 One further `fchown` site, `getaddrinfo.cpp:1330`, is guarded by
 `uid > 0 && uid != NET_CONTEXT_INVALID_UID`. Its semantics match the above and
@@ -577,14 +597,14 @@ stated in prose; the constants are `MAX_UIDS` and `MAX_CIDRS` in
 | Object | Capacity | Basis |
 |---|---:|---|
 | Simultaneously selected UIDs | 1024 | covers selecting everything on a full device; 429 measured, with room to double |
-| User prefixes | 65 536 per family | §1.6.1; each is one route |
+| User prefixes | 65 536 per family | §1.6.1; each is one route, or a capture route and the floor under it |
 | Addresses of this device | 1024 per family | a phone carries a few dozen; the maps are preallocated, so the figure is also their fixed size |
 
 Contiguous UIDs share a rule (§8.3), so the number of rules is the number of
-*ranges*, times two transports, in each family's rule list. Android assigns
-application UIDs consecutively, so "every app" is a handful of ranges; the
-worst case — 1024 selected UIDs, no two adjacent — is 2048 rules per family.
-What a rule costs is §2.2.4.
+*ranges*, times two transports, times the two questions a flow can ask, in
+each family's rule list. Android assigns application UIDs consecutively, so
+"every app" is a handful of ranges; the worst case — 1024 selected UIDs, no
+two adjacent — is 4096 rules per family. What a rule costs is §2.2.4.
 
 Exceeding a capacity refuses the candidate policy and keeps the current one
 (§11.2.3). Nothing is truncated.
@@ -643,12 +663,15 @@ steered, and admitted flows that found no listener (§6.1).
 ```
 a selected app's socket: connect() / sendmsg()
  └─(1) the kernel's output route lookup for that flow                            §8.3
-        rule pref 9000   uidrange ∋ sk_uid, ipproto tcp | udp   → table 20260
-          throw  <reserved | listed-direct>   → next rule: Android's own answer (Direct)
-          local  <default | listed-proxied>  dev flux0  src <uplink address>
+        rule pref 8999   uidrange ∋ sk_uid, ipproto tcp | udp, dport 53 → table 20261   a name lookup
+        rule pref 9000   uidrange ∋ sk_uid, ipproto tcp | udp           → table 20260   anything else
+          throw        <what the table sends direct>   → next rule: Android's own answer (Direct)
+          local        <what it sends to the proxy>  dev flux0  src <uplink address>   metric 1
                                               → local delivery: out on lo, source = the uplink's address
+          unreachable  <the same destination>                                          metric 2
+                                              → answers only while the local route is not there: no route
         no rule selects the flow (another UID, uid 0, ICMP, …)
-                                              → Android's own answer; Flux's table is never consulted
+                                              → Android's own answer; Flux's tables are never consulted
  └─(2) loopback: transmitted on lo and received again with headers, GSO state and dst intact
  └─(3) socket lookup on receive
         a TCP SYN, or a UDP datagram no connected socket claims → sk_lookup program flux_steer   §7
@@ -674,7 +697,8 @@ Four properties hold along the whole path:
   Flux's rules by comparing a UID (§2.2.4), and that is all.
 - **Being armed is holding one descriptor.** Every `local` route hangs on the
   anchor `flux0`, which exists only while the daemon holds it open (§8.1).
-  Closing it, on purpose or by dying, removes them all in the kernel.
+  Closing it, on purpose or by dying, removes them all in the kernel — and
+  leaves under each one the `unreachable` route that hangs on nothing (§8.8).
 
 **Verified** against 5.15.202, step by step:
 
@@ -682,7 +706,10 @@ Four properties hold along the whole path:
    flow's transport (`net/ipv4/fib_rules.c:191`, `net/ipv6/fib6_rules.c:333`).
    `throw` makes the table answer `-EAGAIN` (`net/ipv4/fib_semantics.c:134-137`,
    `net/ipv6/route.c:1042`), and `fib_rules_lookup` goes on to the next rule on
-   exactly that value (`net/core/fib_rules.c:329`).
+   exactly that value (`net/core/fib_rules.c:329`). `unreachable` makes it
+   answer `-EHOSTUNREACH` (`net/ipv4/fib_semantics.c:126-129`), which ends the
+   lookup. A rule that names a destination port compares it with the flow's
+   (`net/ipv4/fib_rules.c:198-199`, `net/ipv6/fib6_rules.c:340-341`).
 2. An output lookup that resolves to a `local` route takes the route's
    preferred source when the socket has none, sends through the loopback
    device, and marks the route `RTCF_LOCAL` (`net/ipv4/route.c:2812-2830`); such
@@ -705,66 +732,124 @@ Four properties hold along the whole path:
 in a network namespace on 6.18: original destination and source intact for
 TCP and UDP in both families, replies delivered, superframes crossing whole
 (`tools/phase0/results/2026-10-01-sm-s9180-route-admission.txt`,
-`2026-10-02-sm-s9180-route-admission-product.txt`).
+`2026-10-02-sm-s9180-route-admission-product.txt`). The `unreachable` routes
+and the rules for port 53 are later than those device runs: they are
+**Measured** in a network namespace on 6.18 only
+(`2026-10-02-netns-floor-and-lookups.txt`), and the device run is owed (§20).
 
-## 2.2 Failure is admission-bounded, not fail-open
+## 2.2 A policy in force is obeyed: proxied, or not at all
 
-"Fail-open" is the wrong word for what this design guarantees, and using it in
-user-facing text was a real error rather than a simplification. The guarantee
-has a boundary, and the boundary is **the route**: a flow is admitted when the
-kernel answers its route lookup with a capture route, and not before.
+"Fail-open" was the wrong word for what earlier revisions guaranteed, and
+"failure is Direct" was the wrong guarantee. A user who selects an app says
+that its traffic is to go through the proxy. Sending that traffic to its real
+destination because an engine died, a configuration was being switched or a
+daemon was killed does the one thing the user asked not to happen, at the
+moment they are least able to notice (C15).
 
-| Moment | Failure semantics |
+**So the contract has two states and no third.** A policy is *in force* from
+the moment a valid configuration has been read, with the switch on and no
+`[ssid]` pause, until the switch, `stop` or a pause takes it out again (§26).
+While it is in force:
+
+| What the configuration says about a flow | What becomes of it |
 |---|---|
-| No capture route answers: Flux is not armed, the UID is not selected, the destination is reserved or listed direct, the family has no uplink, or `[capture]` excludes the default network | **Direct.** Android's own route, exactly as if Flux were not installed. Flux is not on the path |
-| A capture route answered and the engine's listener is registered | proxied |
-| A capture route answered and the listener's slot is empty | **no socket**: the flow is dropped or reset and counted as a miss. It is never direct and never another socket's (§2.2.2) |
-| Capture is about to be withdrawn under a live TCP flow: a policy edit, a disarm, an engine exit, a pause, a stop | the flow is **reset first**, then the route goes (§7.6) |
-| The engine's listener still exists but its event loop is wedged | not detectable here; there is no heartbeat (§2.2.3(3)) |
+| direct: the UID is not selected, the destination is reserved or listed direct, or `[capture]` excludes the default network | **Direct.** Android's own route, exactly as if Flux were not installed. Flux is not on the path |
+| to the proxy, and an engine generation is committed | **proxied** |
+| to the proxy, and no engine generation is committed: at start, during a switch, after the engine died, on a configuration the engine rejects | **held**: delivered to this device, where nobody receives it. It is dropped or reset and counted as a miss; it is never direct and never another socket's (§2.2.2) |
+| to the proxy, and there is nothing to deliver it through: the daemon is dead, the anchor could not be opened, the family has no uplink | **no route**: the kernel refuses it at once with "host unreachable" |
+| to the proxy, engine listening, but its event loop is wedged | not detectable here; there is no heartbeat (§2.2.3(3)) |
 
-So `../guide/` may say "anything that fails before a flow is admitted stays
-direct". It MUST NOT say "no failure can ever break your network". **That is a
-security boundary, not an implementation shortfall:** once a flow is admitted,
-it carries a destination the app believes is being proxied, and quietly sending
-it to the real destination would defeat the reason the user selected that app.
+When no policy is in force, nothing of Flux is in the kernel and every flow
+is Direct (§2.2.1).
 
-**"Not taking over" is always the kernel carrying on with the next rule.**
-There is no verdict of Flux's own to get wrong: `throw`, a rule that does not
-match, and a table with no route for the destination all mean "ask Android".
+`../guide/` MUST NOT say "anything that fails stays direct", and MUST NOT say
+"no failure can ever break your network". The honest sentence is the product
+one: a selected app is proxied or it is offline, and `status` says which.
 
-### 2.2.1 Guaranteed Direct
+**There is no verdict of Flux's own to get wrong in either direction.**
+"Direct" is always the kernel carrying on with the next rule: `throw`, a rule
+that does not match, and a table with no route for the destination all mean
+"ask Android". "No route" is always a route of type `unreachable`. Neither is
+a branch in code Flux runs.
+
+### 2.2.1 Direct, and why each case is
 
 Each of these is Direct, and each is a state of the kernel's tables rather than
-a branch in code Flux runs:
+a branch in code Flux runs. They are of two kinds.
 
-- the daemon is not running, or is not armed: no `local` route exists (§8.1);
+**By configuration**, while a policy is in force:
+
 - no rule selects the flow's UID — **this is the unselected floor** (§2.2.4);
 - the flow is not TCP or UDP: the rules name both transports and nothing else;
 - the destination is reserved, is one of this device's own addresses, or is
-  direct by the user's list;
-- the default network of that family is of a class `[capture]` turned off, or
-  the family has no default network at all — in which case the app gets the
-  same "network unreachable" it would get without Flux;
+  direct by the user's list. Private address space is the user's list's to
+  say (§11.2.3), and a name lookup ignores that list (§8.3);
+- the default network of that family is of a class `[capture]` turned off;
 - the socket is bound to a device. A lookup that names an output interface
   only accepts routes through it (`net/ipv4/fib_trie.c:1412-1415`), and a
   capture route goes through the anchor (**Measured** 2026-10-01, "socket bound
-  to the uplink device: untouched").
+  to the uplink device: untouched"). The floor names no device, so whether it
+  still answers such a lookup is not something this revision has measured;
+  either answer keeps the flow from being captured.
 
-A daemon that is killed leaves rules and `throw` routes behind (§8.8). They are
-Direct by the first item: a rule pointing at a table that has no `local` answer
-is a rule that says "ask Android".
+**Because no policy is in force**, in which case Flux has nothing in the
+kernel at all:
 
-### 2.2.2 MUST drop or reset (past the admission boundary)
+- the switch is off, `stop` was given, or `[ssid]` pauses (§26, §29.5). A
+  switch file whose state cannot be read counts as off: it cannot be shown to
+  be on, and a user who turned it off must not be held by a read error
+  (§11.1);
+- the daemon has not started yet in this boot. `service.sh` runs at
+  late_start; between boot and its first reconciliation nothing selects
+  anything (§25);
+- there is no valid configuration to obey: `flux.toml` or `packages.list`
+  cannot be read or resolved at a cold start, and no earlier policy exists to
+  keep (§11.1). `status` says so with the token;
+- the daemon is not in the network namespace the apps are in (§3.9).
 
-- **An admitted flow whose listener slot is empty gets no socket.** The
-  steering program answers `SK_DROP` (§7), so the lookup ends there instead of
-  falling through to the ordinary tables. This matters: a socket bound to the
-  flow's port on every address — any app can hold one — is exactly what the
-  ordinary tables would find next. **Measured** in a network namespace on 6.18,
+One case of each kind is narrower than it sounds. **Rules deleted from
+outside** — netd flushes every rule above priority 0 when it restarts (§3.1)
+— leave the selected UIDs unselected, hence Direct, until the deletion's own
+event has been handled, which is the next thing the daemon does. And a
+**write the kernel refuses while a policy is first being put in force** ends
+that transition where it stands: the UIDs whose rules were not yet written
+are still Direct, the error is in `status`, and the next event or the retry
+of §10.5 goes again. Both are states in which a selected flow is Direct
+without the configuration having said so, and both are published here rather
+than papered over. Neither lasts longer than it takes the daemon to be
+scheduled, unless the kernel keeps refusing.
+
+### 2.2.2 Held, or no route: what a flow sent to the proxy gets instead of Direct
+
+- **A flow whose listener slot is empty gets no socket.** The steering
+  program answers `SK_DROP` (§7), so the lookup ends there instead of falling
+  through to the ordinary tables. This matters: a socket bound to the flow's
+  port on every address — any app can hold one — is exactly what the ordinary
+  tables would find next. **Measured** in a network namespace on 6.18,
   2026-10-02: with the verdict `SK_PASS`, an admitted IPv4 datagram was
   delivered to such a bystander socket. With `SK_DROP`, neither TCP nor UDP in
   either family reaches one, there and on SM-S9180 (5.15.211). The app sees a
-  timeout on IPv4 and a reset on IPv6, for the reason given in §2.4.
+  timeout on IPv4 and a reset on IPv6, for the reason given in §2.4. An IPv4
+  SYN that is dropped is sent again by the app's own stack, so **a connection
+  attempted while there is no engine is carried by the next one**, if it comes
+  back before the app gives up (**Measured** in a network namespace on 6.18,
+  2026-10-02; the device suite of §15.1 asserts the same and has not yet run
+  on this revision).
+- **A flow whose capture route is not there is refused by the floor.** Under
+  every destination the policy sends to the proxy there is an `unreachable`
+  route of a worse metric than the capture route (§8.3). It has no device and
+  no source, so nothing takes it away but a write of Flux's, and it answers
+  the moment the capture route above it is gone. **Measured** in a network
+  namespace on 6.18, 2026-10-02: with the anchor deleted, and with the process
+  holding it killed, a selected UID's connect is refused at once with
+  `EHOSTUNREACH` in both families, while a listed-direct destination and
+  another UID are direct.
+- **A capture route that names a source the device no longer has holds the
+  flow by itself.** Between an address disappearing and the reconciliation
+  that follows, the route is still there and the kernel will not send from an
+  address that is not its own (`net/ipv4/route.c:2729-2733`): a connect fails
+  with `ENETUNREACH`. **Measured** in a network namespace, 2026-10-02. This
+  corrects earlier text that had the kernel remove the route (§8.3).
 - **An admitted TCP flow is reset before capture is withdrawn from it** (§7.6).
   A flow MUST NOT change path mid-life: its next segment would otherwise be
   routed to the real destination, which has never heard of the connection.
@@ -777,23 +862,21 @@ papered over:
 - **A killed daemon cannot reset anything.** The kernel removes the capture
   routes with the anchor, and the engine — which dies with the daemon,
   §13.3 — closes its sockets, which ends each proxied TCP flow from the engine's
-  side. A segment the app sends in that instant is routed by Android's own
-  tables to the real destination, where it belongs to no connection and is
-  answered with a reset. It is a fragment of an existing stream, never a new
-  connection, and for TLS it is ciphertext only the far end could read; it does
-  reveal the destination address to the local network. (**Inferred** from
-  §2.1; the same exposure existed in rc.4 to rc.6, whose module stopped
-  stealing on `release`.)
+  side. A segment the app sends in that instant now meets the floor and goes
+  nowhere, where earlier revisions let Android route it to the real
+  destination. (**Inferred** from §8.8; the suites assert the floor for new
+  flows, not for a segment in flight.)
 - **UDP is not reset.** A UDP "flow" is only a socket that keeps sending, and
   there is nothing to destroy that the app would not immediately recreate.
-  When capture is withdrawn, its next datagram is direct. `SOCK_DESTROY` for
-  UDP exists in the kernel; destroying sockets an app is still using to no
-  effect is not a guarantee worth the breakage.
+  When the configuration makes a destination direct, its next datagram is
+  direct. `SOCK_DESTROY` for UDP exists in the kernel; destroying sockets an
+  app is still using to no effect is not a guarantee worth the breakage.
 
-The engine candidate switch of §9.4 withdraws capture for its duration, so
-during it a selected app's **new** flows are Direct. That is the behaviour of
-every revision so far, and it is a choice, not a necessity of this data plane
-(`../plan/implementation.md` §17.0.2).
+**Who lifts a hold.** An engine generation being committed turns "held" into
+"proxied" by itself. "No route" after the daemon died lasts until its
+supervisor has started another (§13.2.2), which reconciles from what it finds.
+When there is to be no other daemon, the user says so: `fluxd stop` and
+`fluxd disable` remove what a dead one left (§10.6), and so does a reboot.
 
 ### 2.2.3 Boundaries that cannot be removed, and are therefore published
 
@@ -864,6 +947,24 @@ every revision so far, and it is a choice, not a necessity of this data plane
    flow therefore runs the steering program twice (§6.1). That exemption
    carries an upstream TODO to narrow it; it is the one external dependency to
    watch.
+10. **A selected app cannot be reached from a destination its policy sends to
+    the proxy.** A reply is routed like any other flow of that UID: by
+    destination. When the peer's address is one the table delivers locally,
+    the reply to a connection the app *accepted* is delivered to this device
+    instead of to the peer, and the connection never completes. **Measured**
+    in a network namespace on 6.18, 2026-10-02: a neighbour connects to a
+    selected UID's listener while its prefix is thrown, and times out once it
+    is not. This has always held for public peers. It holds for the local
+    network exactly when the configuration does not list private space as
+    direct, which is what the shipped one does and the main reason it does
+    (§11.2.3). Android solves the same problem for its own VPNs with a bit in
+    the socket mark, which Flux does not read (§3.1); the alternative and why
+    it was not taken are in `../history/rejected-and-deferred.md` §22.2.3.
+11. **What is held is held whatever it was going to be told.** Flux cannot
+    evaluate the engine's rules. A destination handed to the engine is held
+    while there is no engine, even if the engine's own rule for it is
+    "direct". For a user who takes private space off the direct list, that
+    includes the local network.
 
 ### 2.2.4 What unselected traffic actually costs
 
@@ -871,7 +972,7 @@ Unselected traffic is **not** untouched, and saying so to users was wrong.
 There is no per-packet cost. There are two per-lookup costs:
 
 - **Every route lookup on the device compares the flow's UID against each of
-  Flux's rules** until one matches or the list ends: two rules per range of
+  Flux's rules** until one matches or the list ends: four rules per range of
   selected UIDs in each family (§1.6.3). **Measured** on SM-S9180,
   2026-10-01: 5.4 to 7.4 ns per rule per lookup, from 16 to 1024 rules. A
   connected socket pays it when it connects, not per packet; an unconnected UDP
@@ -994,7 +1095,7 @@ mark for itself, MUST NOT flush, reorder or reuse a netd rule, and MUST NOT
 assume that the `main` table or the current default route is the app's real
 network. Three consequences shape the design:
 
-- **Flux's rules sit at one priority below netd's whole block, 9000 (§8.3).**
+- **Flux's rules sit just below netd's whole block, at 8999 and 9000 (§8.3).**
   They are consulted first, they answer only for the flows they select, and
   every other lookup reaches netd's rules unchanged.
 - **Network facts are asked, not read.** Which interface the engine would use
@@ -1008,7 +1109,9 @@ network. Three consequences shape the design:
   attack: the deletion arrives as rule events and the next reconciliation puts
   the rules back (§8.7). **Measured** in a network namespace, 2026-10-02: after
   a foreign delete of every rule at Flux's priority, the selected UID is Direct
-  until the event is handled and captured again after it.
+  until the event is handled and captured again after it. This is one of the
+  two ways a selected flow can be Direct without the configuration having said
+  so (§2.2.1).
 
 ## 3.2 The root cgroup's SOCK_ADDR slots
 
@@ -1108,7 +1211,14 @@ selected app, and what it asked for is not seen:
   inherit** the app's netId, VPN protection or per-flow network identity. Flux
   uses whatever network Android selects for that root socket;
 - `[capture]` judges the class of the **default** network, not of the network
-  the app chose (§2.2.3(5)).
+  the app chose (§2.2.3(5));
+- this holds for private destinations too, wherever the configuration does
+  not list them as direct (§11.2.3). An app that binds a socket to a network
+  with no Internet access in order to reach something at a private address on
+  it — a device being set up over its own access point, a carrier's MMS
+  proxy — is then dialled for by the engine from the default network, and
+  fails. The shipped configuration lists private space as direct, and that is
+  one of the reasons.
 
 A socket bound with `SO_BINDTODEVICE` is the exception in the other direction:
 it is not captured at all (§2.2.1).
@@ -1145,8 +1255,9 @@ DNS and service routing remain the user's sing-box policy. A rule matching the
 original DNS server's destination can forward DNS before `hijack-dns`;
 matching the DNS question's domain belongs in `dns.rules` with an explicit
 resolver. For the Android bare CLI, `type: local` does not imply access to the
-network's Android DNS configuration. Reserved destinations never reach these
-engine rules (§1.3.3 ④).
+network's Android DNS configuration. A destination the configuration sends
+direct never reaches these engine rules; a name lookup always does, whatever
+its destination (§1.3.3 ④, §8.3).
 
 Flux adds no captive-network mode, gateway polling or automatic proxy bypass.
 The existing SSID pause expresses an explicit user policy, not a diagnosis or
@@ -1163,9 +1274,11 @@ from a string allowlist.
 
 Normal activation at startup *is* the capability admission: create the real
 maps, load the real program through the real verifier, create the real link,
-open the real anchor, write the real rules and routes. Any step failing leaves
-the data plane Direct, with the **first concrete error** in `status`. Injecting
-broad sepolicy to widen device compatibility is forbidden.
+open the real anchor, write the real rules and routes. A step that fails costs
+the capture routes it would have allowed and never the floor (§8.7): the
+selected apps are held, with the **first concrete error** in `status`. Only a
+kernel that refuses the rules and routes themselves leaves nothing in force.
+Injecting broad sepolicy to widen device compatibility is forbidden.
 
 **Nothing here depends on the KMI.** Every kernel interface Flux uses is stable
 userspace ABI (§1.1). A kernel module's dependencies are whatever symbols one
@@ -1180,7 +1293,11 @@ Android 15 allows a 16 KiB base-page kernel, and the API level does not imply
 the page size. All four `PT_LOAD` segments of the previously tested official
 sing-box 1.13.19 arm64 asset have `p_align == 0x1000`, which does not satisfy AOSP's 16 KiB ELF
 alignment requirement, and `zipalign` cannot modify a program header. Flux
-therefore supports `sysconf(_SC_PAGESIZE) == 4096` only.
+therefore supports `sysconf(_SC_PAGESIZE) == 4096` only. On any other page
+size the daemon starts no engine. It still obeys the configuration: the
+policy is put in force, the selected apps are held, and `status` says
+`unsupported_page_size` — the user is told at once, by the apps they picked
+going offline, that this device cannot proxy them.
 
 This is the current device-support boundary, not a dependency version pin.
 Packaging measures the selected asset's actual load alignment. A newer engine
@@ -1196,8 +1313,9 @@ The policy rules, the anchor, the steering link and the sing-box listeners all
 live in the current network namespace. `fluxd` and sing-box MUST be in the
 initial netns where Android's apps run. At startup, compare the inodes of
 `/proc/self/ns/net` and `/proc/1/ns/net`; a mismatch means Inactive with an
-error. **Magisk's mount namespace is not a network namespace**, and confusing
-the two is the likely cause of a mismatch here.
+error, and nothing is written: a policy put in force in another namespace
+would hold nobody. **Magisk's mount namespace is not a network namespace**,
+and confusing the two is the likely cause of a mismatch here.
 
 ---
 
@@ -1217,12 +1335,12 @@ with `CONFIG_BPF_SYSCALL` alone (`net/core/Makefile:37`).
 
 | Mechanism | Where in 5.15 | Purpose | Consequence of failure |
 |---|---|---|---|
-| Policy rules selecting on `FRA_UID_RANGE` and `FRA_IP_PROTO`, tagged with `FRA_PROTOCOL`, IPv4 and IPv6 | `net/core/fib_rules.c`, `net/ipv4/fib_rules.c`, `net/ipv6/fib6_rules.c` | select a flow by UID and transport; own what was written | Inactive overall |
-| `RTN_THROW` and `RTN_LOCAL` routes in a table of Flux's own | `net/ipv4/fib_semantics.c:134`, `net/ipv4/route.c:2812`, `net/ipv6/route.c:1010-1099` | the two answers a lookup can get | Inactive overall |
+| Policy rules selecting on `FRA_UID_RANGE`, `FRA_IP_PROTO` and `FRA_DPORT_RANGE`, tagged with `FRA_PROTOCOL`, IPv4 and IPv6 | `net/core/fib_rules.c`, `net/ipv4/fib_rules.c:191-199`, `net/ipv6/fib6_rules.c:333-341` | select a flow by UID, transport and, for a name lookup, port; own what was written | Inactive overall, and nothing in force |
+| `RTN_THROW`, `RTN_LOCAL` and `RTN_UNREACHABLE` routes, told apart by metric, in tables of Flux's own | `net/ipv4/fib_semantics.c:126-137`, `net/ipv4/route.c:2812`, `net/ipv6/route.c:1010-1099` | the three answers a lookup can get | Inactive overall, and nothing in force |
 | `RTM_GETROUTE` with `RTA_UID` | `net/ipv4/route.c:3305-3335` | ask the kernel what uid 0 would use | Inactive overall |
 | `NETLINK_GET_STRICT_CHK` dumps with a protocol filter | `net/ipv4/fib_frontend.c:913-979` | dump only the routes that carry the tag, and be refused when a request was not understood | Inactive overall |
-| TUN/TAP, non-persistent | `drivers/net/tun.c:636-686` | the anchor | Inactive, `anchor_unavailable` |
-| `BPF_PROG_TYPE_SK_LOOKUP` with a netns link | `net/core/filter.c:10776-10952`, `kernel/bpf/net_namespace.c:476` | steering | Inactive overall |
+| TUN/TAP, non-persistent | `drivers/net/tun.c:636-686` | the anchor | Inactive, `anchor_unavailable`; held |
+| `BPF_PROG_TYPE_SK_LOOKUP` with a netns link | `net/core/filter.c:10776-10952`, `kernel/bpf/net_namespace.c:476` | steering | Inactive overall; held |
 | `BPF_MAP_TYPE_SOCKMAP` holding TCP listeners and UDP sockets, readable from the program as a referenced socket | `net/core/sock_map.c:391`, `:546-549`; `kernel/bpf/verifier.c:490-502` | the listener slots | Inactive overall |
 | `bpf_sk_assign()` in `sk_lookup`, `bpf_sk_release()` | `net/core/filter.c:10776-10800` | select the listener | Inactive overall |
 | `BPF_MAP_TYPE_HASH`, `BPF_MAP_TYPE_PERCPU_ARRAY` | — | self addresses, counters | Inactive overall |
@@ -1233,10 +1351,17 @@ with `CONFIG_BPF_SYSCALL` alone (`net/core/Makefile:37`).
 | `signalfd` / `inotify` / `timerfd` / `epoll` | — | the reactor | Inactive overall |
 | nl80211 over generic netlink | — | Wi-Fi class of an uplink (§8.6); the SSID dimension (§29) | no interface is classed Wi-Fi; `[ssid]` is inert |
 
+"Inactive overall" is the state of the engine: no generation is committed.
+What it means for the selected apps follows from §8.7 — a failure above the
+rules and routes leaves them held, and a kernel that refuses the rules and
+routes leaves nothing in force.
+
 **Every one of these was exercised successfully on SM-S9180 (5.15.211) on
 2026-10-01 and 2026-10-02, and in a network namespace on 6.18** — as root in
-KernelSU's domain with SELinux enforcing, with no policy injected. Magisk and
-APatch have not been measured (§20 item 10).
+KernelSU's domain with SELinux enforcing, with no policy injected — except the
+two that are newer than those device runs: `FRA_DPORT_RANGE` and
+`RTN_UNREACHABLE` have been exercised in the network namespace only (§20).
+Magisk and APatch have not been measured (§20 item 10).
 
 **The context the program reads has no ingress interface on 5.15.**
 `struct bpf_sk_lookup` ends at `local_port` (`include/uapi/linux/bpf.h:6263-6278`);
@@ -1263,8 +1388,8 @@ Flux-rs/
 │   │       ├── lib.rs
 │   │       ├── config.rs          # flux.toml parse, canonicalise, hard ceilings
 │   │       ├── selector.rs        # "userId:package" parse, UID maths, appId range
-│   │       ├── cidr.rs            # CIDR canonicalise, the reserved set
-│   │       ├── admission.rs       # §8.3 plan: rules and routes; §10.5 transition order
+│   │       ├── cidr.rs            # CIDR canonicalise, the reserved set, the private prefixes
+│   │       ├── admission.rs       # §8.3 plan: rules, routes and floors; §10.5 transition order
 │   │       ├── egress.rs          # §8.6 class of an uplink
 │   │       ├── bpf.rs             # eBPF instruction encoding and a label-resolving assembler
 │   │       ├── steer.rs           # §7 the sk_lookup program and its map shapes
@@ -1331,7 +1456,7 @@ proven.** `admission::plan` turns a policy and the kernel's facts into the
 rules and routes that should exist; `admission::transition` orders the writes
 from what does exist; `steer::program` is the program. None of them performs a
 syscall, so the properties that matter most — no write ever gives a flow a
-third verdict (§10.5), the program never touches a flow that is not Flux's
+third outcome (§10.5), the program never touches a flow that is not Flux's
 (§7) — are host tests that run on Windows.
 
 **One boundary inherited from the previous repository.** The old over-design
@@ -1342,17 +1467,19 @@ that finding; it only moved the boundary from a crate to a module:
 
 **Raw netlink message construction, sequence numbers, ACK and timeout handling
 belong inside `fluxd/src/netlink/` and nowhere else. Raw `bpf(2)` belongs inside
-`fluxd/src/bpf.rs` and nowhere else.** `reactor` sees five typed operations on
-the data plane — `converge`, `apply_policy`, `register_listeners`,
-`publish_active`, `publish_inactive` — plus `on_network_event`, and never an
-`nlmsghdr` or a map descriptor.
+`fluxd/src/bpf.rs` and nowhere else.** `reactor` sees three typed operations on
+the data plane — `enforce`, `withdraw`, `register_listeners` — plus
+`on_network_event`, and never an `nlmsghdr` or a map descriptor. That there
+are three is the contract of §2.2 in an interface: a policy is put in force,
+it is taken out, and in between the only thing that changes is who is
+listening.
 
 The test is not module count but what a caller must know. A module is deep when
-its interface is much smaller than the knowledge it holds; `apply_policy` is
-deep because the caller needs to know nothing about rule ranges, transition
-order or which flows must be reset first, and a `Capture` trait with one
-implementation is shallow because it adds a name without removing anything a
-caller must understand (PHIL-1).
+its interface is much smaller than the knowledge it holds; `enforce` is deep
+because the caller needs to know nothing about rule ranges, transition order,
+floors, anchors or which flows must be reset first, and a `Capture` trait with
+one implementation is shallow because it adds a name without removing anything
+a caller must understand (PHIL-1).
 
 ---
 
@@ -1373,7 +1500,7 @@ with anyone.
 |---|---|---|---|---|---|
 | `flux_self4` | `HASH` | 4 bytes, an IPv4 address in network order | 1 byte, unused | 1024 | the daemon, from address dumps (§1.6.4) |
 | `flux_self6` | `HASH` | 16 bytes, an IPv6 address | 1 byte, unused | 1024 | the same |
-| `flux_listeners` | `SOCKMAP` | `u32` slot | a socket; written as a descriptor, 8 bytes | 4 | the daemon, at arming (§7.4); **the kernel**, when a socket closes |
+| `flux_listeners` | `SOCKMAP` | `u32` slot | a socket; written as a descriptor, 8 bytes | 4 | the daemon, when an engine generation is committed (§7.4); **the kernel**, when a socket closes |
 | `flux_counters` | `PERCPU_ARRAY` | `u32` index | `u64` | 12 | the program |
 
 Slots are `family × 2 + transport`: `tcp4` 0, `udp4` 1, `tcp6` 2, `udp6` 3.
@@ -1398,9 +1525,16 @@ One set of destinations was doing two unrelated jobs:
 
 | | Internal: a mechanism invariant | External: user policy |
 |---|---|---|
-| Contents | loopback, link-local, multicast and broadcast, private ranges, the listener addresses | chnroute, a CGNAT gateway, whatever the user lists |
+| Contents | loopback, link-local, multicast and broadcast, the listener addresses | private address space, chnroute, a CGNAT gateway, whatever the user lists |
 | Cost of violation | self-capture, contending with a local service — the mechanism breaks | the user's own trade-off |
 | Affected by `cidr.mode` | **never** | yes |
+
+Private address space was on the left of this table until this revision, on
+the grounds that proxying it is meaningless. It is on the right now because
+that is a judgement and not an invariant: nothing breaks in the mechanism
+when a private destination is delivered to the engine, and whether the local
+network is direct is the user's to say (C16). The shipped `flux.toml` says it
+is (§11.2.3).
 
 Mixing them had concrete costs: the allow-list semantics were ambiguous (does a
 listener address belong in the user's allow list?), the fakeip check had to
@@ -1412,8 +1546,12 @@ that carries it (§8.3):
 | Destination | `blacklist` | `whitelist` |
 |---|---|---|
 | reserved | `throw` | `throw` |
-| listed by the user | `throw` | **`local`** |
-| everything else | `local` default | no route, which is also "carry on" |
+| listed by the user | `throw` | **`local`**, over a floor |
+| everything else | `local` default, over a floor | no route, which is also "carry on" |
+
+The table for name lookups (§8.3) has only the first row and the last column's
+opposite: reserved is `throw`, everything else is `local` over a floor,
+whatever `cidr.mode` is. The user's list is not in it.
 
 A user entry that lies inside a reserved prefix is left out in `whitelist`
 mode: the more specific `local` would otherwise out-match the reserved `throw`.
@@ -1428,11 +1566,9 @@ anti-loopback rule on a different path from the user's `cn.zone`.
 
 What it buys: the allow-list semantics stop being ambiguous, because reserved
 destinations ignore the mode and listener addresses are simply not in the
-user's set; the fakeip check splits into two separately decidable sentences,
-where intersecting a reserved prefix is a hard refusal on mechanism grounds
-(PHIL-6) and the relation to the user's list follows the mode and is the user's
-trade-off; and the `[cidr]` documentation shrinks to one sentence, because it
-describes user policy only.
+user's set; and the `[cidr]` documentation shrinks to one sentence, because it
+describes user policy only. The fakeip check of §9.0.1 is one sentence too: a
+fakeip range that is direct can never work, whoever made it direct.
 
 This device's own addresses are neither: they never enter Flux's table. The
 kernel's `local` rule at priority 0 answers for them before Flux's rules are
@@ -1466,9 +1602,9 @@ A cold daemon start begins at 1. It is a `u64` and cannot wrap within the
 product's lifetime. Only the engine candidate switch of §9.4 increments it.
 
 A generation names an engine child and its configuration file. It is not in
-the kernel and no packet carries it: flows of a previous generation are ended
-by resetting them when capture is withdrawn for the switch (§7.6), not by
-comparing numbers on the packet path.
+the kernel and no packet carries it: flows of a previous generation end when
+the engine that held their other half exits (§9.4), not by comparing numbers
+on the packet path.
 
 ---
 
@@ -1481,13 +1617,19 @@ algorithm is the one the kernel runs for every route lookup on the device:
 
 ```
 A0  for each rule in priority order:
-A1      rule 9000 (Flux): uid ∈ range ∧ proto ∈ {tcp, udp}, else next rule
-A2      table 20260, longest prefix match on the destination:
-            local …  → DELIVER LOCALLY, source = the route's
-            throw    → next rule
-            no route → next rule
+A1      rule 8999 (Flux): uid ∈ range ∧ proto ∈ {tcp, udp} ∧ dport = 53 → table 20261
+        rule 9000 (Flux): uid ∈ range ∧ proto ∈ {tcp, udp}              → table 20260
+        else next rule
+A2      in that table, longest prefix match on the destination, lowest metric first:
+            local …      → DELIVER LOCALLY, source = the route's
+            unreachable  → NO ROUTE: the lookup ends here
+            throw        → next rule
+            no route     → next rule
 A3  netd's rules, 10000 and up: Android's answer
 ```
+
+A name lookup that table 20261 throws is asked about again by rule 9000 and
+thrown again: what is reserved in one table is reserved in the other.
 
 **Steering** is the program `flux_steer`, type `sk_lookup`, attached to the
 network namespace. It runs when the kernel looks for the socket of a new flow
@@ -1591,12 +1733,12 @@ anybody. `pidfd_getfd` requires only that the daemon may ptrace the engine
 (`kernel/pid.c:641`), which a parent that is root may.
 
 **What a miss is.** A flow of Flux's that finds its slot empty is counted and
-gets no socket (S4). It happens in one situation: the engine has just died and
-the daemon has not yet reacted. The daemon is woken by the engine's pidfd, and
-its reaction is to withdraw capture (§26), after which such flows are Direct
-and are no longer Flux's at all. A miss counter that keeps rising while
-`status` says `Active` would mean a listener closed inside a living engine,
-which is the engine's defect and is reported as one (§24.4).
+gets no socket (S4). It happens whenever a policy is in force and no engine
+generation is committed: before the first one is ready, between two of them,
+and after one has died (§2.2). That is the designed behaviour and the count
+says how much traffic met it. A miss counter that keeps rising while `status`
+says `Active` would mean a listener closed inside a living engine, which is
+the engine's defect and is reported as one (§24.4).
 
 ## 7.5 Retired: the ingress algorithm
 
@@ -1676,9 +1818,10 @@ live TCP flows that are about to lose it** (`dataplane::reset_leaving_flows`):
 3. Then the writes are applied, in the order of §10.5.
 
 This one mechanism covers deselecting an app, listing a destination as direct,
-switching `[cidr]` mode, turning a `[capture]` class off, disarming for an
-engine switch or after an engine exit, an `[ssid]` pause, `disable` and `stop`.
-It is the reason a generation needs no number on the packet path (§6.5).
+switching `[cidr]` mode, turning a `[capture]` class off, an `[ssid]` pause,
+`disable` and `stop`. An engine switch and an engine exit are not on that
+list: they withdraw nothing, so there is nothing for Flux to reset, and the
+flows end because the engine that held their other half closed it.
 
 Rules of the reset:
 
@@ -1697,9 +1840,10 @@ Rules of the reset:
   to loopback mid-stream and reset by the stack. This is the same residue
   every revision has had on selecting an app.)
 
-**Measured** on SM-S9180, 2026-10-02 (`daemon_device`): a flow established
-before a configuration reload does not carry data into the next generation,
-and a new flow after it does.
+**Measured** on SM-S9180, 2026-10-02 (`daemon_device`), on the revision that
+still withdrew capture for a switch: a flow established before a configuration
+reload does not carry data into the next generation, and a new flow after it
+does. The suite asserts the same of this revision and has not yet run on it.
 
 Ceilings: at most 1024 selected UIDs (§1.6.3). A candidate configuration that
 would exceed that is rejected, and the current policy stays in force.
@@ -1713,7 +1857,7 @@ the kernel itself reports:
 
 | Object | Identity | Lives as long as |
 |---|---|---|
-| policy rules and routes | the protocol tag 202 on each one (§8.3) | until deleted — by Flux, by netd's flush, or, for a `local` route, by the kernel when its device or its source address goes |
+| policy rules and routes | the protocol tag 202 on each one (§8.3) | until deleted — by Flux, by netd's flush of the rules, or, for a `local` route, by the kernel when its device goes |
 | the anchor `flux0` | its name, and the descriptor the daemon holds | that descriptor (§8.1) |
 | the steering program, its maps and its link | descriptors the daemon holds | those descriptors (§6) |
 
@@ -1725,7 +1869,9 @@ tag, read from the kernel each time.
 
 **Holding one descriptor is being armed.** The anchor is a network device that
 exists only while the daemon holds it open; every capture route names it as
-its device; so every capture route exists only while the daemon does.
+its device; so every capture route exists only while the daemon does. It is
+opened when a policy is put in force and closed when the policy is withdrawn
+(§8.7), and at no other time: whether an engine is running does not move it.
 
 | Property | Value |
 |---|---|
@@ -1736,21 +1882,34 @@ its device; so every capture route exists only while the daemon does.
 | Link state | up |
 | Traffic | none. A `local` route delivers on loopback and uses its device only as an attachment point (§2.1); the daemon never reads or writes the descriptor |
 
-**Why this is the whole teardown.** A non-persistent TUN/TAP device is
+**Why capture cannot outlive the daemon.** A non-persistent TUN/TAP device is
 unregistered when its last descriptor is closed (`drivers/net/tun.c:636-686`),
 by whatever closes it — `close`, exit, or `SIGKILL`. Unregistering a device
 removes every route through it in both families
 (`net/ipv4/fib_frontend.c:1466-1477`, `net/ipv6/route.c:4851-4910`). So the one
 thing that must never survive the daemon — a route that still says "deliver
 locally" with nobody to deliver to — is removed by the kernel as part of the
-daemon's death, not by code that would have to run during it.
+daemon's death, not by code that would have to run during it. What does
+survive is deliberate: the routes that name no device, which are the `throw`
+routes and the floor (§8.8).
 **Measured** on SM-S9180, 2026-10-01: closing the descriptor, and killing its
 holder with `SIGKILL`, each removed the device and the `local` routes; the
-`throw` routes, which name no device, stayed (§8.8).
+`throw` routes stayed. **Measured** in a network namespace on 6.18,
+2026-10-02: so do the `unreachable` ones.
 
 A name already taken by a device that is not ours makes `TUNSETIFF` fail, and
-the daemon stays unarmed with `anchor:<errno>`. It MUST NOT pick another name
-and MUST NOT delete the stranger.
+the daemon stays unarmed with `anchor:<errno>`: the policy is in force as its
+floor alone. It MUST NOT pick another name and MUST NOT delete the stranger.
+
+**A descriptor for a device that is gone holds nothing.** A netdev can be
+deleted by anyone who is root, whoever holds a descriptor for it. Every
+reconciliation therefore asks whether the device its descriptor created still
+carries the name, and opens a new anchor if it does not; the deletion is a
+link event, so that reconciliation is the next thing that happens.
+**Measured** in a network namespace on 6.18, 2026-10-02: with the anchor
+deleted from outside, a selected UID has no route in either family; after the
+event is handled there is a new anchor, of a new interface index, and the UID
+is captured on it.
 
 A device being a TAP, rather than a `dummy` or a veth, is not incidental: it is
 the one kind of device whose lifetime is a file descriptor's.
@@ -1760,26 +1919,42 @@ the one kind of device whose lifetime is a file descriptor's.
 There is no veth and no frame crosses a device of Flux's. A captured packet is
 delivered by loopback, which marks it as addressed to this host itself.
 
-## 8.3 The rules and the table
+## 8.3 The rules and the tables
 
 **Admission is these objects and nothing else.**
 
-For each maximal range `A–B` of selected UIDs, four rules — one per family and
-transport:
+A flow of a selected app asks one of two questions, and each is selected by
+rules of its own into a table of its own:
+
+| Question | Who asks | Priority | Table | What decides |
+|---|---|---|---|---|
+| "what is the address of this name?" | a flow to port 53 | 8999 | 20261 | nothing but the reserved set: the engine answers, wherever the question was addressed |
+| "where does this go?" | every other TCP or UDP flow | 9000 | 20260 | the configuration's destination list |
+
+For each maximal range `A–B` of selected UIDs, eight rules — per family, the
+four below:
 
 ```text
-9000:  from all uidrange A-B ipproto tcp lookup 20260 proto 202
-9000:  from all uidrange A-B ipproto udp lookup 20260 proto 202
+8999:  from all uidrange A-B ipproto tcp dport 53 lookup 20261 proto 202
+8999:  from all uidrange A-B ipproto udp dport 53 lookup 20261 proto 202
+9000:  from all uidrange A-B ipproto tcp          lookup 20260 proto 202
+9000:  from all uidrange A-B ipproto udp          lookup 20260 proto 202
 ```
 
 Table `20260`, per family:
 
 ```text
-throw <prefix>                                  proto 202     # each reserved prefix
-throw <prefix>                                  proto 202     # blacklist: each listed prefix
-local default  dev flux0  src <uplink address>  proto 202     # blacklist, while armed
-local <prefix> dev flux0  src <uplink address>  proto 202     # whitelist: each listed prefix, while armed
+throw       <prefix>                                 metric 1  proto 202   # each reserved prefix
+throw       <prefix>                                 metric 1  proto 202   # blacklist: each listed prefix
+local       default   dev flux0  src <uplink addr>   metric 1  proto 202   # blacklist, with an anchor and an uplink
+unreachable default                                  metric 2  proto 202   # blacklist: the floor under it
+local       <prefix>  dev flux0  src <uplink addr>   metric 1  proto 202   # whitelist: each listed prefix, likewise
+unreachable <prefix>                                 metric 2  proto 202   # whitelist: the floor under each
 ```
+
+Table `20261`, per family, is the blacklist shape with an empty list: a
+`throw` for each reserved prefix, and `local default` over `unreachable
+default`. `cidr.mode` and the user's prefixes do not appear in it.
 
 What each choice is for:
 
@@ -1789,51 +1964,80 @@ What each choice is for:
   terminate. Without it ICMP would be delivered to a device that has nothing
   to answer it with. **Measured** 2026-10-01: with these rules in place, an
   ICMP lookup for the selected UID is answered by Android.
-- **`throw`** is "this table has no opinion", which is exactly what a bypass
+- **`dport 53`** makes a name lookup a question of its own. A lookup is the
+  one flow whose answer decides where other flows go: sent directly to a
+  resolver the destination list happens to cover — the router at
+  `192.168.1.1`, on almost every Wi-Fi network — it hands the choice of
+  addresses to that resolver, and domain rules and fakeip never get a say
+  (§1.3.3 ④). The rule is consulted first, at a lower priority value, so
+  that a lookup is not answered as traffic. It carries the same UID range and
+  therefore selects nobody else's lookups. A reply the app sends to an
+  inbound peer is not a lookup: its destination port is the peer's.
+- **`throw`** is "this table has no opinion", which is exactly what direct
   means: the lookup carries on with netd's rules as if Flux's rule had not
-  matched. It is not `unreachable` and not a second default route.
+  matched. It is not a second default route.
 - **`local … dev flux0`** makes the kernel deliver the flow on this device
   (§2.1) and ties the route's existence to the anchor's (§8.1).
+- **`unreachable`, at a worse metric, is the floor.** It answers only when the
+  `local` route to the same destination is not there — no anchor, no uplink in
+  the family — and what it answers ends the lookup: the flow has no route and
+  does not go on to netd's rules. It names no device and no source, so
+  nothing removes it but a write of Flux's. This one route is what turns
+  "capture can fail" from "the flow goes direct" into "the flow does not
+  leave" (§2.2). It is written under exactly the destinations the
+  configuration sends to the proxy, never under a `throw`, and not at all in a
+  family whose default network `[capture]` turned off.
+- **The metric tells an answer from its floor.** The kernel keeps two routes
+  to one destination apart by metric and tries the lower first. A put or a
+  delete names the metric, so it touches that one route (§8.9.2).
 - **`src`** gives an unbound socket the address it would have had on the real
   uplink, so the engine sees the source Android would have used and the app's
   socket reports the same local address it always did. It also makes the route
   honest about families: a family with no uplink has no source and therefore no
-  capture route, so an app there gets "network unreachable" from Android, as it
-  would without Flux, rather than a connection to a proxy that cannot carry it.
-  The kernel refuses a `src` the device does not hold. When the address later
-  goes, IPv4 removes the route and IPv6 clears its source; either way the
-  address event is what triggers the reconciliation that puts the table right
-  (§8.7).
-- **One table, one answer per destination.** Destination prefixes are keys, so
-  a destination cannot be planned with two answers; where the user's list and
-  the reserved set would disagree, `throw` is written last and wins (§6.1.1).
+  capture route, and the floor answers "no route", which is what the app would
+  be told without Flux too. The kernel refuses a `src` the device does not
+  hold when the route is written. It does **not** remove the route when the
+  address later goes: IPv4 removes only routes in the main table
+  (`net/ipv4/fib_semantics.c:1893-1915`), and IPv6 on the baseline clears the
+  source only on routes through the device that lost it
+  (`net/ipv6/route.c:4604-4620`). What holds the flow in that interval is the
+  kernel's refusal to send from an address that is not its own
+  (`net/ipv4/route.c:2729-2733`): a connect fails with `ENETUNREACH` until the
+  address event has led to the reconciliation that rewrites or removes the
+  route (§8.7). **Measured** for IPv4 in a network namespace on 6.18,
+  2026-10-02; IPv6 on the baseline is **Inferred** from the source cited.
+- **One answer per destination and metric.** Destination and metric together
+  are the key, so a destination cannot be planned with two answers of one
+  rank; where the user's list and the reserved set would disagree, direct wins
+  (§6.1.1).
 
-**The priority and the table number are fixed, and that is what makes cleanup
-provable.**
+**The priorities and the table numbers are fixed, and that is what makes
+cleanup provable.**
 
 - netd's lowest rule priority is 10000 (`clone/aosp-netd/server/RouteController.h:34`).
-  The range 1–9999 is free of AOSP rules; 9000 sits just below netd's block,
-  leaving the rest of the range to whatever more specific tool a user runs.
-  Flux replaces what Android's default routing would have answered, and
+  The range 1–9999 is free of AOSP rules; 8999 and 9000 sit just below netd's
+  block, leaving the rest of the range to whatever more specific tool a user
+  runs. Flux replaces what Android's default routing would have answered, and
   nothing more specific than that.
 - netd's per-interface tables are `1000 + ifindex`
-  (`RouteController.h:100`). 20260 is far outside them.
-- Flux MUST NOT choose either dynamically: an object at an address chosen at
-  run time cannot be shown to be ours later.
+  (`RouteController.h:100`). 20260 and 20261 are far outside them.
+- Flux MUST NOT choose any of them dynamically: an object at an address chosen
+  at run time cannot be shown to be ours later.
 
 **Ownership is the tag.** Every rule carries `FRA_PROTOCOL = 202` and every
 route `rtm_protocol = 202`. What Flux owns is exactly what a dump shows with
 that tag; what it deletes, it deletes by naming every selector the object was
-dumped with. A rule or route at Flux's priority or in Flux's table **without**
-the tag is somebody else's and is left alone: it is neither adopted nor
-removed, and it cannot make a flow captured that Flux did not plan, because
-only a `local` route through the anchor captures and only Flux holds the
-anchor.
+dumped with. A rule or route at Flux's priorities or in Flux's tables
+**without** the tag is somebody else's and is left alone: it is neither
+adopted nor removed, and it cannot make a flow captured that Flux did not
+plan, because only a `local` route through the anchor captures and only Flux
+holds the anchor.
 
-The identity this revision shares with the retired veth data plane — table
-20260, protocol 202 — is deliberate: a `local default dev lo` route that data
-plane might have left behind in the same boot carries the tag, is in nobody's
-plan, and is removed by the first reconciliation like any other stale object.
+Objects an earlier revision left in the same boot — a `throw` it wrote with
+no metric, a `throw` for a private prefix it reserved, a `local default dev
+lo` of the veth data plane — carry the tag, are in nobody's plan, and are
+removed by the first reconciliation like any other stale object. That is why
+the identity is shared across revisions and not changed with them.
 
 ## 8.4 Retired: `rp_filter` and the other sysctls
 
@@ -1914,8 +2118,8 @@ duty of the mechanism. The class of an interface is asked once and remembered
 for as long as that interface exists.
 
 `[capture]` then decides per family: a family whose uplink is of a class the
-user turned off gets no capture route (§2.2.3(5)), and `status` says so with
-`capture_off`.
+user turned off gets no capture route and no floor — it is direct by
+configuration (§2.2.3(5)) — and `status` says so with `capture_off`.
 
 **Which events re-ask.** The daemon subscribes to link, address, route and rule
 changes of both families before it reads anything (§10.4.1). Any of them is a
@@ -1928,76 +2132,103 @@ reason it was called**: read what the kernel holds under Flux's tag, compute
 what should exist, and apply the difference in the order of §10.5.
 
 ```
-reconcile(armed):
+enforce(policy)  /  a network event while a policy is in force:
+    arm:    the steering program is attached, then the anchor is open     (§8.1)
+    facts:  addresses into the self maps, then the uplinks                (§8.6)
+    reconcile(anchor if there is one)
+
+withdraw():
+    reconcile against the empty plan, then let go of the anchor and the program
+
+reconcile(anchor):
     observed = dump of every rule and route tagged 202           (§8.9.8)
-    desired  = plan(policy in force, network facts, anchor if armed)   (§8.3)
+    desired  = plan(policy in force, facts last read, anchor)    (§8.3)
     writes   = transition(observed, desired)                     (§10.5)
     if any write withdraws capture: reset the flows it strands   (§7.6)
-    apply writes, stopping at the first failure
+    apply writes
 ```
 
-A cold start, a policy edit, a network change, arming, disarming, repairing
-what netd flushed, and tearing everything down are this function with
-different inputs. There is no install path that differs from the repair path,
-and therefore no state the repair path has not been exercised from.
+A cold start, a policy edit, a network change, repairing what netd flushed or
+somebody deleted, and taking everything out are this function with different
+inputs. There is no install path that differs from the repair path, and
+therefore no state the repair path has not been exercised from.
 
-**Cold start with a valid configuration**, strictly in order; a step that
-fails does not proceed to the next:
+**A policy is put in force once and stays there.** The data plane has two
+operations a caller can ask for, and no third: `enforce`, which makes a policy
+the one the kernel is held to, and `withdraw`, which takes Flux out of the
+kernel. Nothing that goes wrong calls `withdraw`. Between the two, every
+network event reconciles again, and whether an engine is running changes
+nothing here: the engine's listeners are entries in a map (§7.4), not objects
+of this reconciliation.
 
-1. Take the daemon lock. Check `sysconf(_SC_PAGESIZE) == 4096`, the network
-   namespace (§3.9) and the state root. A failure here is terminal for this
-   start: nothing is created.
-2. **Load the steering objects**: create the four maps, load the program
-   through the verifier, attach it to the namespace. It steers nothing yet:
-   the slots are empty and no route delivers anything locally.
-3. **Put the policy in force**: parse `packages.list` and the configuration,
-   read the facts (addresses into the self maps first, then the uplinks,
-   §8.6), and reconcile unarmed. The rules and the `throw` routes now exist.
-   They are inert: a rule pointing at a table with no `local` answer means
-   "ask Android".
-4. Generate the engine configuration (§28.2), run `sing-box check`, start the
-   child, and wait for its four sockets to pass SOCK_DIAG plus the PID and
-   inode cross-check (§9.5).
+**Each step of `enforce` is attempted whatever became of the one before it,
+and what a failed step costs is the capture routes it would have allowed —
+never the floor:**
+
+| What fails | What is written anyway | What a selected flow gets |
+|---|---|---|
+| the steering program will not load or attach | rules, `throw` routes, floors. No anchor is opened: a `local` route with no program would hand a captured flow to whatever is bound to its port | no route |
+| the anchor cannot be opened | the same | no route |
+| the facts cannot be read | the plan for the facts last read; before the first read that is "no network", which has a floor and no capture route | as before, or no route |
+| a capture route is refused — its source went away after the facts were read | every write after it: the floor under that destination, the rules that select it | no route for that destination |
+| any other write is refused | nothing after it. The kernel holds a prefix of the transition (§10.5) | its old outcome or its new one |
+
+In every row the first error is what `status` reports, and the next event or
+the retry of §10.5 reconciles again from what the kernel then holds.
+
+**Cold start**, in order:
+
+1. Take the daemon lock. Check the network namespace (§3.9) and the state
+   root. A failure here is terminal for this start: nothing is written.
+2. **Read the configuration.** Parse `flux.toml` and `packages.list`. If there
+   is no valid policy and none was in force before, nothing is put in force:
+   Flux stays out of the kernel and `status` says why (§2.2.1).
+3. **Put the policy in force**: `enforce`. The steering program is attached,
+   the anchor is open, the rules, the `throw` routes, the capture routes and
+   their floors exist. **This is the commit point**, and it comes before any
+   engine: from here a selected flow the policy sends to the proxy is
+   delivered to this device or has no route.
+4. Check the page size (§3.8). Generate the engine configuration (§28.2), run
+   `sing-box check`, start the child, and wait for its four sockets to pass
+   SOCK_DIAG plus the PID and inode cross-check (§9.5). Until this succeeds
+   the selected apps are held, and `status` says `held` and why.
 5. **Register the listeners**: the four sockets go into their slots (§7.4).
-6. **Arm**: open the anchor, read the facts again, and reconcile armed. The
-   `local` routes appear. **This is the commit point**: the first write that
-   can make any flow leave Android's path.
+   The generation is committed, and what was held is proxied.
 
-The order is the safety argument. Step 5 precedes step 6, so a captured flow
-never finds an empty slot at start. The addresses reach the self maps before
-any route names one as a source, so the program never sees a flow of Flux's
-from an address it does not know. And until step 6 there is no state of the
-kernel in which any flow is captured.
+The order is the safety argument. The program is attached before the anchor
+exists, so no captured flow can be found by the ordinary socket tables. The
+addresses reach the self maps before any route names one as a source, so the
+program never sees a flow of Flux's from an address it does not know. The
+capture route is written before its floor (§10.5), so a destination is never
+refused for an instant on its way to being captured. And nothing about the
+engine is on the path to step 3: a configuration the engine rejects, a
+subscription that has not arrived, an engine that crashes at start all leave
+the device in the state of step 3, which is held, not direct.
 
 **Afterwards, the network is followed immediately, not on a debounce.** A
-capture route exists only while its source address does, so the interval
-between a new network coming up and the reconciliation that hangs a route on
-it is time a selected app spends unproxied. Every rtnetlink event leads
-straight to reading the facts and reconciling; the debounce of §10.4.1 is for
-configuration files.
+capture route names the source address of the uplink it was written for, and
+until it is rewritten a selected app's connect is refused (§8.3). Every
+rtnetlink event leads straight to reading the facts and reconciling; the
+debounce of §10.4.1 is for configuration files.
 
-**A failed reconciliation changes nothing further.** The kernel keeps the last
-state that was reached, and every state a transition passes through is one in
-which each flow is either proxied or untouched (§10.5). Disarming on failure
-would turn a transient netlink error into every selected app going direct;
-instead the error is reported and the next event, or the retry of §10.5,
-reconciles again. A dump the kernel marks as interrupted — routine during the
-burst of changes a network handover is — is read again, up to sixteen times,
-before it counts as a failure. **Measured** on SM-S9180, 2026-10-02: a Wi-Fi
-handover interrupted the address dump; with the retry the daemon stayed
-`Active` through both directions of the handover.
+**A failed reconciliation is not a reason to let go.** The kernel keeps the
+state that was reached, in which each flow has an outcome one of the two
+plans gave it (§10.5), the error is reported, and the next event, or the
+retry of §10.5, reconciles again. A dump the kernel marks as interrupted —
+routine during the burst of changes a network handover is — is read again, up
+to sixteen times, before it counts as a failure. **Measured** on SM-S9180,
+2026-10-02: a Wi-Fi handover interrupted the address dump; with the retry the
+daemon stayed `Active` through both directions of the handover.
 
-Arming is the exception, because it is all or nothing: if the reconciliation
-that should arm fails, the anchor is released again and the caller is told.
-
-**Normal shutdown and `disable`** reconcile to the empty plan — which resets
-the flows being stranded and deletes every tagged rule and route — then
-release the anchor, drop the steering objects, and stop the engine. A clean
-stop leaves nothing of Flux in the kernel. An `[ssid]` pause is the same
-(§29.5). **Measured** on SM-S9180, 2026-10-02, through the module switch of an
-installed module with eighteen selected UIDs: after `disable`, no tagged rule
-or route in either family, no anchor, no `sk_lookup` link and no engine; after
-`enable`, all of them back and `Active` within a second, on a new generation.
+**`disable`, `stop` and an `[ssid]` pause** are the three reasons a policy
+stops being in force (§26). Each one calls `withdraw`: reconcile to the empty
+plan — which resets the flows being stranded and deletes every tagged rule
+and route — then release the anchor, drop the steering objects, and stop the
+engine. Afterwards nothing of Flux is in the kernel. **Measured** on SM-S9180,
+2026-10-02, through the module switch of an installed module with eighteen
+selected UIDs: after `disable`, no tagged rule or route in either family, no
+anchor, no `sk_lookup` link and no engine; after `enable`, all of them back
+and `Active` within a second, on a new generation.
 
 ## 8.8 What a crash leaves behind
 
@@ -2010,23 +2241,37 @@ of Flux's running:
 - the engine child is killed through `PR_SET_PDEATHSIG=SIGKILL` (§13.3), so its
   listeners close.
 
-What is left is the rules and the `throw` routes. They capture nothing: a
-selected UID's lookup enters table 20260, finds a `throw` or no route, and
-carries on to netd's rules. **Measured** in a network namespace and on
-SM-S9180, 2026-10-02: after `SIGKILL` of an armed daemon, the anchor and the
-capture routes are gone, the four rules remain, and the selected UID is
-Direct.
+What is left is everything that names no device: the rules, the `throw`
+routes and **the floor**. That is the policy the dead daemon had in force,
+without the part that could deliver anything. A selected UID's lookup enters
+Flux's table and finds what the configuration said:
 
-- New flows of selected apps are Direct. This is the pre-admission guarantee
-  of §2.2.1.
+- a destination it sends direct is still thrown, and is Direct;
+- a destination it sends to the proxy has lost its `local` route and is
+  answered by the floor: **no route**. It does not go on to netd's rules.
+
+**Measured** in a network namespace on 6.18, 2026-10-02 (`plane`): after
+`SIGKILL` of a daemon with a policy in force, the anchor and the capture
+routes are gone, the rules and every other route are exactly as they were,
+the selected UID's TCP and UDP are refused at once with `EHOSTUNREACH` in both
+families — its name lookups to a listed-direct resolver included — while a
+listed-direct destination and another UID are direct. On SM-S9180 the
+revision before this one was measured to leave the rules and `throw` routes
+and remove the anchor; the floor has not yet been measured there (§20).
+
 - Flows that were proxied end when the engine's sockets close; §2.2.2 states
   what a segment in flight in that instant does.
 - The supervisor restart (§13.2.2) runs the reconciliation of §8.7 from
   whatever it finds. The leftovers are found by their tag and are simply part
-  of `observed`.
+  of `observed`: a restart with the same policy writes the capture routes and
+  nothing else.
+- **A daemon that is not coming back is told so.** If the supervisor is gone
+  too, the floor stays until somebody removes it: `fluxd stop` and `fluxd
+  disable`, finding no daemon to ask, remove every object that carries the
+  tag (§10.6), and installing a module package does the same (§13.2.3). A
+  reboot removes it because nothing of Flux's is persistent.
 
-After an uninstall and a reboot, nothing of Flux exists in the kernel: none of
-its objects is persistent.
+After an uninstall and a reboot, nothing of Flux exists in the kernel.
 
 `status` MUST NOT report a state cleaner than the one it has proven
 (§15.4(1)). "Nothing of Flux remains" is a claim about a fresh dump, and is
@@ -2048,10 +2293,10 @@ most common way for one of these operations to fail silently.
 No link is created over netlink. The anchor is created with an `ioctl` on the
 TUN clone device (§8.1), which is what ties it to a descriptor.
 
-### 8.9.2 The routes in table 20260
+### 8.9.2 The routes in tables 20260 and 20261
 
 `RTM_NEWROUTE` with `NLM_F_CREATE | NLM_F_REPLACE`: a put, which atomically
-replaces a route with the same destination.
+replaces a route with the same destination **and metric**.
 
 ```text
 rtmsg {
@@ -2059,26 +2304,33 @@ rtmsg {
   rtm_dst_len  = <prefix length>        /* 0 for the default route */
   rtm_table    = RT_TABLE_UNSPEC        /* 0; a table id > 255 MUST travel in RTA_TABLE */
   rtm_protocol = 202                    /* the owner tag */
-  rtm_scope    = RT_SCOPE_UNIVERSE (throw)  |  RT_SCOPE_HOST (local)
-  rtm_type     = RTN_THROW (9)              |  RTN_LOCAL (2)
+  rtm_scope    = RT_SCOPE_UNIVERSE (throw, unreachable)  |  RT_SCOPE_HOST (local)
+  rtm_type     = RTN_THROW (9)  |  RTN_LOCAL (2)  |  RTN_UNREACHABLE (7)
 }
-  RTA_TABLE   = 20260
-  RTA_DST     = <prefix address>        /* sent for the default route too, as zeros */
-  RTA_OIF     = <ifindex of flux0>      /* local only */
-  RTA_PREFSRC = <uplink address>        /* local only */
+  RTA_TABLE    = 20260 | 20261
+  RTA_DST      = <prefix address>       /* sent for the default route too, as zeros */
+  RTA_PRIORITY = 1 (throw, local)  |  2 (unreachable)
+  RTA_OIF      = <ifindex of flux0>     /* local only */
+  RTA_PREFSRC  = <uplink address>       /* local only */
 ```
 
-**Three traps.** ① The table id 20260 does not fit the 8 bits of `rtm_table`,
-so it MUST go in `RTA_TABLE` with `rtm_table` set to `RT_TABLE_UNSPEC`. ② With
+**Four traps.** ① The table ids do not fit the 8 bits of `rtm_table`, so they
+MUST go in `RTA_TABLE` with `rtm_table` set to `RT_TABLE_UNSPEC`. ② With
 `rtm_type = RTN_LOCAL`, `rtm_scope` MUST be `RT_SCOPE_HOST`; `UNIVERSE` returns
 `EINVAL`. ③ A dump reports the default route **without** `RTA_DST`; a parser
-that requires the attribute never sees its own default route.
+that requires the attribute never sees its own default route. ④ The metric
+MUST be sent on every write. A put replaces the route of that destination and
+that metric, so one without a metric would land beside the route it meant to
+replace; and a delete that names metric 0 matches a route of any metric. An
+IPv4 route of metric 0 is dumped without the attribute, and an IPv6 route
+written without one is dumped with 1024: both are what an earlier build left,
+and both are stale objects to this one.
 
 `RTM_DELROUTE` carries the same header and attributes with `rtm_scope =
 RT_SCOPE_NOWHERE`, so that the delete matches whatever scope the kernel
-recorded: a delete compares scope only when one is named. `ESRCH` and `ENOENT` are
-success — the kernel removes capture routes by itself when their device or
-their source address disappears, and that is the state the delete asked for.
+recorded: a delete compares scope only when one is named. `ESRCH` and `ENOENT`
+are success — the kernel removes capture routes by itself when their device
+disappears, and that is the state the delete asked for.
 
 ### 8.9.3 The rules
 
@@ -2093,11 +2345,12 @@ fib_rule_hdr {
   action   = FR_ACT_TO_TBL             /* = 1 */
   flags    = 0
 }
-  FRA_PRIORITY  = 9000
-  FRA_TABLE     = 20260
-  FRA_PROTOCOL  = 202                  /* u8: the owner tag */
-  FRA_UID_RANGE = { start, end }       /* two u32, inclusive, host byte order */
-  FRA_IP_PROTO  = 6 | 17               /* u8 */
+  FRA_PRIORITY    = 9000 | 8999
+  FRA_TABLE       = 20260 | 20261
+  FRA_PROTOCOL    = 202                /* u8: the owner tag */
+  FRA_UID_RANGE   = { start, end }     /* two u32, inclusive, host byte order */
+  FRA_IP_PROTO    = 6 | 17             /* u8 */
+  FRA_DPORT_RANGE = { 53, 53 }         /* two u16, inclusive, host byte order; 8999 only */
 ```
 
 `EEXIST` is success: the kernel permits duplicate rules unless `NLM_F_EXCL` is
@@ -2109,8 +2362,8 @@ consume Android fwmark space (§3.1); `iif lo`, which is how netd expresses
 uid 0 and no rule selects that (§2.3).
 
 Deletion uses `RTM_DELRULE` and **MUST carry every selector the rule was
-observed with** — priority, table, protocol tag, UID range, transport.
-Priority alone would delete somebody else's rule.
+observed with** — priority, table, protocol tag, UID range, transport, port
+range. Priority alone would delete somebody else's rule.
 
 ### 8.9.4 Retired: `clsact` qdisc
 
@@ -2146,6 +2399,12 @@ to UDP when none is given, so a query for a *selected* UID is answered by
 Flux's own UDP rule. The engine's UID is selected by no rule, which is why
 asking for uid 0 is both the right question and a safe one. (**Measured**
 2026-10-01, as a wrong expectation in the probe.)
+
+The suites ask the same question about a selected UID on purpose, with
+`RTA_IP_PROTO` and `RTA_DPORT` added, to read the kernel's own word on a
+flow's fate: a reply of type `local` is "delivered here", an error of
+`EHOSTUNREACH` is the floor, `ENETUNREACH` is no route at all, and a unicast
+reply is direct (§15.1). The product never asks it.
 
 ### 8.9.8 Dumps
 
@@ -2213,10 +2472,10 @@ should move.** Now:
 | v6 listener | `2001:db8::2` | **`2001:db8:0:1::2`** |
 | v6 bypass | `2001:db8::/32` | **`2001:db8:0:1::2/128`** |
 
-The v6 fakeip range instead **MUST avoid ULA in the template**: bypassing
-`fc00::/7` as private space is legitimate and should not yield to fakeip.
-`2001:db8:f::/48` is the recommended value, and §27.2.3 makes it a checked
-property of the shipped default.
+The v6 fakeip range instead **MUST avoid ULA in the shipped template**: the
+shipped `flux.toml` lists `fc00::/7` as direct, as private space (§11.2.3),
+and that should not yield to fakeip. `2001:db8:f::/48` is the recommended
+value, and §27.2.3 makes it a checked property of the shipped default.
 
 **Third, and most important: `fluxd check` MUST cross-validate the fakeip ranges
 against the bypass set and report an error when they intersect.** The first two
@@ -2225,9 +2484,15 @@ of the collision — "DNS works, the app connects, nothing loads" — is not
 diagnosable by inspection. **The automatic check is the actual fix**; the new
 defaults merely stop shipping the collision.
 
-That cross-validation applies against `RESERVED` entries only (§6.1.1). A fakeip
-range intersecting a `POLICY` entry is the user's own trade-off; intersecting a
-mechanism invariant is a hard refusal (PHIL-6).
+That cross-validation applies against every destination that is direct: the
+reserved set, and in `blacklist` mode the prefixes the user lists. An earlier
+text of this paragraph called an intersection with a listed prefix "the
+user's own trade-off" and refused only the reserved set. There is no
+trade-off to make: a fakeip address that is direct reaches nothing, whoever
+made it direct, and the symptom is the undiagnosable one this section is
+about. The implementation has always refused both, and with private space
+now a listed prefix rather than a reserved one (§11.2.3) the difference is no
+longer academic.
 
 Related cross-checks that belong in the same place: fakeip against a `tun` range
 if the user added one; whether `clash_api`'s listen address is loopback; and
@@ -2332,16 +2597,18 @@ it closes (§7.4). The engine still sets none:
 
 The injected inbounds carry neither (§9.1).
 
-## 9.4 The engine candidate switch is the only commit point
+## 9.4 The engine candidate switch commits by registering its listeners
 
 1. Allocate a new `generation`, monotonic and never reused within the boot, and two random ports. Write `run/sing-box.<generation>.json` with `O_CREAT|O_EXCL|O_NOFOLLOW`, `fsync` it, mode `0600`, and run `sing-box check -c` against that exact immutable path **from the same working directory `run` uses**. A write or check failure deletes only the candidate file; **the running engine is not touched at all**.
-2. Keep the current generation's file. **Disarm**: reset the flows that are captured, withdraw the capture routes, release the anchor (§7.6, §8.7). The policy's rules stay; without a `local` route they select nothing.
-3. Terminate the old child normally: `SIGTERM`, a short deadline, then `SIGKILL`, with pidfd confirming exit. **At most one sing-box runs at any instant.**
+2. Keep the current generation's file. **Nothing is taken out of the kernel**: the policy stays in force, with its rules, its capture routes and the anchor where they are (§8.7).
+3. Terminate the old child normally: `SIGTERM`, a short deadline, then `SIGKILL`, with pidfd confirming exit. **At most one sing-box runs at any instant.** Its sockets leave their slots as it closes them (§7.4), and the flows it was carrying end with it.
 4. Start the candidate child and wait for the four sockets of the two inbounds to pass the PID and inode cross-check.
-5. Register the four listeners and **arm** (§8.7 steps 5 and 6). **Arming is the only commit point.** From it, new flows enter the new generation; the flows of the old one were ended in step 2. Then mark the candidate current in memory and delete the old generation's file best-effort — a failed delete is a control-plane error only and MUST NOT roll back a data plane that has already committed.
-6. If the candidate fails to start, or registering or arming fails, stop it and restart the old generation from its file — which was **never renamed and never overwritten** — then re-verify its four sockets, register them and arm. A failed recovery stays unarmed and reports the error.
+5. **Register the four listeners. That is the commit point of the switch.** From it, new flows enter the new generation. Then mark the candidate current in memory and delete the old generation's file best-effort — a failed delete is a control-plane error only and MUST NOT undo a registration that has already happened.
+6. If the candidate fails to start, or registering fails, stop it and restart the old generation from its file — which was **never renamed and never overwritten** — then re-verify its four sockets and register them. A failed recovery leaves no engine, the policy in force, and the error in `status`.
 
-Flux does not use sing-box's `SIGHUP`, whose success cannot be confirmed synchronously, and does not run two complete engines in parallel, which would contend over ports, cache, logs and the API. During the window between steps 2 and 5 new flows take Android's own path, and the flows that were captured have been reset. Configuration reload is an infrequent control operation, and this deterministic window fits the module's complexity budget better than a dual-child platform would. Whether that window should instead hold selected apps' new flows is a product choice the data plane leaves open (§2.2.2).
+Flux does not use sing-box's `SIGHUP`, whose success cannot be confirmed synchronously, and does not run two complete engines in parallel, which would contend over ports, cache, logs and the API.
+
+**Between steps 3 and 5 a selected app's new flows are held, not released.** They are delivered to this device and find no listener (§2.2.2): an IPv4 connection attempt is retried by the app's own stack and carried by the new generation if it arrives in time, an IPv6 one is refused, a datagram is dropped. Earlier revisions withdrew capture for this window and let those flows go direct, for one to several seconds per reload; that was a choice, recorded as an open question, and the owner settled it on 2026-10-02 (C15). Configuration reload is an infrequent control operation, and a short, deterministic interruption for the apps the user chose to proxy fits both the contract and the module's complexity budget better than a dual-child platform would.
 
 ## 9.5 Listener readiness without sleeping or parsing logs
 
@@ -2377,12 +2644,17 @@ fresh install being disabled, the installation itself takes over no traffic. The
 default is a bootstrap starting point, **not a second authoritative copy**: the
 user owns it from first edit onward, and §28.1 defines that ownership.
 
-`fluxd check` performs one additional **non-blocking** check: if the user's
-`route.rules` contains no action able to handle `:53` — `hijack-dns` or an
-equivalent the user wrote — it warns that selected apps' DNS will be forwarded
-verbatim and domain rules will not apply. **Warn, never refuse.** A user may
-genuinely want DNS to pass through untouched, and §23 keeps the line between a
-diagnosable difference of intent and an undiagnosable failure.
+`fluxd check` performs two additional **non-blocking** checks, and `status`
+repeats them. If the user's `route.rules` contains no action able to handle
+`:53` — `hijack-dns` or an equivalent the user wrote — it warns that selected
+apps' DNS will be forwarded verbatim and domain rules will not apply. And if
+`flux.toml` does not list all of private address space as direct while no
+route rule mentions `ip_is_private`, it warns `private_follows_final`: a
+selected app's local-network traffic will follow `route.final`, which is
+usually a proxy that cannot reach anybody's local network. **Warn, never
+refuse.** A user may genuinely want either, and §23 keeps the line between a
+diagnosable difference of intent and an undiagnosable failure. The shipped
+template carries a rule for each.
 
 ## 9.7 Upstream resolution and build evidence
 
@@ -2424,13 +2696,22 @@ There are exactly three top-level states:
 | State | Meaning |
 |---|---|
 | `Disabled` | the `disable` file is **present** or **unreadable** — the only switch, C9, §27.1. No engine is started and nothing of Flux is in the kernel. Unreadable is not enabled. |
-| `Inactive` | the `disable` file is **absent**, but Flux is starting or restarting, is blocked by a definite error, or is paused by the `[ssid]` dimension (§29.5). Capture is not armed. |
-| `Active` | capture is armed — the anchor exists — for an engine generation whose 4/4 sockets were verified and registered. An armed anchor without that engine is not `Active`; it is `Inactive` with the reason. |
+| `Inactive` | the `disable` file is **absent**, and no engine generation is committed: Flux is starting or switching, is blocked by a definite error, or is paused by the `[ssid]` dimension (§29.5). |
+| `Active` | an engine generation whose 4/4 sockets were verified is registered with the steering program, and the capture routes hang on the anchor. |
+
+**The state says where the engine is; `traffic` says what that means for the
+selected apps** (§24.1), and it has three values of its own:
+
+| `traffic` | When |
+|---|---|
+| `proxied` | `Active` |
+| `held` | a policy is in force and the state is not `Active`: what it sends to the proxy has no way out until an engine generation is committed (§2.2) |
+| `direct` | no policy is in force — `Disabled`, paused, stopping, or no valid configuration — or `[capture]` turned off every network the device is on |
 
 `Active` says that selected apps *can* be captured, not that each family is:
-a family with no uplink, or one whose default network `[capture]` turned off,
-has no capture route while the state is `Active`, and `status` lists that per
-family (§24.1).
+a family with no uplink has a floor and no capture route, one whose default
+network `[capture]` turned off has neither, and `status` lists both per family
+(§24.1).
 
 An invalid hot candidate **keeps the current `Active` generation** and attaches the candidate error to it. It MUST NOT create a fourth persistent state — a state that exists only to describe a failed attempt is a state every transition afterwards has to account for. A daemon restart re-evaluates from the authority files alone.
 
@@ -2443,11 +2724,11 @@ a field there must not leave a contradictory pseudo-definition here (PHIL-4).
 | Module | Input and ownership | Guarantee visible to its caller |
 |---|---|---|
 | `flux-core/config.rs`, `selector.rs`, `cidr.rs` | User configuration and package text become validated selections and prefix sets | Pure computation; root appId is excluded; the configured modes, shared UIDs and hard capacities retain the semantics of §1.4 and §11.2 |
-| `flux-core/admission.rs` | A policy, the kernel's network facts and the arming state become the rules and routes that should exist; two sets of objects become an ordered list of writes | Pure computation; one answer per destination; no write gives any flow a verdict that is neither its old nor its new one (§10.5) |
+| `flux-core/admission.rs` | A policy, the kernel's network facts and the anchor become the rules and routes that should exist; two sets of objects become an ordered list of writes | Pure computation; one answer per destination and metric; a floor under everything sent to the proxy; no write gives any flow an outcome that is neither its old nor its new one (§10.5) |
 | `flux-core/steer.rs`, `bpf.rs` | Four map descriptors become the steering program | Pure computation; a flow that is not Flux's passes untouched (§7) |
 | `flux-core/subscription.rs`, `engine_config.rs` | Typed node sources and available provider responses form one ordered pool, then combine with the user template | No I/O; provider cleanup never rewrites manual names; generation changes only permitted fields (§28.2); runtime completion owns the two listener tuples and default cache path (§9.1, §9.6) |
 | `fluxd/bpf.rs` | Owns every `bpf(2)` call | Objects live exactly as long as the descriptors returned; nothing is pinned (§12) |
-| `fluxd/dataplane.rs` | Owns the anchor, the steering objects, the policy in force and the last-read network facts | One writer of kernel state (§8.7); a failed sync changes nothing further; arming is all or nothing; a flow is reset before it loses capture (§7.6) |
+| `fluxd/dataplane.rs` | Owns the anchor, the steering objects, the policy in force and the last-read network facts | One writer of kernel state (§8.7); a policy stays in force from `enforce` to `withdraw`, whatever fails in between; a failure costs capture routes and never the floor; a flow is reset before it loses capture (§7.6) |
 | `fluxd/engine.rs` | Owns an immutable candidate file and each child/pidfd | Check the exact file that will run, from the same working directory `run` uses; readiness is a preemptible ProbeReady; child exit is confirmed before a replacement starts (§9.4, §9.5) |
 | `fluxd/subscription.rs` | One immutable fetch batch/result and selection of pending or accepted source-addressed responses | At most one blocking worker; it cannot mutate reactor state, cache files or a generation. A matching pending response takes precedence over that source's disk cache; diagnostics and runtime use the same source/error rules (§28.6) |
 | `fluxd/reactor.rs` | Owns top-level state, pending events and engine transactions | Executes the Commands of §26; the network is not one of its stimuli (§10.4) |
@@ -2518,7 +2799,7 @@ Android produces event storms on a network change, and incrementally processing 
 
 1. **Subscribe before reading.** The event socket is `NETLINK_ROUTE | SOCK_RAW | SOCK_NONBLOCK | SOCK_CLOEXEC`, joined to its groups before the first dump is taken, then drained to `EAGAIN`. Reversing that order loses every change occurring between the snapshot and the first delivered event.
 2. **An event is a trigger, never a value.** No message is parsed for what changed. Any message, `ENOBUFS`, or `NLMSG_OVERRUN` means the same thing: read the facts again and reconcile (§8.7). There is no increment to splice and therefore none to get wrong; an overflow costs nothing extra, because the full re-read is the only path.
-3. **The data plane is not debounced.** Each wakeup empties the socket in one call, without reading the messages, and reconciles once, so a burst collapses by itself into as many reconciliations as there were wakeups. Waiting for a storm to settle would be time a selected app spends unproxied on a network that is already up (§8.7).
+3. **The data plane is not debounced.** Each wakeup empties the socket in one call, without reading the messages, and reconciles once, so a burst collapses by itself into as many reconciliations as there were wakeups. Waiting for a storm to settle would be time a selected app spends with no route on a network that is already up (§8.7).
 4. **The 1500 ms trailing debounce is for configuration**: bursts of file events from an editor or an atomic replacement, and Wi-Fi events for the `[ssid]` dimension. Every new distinct event re-arms the deadline. Subscription retry after a network returns (§29.4) also waits for it, because fetching is not urgent in the way capture is.
 5. **Writes echo.** The daemon's own writes come back as events, and are handled like any other: one more reconciliation that finds nothing to do. However many there were: **Measured** in a network namespace, 2026-10-02, the twenty thousand events of loading and dropping a 10 000-prefix list overflow the socket's queue and still cost one reconciliation. Emptying the queue in slices instead turns one burst into a reconciliation per slice.
 
@@ -2534,16 +2815,17 @@ device, and that is the anchor it has just created and holds.
 
 `flux.toml` (policy) and `config/template.json` with its generated output (engine) are two independent authority domains, and Flux **does not attempt a distributed transaction across them**. Changing one triggers only that flow. `reload` processes both in turn, promoting each independently and reporting both in `status`. One succeeding while the other keeps its old state is allowed; **half-applying a policy or half-starting a generation is not.**
 
-**A policy update (D5) touches neither the arming state nor the generation.**
+**A policy update (D5) touches neither the anchor nor the generation.**
 The selected UIDs, `cidr.mode`, both families' prefix lists and the `[capture]`
-roles constitute one **PolicyEpoch**. At every instant, and for every flow, the
-kernel MUST give either the verdict of the old epoch or the verdict of the new
-one — never a third.
+roles constitute one **PolicyEpoch**. A flow has one of three outcomes —
+direct, captured, or no route — and at every instant, for every flow, the
+kernel MUST give either the outcome of the old epoch or the outcome of the new
+one, never a third.
 
 1. Parse, canonicalise, resolve UIDs and check the hard ceilings entirely in
    memory. Any failure keeps the current epoch and reports a candidate error.
 2. Check the candidate against the engine configuration in force (§9.0): a
-   fakeip range inside a reserved prefix refuses the candidate.
+   fakeip range inside a prefix that is direct refuses the candidate.
 3. Hand it to the data plane, which plans and reconciles (§8.7).
 
 **The order of the writes is the whole mechanism.** There is no second copy of
@@ -2551,47 +2833,62 @@ the tables to swap to, and none is needed:
 
 ```
 1. SHRINK   the rules, to the UIDs both epochs select
-2. CHANGE   the table, under those rules:
-              put throw routes, then put local routes,
-              then delete stale local routes, then delete stale throw routes
+2. CHANGE   the tables, under those rules:
+              put throw routes, then local routes, then floors,
+              then delete stale floors, then stale local routes, then stale throw routes
 3. GROW     the rules, to the new selection
 ```
 
 Why this order and no other:
 
-- A UID that is **leaving** stops being selected in step 1, before the table
-  means anything new. It goes from its old verdict straight to Direct, which
-  is its new verdict.
-- A UID that is **arriving** is selected only in step 3, once the table says
-  what the new epoch says. It goes from Direct straight to its new verdict.
-- A UID that **stays** sees the table rewritten under it. Each destination
+- A UID that is **leaving** stops being selected in step 1, before the tables
+  mean anything new. It goes from its old outcome straight to Direct, which
+  is its new one.
+- A UID that is **arriving** is selected only in step 3, once the tables say
+  what the new epoch says. It goes from Direct straight to its new outcome.
+- A UID that **stays** sees the tables rewritten under it. Each destination
   changes its answer at most once, because a put narrows before a delete
   widens: a `throw` being added takes effect before the `local` it overrides is
   touched, and a `local` being removed goes before the `throw` that shadowed
   it.
+- **A floor follows its answer in and precedes it out.** It is put after the
+  `local` route it stands under and deleted before it, so it is never the
+  only route to a destination that neither epoch leaves to it.
 
-The obvious order — add everything new, then remove everything old — is a
-**contract defect**: a UID that is leaving while the table changes is, for one
-write, selected under the *new* table, which is a verdict neither epoch gave
-it. That is not a hypothetical. It is the first order that was implemented,
-and the property test below failed on it at its seventh case.
+Two orders that look right are **contract defects**, and neither is a
+hypothetical: each was implemented, and the property test below failed on it.
+
+- *Add everything new, then remove everything old.* A UID that is leaving
+  while the table changes is, for one write, selected under the *new* table,
+  which is an outcome neither epoch gave it (seventh random case).
+- *Treat a floor as one more route that narrows, like a `throw`: put it
+  before the `local` routes, delete it after them.* A destination that is
+  captured through the default route before and through its own prefix after
+  is, for one write, answered by that prefix's floor alone: "no route", for a
+  flow both epochs proxy (third random case, in either half of the mistake).
 
 **This is proven, not argued.** `flux-core::admission` replays two thousand
 random transitions between random epochs — selection, mode, prefixes, network
-and arming state all varying — applies them one write at a time, and after
-every single write checks every probe flow against the two epochs
-(`no_write_ever_gives_a_flow_a_third_verdict`). A second test checks that a
-plan reached from nothing never passes through a state that captures more
-than the plan does.
+and anchor all varying — applies them one write at a time, and after every
+single write checks every probe flow, traffic and name lookups alike, against
+the two epochs (`no_write_ever_gives_a_flow_a_third_outcome`). A second test
+checks that a plan reached from nothing passes only through states in which a
+flow is direct, as it was, or already what the plan says. A third states the
+consequence the product rests on by itself: a flow both epochs send to the
+proxy is never direct in between.
 
 Existing TCP flows are not re-decided by any of this (§7.6); the flows a
 transition strands are reset before its first write.
 
-If any write fails, the kernel holds a prefix of the sequence, which by the
-property above is a state where every flow has its old or its new verdict.
+If a write fails, the kernel holds a prefix of the sequence, which by the
+property above is a state where every flow has its old or its new outcome.
 The error is recorded, `status` reports it, and **one complete reconciliation
 is queued**: it starts from what the kernel then holds, not from where the
-failed one stopped.
+failed one stopped. One kind of write is the exception and does not end the
+sequence — a capture route the kernel refuses (§8.7). What follows it is the
+floor under that destination and the rules that select it, and stopping
+before them is the one way a flow that should have been proxied could be left
+direct instead of held.
 
 ## 10.6 CLI
 
@@ -2601,10 +2898,10 @@ failed one stopped.
 | `fluxd status` | prints the response of §24.1, human-readable or `--json` |
 | `fluxd check` | read-only validation of both configurations, package resolution, the engine `check`, and — as root — that this kernel accepts the steering objects, which are created and dropped without being attached; changes no state |
 | `fluxd enable` | deletes the `disable` file and requests activation. **A front end to the switch file** (C9), never a second source of truth |
-| `fluxd disable` | creates the `disable` file, takes Flux out of the kernel, stops the engine; the daemon keeps waiting for commands |
+| `fluxd disable` | creates the `disable` file, takes Flux out of the kernel, stops the engine; the daemon keeps waiting for commands. With no daemon to ask, it removes what a killed one left in force (§8.8) |
 | `fluxd reload` | triggers the policy and engine candidate flows. While disabled there is nothing to reload, and it answers with the `check` report |
 | `fluxd subscribe` | one refresh of the configured remote sources, and one rotation if the result differs (§28.7) |
-| `fluxd stop` | for service and uninstall paths: take Flux out of the kernel, stop the child, exit cleanly with 0 |
+| `fluxd stop` | for service and uninstall paths: take Flux out of the kernel, stop the child, exit cleanly with 0. With no daemon to ask, it removes what a killed one left in force, and succeeds only if nothing is left (§8.8) |
 
 `bugreport`, `version` and `install` talk to no daemon and are specified with the rest of the user-visible surface (§27.3.1).
 
@@ -2619,13 +2916,13 @@ failed one stopped.
 | Path | What it is authoritative for | On failure |
 |---|---|---|
 | `/data/adb/modules/Flux-rs/disable` | The only persistent switch (C9, §27.1.1). **Present** means disabled; **absent** means enabled; **any other metadata failure** is Unreadable. Contents are never read. It lives in the **module** directory, owned by the manager, and is watched via the module directory so a toggle takes effect during the current boot | Unreadable MUST NOT be treated as enabled. Capture does not start. `status` reports that the switch could not be observed |
-| `config/flux.toml` and its referenced list files | app selection, destination policy, the `[capture]` roles, the SSID dimension, and node sources | invalid at cold start means Direct; invalid on reload keeps the current policy |
+| `config/flux.toml` and its referenced list files | app selection, destination policy, the `[capture]` roles, the SSID dimension, and node sources | invalid at cold start means there is no policy to put in force: Direct, with the reason (§2.2.1); invalid on reload keeps the current policy |
 | `config/advanced.toml` | optional fetch, refinement, grouping and log-retention policy (§11.2.4) | absent uses defaults; invalid rejects the whole candidate |
-| `config/template.json` | the user-owned engine template (§28.1) | invalid at cold start means Direct; invalid on reload keeps the current generation |
+| `config/template.json` | the user-owned engine template (§28.1) | invalid at cold start means no engine: the policy is in force and the selected apps are held (§2.2); invalid on reload keeps the current generation |
 | `run/sing-box.<generation>.json` | the immutable generated artifact for one child; at most current plus candidate exist during a transaction | Not authoritative for anything. A daemon restart deletes them precisely and rebuilds from the template |
 | `run/daemon.lock`, `run/control.sock` | single-instance enforcement and IPC | — |
 
-**No last-known-good persistent configuration is kept**, `enabled` is not duplicated into the TOML, and runtime state is never inferred from `module.prop` — that file is an output of the daemon, not an input to it (§27.1.3). **The running daemon never writes back to a user-owned file.** Installation alone may perform the one-time migration of §13.2.3. A fresh install is disabled by default, with the installer creating the `disable` file (§13.2).
+**No last-known-good persistent configuration is kept**, `enabled` is not duplicated into the TOML, and runtime state is never inferred from `module.prop` — that file is an output of the daemon, not an input to it (§27.1.3). The consequence is the one case §2.2.1 names: a `flux.toml` left invalid across a restart of the daemon has no earlier policy to fall back on, and nothing is in force until it is repaired. **The running daemon never writes back to a user-owned file.** Installation alone may perform the one-time migration of §13.2.3. A fresh install is disabled by default, with the installer creating the `disable` file (§13.2).
 
 Flux-managed logs, diagnostic bundles, generated configurations and caches live
 under `run/`. This is persistent machine-managed data, not a directory cleared
@@ -2642,7 +2939,8 @@ Permissions: the state root and its subdirectories are `root:root 0700`; user co
 
 Traffic-selection dimensions share **one idiom**: a mode and a list. Each
 defaults to `blacklist` with an empty list. The shipped main file contains no
-fetch interval or refinement settings.
+fetch interval or refinement settings, and differs from an empty one in
+exactly one thing: its `[cidr]` list holds the private prefixes (§11.2.3).
 
 ```toml
 [apps]
@@ -2653,8 +2951,9 @@ list = []
 [cidr]
 # blacklist = listed destinations go direct (the ordinary use)
 # whitelist = capture only the listed destinations
+# A name lookup (port 53) of a selected app enters the engine either way.
 mode = "blacklist"
-list = ["100.64.0.0/10", "@chnroute.txt"]
+list = ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "fc00::/7", "@chnroute.txt"]
 ```
 
 A `[interfaces]` table MUST fail to parse, naming the table and stating that
@@ -2738,13 +3037,23 @@ never wrote and cannot see.
 
 **The reserved destinations**, never captured whatever the configuration says (§6.1.1). The authoritative list is `crates/flux-core/src/cidr.rs`:
 
-- IPv4: `0.0.0.0/8`, `10.0.0.0/8`, `127.0.0.0/8`, `169.254.0.0/16`, `172.16.0.0/12`, `192.168.0.0/16`, `198.51.100.1/32` (the listener itself), `224.0.0.0/4`, `255.255.255.255/32`
-- IPv6: `::/128`, `::1/128`, `fc00::/7`, `fe80::/10`, `ff00::/8`, `2001:db8:0:1::2/128` (the listener itself)
+- IPv4: `0.0.0.0/8`, `127.0.0.0/8`, `169.254.0.0/16`, `198.51.100.1/32` (the listener itself), `224.0.0.0/4`, `255.255.255.255/32`
+- IPv6: `::/128`, `::1/128`, `fe80::/10`, `ff00::/8`, `2001:db8:0:1::2/128` (the listener itself)
 
-Two notes:
+Every entry is something that cannot be delivered to a proxy at all — this
+host, this link, a group — or the one address that must not be (D21). That is
+the test for belonging here, and it is why the list is short.
 
 - **The listener reserves its exact address, never a whole prefix** (D21). Reserving the entire `/15` was more than self-capture prevention required — that needs only "a selected app cannot reach the listener itself" — and the excess overlapped exactly with sing-box's conventional fakeip range, silently disabling fakeip altogether (§9.0).
-- **RFC 1918 and ULA are reserved unconditionally.** They are private addresses, proxying them is meaningless, and an `ip_is_private` rule on the sing-box side would judge them direct anyway — leaving them alone in the kernel saves a userspace round trip already known to be useless (§1.6.2). The consequence for a resolver at such an address is §1.3.3 ④.
+- **A subnet's broadcast address needs no entry.** The kernel's own `local` table holds a `broadcast` route for every connected subnet and is consulted at priority 0, before Flux's rules.
+
+**Private address space is not reserved; it is configured** (C16). RFC 1918 and ULA — `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `fc00::/7`, the constant `PRIVATE_PREFIXES` — were in the list above until this revision, on the argument that proxying them is meaningless and an `ip_is_private` rule would send them direct anyway. That argument is about what a user is likely to want, which makes it a default and not an invariant, and as an invariant it had a cost nobody chose: a resolver at a private address was beyond the proxy's reach (§1.3.3 ④). So:
+
+- the shipped `flux.toml` lists the four prefixes in `[cidr]`, in `blacklist` mode. A fresh installation leaves the local network alone exactly as before, and the reason is visible in the file the user edits. A host test pins the shipped list to `PRIVATE_PREFIXES`;
+- a user who removes them hands private destinations to the engine, whose rules then decide, and takes on three consequences that are published where they belong: a selected app can no longer be reached *from* the local network (§2.2.3(10)), the local network is held with everything else while there is no engine (§2.2.3(11)), and a socket an app bound to a network without Internet is dialled for from the default one (§3.6). `check` adds a fourth when the template has no rule for private destinations (§9.6);
+- **a name lookup is not subject to this list in either case** (§8.3). That is the part of the old cost that needed no trade-off to remove.
+
+An installation made before this revision has a `flux.toml` without the four entries, and nothing adds them: the daemon never writes to a user-owned file (§11.1), and an unreleased product carries no compatibility keys (`../history/review-log.md` §0.6.69). On such an installation private destinations enter the engine from the first start of this revision, and the release notes say so.
 
 **This device's own addresses** are not in Flux's table at all (D20). The kernel's `local` rule answers for them before Flux's rules are reached, and the steering program refuses them by the self-address maps, which hold every address the kernel reports (§1.6.4).
 
@@ -3068,6 +3377,13 @@ opens the control socket, owns every kernel object and runs the state machine of
 | exit `3` — another instance already holds `run/daemon.lock` (§10.3) | exit `3`. Restarting would contend with the instance that is working |
 | any other exit code, or death by signal | wait out the backoff, then re-execute. Same schedule as the engine's: 1/2/4/8/30 s, reset once the reactor has lived 60 s (§25) |
 
+**While there is no reactor, its floor is what the selected apps meet** (§8.8).
+A reactor that dies leaves its rules and its `unreachable` routes in the
+kernel, so the interval the backoff spends is an interval in which the
+selected apps are offline, not one in which they are direct. That is why the
+schedule matters to a user and not only to a log: the first restart is one
+second away.
+
 Signals to the supervisor are forwarded: `SIGTERM` and `SIGINT` start a stop
 (`SIGKILL` follows if the reactor has not exited within 10 s, the same deadline
 discipline §13.3 applies to the engine), `SIGHUP` is a reload. After a forwarded
@@ -3076,7 +3392,10 @@ stop the supervisor exits with the reactor's status and does not restart.
 Constraints, because the supervisor's only virtue is that it cannot fail:
 
 - It MUST NOT open the lock, the socket, netlink, BPF or any file under the state
-  root; its whole interface to the reactor is `waitpid` and `kill`.
+  root; its whole interface to the reactor is `waitpid` and `kill`. That
+  includes what a reactor it had to kill left in the kernel: the next reactor
+  reconciles from it, and when there is to be no next one, removing it is
+  `fluxd stop`'s job (§10.6), not the supervisor's.
 - It MUST NOT poll. It blocks in `sigwaitinfo` on `SIGCHLD`, `SIGTERM`,
   `SIGINT` and `SIGHUP`; the backoff is one `sigtimedwait`, so a stop arriving
   during backoff is honoured immediately rather than after the sleep.
@@ -3147,8 +3466,13 @@ Retrying after interruption must reuse matching migrated values without
 duplicating sources or replacing the original backups.
 
 Migration is an installation operation performed with this Flux-rs daemon
-stopped; manager staging remains the binary-installation mechanism. Retain the
-manager's enabled/disabled choice on upgrade, and disable a fresh installation.
+stopped; manager staging remains the binary-installation mechanism. Stopped
+means out of the kernel: once it holds the daemon's lock, the installer
+removes every rule and route that carries Flux's tag, which is what a daemon
+that had been killed earlier left in force (§8.8). Failing to is reported and
+does not fail the installation; a reboot clears the kernel either way. Retain
+the manager's enabled/disabled choice on upgrade, and disable a fresh
+installation.
 When replacing the positively identified previous Rust module `flux_rs`, the
 current `Flux-rs` identity takes precedence for the switch, including an absent
 `disable` file. After successful migration and switch transfer, remove only the
@@ -3257,7 +3581,9 @@ flow, not per packet:
 |---|---|
 | Unselected UID — the overwhelming majority of traffic | at each route lookup: one UID-range comparison per Flux rule, until the list ends (§2.2.4). Per packet: nothing |
 | Selected, destination reserved or listed direct | the above, one matching rule, one lookup in table 20260 ending in `throw`. Per packet: nothing |
-| Selected, default network's class turned off, or no uplink in the family | the same, ending in "no route". Per packet: nothing |
+| Selected, default network's class turned off | the same, ending in "no route in this table": direct. Per packet: nothing |
+| Selected, no uplink in the family, or no anchor | the same, ending at the floor: refused. There is no packet |
+| Selected, a name lookup | the first matching rule is the one for port 53, and the lookup is in table 20261; otherwise as a captured flow |
 | Selected, captured, TCP | one rule, one table lookup, at connect. One run of the steering program for the SYN (two where netd checks loopback access, §2.2.3(9)). Per packet afterwards: **the kernel's loopback path and nothing of Flux's** |
 | Selected, captured, UDP | one rule and one table lookup per route lookup of the socket; one run of the steering program per datagram, because a datagram to a listener is a lookup every time |
 | Any listener lookup on the device that is not Flux's | one run of the steering program ending after one hash lookup (§7) |
@@ -3304,12 +3630,12 @@ The evidence is static path counts, algorithmic complexity, allocation lifetimes
 
 - `cargo fmt --check`; the high-value `cargo clippy` lints; `cargo build --target aarch64-linux-android`.
 - `cargo test -p flux-core`, which **MUST run on a Windows host**. That constraint is what keeps the pure logic free of libc and syscalls (§5). The §26 table lives in `runtime.rs` as `step` on this crate; so do the admission planner, its transition order and the steering program, each with the property tests that matter most (§10.5, §7.1).
-- **The data plane against a real kernel**: `crates/fluxd/tests/plane.rs`, root only. It plays both ends — a forked child stands in for the engine's four transparent listeners, other children take a UID and connect — and asserts what the kernel did, never what the planner intended.
+- **The data plane against a real kernel**: `crates/fluxd/tests/plane.rs`, root only. It plays both ends — a forked child stands in for the engine's four transparent listeners, other children take a UID and connect — and asserts what the kernel did and what the kernel says it would do (§8.9.7), never what the planner intended. A flow has one of four fates there, each with evidence of its own: captured (the engine names the app's address and the original destination), held (the kernel still delivers it here, nobody receives it, a miss is counted), no route (refused at once with `EHOSTUNREACH`), direct (the kernel's answer is one Flux's tables had no part in). Its scenarios follow §2.2 and §8.8 clause by clause: in force before any engine, the engine replaced, the anchor deleted from outside, the daemon killed, the leftovers swept.
   - `FLUX_PLANE_TEST=netns` runs it in a network namespace it creates for itself, with a dummy uplink; nothing outside the namespace is touched. This is how a Linux host and CI run it, and it is the only place the network-change scenarios can be staged.
   - `FLUX_PLANE_TEST=device` runs it in a device's own namespace on its real uplink, for a UID no package holds.
 
   **Passing on a newer kernel does not mean passing on 5.15.** The namespace run is an early filter on whatever kernel the host has; the verdict on the baseline is the device run. Both load the real program through the real verifier.
-- **The daemon with the official engine on a device**: `crates/fluxd/tests/daemon_device.rs` — a policy naming one installed app, the unmodified sing-box, a flow followed through a reload, the engine killed and recovered.
+- **The daemon with the official engine on a device**: `crates/fluxd/tests/daemon_device.rs` — a policy naming one installed app, the unmodified sing-box, a flow followed through a reload, the engine killed and recovered. While there is no engine it requires every probe to be counted as a miss — a datagram that is counted was delivered here and did not leave — and a connection attempted in the gap to be carried by the next generation.
 - `tools/phase0/device-suites.sh` runs both device suites and restores the installed daemon on every exit path (GOV-2.3).
 - CI and release share `.github/workflows/verify.yml` through `workflow_call`. A release is not a shorter subset of CI: it needs the Windows host-safe job, the Linux workspace job with the namespace run of the data-plane suite, `cargo-deny`, and shellcheck / `module_lifecycle_test.sh` before it packages. Development CI may follow current stables; a tagged release passes the freeze list's NDK revision into that same workflow (§13.5).
 - Shell: CI runs `shellcheck --shell=sh --severity=warning` over `module/*.sh`. **The target runtime is BusyBox `ash` and shellcheck is not `ash`**, so it checks portability rather than what the target interpreter accepts. Scripts under `tools/**` are outside that scope and are executed by hand on a development host or a device.
@@ -3322,8 +3648,8 @@ The evidence is static path counts, algorithmic complexity, allocation lifetimes
 2. IPv4 and IPv6 CIDR canonicalisation and the reserved set.
 3. The template MUST NOT declare an inbound; the generated config injects exactly two tproxy inbounds and contains **none** of the removed or forbidden keys (§9.1).
 4. The shipped `etc/default-template.json` has the shape §27.2.3 requires — no inbound, no `clash_api` once parsed (the original's block ships commented out), a fakeip range clear of the reserved set — and **carries the `sniff` and `hijack-dns` route rules**; a missing `:53` handler produces a warning rather than an error. **The real `sing-box check` against that file is `cargo xtask template-check`, not this test**: a flux-core test cannot run the engine binary, and conflating the two overstates what the host suite proves.
-5. **The admission plan**: contiguous UIDs share a rule; reserved destinations are `throw` in both modes; a family with no uplink, or with its class turned off, has no capture route; a disarmed plan has no `local` route at all.
-6. **The transition order**: over random pairs of epochs, no single write gives any flow a verdict that is neither its old nor its new one (§10.5).
+5. **The admission plan**: contiguous UIDs share a rule; reserved destinations are `throw` in both modes and private ones only where listed; everything sent to the proxy has a floor under it, and nothing sent direct has one; a family with no uplink has a floor and no capture route, one with its class turned off has neither; a plan without the anchor differs from the one with it by the `local` routes alone, which is exactly what the kernel removes when the anchor goes; a name lookup enters the engine whatever the user's list says.
+6. **The transition order**: over random pairs of epochs, no single write gives any flow — traffic or name lookup — an outcome that is neither its old nor its new one, and a flow both epochs send to the proxy is never direct in between (§10.5). The test MUST have been seen to fail on the order it guards against (GOV-4.2).
 7. Control protocol request and response round-trip.
 8. SemVer to `versionCode`, `module.prop` and the artifact name.
 9. **The steering program**, run by an interpreter that is as strict as the verifier about registers, pointers and socket references: every flow that is not Flux's passes untouched whatever the listener slots hold; a flow that is Flux's is steered by family and transport, or gets no socket (§7).
@@ -3384,32 +3710,43 @@ to meet it rather than to argue it is minor.
    tools, and measured ELF alignment supports the product's page size.
 4. The release notes and the runtime both state `base page == 4096` as a product
    boundary; `fluxd`'s own LOAD segments are 16 KiB aligned; a device with any
-   other page size stays Inactive and Direct and starts no engine.
+   other page size starts no engine and holds what its policy sends to the
+   proxy (§3.8).
 5. An unselected flow costs UID comparisons at its route lookup and nothing per
    packet, and never enters Flux's table, program or daemon (§2.2.4).
 6. Dual-stack TCP and UDP original destinations agree with what the official
    sing-box actually observes.
-7. After the engine exits, capture is withdrawn and new flows are Direct; a
-   flow admitted while no listener is registered gets no socket — neither the
-   real destination nor another socket on the device (§2.2.2).
+7. **No failure releases a selected flow, measured on a device.** While a
+   policy is in force and no engine generation is committed — after the
+   engine exits, during a switch, before the first one is ready — a flow sent
+   to the proxy gets no socket: neither the real destination nor another
+   socket on the device. After the daemon itself is killed, such a flow has
+   no route, and a listed-direct destination and an unselected UID are still
+   direct (§2.2.2, §8.8). Both are **Measured** in a network namespace on
+   6.18; the 5.15 device has not yet run this revision.
 8. No VPN TUN is touched; netd's rules, fwmark and sysctls are unmodified; the
    objects Flux adds are exactly those of §8.
 9. `stop` and `disable` leave nothing of Flux in the kernel and flush nothing
-   that is not Flux's; a killed daemon leaves nothing that captures; a reboot
-   leaves nothing at all (§8.8).
+   that is not Flux's, with or without a daemon to ask; a killed daemon leaves
+   nothing that captures and everything that holds; a reboot leaves nothing at
+   all (§8.8).
 10. Magisk, KernelSU and APatch have each completed one
     `install → boot → status → disable → uninstall/reboot` smoke run.
 11. The module ZIP and `SHA256SUMS` come from the same xtask invocation and two
     clean builds agree byte for byte.
 12. **DNS precision is measured**: a selected app's system-resolver DNS is
-    captured and an unselected app's is not (§16, Q9 items 1 and 3).
+    captured and an unselected app's is not (§16, Q9 items 1 and 3), **on a
+    network whose resolver is at a private address as well as on one whose
+    resolvers are public** (§1.3.3 ④). The first half is Measured on SM-S9180;
+    the private-resolver half is Measured in a network namespace only.
 13. `../guide/` adopts the boundaries of §1.3, §2.2 and §3 verbatim, **stating
     the four residual DNS boundaries of §1.3.3 explicitly** — Private DNS does
     not pass through Flux, `enforce_dns_uid` devices degrade, mDNS is direct, a
-    resolver at a private address is direct — together with §1.3.4's
-    requirement that `hijack-dns` is what makes domain rules take effect.
-    Phrases such as "any failure falls back invisibly" or "works on all of
-    Android" MUST NOT appear.
+    resolver at a link-local address is direct — together with §1.3.4's
+    requirement that `hijack-dns` is what makes domain rules take effect, and
+    the sentence of §2.2: a selected app is proxied or it is offline. Phrases
+    such as "any failure falls back to direct", "any failure falls back
+    invisibly" or "works on all of Android" MUST NOT appear.
 14. The gap table of `../plan/implementation.md` §17.0.2 is empty. The blueprint
     is a target contract, so a release while it is non-empty would ship
     something the contract does not describe.
@@ -3434,15 +3771,16 @@ to meet it rather than to argue it is minor.
 | Timing problem | How it presents | Handling |
 |---|---|---|
 | `/data` not yet decrypted — FBE, user has not unlocked | `/data/adb/flux-rs` is reachable because `/data/adb` is device-encrypted, but **configuration in the credential-encrypted area would be unreadable** | The state root is fixed at `/data/adb/flux-rs`, in the DE area, so this cannot arise. Placing configuration under `/data/user/0/...` is **forbidden** |
-| Network not up yet | the route query finds no uplink in either family (§8.6) | Nothing to wait for: the engine is started and capture is armed with no capture route, and the route appears with the network (§8.7). **This is not an error**: `last_error` stays null |
-| `packages.list` not yet written | may be absent very early on a first boot | Stay `Inactive` with the reason recorded; inotify watches its **parent directory** until the file arrives, and the file itself from then on (§11.3) |
+| Daemon not started yet | apps that start before `service.sh` has run are not selected by anything | Nothing Flux can do: there is no policy in force before there is a daemon. Published in §2.2.1; in practice late_start precedes any app's first connection, and that is an observation, not a guarantee |
+| Network not up yet | the route query finds no uplink in either family (§8.6) | Nothing to wait for: the policy is put in force with its floors, the engine is started, and the capture routes appear with the network (§8.7). A selected app meanwhile has no route, which is what it would have without Flux. **This is not an error**: `last_error` stays null |
+| `packages.list` not yet written | may be absent very early on a first boot | No policy can be resolved, so none is in force: `Inactive` and Direct with the reason recorded; inotify watches its **parent directory** until the file arrives, and the file itself from then on (§11.3) |
 | `sys.boot_completed` not set | irrelevant here — §11.3 removed the dependency on binder and `cmd package` | Nothing to wait for. **This is D8's principal benefit**, and it is why no retry state machine exists for startup ordering |
-| SELinux still moving permissive to enforcing | a BPF load may succeed then fail, or the reverse | No special handling. A failure means `Inactive` with its token, and the next rtnetlink or inotify event converges again |
+| SELinux still moving permissive to enforcing | a BPF load may succeed then fail, or the reverse | No special handling. A failure means `Inactive` with its token and the selected apps held by the floor (§8.7), and the next rtnetlink or inotify event converges again |
 | The engine binary's `PT_LOAD` check | not performed at runtime; xtask verified it at packaging time | At runtime only the page size is checked |
 | Clock not synchronised | affects log timestamps only | **No decision uses wall-clock time.** The generation is a monotonic counter, not a timestamp |
 | Repeated restarts, a crash loop — of the engine under the reactor, or of the reactor under its supervisor (§13.2.2) | backoff of 1/2/4/8/30 s, reset after the child is stable for 60 s; one schedule for both | **There is no "failed N times, locked out permanently".** Recovery continues at a low rate for as long as the switch is on, and `status` exposes `backoff_seconds` so a human can tell the difference between waiting and stuck |
 
-**The correct posture at cold start is to do what can be done and wait for events for the rest.** Only the page size and netns checks are terminal, because retrying them cannot change the answer. Every other failure is merely the outcome of the current convergence round, and the next rtnetlink, inotify or timerfd event converges again. This is what makes the daemon level-triggered rather than a startup sequence with error handling bolted on.
+**The correct posture at cold start is to do what can be done and wait for events for the rest.** Only the netns check is terminal before anything is written, because nothing written from another namespace would mean anything; the page size is terminal for the engine and not for the policy (§3.8). Every other failure is merely the outcome of the current convergence round, and the next rtnetlink, inotify or timerfd event converges again. This is what makes the daemon level-triggered rather than a startup sequence with error handling bolted on.
 
 ---
 
@@ -3459,13 +3797,13 @@ logs it and MUST NOT invent handling.
 |---|---|---|---|
 | Bootstrap complete | stay Disabled | converge: the sequence of §8.7 | — |
 | `enable`, deleting the `disable` file | converge | idempotent, no action | idempotent, no action |
-| `disable`, creating the `disable` file | idempotent | stop the engine, take Flux out of the kernel, go Disabled | disarm first, then the same |
-| `reload`, or `SIGHUP` | nothing to reload; a control request is answered with the `check` report | converge | converge: the policy domain commits a PolicyEpoch (§10.5), **leaving the arming state untouched**; the engine domain runs the candidate switch of §9.4 |
-| `stop`, `SIGTERM`, `SIGINT` | exit cleanly with 0 | take Flux out of the kernel, stop the engine, exit 0 | disarm first, then the same |
+| `disable`, creating the `disable` file | idempotent | **withdraw the policy first**, stop the engine, go Disabled | the same |
+| `reload`, or `SIGHUP` | nothing to reload; a control request is answered with the `check` report | converge | converge: the policy domain commits a PolicyEpoch (§10.5), **leaving the anchor untouched**; the engine domain runs the candidate switch of §9.4 |
+| `stop`, `SIGTERM`, `SIGINT` | exit cleanly with 0 | **withdraw the policy first**, stop the engine, exit 0 | the same |
 | `status`, `check` | read-only | read-only | read-only |
 | inotify: `flux.toml`, `template.json`, a `@file` list or `packages.list` changed — once the burst has settled | re-read at the next enable | converge | converge, as for `reload`; only the domain whose input changed has anything to do |
-| nl80211: connect, roam or disconnect | ignore | re-read the SSID set (§29.2); if it no longer pauses, converge | re-read the SSID set; if it now pauses, disarm, stop the engine, take Flux out of the kernel, go Inactive (§29.5); otherwise no action |
-| pidfd: engine exited | should not occur | record, restart with backoff | **disarm first**, restart with backoff, new generation |
+| nl80211: connect, roam or disconnect | ignore | re-read the SSID set (§29.2); if it now pauses, **withdraw the policy**; if it no longer pauses, converge | re-read the SSID set; if it now pauses, **withdraw the policy first**, stop the engine, go Inactive (§29.5); otherwise no action |
+| pidfd: engine exited | should not occur | record, restart with backoff | go Inactive, restart with backoff, new generation. **Nothing is withdrawn**: what the policy sends to the proxy is held until then (§2.2) |
 | timerfd: backoff expired | — | converge | converge |
 | timerfd: readiness backoff | — | re-arm SOCK_DIAG ProbeReady | same |
 | rtnetlink: anything | **not in this table** | **not in this table** | **not in this table** |
@@ -3475,7 +3813,8 @@ telling apart: `Inactive` is `Inactive`, `Activating` (an engine candidate is
 in flight) or `Paused` (`[ssid]`), and `Disabled` is preceded by `Stopping`
 while the engine is still leaving. A `reload` that arrives while a candidate
 is in flight stays queued behind it; an `enable` that arrives while the engine
-is still leaving is honoured when it has left.
+is still leaving is honoured when it has left. A policy can be in force in
+`Inactive`, `Activating` and `Active`, and in no other phase.
 
 **The network is not an event of this machine.** A link, an address, a route or
 a rule changing never changes the phase and is never planned: the data plane
@@ -3490,11 +3829,15 @@ about the network, so "what changed" is not a question anybody has to answer.
 
 **Three invariants:**
 
-1. **The only way into `Active`** is arming, §8.7 step 6, after the listeners
-   are registered, and **the first action on leaving `Active`** is always
-   disarming. There is no other path in either direction, which is what lets
-   every other rule reason about arming without enumerating cases. Host tests
-   assert both over the whole table.
+1. **A policy leaves the kernel for a reason the configuration gives, and for
+   no other.** `Withdraw` is the first command of every step that leaves the
+   three phases in which a policy can be in force, it is asked for by exactly
+   three stimuli — the switch going off, `stop`, and an `[ssid]` pause — and
+   by no other cell of the table. In particular the engine exiting, a
+   candidate failing and a backoff expiring never ask for it. Host tests
+   assert all three statements over the whole table. **The only way into
+   `Active`** is an engine generation's listeners being registered while the
+   capture routes are in place (§8.7 step 5); no stimulus jumps there.
 2. **A policy transaction never changes the top-level state** (§10.5, D5), and
    neither does a network change. Only the switch, an `[ssid]` pause, an engine
    generation switch, or the engine exiting leaves `Active`.
@@ -3594,8 +3937,11 @@ the group.
   them before the engine ever sees the file; Flux reaches the same place by
   refusing to hand sing-box a file it will reject, and saying which groups are
   waiting and that `nodes.sources` supplies the missing nodes.
-  Cold start therefore stays `Inactive` and Direct, with the reason stated,
-  rather than entering a crash-restart loop (§23.1).
+  Cold start therefore stays `Inactive`, with the reason stated, rather than
+  entering a crash-restart loop (§23.1). The policy is in force all the same
+  (§8.7), so what it sends to the proxy is held until there is a node: a
+  configuration that selects apps and gives them no proxy is obeyed like any
+  other (§2.2).
 
 **Nodes that no group selects are a warning, not an error** (`nodes_unreferenced`).
 The configuration is valid and the user may mean it, but every selected app

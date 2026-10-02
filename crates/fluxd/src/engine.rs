@@ -262,6 +262,8 @@ pub struct EngineChild {
     /// Inodes of the four listeners, in slot order, once readiness has proven
     /// this process owns all of them. What the steering program is given.
     pub listeners: Option<[u32; 4]>,
+    /// Whether the steering program has been given them.
+    pub registered: bool,
 }
 
 /// Why an engine operation failed. `token()` yields the stable §24.2
@@ -638,8 +640,9 @@ fn pipe2_cloexec() -> io::Result<(OwnedFd, OwnedFd)> {
 ///
 /// `PDEATHSIG` is `SIGKILL`, not `SIGTERM`: after an abnormal fluxd death
 /// nobody is left to run a graceful deadline, and the engine owns no kernel
-/// state that needs cleanup — its listeners vanishing immediately is exactly
-/// the fail-open behaviour §2.2.1 wants.
+/// state that needs cleanup. Its listeners vanish at once; the capture routes
+/// went with the daemon's anchor, and what the policy sent to the proxy meets
+/// the floor (§8.8).
 pub fn spawn(
     spec: &EngineSpec,
     effective: &Path,
@@ -777,6 +780,7 @@ pub fn spawn(
         spawned_at: Instant::now(),
         sockets_verified: 0,
         listeners: None,
+        registered: false,
     })
 }
 

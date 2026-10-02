@@ -11,8 +11,11 @@
 //! The network is not a Stimulus: the data plane reconciles itself on every
 //! rtnetlink event, in any phase.
 //!
-//! Capture is armed only after the policy is in force and the engine's four
-//! verified listeners are registered with the steering program.
+//! A policy is put in force as soon as one has been read: before the engine
+//! is started, and whatever becomes of the engine afterwards. An engine
+//! generation is committed when its four verified listeners are registered
+//! with the steering program; until then, and whenever no generation is
+//! committed, what the policy sends to the proxy is held, not released.
 //!
 //! Convergence is non-reentrant by construction: the loop is single-threaded,
 //! while each engine transaction advances one fd/timer event at a time. Later
@@ -45,6 +48,7 @@ use flux_core::config::{FluxConfig, ListMode, NodeConfig};
 use flux_core::control_wire::PolicyCounts;
 use flux_core::control_wire::{
     counter_hints, Counters, EngineStatus, Request, Response, RootManagerStatus, SsidStatus, State,
+    Traffic,
 };
 use flux_core::engine_config::{self, MAX_ENGINE_CONFIG_BYTES};
 use flux_core::runtime::{
@@ -128,9 +132,9 @@ struct Reactor {
     next_control_token: u64,
     engine: Option<EngineChild>,
     engine_transaction: Option<EngineTransaction>,
-    /// A socket-ready child whose listeners are being registered and armed.
-    /// Set and cleared within one event; it marks which transaction a
-    /// failure in between belongs to.
+    /// A socket-ready child whose listeners are being registered. Set and
+    /// cleared within one event; it marks which transaction a failure in
+    /// between belongs to.
     activation_role: Option<WaitRole>,
     /// SOCK_DIAG ProbeReady while Waiting. Dropped on promote, fail, or cancel.
     diag_probe: Option<ProbeReady>,
@@ -175,8 +179,8 @@ struct Reactor {
     /// size. The pinned engine build assumes 4 KiB pages (§25).
     bad_page_size: Option<i64>,
     /// This process is not in the network namespace Android's apps run in
-    /// (§3.9). Rules, the anchor and the listeners would be somewhere no app
-    /// can reach.
+    /// (§3.9). Rules, the floor, the anchor and the listeners would be
+    /// somewhere no app can reach.
     foreign_netns: bool,
     /// Root manager identity supplied by the sole boot entry, `service.sh`.
     root_manager: RootManagerStatus,
@@ -511,10 +515,27 @@ impl Reactor {
             shutdown: self.shutdown_requested,
             ssid_paused: self.ssid_paused,
             engine_present: self.engine.is_some(),
-            capture_armed: self.dataplane.status().active,
+            steering: self.steering(),
             awaiting_commit: self.activation_role.is_some(),
             convergence_busy: self.convergence_busy(),
         }
+    }
+
+    /// Whether selected flows reach the engine: the capture routes hang on
+    /// the anchor and this child's listeners are in the steering map.
+    fn steering(&self) -> bool {
+        self.dataplane.status().armed && self.engine.as_ref().is_some_and(|child| child.registered)
+    }
+
+    /// What becomes of the selected apps' traffic right now.
+    fn traffic(&self) -> Traffic {
+        let dataplane = self.dataplane.status();
+        Traffic::of(
+            self.committed_view().state,
+            dataplane.in_force,
+            dataplane.selected,
+            &dataplane.uplinks,
+        )
     }
 
     fn phase(&self) -> Phase {
@@ -585,8 +606,8 @@ impl Reactor {
         self.settled = self.phase();
     }
 
-    /// Each tail withdraws capture before it touches the engine, which is
-    /// what the table's leading `Disarm` asks for.
+    /// Each tail takes the policy out of the kernel before it touches the
+    /// engine, which is what the table's leading `Withdraw` asks for.
     fn execute(&mut self, step: Step, reason: &str) {
         if step.asks(Command::Exit) {
             self.request_shutdown(reason);
@@ -631,7 +652,16 @@ impl Reactor {
             DisplayKind::Stopping => "🤔 [STOPPING] 正在停止".into(),
             DisplayKind::Stopped => "😴 [STOPPED] 已停用".into(),
             DisplayKind::Paused => "😴 [PAUSED] 当前 Wi-Fi 不符合启用条件".into(),
-            DisplayKind::Failed => format!("🤯 [FAILED] {}", error.expect("Failed implies token")),
+            DisplayKind::Failed => {
+                let token = error.expect("Failed implies token");
+                // A failure with a policy in force is not a failure to
+                // proxy quietly: the selected apps have no route.
+                if self.traffic() == Traffic::Held {
+                    format!("🤯 [FAILED] {token} · 选中的应用已断网")
+                } else {
+                    format!("🤯 [FAILED] {token}")
+                }
+            }
             DisplayKind::Starting => "🤔 [STARTING] 正在应用配置".into(),
             DisplayKind::Running => {
                 let child = self.engine.as_ref().expect("Running implies engine");
@@ -663,12 +693,13 @@ impl Reactor {
         }
         self.logger.log(&format!("shutting down ({why})"));
         self.shutdown_requested = true;
-        // A clean exit leaves nothing of Flux in the kernel. Only a killed
-        // daemon leaves rules behind, and those are inert without it.
-        self.dataplane.converge(false);
-        if let Some(error) = self.dataplane.status().error.clone() {
-            self.logger
-                .log(&format!("cannot withdraw capture during shutdown: {error}"));
+        // Being told to stop is a reason to let the policy go, so a clean
+        // exit leaves nothing of Flux in the kernel. A daemon that is killed
+        // leaves its rules and its floor, and that is on purpose.
+        if let Err(error) = self.dataplane.withdraw() {
+            self.logger.log(&format!(
+                "cannot take the policy out of the kernel during shutdown: {error}"
+            ));
         }
         disarm_timer(&self.subscription_timer);
         self.engine_cancel_requested = true;
@@ -1364,22 +1395,16 @@ impl Reactor {
     }
 
     fn handle_engine_exit(&mut self) {
+        // Nothing is taken out of the kernel here. The dead engine's sockets
+        // left the steering map when they closed, so until a generation is
+        // registered again a selected flow is delivered to nobody.
         let phase = self.settled;
         let step = step(phase, Stimulus::EngineExited);
         match step {
             None => self
                 .logger
                 .log(&format!("ignoring unexpected EngineExited in {phase:?}")),
-            Some(step) => {
-                self.settled = step.phase;
-                if step.asks(Command::Disarm) {
-                    if let Err(error) = self.dataplane.publish_inactive() {
-                        self.logger.log(&format!(
-                            "cannot withdraw capture after engine exit: {error}"
-                        ));
-                    }
-                }
-            }
+            Some(step) => self.settled = step.phase,
         }
         let restart = step.is_some_and(|step| step.asks(Command::RestartEngine));
         let Some(mut child) = self.engine.take() else {
@@ -1484,15 +1509,15 @@ impl Reactor {
         self.engine_line.clear();
     }
 
-    /// Registers the running engine's listeners and arms capture, unless
-    /// capture is already armed for it.
-    fn arm_capture(&mut self) {
-        if self.activation_role.is_none() && self.dataplane.status().active {
-            return;
-        }
+    /// Hands the running engine's listeners to the steering program, unless
+    /// this child's are there already.
+    fn register_engine(&mut self) {
         let Some(child) = self.engine.as_ref() else {
             return;
         };
+        if self.activation_role.is_none() && child.registered {
+            return;
+        }
         let registered = match child.listeners {
             Some(inodes) => {
                 self.dataplane
@@ -1504,12 +1529,18 @@ impl Reactor {
             }),
         };
         match registered {
-            Ok(()) => self.finish_active_publication(),
-            Err(error) => self.fail_active_publication("listener registration", error),
+            Ok(()) => {
+                if let Some(child) = self.engine.as_mut() {
+                    child.registered = true;
+                }
+                self.finish_activation();
+            }
+            Err(error) => self.fail_activation("listener registration", error),
         }
     }
 
-    fn finish_active_publication(&mut self) {
+    /// Commits the generation whose listeners were just registered.
+    fn finish_activation(&mut self) {
         let candidate_generation = match self.activation_role.as_ref() {
             Some(WaitRole::Candidate(plan)) => Some(plan.generation),
             _ => None,
@@ -1536,16 +1567,12 @@ impl Reactor {
                 return;
             }
         }
-        if let Err(error) = self.dataplane.publish_active() {
-            self.fail_active_publication("arming capture", error);
-            return;
-        }
         let Some(child) = self.engine.as_ref() else {
             let error = crate::dataplane::DataplaneError {
                 code: "engine_not_ready".to_string(),
-                detail: "capture was armed without a supervised engine child".to_string(),
+                detail: "listeners were registered without a supervised engine child".to_string(),
             };
-            self.fail_active_publication("activation commit", error);
+            self.fail_activation("activation commit", error);
             return;
         };
         self.generations.commit(child.params.generation);
@@ -1558,7 +1585,7 @@ impl Reactor {
                 self.last_error = None;
                 self.last_error_detail = None;
                 self.logger.log(&format!(
-                    "generation {}: policy in force, 4/4 listeners registered; capture armed",
+                    "generation {}: 4/4 listeners registered; selected flows are proxied",
                     child.params.generation
                 ));
             }
@@ -1566,13 +1593,13 @@ impl Reactor {
                 self.last_error = Some(candidate_error.token());
                 self.last_error_detail = candidate_error.detail();
                 self.logger.log(&format!(
-                    "generation {}: old generation recovered; capture armed",
+                    "generation {}: old generation recovered; selected flows are proxied",
                     child.params.generation
                 ));
             }
             None => {
                 self.logger.log(&format!(
-                    "generation {}: capture re-armed",
+                    "generation {}: listeners registered again",
                     child.params.generation
                 ));
             }
@@ -1586,16 +1613,14 @@ impl Reactor {
         }
     }
 
-    fn fail_active_publication(
-        &mut self,
-        operation: &str,
-        error: crate::dataplane::DataplaneError,
-    ) {
+    fn fail_activation(&mut self, operation: &str, error: crate::dataplane::DataplaneError) {
         let detail = format!("{operation} failed: {error}");
         let engine_error = EngineError::Io(io::Error::other(detail.clone()));
         self.record_dataplane_error(operation, error);
         let Some(role) = self.activation_role.take() else {
-            let _ = self.dataplane.publish_inactive();
+            // The engine stays, unregistered, and what it should receive
+            // stays held. The ordinary policy retry tries again.
+            self.queue_policy_retry();
             return;
         };
         let Some(child) = self.engine.take() else {
@@ -1620,6 +1645,22 @@ impl Reactor {
         self.last_error = Some(error.code);
         self.last_error_detail = Some(error.detail);
         self.dataplane_error_active = true;
+    }
+
+    fn clear_dataplane_error(&mut self) {
+        if self.dataplane_error_active {
+            self.last_error = None;
+            self.last_error_detail = None;
+            self.dataplane_error_active = false;
+        }
+    }
+
+    /// Takes the policy out of the kernel, for one of the reasons the
+    /// configuration gives.
+    fn withdraw_policy(&mut self, context: &str) {
+        if let Err(error) = self.dataplane.withdraw() {
+            self.logger.log(&format!("{context}: {error}"));
+        }
     }
 
     /// Reconciles the disable switch, the policy domain and the engine domain.
@@ -1649,13 +1690,9 @@ impl Reactor {
             return;
         }
 
-        if let Some(page_size) = self.bad_page_size {
-            // §25: the pinned engine binary assumes 4 KiB pages. Halt in
-            // Inactive; status explains.
-            self.last_error = Some(format!("unsupported_page_size:{page_size}"));
-            return;
-        }
         if self.foreign_netns {
+            // Nothing written from here would be where the apps are, so
+            // there is no policy this process could put in force (§3.9).
             self.last_error = Some("netns_mismatch".to_string());
             self.last_error_detail = Some(
                 "fluxd is not in the initial network namespace; a mount namespace is not one"
@@ -1680,8 +1717,9 @@ impl Reactor {
 
         let engine_busy = self.convergence_busy();
         let need_start = !engine_busy && self.engine.is_none();
-        let want_engine =
-            !engine_busy && (need_start || self.reload_requested || self.engine_config_changed);
+        let want_engine = self.bad_page_size.is_none()
+            && !engine_busy
+            && (need_start || self.reload_requested || self.engine_config_changed);
         let want_policy =
             self.current_policy.is_none() || self.reload_requested || self.policy_changed;
 
@@ -1690,10 +1728,7 @@ impl Reactor {
             && !self.reload_requested
             && !self.policy_changed
             && !self.engine_config_changed;
-        let was_active = self.dataplane.status().active
-            && self.engine.is_some()
-            && self.activation_role.is_none()
-            && !self.ssid_paused;
+        let was_active = self.steering() && self.activation_role.is_none() && !self.ssid_paused;
         let mut candidate_policy = if want_policy {
             match self.read_policy_config() {
                 Ok(candidate) => Some(candidate),
@@ -1836,31 +1871,45 @@ impl Reactor {
             return;
         }
 
-        if !engine_busy && self.engine.is_none() && candidate_user.is_none() {
-            // Cold invalid input leaves nothing in the kernel (§8.7).
-            self.dataplane.converge(false);
+        // The policy goes in force before the engine is thought about, and
+        // stays there whatever becomes of the engine: from here on, a flow it
+        // sends to the proxy is proxied or does not leave (§8.7).
+        let adopted = candidate_policy.is_some();
+        if let Some(policy) = candidate_policy {
+            self.logger.configure(policy.flux.log);
+            self.current_policy = Some(policy);
+            self.clear_policy_error();
+            self.configure_subscription(subscription_url_changed);
+            self.refresh_config_warnings();
+        }
+        let Some(desired) = self
+            .current_policy
+            .as_ref()
+            .map(|policy| policy.desired.clone())
+        else {
+            // No configuration has ever been read, so there is nothing to
+            // hold the kernel to. Flux stays out of it and says why (§8.7).
+            self.withdraw_policy("data-plane teardown");
             self.reload_requested = false;
             self.engine_config_changed = false;
             return;
-        }
-
-        self.dataplane.converge(true);
-        if let Some(error) = self.dataplane.status().error.clone() {
-            self.logger
-                .log(&format!("data-plane convergence blocked: {error}"));
-            self.last_error = Some(error.code.clone());
-            self.last_error_detail = Some(error.detail.clone());
-            self.dataplane_error_active = true;
-            if self.engine.is_some() || self.engine_transaction.is_some() {
-                self.engine_cancel_requested = true;
-                self.cancel_engine_work();
+        };
+        // A candidate that was rejected leaves the policy before it in force,
+        // and after a pause or a stop that policy has to be put back.
+        if adopted || !self.dataplane.status().in_force {
+            match self.dataplane.enforce(&desired) {
+                Ok(()) => {
+                    self.policy_retry_available = true;
+                    self.clear_dataplane_error();
+                }
+                Err(error) => {
+                    self.queue_policy_retry();
+                    self.record_dataplane_error("putting the policy in force", error);
+                }
             }
-            return;
         }
-        if self.dataplane_error_active {
-            self.last_error = None;
-            self.last_error_detail = None;
-            self.dataplane_error_active = false;
+        if self.subscription.schedule.is_none() {
+            self.configure_subscription(false);
         }
 
         if want_engine
@@ -1873,28 +1922,18 @@ impl Reactor {
         {
             self.subscription.pending = None;
         }
-        if let Some(policy) = candidate_policy {
-            match self.dataplane.apply_policy(&policy.desired) {
-                Ok(()) => {
-                    self.logger.configure(policy.flux.log);
-                    self.current_policy = Some(policy);
-                    self.policy_retry_available = true;
-                    self.clear_policy_error();
-                    self.configure_subscription(subscription_url_changed);
-                    self.refresh_config_warnings();
-                }
-                Err(error) => {
-                    self.set_policy_error(error.code.clone(), Some(error.detail.clone()));
-                    self.queue_policy_retry();
-                    self.record_dataplane_error("policy convergence", error);
-                    if self.current_policy.is_none() {
-                        candidate_user = None;
-                    }
-                }
-            }
+
+        if let Some(page_size) = self.bad_page_size {
+            // §25: the pinned engine binary assumes 4 KiB pages. The policy
+            // is in force and nothing here can serve it; status explains.
+            self.last_error = Some(format!("unsupported_page_size:{page_size}"));
+            return;
         }
-        if self.subscription.schedule.is_none() && self.current_policy.is_some() {
-            self.configure_subscription(false);
+        if !self.dataplane.status().armed && self.engine.is_none() && !engine_busy {
+            // What is in force is the floor alone: without the steering
+            // program or the anchor an engine would be started to receive
+            // nothing. The retry that arms the data plane comes back here.
+            return;
         }
 
         if engine_busy {
@@ -1926,8 +1965,9 @@ impl Reactor {
             } else {
                 self.subscription.pending = None;
             }
-            // Arms capture if a running engine is not armed yet.
-            self.arm_capture();
+            // Registers a running engine whose listeners are not in the
+            // steering map yet.
+            self.register_engine();
             return;
         }
         let Some(user) = candidate_user else {
@@ -1947,10 +1987,7 @@ impl Reactor {
     /// and preserves a complete authority-file recomputation for the next
     /// activation.
     fn deactivate_runtime(&mut self) {
-        self.dataplane.converge(false);
-        if let Some(error) = self.dataplane.status().error.clone() {
-            self.logger.log(&format!("data-plane teardown: {error}"));
-        }
+        self.withdraw_policy("data-plane teardown");
         self.engine_cancel_requested = true;
         self.cancel_engine_work();
         self.reload_requested = true;
@@ -2134,19 +2171,10 @@ impl Reactor {
                         let _ = fs::remove_file(&plan.candidate);
                         self.finish_cancelled();
                     } else if let Some(child) = self.engine.take() {
-                        if let Err(error) = self.dataplane.publish_inactive() {
-                            self.logger.log(&format!(
-                                "generation {}: cannot withdraw capture before switch: {error}",
-                                plan.generation
-                            ));
-                            let _ = fs::remove_file(&plan.candidate);
-                            self.engine = Some(child);
-                            self.finish_transaction_error(
-                                EngineError::Io(io::Error::other(error.to_string())),
-                                None,
-                            );
-                            return;
-                        }
+                        // The policy stays in force across the switch. The
+                        // old generation's listeners leave the steering map
+                        // as it closes them; until the candidate's are
+                        // registered a selected flow is held, not released.
                         plan.old = Some(OldGeneration {
                             params: child.params,
                             effective: child.effective.clone(),
@@ -2531,7 +2559,7 @@ impl Reactor {
         self.engine = Some(child);
         self.activation_role = Some(role);
         self.engine_cancel_requested = false;
-        self.arm_capture();
+        self.register_engine();
     }
 
     fn begin_candidate_failure(&mut self, mut plan: SwitchPlan, error: EngineError) {
@@ -3492,6 +3520,10 @@ impl Reactor {
                         .to_string(),
                 );
             }
+            if let Some(policy) = self.current_policy.as_ref() {
+                self.config_warnings
+                    .extend(checks::private_space_warning(&policy.flux, user));
+            }
         }
     }
 
@@ -3587,6 +3619,7 @@ impl Reactor {
             }
         };
         let hints = counter_hints(state, &counters);
+        let traffic = self.traffic();
 
         let dataplane = self.dataplane.status();
         let policy = PolicyCounts {
@@ -3605,6 +3638,7 @@ impl Reactor {
             ok,
             version: flux_core::VERSION.to_string(),
             state,
+            traffic,
             generation: self.generations.committed(),
             backoff_seconds: self.backoff_seconds(),
             root_manager: self.root_manager.clone(),

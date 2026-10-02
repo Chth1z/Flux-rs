@@ -9,8 +9,9 @@ to check it against a kernel, never to state it.
 | `observe.sh` | Describes a device: kernel config, policy routing, netfilter on the loopback hop, links, BPF already attached, DNS posture | **no** |
 | `build-android.sh` | Cross-builds `fluxd` and the two device suites into `scratch/device/` | build host only |
 | `device-suites.sh` | Runs `plane` and `daemon_device` on a device | **yes** — see its header |
-| `device-measure.sh` | Measures the installed daemon: idle wakeups and what causes them, its inotify watches, whom Android charges for proxied bytes, the class of each network's resolvers, what the module switch leaves in the kernel | only its `switch` subcommand |
+| `device-measure.sh` | Measures the installed daemon: idle wakeups and what causes them, its inotify watches, whom Android charges for proxied bytes, the class of each network's resolvers, what the module switch leaves in the kernel, what a selected flow gets while the engine or the daemon is dead | only its `switch`, `hold` and `orphan` subcommands |
 | `route-admit-prove.c` | The falsification probe that preceded the data plane: every mechanism it relies on, exercised with objects of its own | yes — see its header |
+| `netns/` | Kernel-table experiments that need no device: the floor under a capture route, a forwarded neighbour, replies to an inbound connection. `netns/run.sh` reproduces a results file | **no** — each runs in a network namespace of its own, as root |
 | `tether-forward-observe.sh`, `tether-forward-snap.sh` | Hotspot inventory: is a downstream up, do forwarded packets pass `FORWARD` | **no** |
 
 The harnesses of the two earlier data planes — the TC/veth probes `q1` to
@@ -26,9 +27,11 @@ They are the same two test binaries a Linux host runs, built for Android
 - **`plane`** drives the data plane directly and plays both ends. A forked
   child is the engine — four transparent listeners that report who each flow
   came from and where it was going — and other forked children are apps that
-  take a UID and connect. What it asserts is what the kernel did: capture and
-  every boundary of it, policy edits, a large destination list, arming and
-  disarming, a dead engine, a killed daemon.
+  take a UID and connect. What it asserts is what the kernel did and what it
+  says it would do: a policy in force before any engine, capture and every
+  boundary of it, name lookups, policy edits, a large destination list, the
+  uplink changing and the anchor deleted underneath, the engine replaced,
+  withdrawal, a killed daemon and the sweep of what it left.
 - **`daemon_device`** runs the real `fluxd daemon` with the official sing-box
   installed on the device, through enable, traffic, reload, engine death and
   stop.
@@ -72,8 +75,10 @@ device:
 | `idle [SECONDS]` | §14.2 — an idle daemon is never scheduled. Counts the reactor's context switches, rtnetlink events and log lines, and lists what was written into `/data/system` meanwhile, which is what woke it before §11.3 rule 5 |
 | `watches` | §11.3 — the inotify instance watches `packages.list` itself, and this filesystem reports a rename over a watched file on the replaced inode |
 | `account UID` | §2.2.3(4) — run before and after a transfer of a few hundred kilobytes by a selected UID: the bytes land on (uid 0, uplink) and (the UID, `lo`). A larger transfer makes Android poll and clear these maps mid-measurement |
-| `dns` | §1.3.3 — whether a network's resolver is at a reserved address, in which case a selected app's system DNS is direct there |
+| `dns` | §1.3.3 — the class of each network's resolvers. Only a link-local or loopback resolver is out of reach now; a private one marks the networks on which a selected app's lookups used to be direct and should now return the engine's answers |
 | `switch` | §8.7 — **changes state**: disables and enables through the module switch, listing Flux's rules, routes, anchor, link and engine at each step |
+| `hold` | §2.2.2, §9.4 — **changes state**: kills the engine and follows the kernel's objects and what a selected flow is answered until the next generation is up. Nothing of Flux's may move, and the flow must not leave |
+| `orphan` | §8.8 — **changes state**: kills the reactor and shows what it leaves in force until its supervisor has started another: the floor, and no route for a selected flow |
 
 ```bash
 adb push tools/phase0/device-measure.sh /data/local/tmp/flux-suites/
@@ -152,6 +157,9 @@ Worth knowing before writing the next probe:
 question. They are the raw evidence behind every "Measured" in the blueprint,
 kept so that a later claim can be checked against what was actually observed
 rather than what was remembered. Files older than 2026-10-01 describe a data
-plane that no longer exists; they stay because the history cites them.
+plane that no longer exists; they stay because the history cites them. A file
+named `…-netns-…` comes from a network namespace on a development host: it
+says which kernel, and it is evidence about the kernel's tables and the
+planner, never about a device.
 
 Findings that changed the design are in `docs/history/review-log.md`.

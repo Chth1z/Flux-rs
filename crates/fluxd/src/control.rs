@@ -404,6 +404,7 @@ mod tests {
             ok: true,
             version: flux_core::VERSION.to_string(),
             state: State::Inactive,
+            traffic: flux_core::control_wire::Traffic::Direct,
             generation: 0,
             backoff_seconds: 0,
             root_manager: RootManagerStatus::default(),

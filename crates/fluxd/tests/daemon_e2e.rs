@@ -10,18 +10,22 @@
 //! 2. A second `fluxd daemon` is rejected by the flock with a readable
 //!    reason naming the holder pid (exit criterion 3).
 //! 3. `fluxd disable` / `enable`: the state flips Disabled ⇄ Active, the
-//!    engine stops and restarts with a new generation.
-//! 4. `fluxd reload`: hot switch — generation grows, pid changes.
-//! 5. `SIGKILL` of the supervised engine freezes capture, exposes the
-//!    1/2-second crash backoff and recovers through fresh generations.
-//! 6. `SIGKILL` of the reactor leaves the supervisor alive; after its backoff,
+//!    engine stops and restarts with a new generation, and the selected
+//!    traffic goes direct and back.
+//! 4. A valid policy with an engine configuration that cannot start: the
+//!    policy is in force anyway, `traffic` is `held`, and the manager line
+//!    says the selected apps are offline.
+//! 5. `fluxd reload`: hot switch — generation grows, pid changes.
+//! 6. `SIGKILL` of the supervised engine holds the selected traffic, exposes
+//!    the 1/2-second crash backoff and recovers through fresh generations.
+//! 7. `SIGKILL` of the reactor leaves the supervisor alive; after its backoff,
 //!    a new reactor and engine answer `status`.
-//! 7. Policy-only hot updates preserve the generation and engine pid; an
+//! 8. Policy-only hot updates preserve the generation and engine pid; an
 //!    invalid policy remains reported across a successful engine update.
-//! 8. Overlapping reload clients wait until the queued transaction converges.
-//! 9. `fluxd bugreport`: a zip appears; no logcat entry by default; raw
-//!    configs never included (exit criterion 5).
-//! 10. `fluxd stop`: daemon exits cleanly, control socket removed, no
+//! 9. Overlapping reload clients wait until the queued transaction converges.
+//! 10. `fluxd bugreport`: a zip appears; no logcat entry by default; raw
+//!     configs never included (exit criterion 5).
+//! 11. `fluxd stop`: daemon exits cleanly, control socket removed, no
 //!     effective file left behind; `status` then fails with a clear message.
 //!
 //! On kernels without `udp_diag` (some sandboxes) the engine cannot verify
@@ -51,12 +55,15 @@ mod tests {
     use std::process::{Child, Command, Stdio};
     use std::time::{Duration, Instant};
 
-    use flux_core::control_wire::{Response, State};
+    use flux_core::control_wire::{Response, State, Traffic};
 
     const FLUXD: &str = env!("CARGO_BIN_EXE_fluxd");
 
     /// Stands in for a proxy credential inside template.json.
     const CONFIG_SENTINEL: &str = "credential-sentinel-7b2b";
+
+    /// The one app the fixture package database holds and `flux.toml` selects.
+    const SELECTED_PACKAGE: &str = "com.example.selected";
 
     struct Env {
         root: PathBuf,
@@ -81,6 +88,9 @@ mod tests {
                 // plane has its own root-only suite (`tests/plane.rs`); the
                 // spawned test binary normally lacks CAP_NET_ADMIN.
                 .env("FLUX_TEST_SKIP_DATAPLANE", "1")
+                // A host has no Android package database. Without one app
+                // to select there are no selected apps to hold or to proxy.
+                .env("FLUX_TEST_PACKAGES_LIST", self.root.join("packages.list"))
                 .stdin(Stdio::null())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped());
@@ -136,8 +146,21 @@ mod tests {
         .expect("template.json");
 
         std::fs::write(
+            root.join("packages.list"),
+            format!("{SELECTED_PACKAGE} 10123 0 /data/user/0/{SELECTED_PACKAGE} default 3003 0 0 1 @null\n"),
+        )
+        .unwrap();
+        std::fs::write(
             root.join("config/flux.toml"),
-            "[apps]\nmode = 'whitelist'\n",
+            format!("[apps]\nmode = 'whitelist'\nlist = ['{SELECTED_PACKAGE}']\n"),
+        )
+        .unwrap();
+
+        // The manager's file: the daemon rewrites its description line and
+        // leaves everything else alone.
+        std::fs::write(
+            root.join("module.prop"),
+            "id=Flux-rs\nname=Flux-rs\nversion=test\nversionCode=1\nauthor=test\ndescription=fixture\n",
         )
         .unwrap();
 
@@ -150,6 +173,7 @@ mod tests {
             scenario_status_and_cold_start(&env, full);
             scenario_second_instance_rejected(&env, daemon.id());
             scenario_disable_enable(&env, full);
+            scenario_held_without_an_engine(&env, full);
             if full {
                 scenario_reload_hot_switch(&env);
                 scenario_engine_crash_backoff(&env);
@@ -217,6 +241,16 @@ mod tests {
             "a run without a data plane must say so (§17.5 criterion 4): {:?}",
             response.warnings
         );
+        // The policy was valid, so it is in force either way: proxied with an
+        // engine, held without one. Never direct.
+        assert_eq!(
+            response.traffic,
+            if full {
+                Traffic::Proxied
+            } else {
+                Traffic::Held
+            }
+        );
         if full {
             assert!(response.engine.running, "engine must be running");
             assert_eq!(response.engine.sockets_verified, 4, "4/4 sockets");
@@ -248,7 +282,16 @@ mod tests {
             stdout.contains(&format!("state:      {expected:?}")),
             "{stdout}"
         );
+        assert!(
+            stdout.contains(if full {
+                "traffic:    proxied"
+            } else {
+                "traffic:    held"
+            }),
+            "{stdout}"
+        );
         assert!(stdout.contains("warning:"), "{stdout}");
+        wait_prop(env, if full { "[RUNNING]" } else { "[FAILED]" });
     }
 
     fn scenario_second_instance_rejected(env: &Env, supervisor_pid: u32) {
@@ -275,8 +318,10 @@ mod tests {
         assert_eq!(code, 0, "disable: {stderr}");
         let response = env.status();
         assert_eq!(response.state, State::Disabled);
+        assert_eq!(response.traffic, Traffic::Direct, "disabled => direct");
         assert!(!response.engine.running, "disabled => engine stopped");
         assert!(env.root.join("disable").exists(), "the C9 switch file");
+        wait_prop(env, "[STOPPED]");
 
         let (code, _, stderr) = env.run(&["enable"]);
         assert_eq!(code, 0, "enable: {stderr}");
@@ -293,11 +338,67 @@ mod tests {
             if full { State::Active } else { State::Inactive }
         );
         assert!(!env.root.join("disable").exists());
+        assert_eq!(
+            response.traffic,
+            if full {
+                Traffic::Proxied
+            } else {
+                Traffic::Held
+            }
+        );
         if full {
             assert!(response.engine.running, "enable => engine restarted");
             assert!(response.generation >= 2, "a fresh generation after enable");
         }
         println!("PASS disable/enable flips the switch file and the engine");
+    }
+
+    /// A policy is in force from the moment it has been read, whatever
+    /// becomes of the engine. With a valid `flux.toml` and an engine
+    /// configuration that cannot start, the selected apps are held, and both
+    /// `status` and the manager line say so.
+    fn scenario_held_without_an_engine(env: &Env, full: bool) {
+        let template = env.root.join("config/template.json");
+        let good = std::fs::read(&template).expect("template.json");
+
+        let (code, _, stderr) = env.run(&["disable"]);
+        assert_eq!(code, 0, "disable: {stderr}");
+        std::fs::write(&template, "{ this is not an engine configuration").expect("break");
+        let (code, _, stderr) = env.run(&["enable"]);
+        assert_eq!(code, 0, "enable persists the switch: {stderr}");
+
+        let held = wait_status(env, Duration::from_secs(10), |response| {
+            response.last_error.as_deref() == Some("engine_config_invalid")
+        });
+        assert_eq!(held.state, State::Inactive);
+        assert!(!held.engine.running);
+        assert_eq!(
+            held.traffic,
+            Traffic::Held,
+            "a valid policy is in force without an engine"
+        );
+        let line = wait_prop(env, "[FAILED] engine_config_invalid");
+        assert!(
+            line.ends_with("选中的应用已断网"),
+            "the manager line must say the selected apps are offline: {line}"
+        );
+        let (_, stdout, _) = env.run(&["status"]);
+        assert!(stdout.contains("traffic:    held"), "{stdout}");
+
+        // Repairing the file is noticed by itself, and the same policy that
+        // held the apps is the one that now proxies them.
+        std::fs::write(&template, good).expect("repair");
+        let repaired = wait_status(env, Duration::from_secs(15), |response| {
+            response.last_error.as_deref() != Some("engine_config_invalid")
+                && (!full || response.state == State::Active)
+        });
+        if full {
+            assert_eq!(repaired.traffic, Traffic::Proxied);
+            wait_prop(env, "[RUNNING]");
+        } else {
+            assert_eq!(repaired.traffic, Traffic::Held);
+        }
+        println!("PASS a policy in force without an engine holds the selected apps");
     }
 
     fn scenario_reload_hot_switch(env: &Env) {
@@ -370,6 +471,11 @@ mod tests {
             assert_eq!(
                 inactive.generation, generation,
                 "no unverified generation may be reported during backoff"
+            );
+            assert_eq!(
+                inactive.traffic,
+                Traffic::Held,
+                "a dead engine takes nothing out of force"
             );
 
             previous = wait_status(env, Duration::from_secs(10), |response| {
@@ -988,6 +1094,33 @@ mod tests {
                 path.display()
             );
             std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    /// Waits until the description line the daemon mirrors into the manager's
+    /// `module.prop` contains `needle`, and returns that line.
+    fn wait_prop(env: &Env, needle: &str) -> String {
+        let path = env.root.join("module.prop");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let prop = std::fs::read_to_string(&path).unwrap_or_default();
+            let line = prop
+                .lines()
+                .find(|line| line.starts_with("description="))
+                .unwrap_or_default()
+                .to_string();
+            if line.contains(needle) {
+                assert!(
+                    prop.starts_with("id=Flux-rs\nname=Flux-rs\n"),
+                    "every other key is left alone: {prop}"
+                );
+                return line;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "module.prop never showed {needle}: {line}"
+            );
+            std::thread::sleep(Duration::from_millis(100));
         }
     }
 

@@ -23,11 +23,55 @@ pub enum State {
     /// The `disable` file is present; nothing of Flux is in the kernel and
     /// the engine is stopped.
     Disabled,
-    /// Enabled but not capturing, e.g. starting up or blocked by an error.
+    /// Enabled and no engine generation is committed: starting up, switching,
+    /// blocked by an error, paused by `[ssid]` or stopping. [`Traffic`] says
+    /// what that means for the selected apps.
     Inactive,
     /// The engine generation is committed: its listeners are registered and
     /// the capture routes are installed.
     Active,
+}
+
+/// What becomes of the selected apps' traffic right now (blueprint §24.1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Traffic {
+    /// Flux is not in the path: Android answers, as if it were not installed.
+    #[default]
+    Direct,
+    /// A policy is in force and no engine is receiving. What the policy
+    /// sends to the proxy has no route until one is.
+    Held,
+    /// A committed engine generation is receiving it.
+    Proxied,
+}
+
+impl Traffic {
+    /// The projection from the lifecycle state, whether a policy is in
+    /// force, how many UIDs it selects, and the uplinks the kernel reported.
+    ///
+    /// A policy that selects nobody sends nothing to the proxy, and
+    /// `[capture]` can switch every network the device is on off. Both are
+    /// direct by configuration whatever the lifecycle says.
+    pub fn of(state: State, in_force: bool, selected: u32, uplinks: &[UplinkStatus]) -> Self {
+        let switched_off = !uplinks.is_empty() && uplinks.iter().all(|uplink| !uplink.admitted);
+        if !in_force || selected == 0 || switched_off {
+            Self::Direct
+        } else if state == State::Active {
+            Self::Proxied
+        } else {
+            Self::Held
+        }
+    }
+
+    /// The wire spelling.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Direct => "direct",
+            Self::Held => "held",
+            Self::Proxied => "proxied",
+        }
+    }
 }
 
 /// A command from a client to the daemon.
@@ -44,13 +88,14 @@ pub enum Request {
     Check,
     /// Persist enabled and try to activate.
     Enable,
-    /// Persist disabled, withdraw capture, and stop the engine.
+    /// Persist disabled, take the policy out of the kernel, and stop the
+    /// engine.
     Disable,
     /// Re-read configuration and converge.
     Reload,
     /// Fetch the configured subscription once and rotate only if output changes.
     Subscribe,
-    /// Withdraw capture, stop the engine, and exit zero.
+    /// Take the policy out of the kernel, stop the engine, and exit zero.
     Stop,
 }
 
@@ -261,6 +306,9 @@ pub struct Response {
     pub version: String,
     /// Top-level state.
     pub state: State,
+    /// What becomes of the selected apps' traffic in that state.
+    #[serde(default)]
+    pub traffic: Traffic,
     /// Current generation, 0 before the first activation.
     pub generation: u64,
     /// Whole seconds remaining before the next crash-recovery attempt; zero
@@ -346,6 +394,7 @@ mod tests {
             ok: true,
             version: "0.9.0".to_string(),
             state: State::Active,
+            traffic: Traffic::Proxied,
             generation: 7,
             backoff_seconds: 0,
             root_manager: RootManagerStatus {
@@ -401,6 +450,60 @@ mod tests {
         assert!(!line.contains('\n'), "a frame must be a single line");
         let back: Response = from_line(&line).expect("deserialise");
         assert_eq!(response, back);
+    }
+
+    #[test]
+    fn traffic_is_what_the_lifecycle_and_the_kernel_facts_add_up_to() {
+        let uplink = |admitted| UplinkStatus {
+            family: "ipv4".to_string(),
+            ifindex: 22,
+            name: "wlan0".to_string(),
+            class: "wifi".to_string(),
+            admitted,
+        };
+        // Nothing in force is direct, whatever the state.
+        for state in [State::Disabled, State::Inactive, State::Active] {
+            assert_eq!(
+                Traffic::of(state, false, 3, &[uplink(true)]),
+                Traffic::Direct
+            );
+            // A policy that selects nobody has nothing to proxy or to hold
+            // (§27.5).
+            assert_eq!(
+                Traffic::of(state, true, 0, &[uplink(true)]),
+                Traffic::Direct
+            );
+        }
+        // In force: proxied with a committed engine, held without one. No
+        // network at all is still "in force".
+        assert_eq!(
+            Traffic::of(State::Active, true, 3, &[uplink(true)]),
+            Traffic::Proxied
+        );
+        assert_eq!(
+            Traffic::of(State::Inactive, true, 3, &[uplink(true)]),
+            Traffic::Held
+        );
+        assert_eq!(Traffic::of(State::Inactive, true, 3, &[]), Traffic::Held);
+        // `[capture]` switched off every network the device is on.
+        assert_eq!(
+            Traffic::of(State::Active, true, 3, &[uplink(false), uplink(false)]),
+            Traffic::Direct
+        );
+        assert_eq!(
+            Traffic::of(State::Inactive, true, 3, &[uplink(false)]),
+            Traffic::Direct
+        );
+        assert_eq!(
+            Traffic::of(State::Active, true, 3, &[uplink(false), uplink(true)]),
+            Traffic::Proxied
+        );
+
+        assert_eq!(to_line(&Traffic::Held).unwrap(), r#""held""#);
+        assert_eq!(Traffic::Proxied.as_str(), "proxied");
+        // A reply from a daemon that does not know the field reads as the
+        // one value that promises nothing.
+        assert_eq!(Traffic::default(), Traffic::Direct);
     }
 
     #[test]

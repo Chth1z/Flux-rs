@@ -322,6 +322,24 @@ pub fn has_dns_hijack_rule(config: &Value) -> bool {
         .is_some_and(|rules| rules.iter().any(|rule| rule_action_is(rule, "hijack-dns")))
 }
 
+/// Whether any route rule speaks about private destinations.
+///
+/// A user who takes private address space off the direct list hands it to
+/// these rules. If none of them mentions it, it follows `route.final`, which
+/// is usually a proxy that cannot reach anybody's local network.
+pub fn has_private_rule(config: &Value) -> bool {
+    fn mentions(value: &Value) -> bool {
+        match value {
+            Value::Object(object) => {
+                object.contains_key("ip_is_private") || object.values().any(mentions)
+            }
+            Value::Array(items) => items.iter().any(mentions),
+            _ => false,
+        }
+    }
+    route_rules(config).is_some_and(|rules| rules.iter().any(mentions))
+}
+
 /// Whether the config has a `sniff` route action, which the shipped default
 /// must carry (blueprint §1.3.4, §9.6).
 pub fn has_sniff_rule(config: &Value) -> bool {
@@ -796,18 +814,44 @@ mod tests {
             ))
         );
 
-        // The IPv6 fakeip range must stay out of fc00::/7: Flux bypasses ULA as
-        // private space, so a fakeip inside it would be sent direct and every
-        // IPv6 fakeip connection would fail silently (D21).
+        // The IPv6 fakeip range must stay out of fc00::/7: the shipped
+        // flux.toml lists ULA as direct, so a fakeip inside it would be sent
+        // direct and every IPv6 fakeip connection would fail silently (D21).
         for server in config["dns"]["servers"].as_array().expect("dns servers") {
             if server["type"] == "fakeip" {
                 let range = server["inet6_range"].as_str().unwrap_or_default();
                 assert!(
                     !range.starts_with("fc") && !range.starts_with("fd"),
-                    "fakeip inet6_range {range} lies inside the fixed ULA bypass"
+                    "fakeip inet6_range {range} lies inside the shipped ULA entry"
                 );
             }
         }
+
+        // Private destinations have a rule of their own, so a user who takes
+        // them off the direct list is handing them to something.
+        assert!(
+            has_private_rule(&config),
+            "default template has no rule for private destinations"
+        );
+    }
+
+    #[test]
+    fn a_private_rule_is_found_wherever_it_is_nested() {
+        let plain = json!({ "route": { "rules": [
+            { "action": "sniff" },
+            { "ip_is_private": true, "outbound": "direct" }
+        ]}});
+        assert!(has_private_rule(&plain));
+        let nested = json!({ "route": { "rules": [
+            { "type": "logical", "mode": "or", "rules": [
+                { "port": 53 },
+                { "ip_is_private": true }
+            ], "outbound": "direct" }
+        ]}});
+        assert!(has_private_rule(&nested));
+        let none = json!({ "route": { "rules": [{ "action": "sniff" }], "final": "proxy" } });
+        assert!(!has_private_rule(&none));
+        assert!(!has_private_rule(&json!({ "outbounds": [] })));
     }
 
     #[test]

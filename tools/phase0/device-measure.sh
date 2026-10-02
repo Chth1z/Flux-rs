@@ -17,18 +17,27 @@
 #   switch              CHANGES STATE. Disables and enables through the
 #                       module switch and lists Flux's kernel objects at
 #                       each step.                              (8.7)
+#   hold                CHANGES STATE. Kills the engine and follows what the
+#                       kernel holds and what a selected flow is answered
+#                       until the next generation is up.        (2.2.2, 9.4)
+#   orphan              CHANGES STATE. Kills the daemon's reactor and shows
+#                       what it leaves in force until its supervisor has
+#                       started another.                        (2.2.2, 8.7)
 #
 # Blast radius:
 #   * `switch` stops and restarts the proxy for a few seconds and leaves the
 #     switch as it found it. It refuses to run if the module is disabled.
+#   * `hold` and `orphan` each cost the selected apps their network for a few
+#     seconds, which is what they measure, and leave the daemon running.
+#     Both refuse to run unless the daemon is Active.
 #   * `watches` creates and removes two scratch files next to this script.
 #   * Everything else only reads. `dns` asks ConnectivityService through
 #     `dumpsys`; the daemon itself never does (blueprint 29.2).
 #
-# Output carries no address. Resolver addresses are reduced to the class the
-# reserved set puts them in; file names of /data/system are printed, file
-# contents never; no line of the daemon's log is printed, only how many were
-# written. The device serial is never read.
+# Output carries no address. Resolver addresses are reduced to a class; file
+# names of /data/system are printed, file contents never; no line of the
+# daemon's log is printed, only how many were written. The one UID printed is
+# the first selected one. The device serial is never read.
 #
 # Usage:
 #   adb push tools/phase0/device-measure.sh /data/local/tmp/flux-suites/
@@ -50,6 +59,48 @@ reactor() {
 }
 
 switches() { awk '/^voluntary_ctxt/{v=$2} /^nonvoluntary_ctxt/{n=$2} END{print v, n}' "/proc/$1/status"; }
+
+# What carries Flux's tag: rules into its two tables, the routes in them by
+# kind, the anchor, the steering link, the engine.
+objects() {
+	r4=$(ip -4 rule | grep -cE 'lookup 2026[01]')
+	r6=$(ip -6 rule | grep -cE 'lookup 2026[01]')
+	t4=$( (
+		ip -4 route show table 20260
+		ip -4 route show table 20261
+	) 2>/dev/null)
+	t6=$( (
+		ip -6 route show table 20260
+		ip -6 route show table 20261
+	) 2>/dev/null)
+	kinds() { echo "$1" | awk '/^throw/{t++} /^local/{l++} /^unreachable/{u++} END{printf "%d throw, %d local, %d unreachable", t, l, u}'; }
+	echo "  rules v4/v6: $r4/$r6"
+	echo "  routes v4: $(kinds "$t4")"
+	echo "  routes v6: $(kinds "$t6")"
+	echo "  anchor: $(ip link show flux0 >/dev/null 2>&1 && echo present || echo absent)  sk_lookup links: $(bpftool link show 2>/dev/null | grep -c sk_lookup)  engine: $(pidof sing-box >/dev/null 2>&1 && echo running || echo gone)"
+}
+
+state() { "$F" status 2>/dev/null | grep -E '^(state|traffic|generation|last error)' | tr -s ' ' | tr '\n' ' '; }
+
+# The first UID a rule of Flux's selects.
+selected_uid() {
+	ip -4 rule | grep -E 'lookup 20260' | grep -oE 'uidrange [0-9]+' | head -n 1 | cut -d' ' -f2
+}
+
+# What the kernel answers a TCP flow of that UID to a public test address:
+# where it would be delivered, or why not. The source address is cut off.
+answer() {
+	uid=$1
+	ip route get 192.0.2.1 uid "$uid" ipproto tcp dport 443 2>&1 | head -n 1 |
+		sed -E 's/ src [0-9a-f.:]+//; s/^192\.0\.2\.1 //; s/ uid [0-9]+//'
+}
+
+require_active() {
+	if ! "$F" status 2>/dev/null | grep -q '^state:      Active'; then
+		echo "the daemon is not Active; not touching it"
+		exit 1
+	fi
+}
 
 idle() {
 	seconds=${1:-60}
@@ -124,9 +175,13 @@ dns() {
 		while read -r ifname servers; do
 			classes=""
 			for server in $(echo "$servers" | tr -d ' /' | tr ',' ' '); do
+				# Private space enters the engine when asked a name;
+				# link-local and loopback cannot be delivered to it.
 				case "$server" in
-				10.* | 192.168.* | 172.1[6-9].* | 172.2[0-9].* | 172.3[01].* | 169.254.* | 127.*) class=reserved-v4 ;;
-				fe80:* | fc* | fd*) class=reserved-v6 ;;
+				10.* | 192.168.* | 172.1[6-9].* | 172.2[0-9].* | 172.3[01].*) class=private-v4 ;;
+				169.254.* | 127.*) class=undeliverable-v4 ;;
+				fe80:*) class=undeliverable-v6 ;;
+				fc* | fd*) class=private-v6 ;;
 				*:*) class=public-v6 ;;
 				*) class=public-v4 ;;
 				esac
@@ -138,11 +193,6 @@ dns() {
 }
 
 switch() {
-	objects() {
-		echo "  rules v4/v6: $(ip rule | grep -c 'lookup 20260')/$(ip -6 rule | grep -c 'lookup 20260')  routes v4/v6: $(ip route show table 20260 2>/dev/null | wc -l)/$(ip -6 route show table 20260 2>/dev/null | wc -l)  anchor: $(ip link show flux0 >/dev/null 2>&1 && echo present || echo absent)  sk_lookup links: $(bpftool link show 2>/dev/null | grep -c sk_lookup)  engine: $(pidof sing-box >/dev/null 2>&1 && echo running || echo gone)"
-	}
-	state() { "$F" status | grep -E '^(state|generation|last error)' | tr '\n' ' '; }
-
 	if [ -e "$MOD/disable" ]; then
 		echo "the module is disabled already; not touching it"
 		exit 1
@@ -172,14 +222,72 @@ switch() {
 	echo "switch restored: enabled"
 }
 
+# Samples the state and the kernel's answer every quarter second until the
+# daemon is Active again, at most twenty seconds.
+follow() {
+	uid=$1
+	ticks=0
+	while [ "$ticks" -lt 80 ]; do
+		line=$(state)
+		echo "  +$((ticks * 250))ms  ${line:-daemon not answering}| answer: $(answer "$uid")"
+		case "$line" in *"state: Active"*) return 0 ;; esac
+		sleep 0.25
+		ticks=$((ticks + 1))
+	done
+	echo "NOT ACTIVE AFTER 20 s"
+	return 1
+}
+
+hold() {
+	require_active
+	uid=$(selected_uid)
+	engine=$(pidof -s sing-box)
+	if [ -z "$uid" ] || [ -z "$engine" ]; then
+		echo "no selected UID or no engine; nothing to measure"
+		exit 1
+	fi
+	echo "build: $("$F" version)"
+	echo "before: $(state)| answer for uid $uid: $(answer "$uid")"
+	objects
+	kill -9 "$engine"
+	echo "engine killed"
+	sleep 0.1
+	objects
+	follow "$uid"
+	objects
+}
+
+orphan() {
+	require_active
+	uid=$(selected_uid)
+	pid=$(reactor)
+	if [ -z "$uid" ]; then
+		echo "no selected UID; nothing to measure"
+		exit 1
+	fi
+	echo "build: $("$F" version)"
+	echo "before: $(state)| answer for uid $uid: $(answer "$uid")"
+	objects
+	kill -9 "$pid"
+	echo "reactor killed"
+	sleep 0.2
+	echo "what it left, before the supervisor has started another:"
+	objects
+	echo "  answer for uid $uid: $(answer "$uid")"
+	follow "$uid"
+	objects
+}
+
 case "$1" in
 idle) idle "$2" ;;
 watches) watches ;;
 account) account "$2" ;;
 dns) dns ;;
 switch) switch ;;
+hold) hold ;;
+orphan) orphan ;;
 *)
-	echo "usage: $0 idle [SECONDS] | watches | account UID | dns | switch" >&2
+	echo "usage: $0 idle [SECONDS] | watches | account UID | dns | switch | hold | orphan" >&2
 	exit 2
 	;;
 esac

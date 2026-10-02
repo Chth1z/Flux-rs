@@ -1,18 +1,25 @@
 //! The data plane: three kernel objects and one reconciliation.
 //!
-//! * **Admission** — policy-routing rules and one table of `throw` and
-//!   `local` routes, planned by `flux_core::admission`.
+//! * **Admission** — policy-routing rules and one table of `throw`, `local`
+//!   and `unreachable` routes, planned by `flux_core::admission`.
 //! * **The anchor** — a TAP netdev that exists only while this process holds
-//!   its descriptor. Every `local` route hangs on it, so holding it *is*
-//!   being armed, and letting go of it — deliberately or by dying — is being
-//!   disarmed. There is no second teardown path to keep correct.
+//!   its descriptor. Every `local` route hangs on it, so the capture routes
+//!   cannot outlive the process that can serve them. What is left when they
+//!   go is the floor, which hangs on nothing.
 //! * **Steering** — the `sk_lookup` program of `flux_core::steer`, its maps
 //!   and its link, likewise held only by descriptors.
 //!
+//! A policy is put in force with [`Manager::enforce`] and stays in force
+//! until [`Manager::withdraw`]. In between, a flow the policy sends to the
+//! proxy is delivered to this device or has no route. Whether an engine is
+//! there to receive it is not this module's business and changes nothing
+//! here: an engine that is starting, being replaced or dead finds the same
+//! rules, the same routes and the same anchor.
+//!
 //! [`Manager`] has one writer, `reconcile`: it dumps what the kernel holds
 //! under Flux's tag, plans what should exist, and applies the difference.
-//! Cold start, a policy edit, a network change, arming, disarming and
-//! repairing after a foreign flush are all that one function.
+//! Cold start, a policy edit, a network change, withdrawal and repairing
+//! after a foreign flush are all that one function.
 //!
 //! One invariant spans transitions: **a flow never changes path mid-life.**
 //! Before capture is withdrawn from anything, the live TCP connections that
@@ -23,7 +30,7 @@
 #[cfg(any(target_os = "linux", target_os = "android"))]
 pub use flux_core::admission::Policy;
 #[cfg(any(target_os = "linux", target_os = "android"))]
-pub use platform::{DataplaneError, Manager};
+pub use platform::{sweep, DataplaneError, Manager};
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
 mod platform {
@@ -34,8 +41,8 @@ mod platform {
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 
     use flux_core::admission::{
-        self, admits, Network, Observed, Op, Plan, Policy, Uplink, Verdict, ANCHOR, PUBLIC_V4,
-        PUBLIC_V6, TCP,
+        self, admits, Network, Observed, Op, Plan, Policy, Route, Uplink, Verdict, ANCHOR,
+        PUBLIC_V4, PUBLIC_V6, TCP,
     };
     use flux_core::config::{CaptureConfig, ListMode};
     use flux_core::control_wire::{Counters, UplinkStatus};
@@ -82,8 +89,12 @@ mod platform {
     /// reconciliation, never a second source of truth.
     #[derive(Debug, Clone)]
     pub struct DataplaneStatus {
-        /// Armed: the anchor exists and capture routes may hang on it.
-        pub active: bool,
+        /// A policy is in force: the kernel is being held to its rules and
+        /// its floor.
+        pub in_force: bool,
+        /// The steering program is attached and the anchor exists, so
+        /// capture routes hang on it.
+        pub armed: bool,
         /// Selected UIDs in the policy in force.
         pub selected: u32,
         /// Direction of the destination list in force.
@@ -99,13 +110,13 @@ mod platform {
         /// The engine's uplink per family.
         pub uplinks: Vec<UplinkStatus>,
         pub warnings: Vec<String>,
-        pub error: Option<DataplaneError>,
     }
 
     impl Default for DataplaneStatus {
         fn default() -> Self {
             Self {
-                active: false,
+                in_force: false,
+                armed: false,
                 selected: 0,
                 cidr_mode: ListMode::Blacklist,
                 cidrs_v4: 0,
@@ -114,7 +125,6 @@ mod platform {
                 capture: CaptureConfig::default(),
                 uplinks: Vec::new(),
                 warnings: Vec::new(),
-                error: None,
             }
         }
     }
@@ -186,54 +196,39 @@ mod platform {
             &self.status
         }
 
-        /// Brings the standing objects up, or takes everything down.
+        /// Puts `policy` in force and holds the kernel to it.
         ///
-        /// Enabled, the steering program is loaded and attached; it steers
-        /// nothing until listeners are registered and the anchor exists.
-        /// Disabled, nothing of Flux remains in the kernel.
-        pub fn converge(&mut self, enabled: bool) {
-            self.status.error = None;
-            if self.test_bypass {
-                if !enabled {
-                    self.policy = None;
-                    self.status.active = false;
-                }
-                self.project();
-                return;
-            }
-            let result = if enabled {
-                self.ensure_steer()
-            } else {
-                self.teardown()
-            };
-            self.status.error = result.err();
-        }
-
-        fn ensure_steer(&mut self) -> Result<(), DataplaneError> {
-            if self.steer.is_none() {
-                self.steer = Some(Steer::start()?);
-            }
-            Ok(())
-        }
-
-        fn teardown(&mut self) -> Result<(), DataplaneError> {
-            self.policy = None;
-            let result = self.reconcile(None);
-            self.release_anchor();
-            self.steer = None;
-            self.network = Network::default();
-            self.project();
-            result
-        }
-
-        /// Makes `policy` the policy in force.
-        pub fn apply_policy(&mut self, policy: &Policy) -> Result<(), DataplaneError> {
+        /// From this call until [`Self::withdraw`], a flow the policy sends
+        /// to the proxy is delivered to this device or has no route. An error
+        /// says what could not be done; it never means the policy was let
+        /// go. Every later network event reconciles against it again.
+        pub fn enforce(&mut self, policy: &Policy) -> Result<(), DataplaneError> {
             self.policy = Some(policy.clone());
             if self.test_bypass {
                 self.project();
                 return Ok(());
             }
             self.sync()
+        }
+
+        /// Takes Flux out of the kernel: no rule, no route, no anchor and no
+        /// program remain, and every flow is Android's again.
+        ///
+        /// This is the only way a policy stops being in force while this
+        /// process lives. Nothing that goes wrong calls it; only a reason the
+        /// configuration gives does.
+        pub fn withdraw(&mut self) -> Result<(), DataplaneError> {
+            self.policy = None;
+            if self.test_bypass {
+                self.project();
+                return Ok(());
+            }
+            let result = self.reconcile(None);
+            self.anchor = None;
+            self.steer = None;
+            self.network = Network::default();
+            self.project();
+            result
         }
 
         /// Hands the engine's four listeners to the steering program.
@@ -264,66 +259,20 @@ mod platform {
             Ok(())
         }
 
-        /// Arms capture: the anchor comes into existence and the capture
-        /// routes are hung on it.
-        pub fn publish_active(&mut self) -> Result<(), DataplaneError> {
-            if self.test_bypass {
-                self.status.active = true;
-                return Ok(());
-            }
-            if self.steer.is_none() {
-                return Err(steer_missing());
-            }
-            if self.anchor.is_none() {
-                self.anchor =
-                    Some(Anchor::open().map_err(|error| DataplaneError::io("anchor", error))?);
-            }
-            if let Err(error) = self.sync() {
-                // Arming is all or nothing: the caller is told it failed, so
-                // nothing may be left capturing.
-                self.release_anchor();
-                self.project();
-                return Err(error);
-            }
-            self.status.active = true;
-            Ok(())
-        }
-
-        /// Disarms capture.
-        ///
-        /// The plan without the anchor is applied first, which resets the
-        /// flows that are about to lose their path and withdraws the capture
-        /// routes in order. Releasing the anchor then removes whatever is
-        /// left, whether or not that succeeded.
-        pub fn publish_inactive(&mut self) -> Result<(), DataplaneError> {
-            if self.test_bypass || self.anchor.is_none() {
-                self.status.active = false;
-                return Ok(());
-            }
-            let result = self.reconcile(None);
-            self.release_anchor();
-            self.project();
-            result
-        }
-
-        fn release_anchor(&mut self) {
-            self.anchor = None;
-            self.status.active = false;
-        }
-
         /// Reacts to rtnetlink. Returns whether anything changed.
         ///
         /// Network facts are synchronised at once, not on a debounce: a
-        /// capture route exists only while its source address does, so the
-        /// time between a new network coming up and this call is time a
-        /// selected app spends unproxied.
+        /// capture route names the source address of the uplink it was
+        /// written for, and the kernel refuses to send from an address the
+        /// device no longer has. The time between a network changing and
+        /// this call is time a selected app spends with no route.
         pub fn on_network_event(&mut self) -> Result<bool, DataplaneError> {
             let changed = match self.events.drain() {
                 Ok(DrainResult::Quiet) => false,
                 Ok(DrainResult::Changed | DrainResult::Resync) => true,
                 Err(error) => return Err(DataplaneError::io("rtnetlink_events", error)),
             };
-            if changed && !self.test_bypass && self.steer.is_some() && self.policy.is_some() {
+            if changed && !self.test_bypass && self.policy.is_some() {
                 self.sync()?;
             }
             Ok(changed)
@@ -356,18 +305,43 @@ mod platform {
             }
         }
 
-        /// Reads the facts, then reconciles.
+        /// Arms, reads the facts, then reconciles.
         ///
-        /// A failure changes nothing further: the kernel keeps the last state
-        /// that was reached, and every state a transition passes through is
-        /// one in which each flow is either proxied or untouched. Disarming
-        /// instead would turn a transient netlink error into every selected
-        /// app going direct.
+        /// Each step is attempted whatever became of the one before it, and
+        /// the first failure is what is reported. A steering program that
+        /// will not load, an anchor that will not open and a dump that cannot
+        /// be read each cost the capture routes they would have allowed. None
+        /// of them costs the floor: the plan is written with whatever anchor
+        /// there is and the facts last read, which before the first read are
+        /// "no network".
         fn sync(&mut self) -> Result<(), DataplaneError> {
+            let armed = self.arm();
+            let facts = self.refresh_facts();
             let anchor = self.anchor.as_ref().map(|anchor| anchor.ifindex);
-            let result = self.refresh_facts().and_then(|()| self.reconcile(anchor));
+            let written = self.reconcile(anchor);
             self.project();
-            result
+            armed.and(facts).and(written)
+        }
+
+        /// What must exist before a capture route may: the steering program,
+        /// attached, and then the anchor.
+        ///
+        /// In that order, because a `local` route without the program would
+        /// hand a captured flow to whatever is bound to its port.
+        fn arm(&mut self) -> Result<(), DataplaneError> {
+            if self.steer.is_none() {
+                self.steer = Some(Steer::start()?);
+            }
+            // A netdev can be deleted by someone else. A descriptor for one
+            // that is gone holds nothing.
+            if self.anchor.as_ref().is_some_and(|anchor| !anchor.alive()) {
+                self.anchor = None;
+            }
+            if self.anchor.is_none() {
+                self.anchor =
+                    Some(Anchor::open().map_err(|error| DataplaneError::io("anchor", error))?);
+            }
+            Ok(())
         }
 
         fn refresh_facts(&mut self) -> Result<(), DataplaneError> {
@@ -387,8 +361,15 @@ mod platform {
         }
 
         /// Takes the kernel from what it holds to the plan for the policy in
-        /// force, the facts last read, and the given arming state. `None`
-        /// plans as if the anchor were already gone.
+        /// force, the facts last read, and the given anchor. `None` plans
+        /// without capture routes.
+        ///
+        /// A write the kernel refuses ends the transition where it stands,
+        /// which is a state every flow has an old or a new outcome in — with
+        /// one exception. A capture route that is refused does not stop the
+        /// writes after it: they are the floor under that destination and the
+        /// rules that select it, and without them a flow that should have
+        /// been proxied would leave instead of being held.
         fn reconcile(&mut self, anchor: Option<u32>) -> Result<(), DataplaneError> {
             let desired = match &self.policy {
                 Some(policy) => admission::plan(policy, &self.network, anchor),
@@ -402,12 +383,17 @@ mod platform {
             if ops.iter().any(withdraws) {
                 self.reset_leaving_flows(&observed, &desired);
             }
+            let mut refused = None;
             for op in ops {
-                self.rtnl
-                    .apply(op)
-                    .map_err(|error| DataplaneError::io(op_name(&op), error))?;
+                match self.rtnl.apply(op) {
+                    Ok(()) => {}
+                    Err(error) if captures(&op) => {
+                        refused.get_or_insert(DataplaneError::io(op_name(&op), error));
+                    }
+                    Err(error) => return Err(DataplaneError::io(op_name(&op), error)),
+                }
             }
-            Ok(())
+            refused.map_or(Ok(()), Err)
         }
 
         /// Resets live TCP that `observed` delivers to the engine and
@@ -415,8 +401,9 @@ mod platform {
         /// the alternative to resetting a flow is only that it breaks later.
         fn reset_leaving_flows(&mut self, observed: &Observed, desired: &Plan) {
             let after = desired.observed();
-            let leaving = |uid: u32, destination: IpAddr| {
-                observed.admits(uid, TCP, destination) && !after.admits(uid, TCP, destination)
+            let leaving = |uid: u32, destination: IpAddr, port: u16| {
+                observed.admits(uid, TCP, port, destination)
+                    && !after.admits(uid, TCP, port, destination)
             };
             self.reset_note = match sock_diag::destroy_tcp_where(leaving) {
                 Ok(report) if report.destroyed + report.already_gone > 0 => Some(format!(
@@ -540,7 +527,14 @@ mod platform {
             warnings.extend(self.reset_note.clone());
 
             self.status = DataplaneStatus {
-                active: self.status.active,
+                in_force: policy.is_some(),
+                // The daemon E2E has no kernel to arm; there a policy in
+                // force stands for one.
+                armed: if self.test_bypass {
+                    policy.is_some()
+                } else {
+                    self.steer.is_some() && self.anchor.is_some()
+                },
                 selected: policy.map_or(0, |policy| policy.uids.len() as u32),
                 cidr_mode: policy.map_or(ListMode::Blacklist, |policy| policy.cidr_mode),
                 cidrs_v4: policy.map_or(0, |policy| policy.cidrs_v4.len() as u32),
@@ -552,9 +546,27 @@ mod platform {
                 capture,
                 uplinks,
                 warnings,
-                error: self.status.error.take(),
             };
         }
+    }
+
+    /// Removes every rule and route carrying Flux's tag, whoever wrote them,
+    /// and says how many writes that took.
+    ///
+    /// This is what `stop` and `disable` fall back on when there is no daemon
+    /// to ask. A daemon that was killed leaves its floor behind on purpose,
+    /// and a user who then says "off" must still get "off".
+    pub fn sweep() -> Result<usize, DataplaneError> {
+        let mut rtnl = Rtnl::open().map_err(|error| DataplaneError::io("rtnetlink", error))?;
+        let observed = rtnl
+            .observed()
+            .map_err(|error| DataplaneError::io("admission_dump", error))?;
+        let ops = admission::transition(&observed, &Plan::default());
+        for op in &ops {
+            rtnl.apply(*op)
+                .map_err(|error| DataplaneError::io(op_name(op), error))?;
+        }
+        Ok(ops.len())
     }
 
     /// Seams for the device suites, which compile this module into their own
@@ -605,6 +617,17 @@ mod platform {
         }
     }
 
+    /// Whether a write hangs a capture route.
+    fn captures(op: &Op) -> bool {
+        matches!(
+            op,
+            Op::PutRoute(Route {
+                verdict: Verdict::Local { .. },
+                ..
+            })
+        )
+    }
+
     fn op_name(op: &Op) -> &'static str {
         match op {
             Op::PutRoute(_) => "route_put",
@@ -616,9 +639,12 @@ mod platform {
 
     // ------------------------------------------------------------- anchor
 
-    /// The netdev capture routes hang on. Dropping it is disarming.
+    /// The netdev capture routes hang on. It exists while `_device` is open,
+    /// and the kernel removes every route on it when it goes.
     struct Anchor {
         _device: OwnedFd,
+        /// An ordinary socket, for asking about the netdev by name.
+        control: OwnedFd,
         ifindex: u32,
     }
 
@@ -688,15 +714,26 @@ mod platform {
             request.data[..2].copy_from_slice(&(flags | libc::IFF_UP as i16).to_ne_bytes());
             ioctl(control.as_raw_fd(), SIOCSIFFLAGS, &mut request)?;
 
-            let mut request = IfReq::named(ANCHOR);
-            ioctl(control.as_raw_fd(), SIOCGIFINDEX, &mut request)?;
-            let ifindex = i32::from_ne_bytes(request.data[..4].try_into().expect("four bytes"));
+            let ifindex = index_of_anchor(&control)?;
             Ok(Self {
                 _device: device,
-                ifindex: u32::try_from(ifindex)
-                    .map_err(|_| io::Error::other("anchor has no interface index"))?,
+                control,
+                ifindex,
             })
         }
+
+        /// Whether the netdev this descriptor created is still the one that
+        /// carries the name.
+        fn alive(&self) -> bool {
+            index_of_anchor(&self.control).is_ok_and(|ifindex| ifindex == self.ifindex)
+        }
+    }
+
+    fn index_of_anchor(control: &OwnedFd) -> io::Result<u32> {
+        let mut request = IfReq::named(ANCHOR);
+        ioctl(control.as_raw_fd(), SIOCGIFINDEX, &mut request)?;
+        let ifindex = i32::from_ne_bytes(request.data[..4].try_into().expect("four bytes"));
+        u32::try_from(ifindex).map_err(|_| io::Error::other("anchor has no interface index"))
     }
 
     fn ioctl(fd: RawFd, request: u32, argument: &mut IfReq) -> io::Result<()> {
@@ -918,7 +955,9 @@ mod platform {
     #[cfg(test)]
     mod tests {
         use super::*;
-        use flux_core::admission::{Family, Prefix, Route, Rule, UidRange, RULE_PRIORITY, TABLE};
+        use flux_core::admission::{
+            Family, Prefix, Rule, UidRange, ANSWER_METRIC, FLOOR_METRIC, RULE_PRIORITY, TABLE,
+        };
 
         #[test]
         fn only_writes_that_can_strand_a_flow_ask_for_a_reset() {
@@ -931,10 +970,12 @@ mod platform {
                     last: 10_100,
                 }),
                 transport: Some(TCP),
+                dport: None,
             };
             let local = Route {
                 table: TABLE,
                 dst: Prefix::default_of(Family::V4),
+                metric: ANSWER_METRIC,
                 verdict: Verdict::Local {
                     dev: 7,
                     source: None,
@@ -944,13 +985,52 @@ mod platform {
                 verdict: Verdict::Throw,
                 ..local
             };
+            let floor = Route {
+                metric: FLOOR_METRIC,
+                verdict: Verdict::Unreachable,
+                ..local
+            };
             assert!(withdraws(&Op::DelRule(rule)));
             assert!(withdraws(&Op::DelRoute(local)));
             assert!(withdraws(&Op::PutRoute(throw)));
-            // Widening never strands anything.
+            // Widening never strands anything, and a floor is never written
+            // over an answer or removed from under one.
             assert!(!withdraws(&Op::AddRule(rule)));
             assert!(!withdraws(&Op::PutRoute(local)));
             assert!(!withdraws(&Op::DelRoute(throw)));
+            assert!(!withdraws(&Op::PutRoute(floor)));
+            assert!(!withdraws(&Op::DelRoute(floor)));
+        }
+
+        #[test]
+        fn only_a_capture_route_may_be_refused_without_ending_the_transition() {
+            let local = Route {
+                table: TABLE,
+                dst: Prefix::default_of(Family::V4),
+                metric: ANSWER_METRIC,
+                verdict: Verdict::Local {
+                    dev: 7,
+                    source: None,
+                },
+            };
+            let throw = Route {
+                verdict: Verdict::Throw,
+                ..local
+            };
+            let floor = Route {
+                metric: FLOOR_METRIC,
+                verdict: Verdict::Unreachable,
+                ..local
+            };
+            assert!(captures(&Op::PutRoute(local)));
+            for op in [
+                Op::DelRoute(local),
+                Op::PutRoute(throw),
+                Op::PutRoute(floor),
+                Op::DelRoute(floor),
+            ] {
+                assert!(!captures(&op), "{op:?}");
+            }
         }
 
         #[test]

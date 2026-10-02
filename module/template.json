@@ -16,8 +16,8 @@
 //     fluxd.log, so a second log file would split the same output in two
 //     (§13.3);
 //   * the IPv6 fakeip range is 2001:db8:f::/48, not the original's fc00::/18.
-//     Flux bypasses all of fc00::/7 because ULA is private space that must go
-//     direct, so a fakeip inside it would be sent direct and every IPv6 fakeip
+//     The shipped flux.toml lists fc00::/7 as direct, because ULA is private
+//     space, so a fakeip inside it would be sent direct and every IPv6 fakeip
 //     connection would fail silently. `fluxd check` rejects that overlap
 //     outright (blueprint D21, §9.0.1).
 //

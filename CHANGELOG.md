@@ -5,6 +5,65 @@ This project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Changed: what a failure means (1.0.0-rc.7)
+
+- **A selected app is proxied, or it is offline. It is no longer direct
+  because something failed.** While the switch is on and a valid `flux.toml`
+  has been read, what the configuration sends to the proxy is proxied or does
+  not leave the device: while the engine is starting, being replaced, crashed
+  or refusing its configuration, and after the daemon itself is killed.
+  Earlier candidates sent those connections to their real destination, which
+  is the one thing selecting an app asks not to happen. Direct is now only
+  what the configuration says is direct — an unselected app, a destination on
+  the direct list, a network class `[capture]` turned off — and the state in
+  which there is no valid configuration to obey
+  (`docs/spec/blueprint.md` §2.2).
+- **What this means on first use.** The shipped `[apps]` selects every
+  ordinary app. With no working node the engine cannot start and the whole
+  phone is offline until the configuration is fixed or the module is switched
+  off. Fill in a node source before enabling the module.
+- **The switch always lets everything out.** Turning the module off removes
+  everything of Flux's from the kernel at once. When no daemon is running —
+  it was killed and its supervisor with it — `fluxd disable` and `fluxd stop`
+  remove what it left in force themselves, and so does installing a package.
+- `status` has a new line and JSON field, `traffic`: `proxied`, `held` or
+  `direct`. `Inactive` alone no longer says what the selected apps are
+  getting. The manager's module description ends a failure line with
+  `选中的应用已断网` when they are being held.
+- An engine restart or configuration switch no longer takes Flux's rules,
+  routes or network device out of the kernel and puts them back. A connection
+  attempted during the gap waits for the next engine instead of going direct.
+- A device whose page size the engine does not support holds the selected
+  apps instead of leaving them direct.
+
+### Changed: names and destinations (1.0.0-rc.7)
+
+- **Private address space is configuration, not a built-in exception.** The
+  reserved destinations are now only those that cannot be delivered to a proxy
+  at all: this device's own addresses, loopback, link-local, multicast and
+  broadcast. `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16` and `fc00::/7`
+  are direct because the shipped `flux.toml` lists them under `[cidr]`.
+  Removing them sends local-network traffic into the engine, to be routed by
+  the template's rules; devices on the local network can then no longer
+  connect into a selected app, and local traffic is held whenever the engine
+  is down. `fluxd check` warns (`private_follows_final`) when private space is
+  handed to an engine configuration that has no rule for it.
+- **Upgrading from an earlier candidate:** your existing `flux.toml` does not
+  contain those four prefixes, and the installer does not edit it. After the
+  upgrade local-network destinations enter the engine. Add the four prefixes
+  to `[cidr]` `list` to keep them direct.
+- **A selected app's name lookups always reach the engine**, whatever the
+  direct list says and wherever the resolver is. Earlier candidates left a
+  query to a resolver at a private address direct, so on a network whose DHCP
+  names the router as the resolver, fakeip and DNS rules did not apply. The
+  cost: a name only the local resolver knows — a router's hostname, an
+  intranet domain, a captive portal's sign-in page — resolves only if the
+  engine's DNS rules send it to a resolver that knows it. Sign in to a captive
+  network with the module off or with the sign-in app excluded.
+- A fakeip range that overlaps a destination the policy sends direct —
+  reserved or listed — is refused, as before; the documents now say "listed"
+  too.
+
 ### Changed: the data plane (1.0.0-rc.7)
 
 The entries further down that mention TC, a veth, `FLUX_ABI_MAGIC`, per-UID
@@ -12,8 +71,9 @@ statistics or a kernel module describe data planes that have since been
 replaced. They are kept because they are what happened.
 
 - **Admission is a route.** For each range of selected UIDs, rules send TCP and
-  UDP route lookups to one table whose only answers are `throw` (leave it to
-  Android) and `local` (deliver on this device). A captured flow crosses
+  UDP route lookups to a table whose answers are `throw` (leave it to
+  Android), `local` (deliver on this device) and, under each `local`, an
+  `unreachable` that answers when the `local` is gone. A captured flow crosses
   loopback with its headers untouched, and one `sk_lookup` program hands it to
   the engine's listener (`docs/spec/blueprint.md` §2, §7, §8). Flux ships no
   kernel module and attaches no netfilter, TC or cgroup hook; none of its code
@@ -25,11 +85,12 @@ replaced. They are kept because they are what happened.
 - Turning the module off, `fluxd disable` and `fluxd stop` leave nothing of
   Flux in the kernel. A daemon that is killed loses capture at once: the
   capture routes hang on a network device that exists only while the daemon
-  holds it open, so selected apps go direct instead of into a dead proxy.
+  holds it open. What is left is the route underneath, which refuses the flow
+  instead of letting it out.
 - A live TCP connection is reset before capture is taken away from it — the
   app deselected, a destination listed as direct, a `[capture]` class turned
-  off, the engine replaced, an `[ssid]` pause, disable — so it reconnects at
-  once instead of hanging on a path that changed underneath it.
+  off, an `[ssid]` pause, disable — so it reconnects at once instead of
+  hanging on a path that changed underneath it.
 - A captured flow that finds no engine gets no socket at all. It is never
   handed to another socket on the device and never sent to its real
   destination.
@@ -44,17 +105,14 @@ replaced. They are kept because they are what happened.
   instead of being treated as a failure.
 - `status` shows, per address family, the uplink being proxied, and the
   steering counters `steered` / `miss` / `error`. The `kmod` line is gone. In
-  the JSON form `policy`, `uplinks` and `counters` changed shape and
-  `abi_magic` no longer exists. New error tokens: `netns_mismatch`,
+  the JSON form `policy`, `uplinks` and `counters` changed shape, `traffic`
+  is new and `abi_magic` no longer exists. New error tokens: `netns_mismatch`,
   `bpf_denied`, `steer_load:*`, `steer_attach:*`, `anchor*`, `rule_*`,
   `route_*`, `listener_take:*`, `listener_register:*`. Tokens of the retired
   data planes (`lkm_*`, `tc_*`, `veth_*`, `clsact_*` and the rest listed in
   `docs/spec/failures.md` §23) are no longer produced.
 - Proxied bytes are accounted by Android to the system, on the engine's
   root-owned socket, rather than twice against the app.
-- A resolver at a private address was never captured, and the documents now
-  say so (`docs/spec/blueprint.md` §1.3.3): on a network whose DHCP names the
-  router as the resolver, a selected app's system DNS leaves directly.
 
 ### Fixed (1.0.0-rc.7)
 
