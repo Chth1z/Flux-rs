@@ -22,10 +22,10 @@
 # FLUX_PROBE_RAW=1. The device serial is never read.
 #
 # Usage, after tools/phase0/build-android.sh:
-#   adb shell mkdir -p /data/local/tmp/flux
+#   adb shell mkdir -p /data/local/tmp/flux-suites
 #   adb push scratch/device/fluxd scratch/device/plane scratch/device/daemon_device \
-#       tools/phase0/device-suites.sh /data/local/tmp/flux/
-#   adb shell su -c 'sh /data/local/tmp/flux/device-suites.sh'
+#       tools/phase0/device-suites.sh /data/local/tmp/flux-suites/
+#   adb shell su -c 'sh /data/local/tmp/flux-suites/device-suites.sh'
 
 DIR=${0%/*}
 MOD=/data/adb/modules/Flux-rs

@@ -64,6 +64,9 @@ replaced. They are kept because they are what happened.
   discarded the result. It now reports what `fluxd check` reports.
 - The daemon refuses to run outside the initial network namespace
   (`netns_mismatch`), as the contract always required.
+- The daemon no longer wakes whenever Android writes an unrelated file into
+  `/data/system`. It watched that directory to notice `packages.list`
+  changing; it now watches the file itself.
 
 ### Removed (1.0.0-rc.7)
 
@@ -342,12 +345,11 @@ repository and are not part of this history.
 
 Named workspace version for the replacement of the data plane
 (`docs/history/review-log.md` §0.6.74 to §0.6.81). Derived `versionCode` is
-`10000007`. Not a signed 1.0.0. The device suites passed on SM-S9180 with the
-build that preceded the last three changes (the `SK_DROP` verdict, the large
-destination list, the event drain); the build as committed has run on a 6.18
-kernel only, and re-running it on the device is the first open item in
-`docs/plan/rc7.md`. The remaining publish gates are in
-`docs/plan/implementation.md` §17.0.2 and §17.0.3.
+`10000007`. Not a signed 1.0.0. The `plane` and `daemon_device` suites pass on
+SM-S9180 (5.15.211, KernelSU) with the official sing-box, and in a network
+namespace on 6.18. A stock GKI kernel, Magisk and APatch are not measured yet.
+The remaining publish gates are in `docs/plan/implementation.md` §17.0.2 and
+§17.0.3.
 
 ## [1.0.0-rc.6] - 2026-09-19
 

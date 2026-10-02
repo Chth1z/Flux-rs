@@ -38,15 +38,15 @@ sh tools/phase0/build-android.sh
 ```
 
 ```bash
-adb shell mkdir -p /data/local/tmp/flux
+adb shell mkdir -p /data/local/tmp/flux-suites
 ```
 
 ```bash
-adb push scratch/device/fluxd scratch/device/plane scratch/device/daemon_device tools/phase0/device-suites.sh /data/local/tmp/flux/
+adb push scratch/device/fluxd scratch/device/plane scratch/device/daemon_device tools/phase0/device-suites.sh /data/local/tmp/flux-suites/
 ```
 
 ```bash
-adb shell su -c 'sh /data/local/tmp/flux/device-suites.sh'
+adb shell su -c 'sh /data/local/tmp/flux-suites/device-suites.sh'
 ```
 
 A pass ends with `DEVICE_SUITES_OK` and leaves no rule, route, netdev or BPF

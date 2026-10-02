@@ -1,9 +1,19 @@
-//! Inotify watches on stable parent directories (blueprint §11.1, audit R04).
+//! Inotify watches (blueprint §11.1, §11.3, audit R04).
 //!
-//! Config is watched via the module directory (its parent) plus a watch on
-//! `config/` itself. `MOVE_SELF` / `DELETE_SELF` / `IN_IGNORED` rebuild the
-//! child watch rather than following a replaced inode. Overflow marks every
-//! authority dirty so the next convergence rereads from those parents.
+//! Flux's own directories are watched as directories: the module directory
+//! for the switch, `config/` for everything the user edits. `MOVE_SELF` /
+//! `DELETE_SELF` / `IN_IGNORED` on one of them rebuild the watches rather
+//! than following a replaced inode. Overflow marks every authority dirty so
+//! the next convergence rereads them all.
+//!
+//! `packages.list` is different, because its directory is not Flux's: Android
+//! writes dozens of unrelated files into `/data/system`, and a watch on that
+//! directory wakes the daemon for each of them. So the file itself is
+//! watched. Android replaces it by renaming a new file over it, which the
+//! watched inode reports as its own removal; every event on the file
+//! therefore re-arms the watch on the path before the caller reads the file
+//! again. Only while the file does not exist is its parent watched, which is
+//! how its arrival is seen.
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
 use std::io;
@@ -13,11 +23,13 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 #[cfg(any(target_os = "linux", target_os = "android"))]
 use std::os::unix::ffi::OsStrExt;
 #[cfg(any(target_os = "linux", target_os = "android"))]
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
 use crate::layout::Layout;
 
+/// Linux `IN_ATTRIB`.
+pub const IN_ATTRIB: u32 = 0x0000_0004;
 /// Linux `IN_CLOSE_WRITE`.
 pub const IN_CLOSE_WRITE: u32 = 0x0000_0008;
 /// Linux `IN_MOVED_FROM`.
@@ -37,25 +49,21 @@ pub const IN_Q_OVERFLOW: u32 = 0x0000_4000;
 /// Linux `IN_IGNORED`.
 pub const IN_IGNORED: u32 = 0x0000_8000;
 
+/// The watched object itself went away or was replaced.
+const SELF_GONE: u32 = IN_MOVE_SELF | IN_DELETE_SELF | IN_IGNORED;
+
 #[cfg(any(target_os = "linux", target_os = "android"))]
-const MODULE_MASK: u32 = IN_CREATE
-    | IN_DELETE
-    | IN_MOVED_TO
-    | IN_MOVED_FROM
-    | IN_MOVE_SELF
-    | IN_DELETE_SELF
-    | IN_IGNORED;
+const MODULE_MASK: u32 = IN_CREATE | IN_DELETE | IN_MOVED_TO | IN_MOVED_FROM | SELF_GONE;
 #[cfg(any(target_os = "linux", target_os = "android"))]
-const CONFIG_MASK: u32 = IN_CLOSE_WRITE
-    | IN_CREATE
-    | IN_DELETE
-    | IN_MOVED_TO
-    | IN_MOVED_FROM
-    | IN_MOVE_SELF
-    | IN_DELETE_SELF
-    | IN_IGNORED;
+const CONFIG_MASK: u32 = IN_CLOSE_WRITE | MODULE_MASK;
+/// On the file: written in place, or replaced. A file renamed over this one
+/// changes this one's link count at once (`IN_ATTRIB`), and removes it
+/// (`IN_DELETE_SELF`) as soon as nobody holds it open.
 #[cfg(any(target_os = "linux", target_os = "android"))]
-const PACKAGES_MASK: u32 = CONFIG_MASK;
+const PACKAGES_FILE_MASK: u32 = IN_CLOSE_WRITE | IN_ATTRIB | SELF_GONE;
+/// On the parent, while the file is absent: only its arrival matters.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+const PACKAGES_PARENT_MASK: u32 = IN_CREATE | IN_MOVED_TO | SELF_GONE;
 
 /// One parsed `inotify_event`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -75,7 +83,7 @@ pub enum WatchAction {
     Switch,
     /// A file under `config/` changed; policy and engine both recompute.
     Config,
-    /// `packages.list` changed.
+    /// `packages.list` changed, appeared or was replaced.
     Policy,
     /// A watched directory was replaced or the watch was dropped; rebuild.
     Rebuild,
@@ -83,17 +91,57 @@ pub enum WatchAction {
     Overflow,
 }
 
+/// What `packages.list` is currently watched through.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PackagesWatch {
+    /// The file itself: nothing but a change to it wakes the daemon.
+    File(i32),
+    /// Its directory, because the file does not exist. Everything else
+    /// created there wakes the daemon too, for as long as that lasts.
+    Parent(i32),
+    /// Neither exists.
+    Absent,
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+impl PackagesWatch {
+    fn wd(self) -> Option<i32> {
+        match self {
+            Self::File(wd) | Self::Parent(wd) => Some(wd),
+            Self::Absent => None,
+        }
+    }
+}
+
 /// Maps one inotify event onto a [`WatchAction`].
+///
+/// `packages_name` is the file name of the package list, which is what an
+/// event on its parent is compared with.
 pub fn classify(
     event: &WatchEvent,
     module_wd: i32,
     config_wd: i32,
-    packages_wd: Option<i32>,
+    packages: PackagesWatch,
+    packages_name: &str,
 ) -> Option<WatchAction> {
     if event.mask & IN_Q_OVERFLOW != 0 {
         return Some(WatchAction::Overflow);
     }
-    if event.mask & (IN_MOVE_SELF | IN_DELETE_SELF | IN_IGNORED) != 0 {
+    match packages {
+        // Written, replaced, moved away or removed: each means "read it
+        // again", from wherever the path now leads.
+        PackagesWatch::File(wd) if event.wd == wd => return Some(WatchAction::Policy),
+        PackagesWatch::Parent(wd) if event.wd == wd => {
+            let arrived = event.name == packages_name;
+            return (arrived || event.mask & SELF_GONE != 0).then_some(WatchAction::Policy);
+        }
+        _ => {}
+    }
+    if event.wd != module_wd && event.wd != config_wd {
+        // A watch that has since been replaced. Its last words are not news.
+        return None;
+    }
+    if event.mask & SELF_GONE != 0 {
         return Some(WatchAction::Rebuild);
     }
     if event.wd == module_wd {
@@ -105,14 +153,8 @@ pub fn classify(
         }
         return None;
     }
-    if event.wd == config_wd && !event.name.is_empty() {
-        // Filename does not decide the domain: generated-byte equality does.
-        return Some(WatchAction::Config);
-    }
-    if packages_wd == Some(event.wd) && event.name == "packages.list" {
-        return Some(WatchAction::Policy);
-    }
-    None
+    // Filename does not decide the domain: generated-byte equality does.
+    (!event.name.is_empty()).then_some(WatchAction::Config)
 }
 
 /// Owns the inotify fd and the current watch descriptors.
@@ -121,13 +163,21 @@ pub struct WatchSet {
     fd: OwnedFd,
     module_wd: i32,
     config_wd: i32,
-    packages_wd: Option<i32>,
+    packages_path: PathBuf,
+    /// The last component of `packages_path`, as an event on its parent
+    /// spells it.
+    packages_name: String,
+    packages: PackagesWatch,
 }
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
 impl WatchSet {
     /// Creates the fd and installs the initial watches.
     pub fn open(layout: &Layout) -> io::Result<Self> {
+        Self::open_with(layout, Path::new(crate::packages::PACKAGES_LIST_PATH))
+    }
+
+    fn open_with(layout: &Layout, packages_path: &Path) -> io::Result<Self> {
         // SAFETY: inotify_init1; the fd is owned immediately.
         let fd = unsafe { libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC) };
         if fd < 0 {
@@ -139,7 +189,12 @@ impl WatchSet {
             fd,
             module_wd: -1,
             config_wd: -1,
-            packages_wd: None,
+            packages_path: packages_path.to_path_buf(),
+            packages_name: packages_path
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_default(),
+            packages: PackagesWatch::Absent,
         };
         set.rebuild(layout)?;
         Ok(set)
@@ -150,19 +205,40 @@ impl WatchSet {
         self.fd.as_raw_fd()
     }
 
-    /// Re-adds watches on the current directory inodes.
+    /// Re-adds watches on the current inodes.
     pub fn rebuild(&mut self, layout: &Layout) -> io::Result<()> {
         self.module_wd = add_watch(self.fd.as_raw_fd(), layout.module_dir(), MODULE_MASK)?;
         self.config_wd = add_watch(self.fd.as_raw_fd(), &layout.config_dir(), CONFIG_MASK)?;
-        self.packages_wd = Path::new(crate::packages::PACKAGES_LIST_PATH)
-            .parent()
-            .filter(|parent| parent.exists())
-            .and_then(|parent| add_watch(self.fd.as_raw_fd(), parent, PACKAGES_MASK).ok());
+        self.arm_packages();
         Ok(())
     }
 
+    /// Points the package-list watch at whatever the path leads to now.
+    ///
+    /// Called before the file is read again, so a replacement that lands
+    /// between the two is seen by the new watch rather than lost.
+    fn arm_packages(&mut self) {
+        let fd = self.fd.as_raw_fd();
+        let next = match add_watch(fd, &self.packages_path, PACKAGES_FILE_MASK) {
+            Ok(wd) => PackagesWatch::File(wd),
+            Err(_) => self
+                .packages_path
+                .parent()
+                .and_then(|parent| add_watch(fd, parent, PACKAGES_PARENT_MASK).ok())
+                .map_or(PackagesWatch::Absent, PackagesWatch::Parent),
+        };
+        if let Some(old) = self.packages.wd().filter(|old| Some(*old) != next.wd()) {
+            // SAFETY: removing a watch of this inotify instance. The kernel
+            // has usually dropped it already, which is the EINVAL ignored
+            // here. The descriptor's type differs between libcs, hence the
+            // inferred cast.
+            unsafe { libc::inotify_rm_watch(fd, old as _) };
+        }
+        self.packages = next;
+    }
+
     /// Drain the current inotify queue into decoded actions.
-    pub fn drain(&self) -> io::Result<Vec<WatchAction>> {
+    pub fn drain(&mut self) -> io::Result<Vec<WatchAction>> {
         let mut buf = [0u8; 4096];
         let mut actions = Vec::new();
         loop {
@@ -171,21 +247,36 @@ impl WatchSet {
             if n <= 0 {
                 break;
             }
+            let mut packages_changed = false;
             for event in parse_inotify(&buf[..n as usize]) {
-                if let Some(action) =
-                    classify(&event, self.module_wd, self.config_wd, self.packages_wd)
-                {
-                    actions.push(action);
-                }
+                let action = classify(
+                    &event,
+                    self.module_wd,
+                    self.config_wd,
+                    self.packages,
+                    &self.packages_name,
+                );
+                packages_changed |= action == Some(WatchAction::Policy);
+                actions.extend(action);
+            }
+            // Before the caller reads the file: a replacement landing in
+            // between is then the new watch's to report.
+            if packages_changed {
+                self.arm_packages();
             }
         }
         Ok(actions)
     }
+
+    #[cfg(test)]
+    fn packages(&self) -> PackagesWatch {
+        self.packages
+    }
 }
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
-fn add_watch(fd: i32, dir: &Path, mask: u32) -> io::Result<i32> {
-    let path = std::ffi::CString::new(dir.as_os_str().as_bytes())
+fn add_watch(fd: i32, path: &Path, mask: u32) -> io::Result<i32> {
+    let path = std::ffi::CString::new(path.as_os_str().as_bytes())
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "NUL in path"))?;
     // SAFETY: valid fd and NUL-terminated path.
     let wd = unsafe { libc::inotify_add_watch(fd, path.as_ptr(), mask) };
@@ -221,6 +312,8 @@ fn parse_inotify(buf: &[u8]) -> Vec<WatchEvent> {
 mod tests {
     use super::*;
 
+    const LIST: &str = "packages.list";
+
     fn event(wd: i32, mask: u32, name: &str) -> WatchEvent {
         WatchEvent {
             wd,
@@ -229,80 +322,251 @@ mod tests {
         }
     }
 
+    fn classify_without_packages(event: &WatchEvent) -> Option<WatchAction> {
+        classify(event, 1, 2, PackagesWatch::Absent, LIST)
+    }
+
     #[test]
     fn overflow_wins() {
         assert_eq!(
-            classify(&event(1, IN_Q_OVERFLOW | IN_CREATE, "disable"), 1, 2, None),
+            classify_without_packages(&event(1, IN_Q_OVERFLOW | IN_CREATE, "disable")),
             Some(WatchAction::Overflow)
         );
     }
 
     #[test]
     fn move_self_rebuilds() {
-        assert_eq!(
-            classify(&event(2, IN_MOVE_SELF, ""), 1, 2, None),
-            Some(WatchAction::Rebuild)
-        );
-        assert_eq!(
-            classify(&event(2, IN_DELETE_SELF, ""), 1, 2, None),
-            Some(WatchAction::Rebuild)
-        );
-        assert_eq!(
-            classify(&event(2, IN_IGNORED, ""), 1, 2, None),
-            Some(WatchAction::Rebuild)
-        );
+        for mask in [IN_MOVE_SELF, IN_DELETE_SELF, IN_IGNORED] {
+            assert_eq!(
+                classify_without_packages(&event(2, mask, "")),
+                Some(WatchAction::Rebuild)
+            );
+        }
     }
 
     #[test]
     fn disable_file_is_the_switch() {
         assert_eq!(
-            classify(&event(1, IN_CREATE, "disable"), 1, 2, None),
+            classify_without_packages(&event(1, IN_CREATE, "disable")),
             Some(WatchAction::Switch)
         );
-        assert_eq!(classify(&event(1, IN_DELETE, "other"), 1, 2, None), None);
+        assert_eq!(
+            classify_without_packages(&event(1, IN_DELETE, "other")),
+            None
+        );
     }
 
     #[test]
     fn config_directory_replacement_rebuilds() {
-        assert_eq!(
-            classify(&event(1, IN_MOVED_FROM, "config"), 1, 2, None),
-            Some(WatchAction::Rebuild)
-        );
-        assert_eq!(
-            classify(&event(1, IN_MOVED_TO, "config"), 1, 2, None),
-            Some(WatchAction::Rebuild)
-        );
+        for mask in [IN_MOVED_FROM, IN_MOVED_TO] {
+            assert_eq!(
+                classify_without_packages(&event(1, mask, "config")),
+                Some(WatchAction::Rebuild)
+            );
+        }
     }
 
     #[test]
     fn config_child_dirties_engine_and_policy_together() {
         assert_eq!(
-            classify(&event(2, IN_CLOSE_WRITE, "flux.toml"), 1, 2, None),
+            classify_without_packages(&event(2, IN_CLOSE_WRITE, "flux.toml")),
             Some(WatchAction::Config)
         );
     }
 
     #[test]
-    fn packages_list_is_policy() {
+    fn every_event_on_the_package_list_itself_is_policy() {
+        let watching = PackagesWatch::File(3);
+        // Written in place, replaced by a rename, and the watch dying with
+        // the replaced inode.
+        for mask in [IN_CLOSE_WRITE, IN_ATTRIB, IN_DELETE_SELF, IN_IGNORED] {
+            assert_eq!(
+                classify(&event(3, mask, ""), 1, 2, watching, LIST),
+                Some(WatchAction::Policy)
+            );
+        }
+    }
+
+    #[test]
+    fn only_the_package_list_arriving_matters_while_its_parent_is_watched() {
+        let watching = PackagesWatch::Parent(3);
         assert_eq!(
-            classify(&event(3, IN_CLOSE_WRITE, "packages.list"), 1, 2, Some(3)),
+            classify(&event(3, IN_MOVED_TO, LIST), 1, 2, watching, LIST),
+            Some(WatchAction::Policy)
+        );
+        assert_eq!(
+            classify(&event(3, IN_CREATE, LIST), 1, 2, watching, LIST),
+            Some(WatchAction::Policy)
+        );
+        assert_eq!(
+            classify(
+                &event(3, IN_MOVED_TO, "notification_policy.xml"),
+                1,
+                2,
+                watching,
+                LIST
+            ),
+            None
+        );
+        // The directory itself going away: look again.
+        assert_eq!(
+            classify(&event(3, IN_DELETE_SELF, ""), 1, 2, watching, LIST),
             Some(WatchAction::Policy)
         );
     }
 
-    #[cfg(any(target_os = "linux", target_os = "android"))]
     #[test]
-    fn watchset_open_and_rebuild_on_a_layout() {
+    fn a_watch_that_was_replaced_has_nothing_left_to_say() {
+        // The package list moved from wd 3 to wd 4; the kernel then reports
+        // the old watch gone. That is not a reason to rebuild anything.
+        assert_eq!(
+            classify(
+                &event(3, IN_IGNORED, ""),
+                1,
+                2,
+                PackagesWatch::File(4),
+                LIST
+            ),
+            None
+        );
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    mod on_a_real_filesystem {
+        use super::super::*;
         use crate::layout::Layout;
-        let mut dir = std::env::temp_dir();
-        let pid = std::process::id();
-        dir.push(format!("flux-watch-{pid}"));
-        let _ = std::fs::remove_dir_all(&dir);
-        let layout = Layout::at(dir.clone());
-        layout.ensure().expect("layout");
-        let mut set = WatchSet::open(&layout).expect("inotify");
-        set.rebuild(&layout).expect("rebuild");
-        std::fs::remove_dir_all(layout.root()).unwrap();
+        use std::fs;
+
+        struct Fixture {
+            root: PathBuf,
+            layout: Layout,
+            list: PathBuf,
+        }
+
+        impl Fixture {
+            fn new(name: &str) -> Self {
+                let root =
+                    std::env::temp_dir().join(format!("flux-watch-{name}-{}", std::process::id()));
+                let _ = fs::remove_dir_all(&root);
+                // A directory Flux does not own, with neighbours in it.
+                let system = root.join("system");
+                fs::create_dir_all(&system).expect("system dir");
+                let layout = Layout::at(root.join("state"));
+                layout.ensure().expect("layout");
+                Self {
+                    list: system.join("packages.list"),
+                    root,
+                    layout,
+                }
+            }
+
+            /// How Android writes the list: a new file renamed over it.
+            fn replace_list(&self, content: &str) {
+                let temporary = self.list.with_extension("list.tmp");
+                fs::write(&temporary, content).expect("write temporary");
+                fs::rename(&temporary, &self.list).expect("rename over");
+            }
+
+            fn neighbour_is_written(&self) {
+                let neighbour = self.list.with_file_name("notification_policy.xml");
+                let temporary = neighbour.with_extension("xml.new");
+                fs::write(&temporary, "x").expect("write neighbour");
+                fs::rename(&temporary, &neighbour).expect("rename neighbour");
+            }
+        }
+
+        impl Drop for Fixture {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.root);
+            }
+        }
+
+        #[test]
+        fn watchset_open_and_rebuild_on_a_layout() {
+            let fixture = Fixture::new("open");
+            let mut set = WatchSet::open(&fixture.layout).expect("inotify");
+            set.rebuild(&fixture.layout).expect("rebuild");
+        }
+
+        #[test]
+        fn neighbours_of_the_package_list_do_not_wake_the_daemon() {
+            let fixture = Fixture::new("neighbours");
+            fs::write(&fixture.list, "a 10001\n").expect("seed");
+            let mut set = WatchSet::open_with(&fixture.layout, &fixture.list).expect("inotify");
+            assert!(matches!(set.packages(), PackagesWatch::File(_)));
+
+            fixture.neighbour_is_written();
+            assert!(
+                poll_readable(set.as_raw_fd(), 200).is_none(),
+                "an unrelated file made the inotify fd readable"
+            );
+            assert!(set.drain().expect("drain").is_empty());
+        }
+
+        #[test]
+        fn a_replaced_package_list_is_seen_and_followed() {
+            let fixture = Fixture::new("replace");
+            fs::write(&fixture.list, "a 10001\n").expect("seed");
+            let mut set = WatchSet::open_with(&fixture.layout, &fixture.list).expect("inotify");
+            let PackagesWatch::File(first) = set.packages() else {
+                panic!("the file exists and must be watched itself");
+            };
+
+            for round in 0..3 {
+                fixture.replace_list(&format!("a 10001\nb 1000{round}\n"));
+                assert!(poll_readable(set.as_raw_fd(), 2_000).is_some());
+                assert!(
+                    set.drain().expect("drain").contains(&WatchAction::Policy),
+                    "replacement {round} went unnoticed"
+                );
+                // The watch moved to the file that is there now.
+                let PackagesWatch::File(current) = set.packages() else {
+                    panic!("the replacement must be watched as a file");
+                };
+                assert_ne!(current, first, "still watching the replaced inode");
+            }
+
+            // Written in place, as an OEM might.
+            fs::write(&fixture.list, "a 10001\nc 10009\n").expect("rewrite");
+            assert!(poll_readable(set.as_raw_fd(), 2_000).is_some());
+            assert!(set.drain().expect("drain").contains(&WatchAction::Policy));
+        }
+
+        #[test]
+        fn an_absent_package_list_is_awaited_through_its_parent() {
+            let fixture = Fixture::new("absent");
+            let mut set = WatchSet::open_with(&fixture.layout, &fixture.list).expect("inotify");
+            assert!(matches!(set.packages(), PackagesWatch::Parent(_)));
+
+            // A neighbour arriving is not the list arriving.
+            fixture.neighbour_is_written();
+            let _ = poll_readable(set.as_raw_fd(), 200);
+            assert!(set.drain().expect("drain").is_empty());
+            assert!(matches!(set.packages(), PackagesWatch::Parent(_)));
+
+            fixture.replace_list("a 10001\n");
+            assert!(poll_readable(set.as_raw_fd(), 2_000).is_some());
+            assert!(set.drain().expect("drain").contains(&WatchAction::Policy));
+            assert!(matches!(set.packages(), PackagesWatch::File(_)));
+
+            // And it going away again puts the parent back.
+            fs::remove_file(&fixture.list).expect("remove");
+            assert!(poll_readable(set.as_raw_fd(), 2_000).is_some());
+            assert!(set.drain().expect("drain").contains(&WatchAction::Policy));
+            assert!(matches!(set.packages(), PackagesWatch::Parent(_)));
+        }
+
+        /// Waits for `fd` to become readable. `None` on timeout.
+        fn poll_readable(fd: i32, timeout_ms: i32) -> Option<()> {
+            let mut poll_fd = libc::pollfd {
+                fd,
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            // SAFETY: one initialised pollfd for the duration of the call.
+            let ready = unsafe { libc::poll(&mut poll_fd, 1, timeout_ms) };
+            (ready > 0).then_some(())
+        }
     }
 
     #[test]

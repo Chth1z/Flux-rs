@@ -100,9 +100,9 @@ cargo xtask verify-package   # 两次干净交叉构建，字节一致才算过�
   ```
 
   ```
-  adb shell mkdir -p /data/local/tmp/flux
-  adb push scratch/device/fluxd scratch/device/plane scratch/device/daemon_device tools/phase0/device-suites.sh /data/local/tmp/flux/
-  adb shell su -c 'sh /data/local/tmp/flux/device-suites.sh'
+  adb shell mkdir -p /data/local/tmp/flux-suites
+  adb push scratch/device/fluxd scratch/device/plane scratch/device/daemon_device tools/phase0/device-suites.sh /data/local/tmp/flux-suites/
+  adb shell su -c 'sh /data/local/tmp/flux-suites/device-suites.sh'
   ```
 
   脚本的开头写明了它碰什么：只碰带 Flux 标记的规则、路由、锚与导向程序，只用一个没有任何包持有的探测 UID，目的地址只用文档保留前缀。产品 daemon 在运行时它会先 `fluxd stop`，结束或中断时原样拉起；它不改 `disable` 开关。`plane` 测内核里的每一条边界；`daemon_device` 用设备上已安装的官方 sing-box 走完整的 daemon 生命周期。全部通过时最后一行是 `DEVICE_SUITES_OK`，并且内核里没有任何 Flux 的对象残留。

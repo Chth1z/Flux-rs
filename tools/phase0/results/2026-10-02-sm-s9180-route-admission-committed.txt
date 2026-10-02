@@ -1,0 +1,208 @@
+########## 0. context
+what: the committed data plane on the device. This is "build B" of
+  2026-10-02-sm-s9180-route-admission-product.txt, which at the time had run
+  on a 6.18 kernel only: SK_DROP on an empty slot, the 10 000-prefix
+  scenario, the event socket drained in one call.
+build: fluxd 1.0.0-rc.7 (commit fc0fde6a04d6), cross-built from the clean
+  tree by tools/phase0/build-android.sh
+date: 2026-10-02, 14:36 to 14:56 local (UTC+8)
+device: SM-S9180
+kernel: 5.15.211-Qkernel-g7a72da9438 (third-party build)
+sdk: 36
+selinux: Enforcing; uid 0, context u:r:ksu:s0
+manager: KernelSU 3.3.0 (lkm)
+engine: sing-box version 1.14.1, the official binary installed in the module
+uplink: cellular (rmnet_data7, IPv4 + IPv6) unless a section says otherwise
+redaction: no address of the device appears. Resolver addresses were reduced
+  on the device to the class the reserved set puts them in; remote addresses
+  to "fakeip" or "real-address". The serial was never read.
+
+########## 1. tools/phase0/device-suites.sh
+product daemon stopped
+kernel: 5.15.211-Qkernel-g7a72da9438
+sdk: 36
+selinux: Enforcing
+fluxd: fluxd 1.0.0-rc.7 (commit fc0fde6a04d6)
+engine: sing-box version 1.14.1
+=== plane
+# capture and its boundaries
+  uplink: v4 Some(("rmnet_data7", Cellular)), v6 Some(("rmnet_data7", Cellular))
+  uid 19990 tcp 203.0.113.9:443: captured
+  uid 19990 udp 203.0.113.9:443: captured x3
+  uid 19990 tcp 203.0.113.200:443: untouched
+  uid 19991 tcp 203.0.113.9:443: untouched
+  uid 0 tcp 203.0.113.9:443: untouched
+  uid 19990 tcp [2001:db8:ffff::9]:443: captured
+  uid 19990 udp [2001:db8:ffff::9]:443: captured x3
+  uid 19991 tcp [2001:db8:ffff::9]:443: untouched
+  uid 19990 tcp <own address>:37705: local, not steered
+  counters: steered tcp4 2, udp4 4, tcp6 2, udp6 4; miss 0; error 0
+# policy edits
+  uid 19990 tcp 203.0.113.9:443: captured
+  uid 19991 tcp 203.0.113.9:443: captured
+  uid 19990 tcp 203.0.113.9:443: untouched
+  uid 19991 tcp 203.0.113.9:443: captured
+  uid 19990 tcp 203.0.113.200:443: captured
+  uid 19990 tcp 203.0.113.9:443: untouched
+  uid 19991 tcp 203.0.113.200:443: untouched
+  uid 19990 tcp 203.0.113.9:443: captured
+  uid 19990 tcp 203.0.113.200:443: untouched
+# a large destination list
+  uid 19990 tcp 203.0.113.200:443: untouched
+  uid 19990 tcp 203.0.113.9:443: captured
+  10000 prefixes: loaded in 622 ms, re-checked in 21 ms, dropped in 543 ms
+  uid 19990 tcp 203.0.113.9:443: captured
+  uid 19990 tcp 203.0.113.200:443: untouched
+# disarm and re-arm
+  uid 19990 tcp 203.0.113.9:443: untouched
+  uid 19990 tcp [2001:db8:ffff::9]:443: untouched
+  uid 19990 tcp 203.0.113.9:443: captured
+  uid 19990 tcp [2001:db8:ffff::9]:443: captured
+# the engine dies
+  uid 19990 tcp 203.0.113.9:443: untouched
+  uid 19990 v4, bystanders bound to the port: nothing delivered to them
+  uid 19990 tcp [2001:db8:ffff::9]:443: untouched
+  uid 19990 v6, bystanders bound to the port: nothing delivered to them
+  counters: steered tcp4 18, udp4 4, tcp6 4, udp6 4;
+            miss tcp4 4, udp4 2, tcp6 4, udp6 2; error 0
+# the daemon is killed while armed
+PLANE_OK
+=== daemon_device
+engine SIGKILL: capture withdrawn, new probes Direct, generation recovered
+DAEMON_DEVICE_OK (origdst via package attribution, stale-flow reset on
+reload, capture withdrawn on engine SIGKILL, backoff recovery, clean
+teardown)
+DEVICE_SUITES_OK
+product daemon started again
+
+What this settles that the earlier file left open:
+  the 5.15 verifier accepts the program with the SK_DROP verdict;
+  with the engine dead and a capture route still in place, a TCP listener
+  and a UDP socket bound to the flow's port on every address receive
+  nothing, in both families, on 5.15;
+  the 20 000 events of loading and dropping the large list are drained in
+  one call (the scenario asserts a quiet socket afterwards).
+The misses are twice the flows: netd's loopback check looks each new flow up
+once more (2026-10-01 result, section 4).
+
+########## 2. the committed build as the device's daemon
+The module's bin/fluxd was replaced by this build (the previous one is kept
+as /data/local/tmp/fluxd.buildA) and started the way service.sh starts it.
+  after `fluxd stop` of the old one: rules 0, v6 rules 0, routes 0, anchor 0
+  fluxd 1.0.0-rc.7 (commit fc0fde6a04d6)
+  state:      Active
+  manager:    kernelsu 3.3.0 (lkm)
+  engine:     running (4/4 sockets verified)
+  policy:     apps whitelist (18 selected); cidr blacklist (1 v4, 0 v6); 10 self addresses
+  capture:    wifi on, cellular on, hotspot off
+  uplink:     ipv4 rmnet_data7 (cellular)
+  uplink:     ipv6 rmnet_data7 (cellular)
+  selected uid 2000, https: http=204, remote a fakeip, 0.65 s
+  same uid, ping 1.1.1.1: 2/2 answered (ICMP is not captured)
+`fluxd check` as root: exit 0, "check: ok".
+
+########## 3. the module switch, on the installed module
+before:   state Active, generation 1
+  rules v4/v6: 30/30  routes v4/v6: 11/7  anchor: present
+  sk_lookup links: 1  engine: running
+  module.prop: [RUNNING] PID: <pid> ...
+`fluxd disable`: exit 0
+disabled: state Disabled
+  rules v4/v6: 0/0  routes v4/v6: 0/0  anchor: absent
+  sk_lookup links: 0  engine: gone
+  module.prop: [STOPPED]
+`fluxd enable`: exit 0
+enabled after 0s: state Active, generation 2
+  rules v4/v6: 30/30  routes v4/v6: 11/7  anchor: present
+  sk_lookup links: 1  engine: running
+  module.prop: [RUNNING] PID: <pid> ...
+"after 0s" is the first poll, under one second after the command returned.
+On the tree this replaced, enable after a completed disable did nothing.
+
+########## 4. idle: the daemon is woken by files that are not its own
+Capture armed, cellular, nothing done to the phone.
+  60 s:  reactor voluntary context switches +2, nonvoluntary +0,
+         utime/stime ticks 2 9 -> 2 9; supervisor +0;
+         rtnetlink events seen by `ip monitor route rule address link`: 0
+  120 s: voluntary +4, nonvoluntary +1, ticks unchanged, rtnetlink 0,
+         daemon log lines written: 0
+So something that is neither the network nor the engine schedules the
+reactor about twice a minute. The daemon watches /data/system, the parent
+of packages.list. The same 120 s again, with `inotifyd` on that directory
+and the daemon's own mask:
+  reactor voluntary switches: +8
+  rtnetlink events: 0
+  file events in /data/system matching the daemon's mask: 10
+  by file:
+        3 screen_on_time.new
+        3 notification_policy.xml.new
+        2 BSohServiceDb.db
+        1 screen_on_time
+        1 notification_policy.xml
+None of them is packages.list. Each burst makes the inotify fd readable,
+the reactor reads it, finds nothing of its own and goes back to sleep. No
+CPU tick is accumulated, but "no wakeup while idle" is false for this build.
+
+########## 5. whom Android charges for a proxied download
+netd's own accounting maps (bpftool, pinned under /sys/fs/bpf/netd_shared),
+read before and after a download of 400 000 bytes by uid 2000, which is
+selected. No statistics poll swapped the active map in either window.
+Bytes, tag 0, counter set 0; if=1 is lo, if=37 is rmnet_data7.
+round 1, before:
+  uid=0 if=37 rx=291 tx=205
+  uid=0 if=1  rx=946 tx=1207
+round 1, after (http=200 downloaded=400000):
+  uid=2000 if=1  rx=408839 tx=2974
+  uid=0    if=37 rx=437191 tx=5147
+  uid=0    if=1  rx=4178   tx=410110
+round 2, before:
+  uid=2000 if=1  rx=408839 tx=2974
+  uid=0    if=37 rx=437636 tx=5554
+  uid=0    if=1  rx=4516   tx=410396
+round 2, after (http=200 downloaded=400000):
+  uid=2000 if=1  rx=817836 tx=5228
+  uid=0    if=37 rx=864086 tx=13288
+  uid=0    if=1  rx=7028   tx=819457
+Per round: about 409 000 received bytes for (the app, lo), about 426 000 to
+437 000 for (root, the uplink), about 409 000 sent for (root, lo). A row
+for (the app, the uplink) does not exist.
+The map TrafficStats reads per UID has no interface in its key. Around a
+5 000 000-byte download: uid 2000 rx +5 071 666; uid 0 rx +5 405 051,
+tx +5 120 765. (That larger download triggered a statistics poll, which
+swaps and clears the per-interface maps; the per-interface rows above come
+from the smaller ones for that reason.)
+
+########## 6. a resolver at a reserved address
+Resolver classes per network, from Android's own link properties:
+  rmnet_data7: public-v4 public-v4 public-v6 public-v6
+  wlan0:       reserved-v4
+  private_dns_mode: opportunistic
+Selected uid 2000, system resolver, curl:
+  on cellular:  http=200 remote=fakeip; http=204 remote=fakeip
+                steered udp4 36 -> 44 across the two lookups
+  on that Wi-Fi: http=204 remote=real-address; http=200 remote=real-address
+                (and one request during the handover that resolved to a real
+                address and then timed out)
+                steered udp4 44 -> 44 across three lookups, while tcp4 went
+                172 -> 230: the connections were steered, the queries were
+                not
+  back on cellular: http=204 remote=fakeip, twice
+So with the resolver at a reserved address the selected app's system DNS
+leaves directly, its connections are still proxied, and fakeip is not in
+play on that network.
+
+########## 7. handover, both directions, with this build
+  cellular -> Wi-Fi (8 s until the interface was the default network):
+    state Active, uplink ipv4 wlan0 (wifi), last error none,
+    warning sock_destroy: destroyed=2 gone=0
+  Wi-Fi -> cellular (1 s):
+    state Active, uplink ipv4 + ipv6 rmnet_data7 (cellular), last error
+    none, warning sock_destroy: destroyed=18 gone=0
+  "network sync failed" lines since the daemon started: 0
+  Wi-Fi was off before and is off again.
+
+########## 8. not covered
+  a stock GKI kernel; Magisk and APatch; a CLAT network; a 16 KiB kernel;
+  forwarded (hotspot) traffic, which is not implemented;
+  what a settings screen shows for section 5 (inferred from the rows);
+  the idle figure after the fix for section 4, which is the next build's.

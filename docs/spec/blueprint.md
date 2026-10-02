@@ -342,10 +342,13 @@ destination and leaves directly, with the app's connections still proxied.
 Domain rules then act on what `sniff` recovers from each connection (§1.3.4),
 and fakeip never comes into play on that network. This is a consequence of
 "reserved destinations are never captured", it predates this data plane, and
-earlier revisions of this section did not say it. (**Inferred** from §8.3 and
-§11.2.3; not measured on such a network. Whether DNS should be an exception to
-the reserved set is an open product question, `../plan/implementation.md`
-§17.0.2.)
+earlier revisions of this section did not say it. **Measured** on SM-S9180,
+2026-10-02: on a Wi-Fi network whose resolver is at a reserved address, a
+selected UID's lookups returned real addresses and the UDP steering counter did
+not move, while its connections were steered and proxied; on the cellular
+network, whose resolvers are public, the same UID's lookups returned the
+engine's fakeip addresses. Whether DNS should be an exception to the reserved
+set is an open product question (`../plan/implementation.md` §17.0.2).
 
 One further `fchown` site, `getaddrinfo.cpp:1330`, is guarded by
 `uid > 0 && uid != NET_CONTEXT_INVALID_UID`. Its semantics match the above and
@@ -522,16 +525,17 @@ Compared with what the older Flux offered (`BYPASS_SET_BACKEND=zone|ipset`):
 
 The cap is 65 536 prefixes per family (§1.6.3), a statement about how large a
 list Flux is willing to load, not about what the kernel can hold. For scale,
-the `chnroute` IPv4 list is roughly ten thousand entries. **Measured** in a
-network namespace on 6.18 (`plane` suite, 2026-10-02): a 10 000-prefix list is
-written by one policy transaction in about 180 ms, answers correctly for a
-destination inside it and one outside, and is removed in about 170 ms. That
-is paid once per policy change.
+the `chnroute` IPv4 list is roughly ten thousand entries. **Measured**
+(`plane` suite, 2026-10-02): a 10 000-prefix list is written by one policy
+transaction, answers correctly for a destination inside it and one outside,
+and is removed again — 622 ms to load and 543 ms to remove on SM-S9180
+(5.15.211), about 180 ms and 170 ms in a network namespace on 6.18. That is
+paid once per policy change.
 
 What is paid again is reading the table back: every reconciliation dumps what
-Flux owns (§8.7), and with that list loaded the dump and the plan take about
-30 ms. A reconciliation happens per network event, never per flow or per
-packet. The figures on a phone are not measured.
+Flux owns (§8.7), and with that list loaded the dump and the plan take 21 ms
+on the phone and about 30 ms on the development host. A reconciliation
+happens per network event, never per flow or per packet.
 
 ### 1.6.2 This is not "move routing policy into Flux"
 
@@ -758,9 +762,9 @@ is a rule that says "ask Android".
   flow's port on every address — any app can hold one — is exactly what the
   ordinary tables would find next. **Measured** in a network namespace on 6.18,
   2026-10-02: with the verdict `SK_PASS`, an admitted IPv4 datagram was
-  delivered to such a bystander socket; with `SK_DROP`, neither TCP nor UDP in
-  either family reaches one. The app sees a timeout on IPv4 and a reset on
-  IPv6, for the reason given in §2.4.
+  delivered to such a bystander socket. With `SK_DROP`, neither TCP nor UDP in
+  either family reaches one, there and on SM-S9180 (5.15.211). The app sees a
+  timeout on IPv4 and a reset on IPv6, for the reason given in §2.4.
 - **An admitted TCP flow is reset before capture is withdrawn from it** (§7.6).
   A flow MUST NOT change path mid-life: its next segment would otherwise be
   routed to the real destination, which has never heard of the connection.
@@ -814,8 +818,15 @@ every revision so far, and it is a choice, not a necessity of this data plane
    socket. AOSP keys its per-UID statistics by socket UID and interface
    (`clone/aosp-Connectivity/bpf/progs/netd.c:570`), so proxied bytes appear
    against uid 0 on the uplink. Flux does not falsify TrafficStats to move them
-   back. (**Inferred**; common to every proxy that terminates the flow
-   locally.)
+   back. **Measured** on SM-S9180, 2026-10-02, in netd's own accounting maps: a
+   400 000-byte download by a selected UID added about 409 000 received bytes
+   to (that UID, `lo`) and about 426 000 to (uid 0, the uplink), and no row for
+   (that UID, the uplink) exists at all. What a settings screen then shows is
+   **Inferred** from that: per-network usage is built from the per-interface
+   rows, and loopback is not a network. The map without an interface in its
+   key, which `TrafficStats` reads per UID, counts the loopback leg, so an app
+   that measures itself still sees its own bytes once. Common to every proxy
+   that terminates the flow locally.
 5. **`[interfaces]` is deleted, and `[capture]` is about the default network.**
    Capture is by app UID, never by interface name: a `flux.toml` that still
    contains `[interfaces]` MUST fail to parse, naming the table and saying so.
@@ -1983,7 +1994,10 @@ that should arm fails, the anchor is released again and the caller is told.
 the flows being stranded and deletes every tagged rule and route — then
 release the anchor, drop the steering objects, and stop the engine. A clean
 stop leaves nothing of Flux in the kernel. An `[ssid]` pause is the same
-(§29.5).
+(§29.5). **Measured** on SM-S9180, 2026-10-02, through the module switch of an
+installed module with eighteen selected UIDs: after `disable`, no tagged rule
+or route in either family, no anchor, no `sk_lookup` link and no engine; after
+`enable`, all of them back and `Active` within a second, on a new generation.
 
 ## 8.8 What a crash leaves behind
 
@@ -2779,7 +2793,9 @@ The second column is the uid under user 0, and `app_id = uid % 100000`. The rule
 2. For each `userId:package` in the configuration, look up the `app_id`, refuse `app_id` 0 (§1.4), and compute `uid = userId * 100000 + app_id`. An `app_id` outside `[10000, 19999]` resolves, and is reported as a platform uid rather than an app.
 3. A package that does not exist fails the candidate configuration with an explicit error. **Silently ignoring it is forbidden**: the user asked for an app to be proxied and would otherwise believe it is.
 4. Other packages sharing the same `app_id` are listed in the shared-UID note in `status` (§1.4).
-5. inotify watches the file **and its parent**, because Android rewrites it by atomic replacement and a watch on the inode alone would follow the file that was replaced. Event, debounce, reconverge.
+5. inotify watches **the file itself**, not its directory. Android replaces the file by renaming a new one over it, and the replaced inode reports that as its own link count changing and then as its removal; any event on the watched file therefore re-arms the watch on the path first, and only then is the file read again, so a replacement landing in between belongs to the new watch. The parent directory is watched only while the file does not exist, which is how its arrival is seen. Event, debounce, reconverge.
+
+   Watching the directory instead is correct and wasteful. `/data/system` is not Flux's: Android keeps dozens of unrelated files there, and each write to one of them wakes whoever watches the directory. **Measured** on SM-S9180, 2026-10-02, with the directory watched: ten file events in 120 s, none of them `packages.list`, scheduled the reactor eight times while nothing else happened.
 6. If the file is unreadable or malformed, keep the current policy and report the error. **Do not poll for it to come back**; the inotify watch already covers its return.
 
 The VPN provider warning is best-effort: `check` MAY run one `cmd package` query, and a failure MUST NOT affect any gate. D8 rejected `cmd package` as a *dependency* for the same reason §29.2 rejects binder — it may not be up when needed — and using it for an advisory warning that degrades to silence does not reintroduce that dependency.
@@ -3419,7 +3435,7 @@ to meet it rather than to argue it is minor.
 |---|---|---|
 | `/data` not yet decrypted — FBE, user has not unlocked | `/data/adb/flux-rs` is reachable because `/data/adb` is device-encrypted, but **configuration in the credential-encrypted area would be unreadable** | The state root is fixed at `/data/adb/flux-rs`, in the DE area, so this cannot arise. Placing configuration under `/data/user/0/...` is **forbidden** |
 | Network not up yet | the route query finds no uplink in either family (§8.6) | Nothing to wait for: the engine is started and capture is armed with no capture route, and the route appears with the network (§8.7). **This is not an error**: `last_error` stays null |
-| `packages.list` not yet written | may be absent very early on a first boot | Stay `Inactive` with the reason recorded; inotify watches its **parent directory**, because the file is replaced atomically and a watch on the file alone would miss the event |
+| `packages.list` not yet written | may be absent very early on a first boot | Stay `Inactive` with the reason recorded; inotify watches its **parent directory** until the file arrives, and the file itself from then on (§11.3) |
 | `sys.boot_completed` not set | irrelevant here — §11.3 removed the dependency on binder and `cmd package` | Nothing to wait for. **This is D8's principal benefit**, and it is why no retry state machine exists for startup ordering |
 | SELinux still moving permissive to enforcing | a BPF load may succeed then fail, or the reverse | No special handling. A failure means `Inactive` with its token, and the next rtnetlink or inotify event converges again |
 | The engine binary's `PT_LOAD` check | not performed at runtime; xtask verified it at packaging time | At runtime only the page size is checked |
