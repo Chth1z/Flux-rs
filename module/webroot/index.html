@@ -5,18 +5,26 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Flux-rs</title>
   <style>
-    :root { color-scheme: light dark; font: 16px/1.5 system-ui, sans-serif; }
-    body { margin: 0; padding: 2rem; background: Canvas; color: CanvasText; }
-    main { max-width: 42rem; margin: 12vh auto 0; }
-    h1 { font-size: 1.5rem; }
-    #message { font-size: 1.05rem; }
-    #detail { padding: 1rem; white-space: pre-wrap; overflow-wrap: anywhere; background: color-mix(in srgb, CanvasText 8%, Canvas); border-radius: .5rem; }
+    :root { color-scheme: light dark; font: 15px/1.5 system-ui, sans-serif; }
+    body { margin: 0; padding: 1.25rem; background: Canvas; color: CanvasText; }
+    main { max-width: 44rem; margin: 2rem auto; }
+    h1 { font-size: 1.35rem; margin: 0 0 .5rem; }
+    #message { font-size: 1rem; margin: 0 0 1rem; }
+    #status { display: grid; gap: .75rem; margin-bottom: 1rem; }
+    .card { padding: .85rem 1rem; border-radius: .6rem; background: color-mix(in srgb, CanvasText 7%, Canvas); }
+    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(10rem, 1fr)); gap: .5rem .9rem; }
+    .label { font-size: .75rem; opacity: .7; text-transform: uppercase; letter-spacing: .04em; }
+    .value { font-weight: 600; overflow-wrap: anywhere; }
+    .list { margin: .35rem 0 0; padding-left: 1.15rem; }
+    .list li { margin: .2rem 0; overflow-wrap: anywhere; }
+    #detail { padding: .9rem 1rem; white-space: pre-wrap; overflow-wrap: anywhere; background: color-mix(in srgb, CanvasText 7%, Canvas); border-radius: .6rem; margin: 0; }
   </style>
 </head>
 <body>
   <main>
     <h1>Flux-rs</h1>
     <p id="message" role="status" aria-live="polite">Reading the current configuration…</p>
+    <section id="status" hidden></section>
     <pre id="detail" hidden></pre>
   </main>
   <script>
@@ -24,8 +32,10 @@
       "use strict";
 
       const message = document.getElementById("message");
+      const statusBox = document.getElementById("status");
       const detail = document.getElementById("detail");
       const fluxd = "/data/adb/modules/Flux-rs/bin/fluxd";
+      let lastStatus = null;
 
       function show(summary, explanation) {
         message.textContent = summary;
@@ -33,15 +43,120 @@
         detail.hidden = !explanation;
       }
 
+      function addCard(parent, title, build) {
+        const card = document.createElement("div");
+        card.className = "card";
+        if (title) {
+          const heading = document.createElement("div");
+          heading.className = "label";
+          heading.textContent = title;
+          card.appendChild(heading);
+        }
+        build(card);
+        parent.appendChild(card);
+      }
+
+      function addMetric(grid, label, value) {
+        const item = document.createElement("div");
+        const k = document.createElement("div");
+        k.className = "label";
+        k.textContent = label;
+        const v = document.createElement("div");
+        v.className = "value";
+        v.textContent = value;
+        item.appendChild(k);
+        item.appendChild(v);
+        grid.appendChild(item);
+      }
+
+      function renderStatus(status) {
+        statusBox.textContent = "";
+        if (!status || typeof status !== "object") {
+          statusBox.hidden = true;
+          return;
+        }
+        statusBox.hidden = false;
+
+        addCard(statusBox, null, (card) => {
+          const grid = document.createElement("div");
+          grid.className = "grid";
+          addMetric(grid, "State", String(status.state || "Inactive"));
+          addMetric(grid, "Traffic", String(status.traffic || "Direct"));
+          addMetric(grid, "Generation", String(status.generation || 0));
+          const eng = status.engine || {};
+          addMetric(
+            grid,
+            "Engine",
+            eng.running
+              ? "PID " + eng.pid + " (" + (eng.sockets_verified || 0) + "/4 sockets)"
+              : "stopped"
+          );
+          if (status.policy && typeof status.policy === "object") {
+            addMetric(
+              grid,
+              "Selection",
+              String(status.policy.apps_mode || "blacklist") +
+                " · " + (status.policy.selected || 0) + " UIDs"
+            );
+          }
+          if (status.counters && status.counters.steered) {
+            const s = status.counters.steered;
+            const total = (s.tcp4 || 0) + (s.udp4 || 0) + (s.tcp6 || 0) + (s.udp6 || 0);
+            addMetric(grid, "Steered Flows", String(total));
+          }
+          card.appendChild(grid);
+        });
+
+        if (Array.isArray(status.uplinks) && status.uplinks.length > 0) {
+          addCard(statusBox, "Uplinks", (card) => {
+            const list = document.createElement("ul");
+            list.className = "list";
+            for (const u of status.uplinks) {
+              const li = document.createElement("li");
+              li.textContent =
+                (u.family ? u.family + ": " : "") +
+                (u.name || "?") + " (" + (u.class || "unknown") + ", " +
+                (u.admitted ? "captured" : "excluded") + ")";
+              list.appendChild(li);
+            }
+            card.appendChild(list);
+          });
+        }
+
+        if (status.last_error) {
+          addCard(statusBox, "Last Error", (card) => {
+            const v = document.createElement("div");
+            v.className = "value";
+            v.textContent = String(status.last_error);
+            card.appendChild(v);
+          });
+        }
+
+        if (Array.isArray(status.warnings) && status.warnings.length > 0) {
+          addCard(statusBox, "Warnings", (card) => {
+            const list = document.createElement("ul");
+            list.className = "list";
+            for (const w of status.warnings) {
+              const li = document.createElement("li");
+              li.textContent = String(w);
+              list.appendChild(li);
+            }
+            card.appendChild(list);
+          });
+        }
+      }
+
       function notRunning() {
+        renderStatus(null);
         show(
           "Flux is not running.",
-          "If you just enabled the module in your root manager, reboot once. Then run " +
-            fluxd + " status for details."
+          "If you just installed or enabled the module in your root manager, reboot once. " +
+            "Then run " + fluxd + " status for details."
         );
       }
 
       function configUnavailable() {
+        renderStatus(lastStatus);
         show(
           "The current engine configuration could not be read.",
           "Run " + fluxd + " status for details, then reopen this page."
@@ -64,6 +179,10 @@
       }
 
       function splitController(value) {
+        if (value.startsWith(":")) {
+          const port = value.slice(1);
+          return /^\d+$/.test(port) ? { host: "0.0.0.0", port } : null;
+        }
         const bracketed = value.match(/^\[([^\]]+)\]:(\d+)$/);
         if (bracketed) return { host: bracketed[1], port: bracketed[2] };
         const colon = value.lastIndexOf(":");
@@ -75,13 +194,12 @@
       }
 
       function noController() {
+        renderStatus(lastStatus);
         show(
-          "No control panel is configured.",
-          "The panel is written out for you, commented, at the end of " +
-            "/data/adb/flux-rs/config/template.json: uncomment the clash_api block " +
-            "and fill in its secret. It ships off because every app on this device " +
-            "can reach 127.0.0.1, so an empty secret would let any of them drive " +
-            "the proxy. Then run " + fluxd + " check and reopen this page."
+          "Flux-rs status (no Clash control panel configured).",
+          "To open an external Clash UI from this button, uncomment experimental.clash_api " +
+            "at the end of /data/adb/flux-rs/config/template.json, set a non-empty secret, " +
+            "run " + fluxd + " check, and reopen this page."
         );
       }
 
@@ -94,14 +212,16 @@
           return notRunning();
         }
         if (!status || typeof status !== "object") return notRunning();
+        lastStatus = status;
 
         const engine = status.engine;
         if (!engine || !engine.running || typeof engine.effective_config !== "string" ||
             engine.effective_config.length === 0) {
-          let explanation = "State: " + (status.state || "Inactive") + ".";
-          if (status.last_error) explanation += "\nLast error: " + status.last_error;
-          explanation += "\nRun " + fluxd + " status to see why Flux is not active.";
-          return show("Flux is not ready to open a control panel.", explanation);
+          renderStatus(status);
+          return show(
+            "Flux is " + String(status.state || "Inactive") + " (" + String(status.traffic || "Direct") + ").",
+            "Run " + fluxd + " check in a terminal for full diagnostics."
+          );
         }
         execute("cat " + shellQuote(engine.effective_config), "fluxConfigCallback");
       };
@@ -122,6 +242,7 @@
 
         const target = splitController(controller);
         if (!target) {
+          renderStatus(lastStatus);
           return show(
             "The control-panel address is invalid.",
             "Configured address: " + controller + "\nRun " + fluxd +
@@ -131,6 +252,7 @@
 
         const secret = typeof clash.secret === "string" ? clash.secret : "";
         if (typeof clash.external_ui !== "string" || clash.external_ui.length === 0) {
+          renderStatus(lastStatus);
           return show(
             "No panel is served at /ui/.",
             "Controller: " + controller + "\nSecret: " + (secret || "(empty)") +
@@ -141,7 +263,7 @@
         const host = target.host === "0.0.0.0" || target.host === "::"
           ? "127.0.0.1" : target.host;
         const authority = host.includes(":") ? "[" + host + "]" : host;
-        const hostname = encodeURIComponent(host);
+        const hostname = encodeURIComponent(authority);
         const port = encodeURIComponent(target.port);
         const encodedSecret = encodeURIComponent(secret);
         const parameters = "hostname=" + hostname + "&port=" + port +

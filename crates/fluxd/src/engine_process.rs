@@ -29,6 +29,12 @@ pub const TERMINATE_GRACE: Duration = Duration::from_secs(3);
 /// Total readiness deadline for the four listener sockets (§9.5).
 pub const READY_DEADLINE: Duration = Duration::from_secs(5);
 
+/// Cold-start readiness deadline when a config declares remote rule sets and
+/// the engine cache database (`sing-box.db`) has not been populated yet.
+/// Gives `sing-box` enough time to download initial `.srs` rule sets and bind
+/// its four tproxy listeners without triggering a 5-second kill loop.
+pub const COLD_RULE_SET_READY_DEADLINE: Duration = Duration::from_secs(30);
+
 /// Deadline for one `sing-box check -c` run. The check is a short-lived local
 /// parse; crossing this means the engine binary is wedged, not slow.
 pub const CHECK_DEADLINE: Duration = Duration::from_secs(15);

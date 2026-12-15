@@ -748,26 +748,20 @@ fn validate_fakeip_outside_reserved(user: &flux_core::engine_config::Value) -> R
         if let Some(range) = fakeip.get("inet6_range").and_then(Value::as_str) {
             let parsed = Ipv6Cidr::parse(range)
                 .map_err(|e| format!("module/template.json fakeip inet6_range `{range}`: {e:?}"))?;
-            if let Some(hit) = direct_v6
-                .iter()
-                .find(|direct| direct.contains_prefix(&parsed))
-            {
+            if let Some(hit) = direct_v6.iter().find(|direct| direct.overlaps(parsed)) {
                 return Err(format!(
-                    "module/template.json fakeip inet6_range {range} lies inside {hit}, which the \
-                     shipped configuration never proxies; every fakeip address would be routed direct"
+                    "module/template.json fakeip inet6_range {range} overlaps {hit}, which the \
+                     shipped configuration never proxies; overlapping fakeip addresses would be routed direct"
                 ));
             }
         }
         if let Some(range) = fakeip.get("inet4_range").and_then(Value::as_str) {
             let parsed = Ipv4Cidr::parse(range)
                 .map_err(|e| format!("module/template.json fakeip inet4_range `{range}`: {e:?}"))?;
-            if let Some(hit) = direct_v4
-                .iter()
-                .find(|direct| direct.contains_prefix(&parsed))
-            {
+            if let Some(hit) = direct_v4.iter().find(|direct| direct.overlaps(parsed)) {
                 return Err(format!(
-                    "module/template.json fakeip inet4_range {range} lies inside {hit}, which the \
-                     shipped configuration never proxies; every fakeip address would be routed direct"
+                    "module/template.json fakeip inet4_range {range} overlaps {hit}, which the \
+                     shipped configuration never proxies; overlapping fakeip addresses would be routed direct"
                 ));
             }
         }
@@ -879,9 +873,42 @@ fn check_template_with_binary(root: &Path, binary: &Path, version: &str) -> Resu
         &params,
     )?;
 
+    // Also verify a non-regional / self-hosted VPS node fills AUTO and passes
+    // the real official sing-box binary with zero unreferenced nodes.
+    let vps_outbound = flux_core::engine_config::parse_jsonc(
+        r#"{"type": "trojan", "tag": "probe-DE", "server": "192.0.2.1", "server_port": 443, "password": "probe"}"#,
+    )
+    .map_err(|e| format!("build non-regional probe node: {e}"))?;
+    let vps = [flux_core::engine_config::RefinedNode {
+        outbound: vps_outbound,
+        groups: vec!["DE".to_string()],
+    }];
+    let non_regional = flux_core::engine_config::generate_from_template(&user, &vps)
+        .map_err(|e| format!("generate non-regional template: {e:?}"))?;
+    if non_regional.empty_groups != ["HK", "TW", "JP", "SG", "US"] {
+        return Err(format!(
+            "non-regional fill reported unexpected empty groups: {:?}",
+            non_regional.empty_groups
+        ));
+    }
+    let unreferenced = flux_core::engine_config::unreferenced_node_tags(&non_regional.value);
+    if !unreferenced.is_empty() {
+        return Err(format!(
+            "non-regional fill left node unselected: {unreferenced:?}"
+        ));
+    }
+    run_binary_check(
+        binary,
+        version,
+        &cache,
+        "effective-non-regional.json",
+        &non_regional.value,
+        &params,
+    )?;
+
     println!(
-        "template-check: OK — official sing-box {version} accepted full and single-region \
-         fills of the shipped template, and refused it unfilled"
+        "template-check: OK — official sing-box {version} accepted full, single-region and \
+         non-regional fills of the shipped template, and refused it unfilled"
     );
     Ok(())
 }
@@ -1021,6 +1048,11 @@ mod tests {
         let error = validate_default_template_shape(&template_with_fakeip_v6("fe80:1::/32"))
             .expect_err("a fakeip range inside fe80::/10 must not pass");
         assert!(error.contains("fe80::/10"), "{error}");
+        // Symmetric overlap: a wider fakeip range containing reserved/private
+        // prefixes (`fc00::/6` covers `fe80::/10` and `fc00::/7`) must also fail.
+        let error = validate_default_template_shape(&template_with_fakeip_v6("fc00::/6"))
+            .expect_err("a wider fakeip range overlapping reserved/private must not pass");
+        assert!(error.contains("overlaps"), "{error}");
     }
 
     #[test]

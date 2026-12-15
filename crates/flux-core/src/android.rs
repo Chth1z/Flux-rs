@@ -105,17 +105,34 @@ fn classify_setting_value(
     value_base64: bool,
     default_value: Option<&str>,
     default_value_base64: bool,
-) -> PrivateDnsMode {
+) -> Option<PrivateDnsMode> {
     let effective = value
-        .filter(|v| !v.eq_ignore_ascii_case("null"))
+        .filter(|v| !v.eq_ignore_ascii_case("null") && !v.trim().is_empty())
         .or(value_base64.then_some("<base64>"))
-        .or_else(|| default_value.filter(|v| !v.eq_ignore_ascii_case("null")))
-        .or(default_value_base64.then_some("<base64>"));
+        .or_else(|| {
+            default_value.filter(|v| !v.eq_ignore_ascii_case("null") && !v.trim().is_empty())
+        })
+        .or(default_value_base64.then_some("<base64>"))?;
 
-    match effective {
-        Some(v) if v.trim().eq_ignore_ascii_case("off") => PrivateDnsMode::Off,
-        Some(v) if !v.trim().is_empty() => PrivateDnsMode::Active(v.trim().to_string()),
-        _ => PrivateDnsMode::DefaultOpportunistic,
+    let trimmed = effective.trim();
+    if trimmed.eq_ignore_ascii_case("off") {
+        Some(PrivateDnsMode::Off)
+    } else {
+        Some(PrivateDnsMode::Active(trimmed.to_string()))
+    }
+}
+
+#[derive(Default)]
+struct PrivateDnsFindings {
+    explicit: Option<PrivateDnsMode>,
+    default_mode: Option<PrivateDnsMode>,
+}
+
+impl PrivateDnsFindings {
+    fn resolve(self) -> PrivateDnsMode {
+        self.explicit
+            .or(self.default_mode)
+            .unwrap_or(PrivateDnsMode::DefaultOpportunistic)
     }
 }
 
@@ -139,14 +156,31 @@ impl SettingCapture {
         self.default_value_base64 = false;
     }
 
-    fn finish(&mut self, found: &mut Option<PrivateDnsMode>) {
-        if self.active && self.name.as_deref() == Some("private_dns_mode") {
-            *found = Some(classify_setting_value(
-                self.value.as_deref(),
-                self.value_base64,
-                self.default_value.as_deref(),
-                self.default_value_base64,
-            ));
+    /// Mirrors AOSP `ConnectivitySettingsUtils.getPrivateDnsMode()`: prefer
+    /// `private_dns_mode`, falling back to `private_dns_default_mode` before
+    /// assuming Android's `"opportunistic"` default (avoids false positives on
+    /// China-domestic ROMs that ship `private_dns_default_mode="off"`).
+    fn finish(&mut self, found: &mut PrivateDnsFindings) {
+        if self.active {
+            match self.name.as_deref() {
+                Some("private_dns_mode") => {
+                    found.explicit = classify_setting_value(
+                        self.value.as_deref(),
+                        self.value_base64,
+                        self.default_value.as_deref(),
+                        self.default_value_base64,
+                    );
+                }
+                Some("private_dns_default_mode") => {
+                    found.default_mode = classify_setting_value(
+                        self.value.as_deref(),
+                        self.value_base64,
+                        self.default_value.as_deref(),
+                        self.default_value_base64,
+                    );
+                }
+                _ => {}
+            }
         }
         self.reset(false);
     }
@@ -254,7 +288,7 @@ fn parse_abx_private_dns_mode(bytes: &[u8]) -> Option<PrivateDnsMode> {
     let mut reader = AbxReader::new(bytes);
     let mut saw_settings_root = false;
     let mut depth: usize = 0;
-    let mut found: Option<PrivateDnsMode> = None;
+    let mut found = PrivateDnsFindings::default();
     let mut current = SettingCapture::default();
 
     while reader.remaining() > 0 {
@@ -344,7 +378,7 @@ fn parse_abx_private_dns_mode(bytes: &[u8]) -> Option<PrivateDnsMode> {
     if !saw_settings_root || depth != 0 {
         return None;
     }
-    Some(found.unwrap_or(PrivateDnsMode::DefaultOpportunistic))
+    Some(found.resolve())
 }
 
 fn parse_text_xml_private_dns_mode(bytes: &[u8]) -> Option<PrivateDnsMode> {
@@ -357,7 +391,7 @@ fn parse_text_xml_private_dns_mode(bytes: &[u8]) -> Option<PrivateDnsMode> {
 
     let mut saw_settings_root = false;
     let mut closed_settings_root = false;
-    let mut found: Option<PrivateDnsMode> = None;
+    let mut found = PrivateDnsFindings::default();
     let mut rest = trimmed;
 
     while let Some(open) = rest.find('<') {
@@ -418,7 +452,7 @@ fn parse_text_xml_private_dns_mode(bytes: &[u8]) -> Option<PrivateDnsMode> {
     if !saw_settings_root || !closed_settings_root {
         return None;
     }
-    Some(found.unwrap_or(PrivateDnsMode::DefaultOpportunistic))
+    Some(found.resolve())
 }
 
 fn split_xml_tag(input: &str) -> Option<(&str, &str)> {
@@ -623,6 +657,11 @@ mod tests {
             self.write_utf(value);
         }
 
+        fn attr_null(&mut self, name: &str) {
+            self.buf.push(TOKEN_ATTRIBUTE | TYPE_NULL);
+            self.write_interned(name);
+        }
+
         fn attr_interned(&mut self, name: &str, value: &str) {
             self.buf.push(TOKEN_ATTRIBUTE | TYPE_STRING_INTERNED);
             self.write_interned(name);
@@ -787,6 +826,55 @@ mod tests {
         assert_eq!(
             parse_private_dns_mode(xml_absent),
             Some(PrivateDnsMode::DefaultOpportunistic)
+        );
+
+        let xml_cn_default_off = br#"<settings version="200">
+  <setting name="private_dns_default_mode" value="off" />
+</settings>"#;
+        assert_eq!(
+            parse_private_dns_mode(xml_cn_default_off),
+            Some(PrivateDnsMode::Off)
+        );
+
+        // China-domestic ROMs routinely carry both `private_dns_mode="null"`
+        // (or empty) AND `private_dns_default_mode="off"`.
+        for empty_val in ["null", ""] {
+            let xml_both = format!(
+                r#"<settings version="200">
+  <setting name="private_dns_mode" value="{empty_val}" />
+  <setting name="private_dns_default_mode" value="off" />
+</settings>"#
+            );
+            assert_eq!(
+                parse_private_dns_mode(xml_both.as_bytes()),
+                Some(PrivateDnsMode::Off),
+                "private_dns_mode={empty_val:?} must fall back to private_dns_default_mode=off"
+            );
+        }
+
+        let xml_explicit_wins = br#"<settings version="200">
+  <setting name="private_dns_default_mode" value="off" />
+  <setting name="private_dns_mode" value="hostname" />
+</settings>"#;
+        assert_eq!(
+            parse_private_dns_mode(xml_explicit_wins),
+            Some(PrivateDnsMode::Active("hostname".to_string()))
+        );
+
+        let mut abx_cn = AbxBuilder::new();
+        abx_cn.start_tag("settings");
+        abx_cn.start_tag("setting");
+        abx_cn.attr_str("name", "private_dns_mode");
+        abx_cn.attr_null("value");
+        abx_cn.end_tag("setting");
+        abx_cn.start_tag("setting");
+        abx_cn.attr_str("name", "private_dns_default_mode");
+        abx_cn.attr_str("value", "off");
+        abx_cn.end_tag("setting");
+        abx_cn.end_tag("settings");
+        assert_eq!(
+            parse_private_dns_mode(&abx_cn.finish()),
+            Some(PrivateDnsMode::Off)
         );
 
         assert_eq!(parse_private_dns_mode(b"not xml at all"), None);

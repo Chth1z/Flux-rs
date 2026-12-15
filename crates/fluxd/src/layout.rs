@@ -473,15 +473,19 @@ fn installed_module_dir() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from(MODULE_DIR))
 }
 
-/// Strictly `sing-box.<u64>.json`.
+/// Strictly `sing-box.<u64>.json` or `check-<u64>.json`.
 fn is_effective_name(name: &OsStr) -> bool {
     let Some(name) = name.to_str() else {
         return false;
     };
-    let Some(middle) = name
+    let middle = name
         .strip_prefix("sing-box.")
         .and_then(|rest| rest.strip_suffix(".json"))
-    else {
+        .or_else(|| {
+            name.strip_prefix("check-")
+                .and_then(|rest| rest.strip_suffix(".json"))
+        });
+    let Some(middle) = middle else {
         return false;
     };
     !middle.is_empty()

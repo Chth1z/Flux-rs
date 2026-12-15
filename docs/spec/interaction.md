@@ -148,11 +148,13 @@ Rules:
   from each active user's `[10000, 19999]` application range.
 - Packages and CIDRs MUST be canonical, deduplicated and within capacity.
 - A missing package in `blacklist` mode produces a non-fatal
-  `app_not_installed:<pkg>` warning so cross-ROM defaults (such as the two
-  captive-portal packages) never break startup. In `whitelist` mode, missing
-  entries warn while valid entries stay active; only a non-empty whitelist that
-  resolves to zero installed UIDs is rejected (§23.1). Shared-UID expansion is
-  shown explicitly by `check` and `status`.
+  `app_not_installed:<pkg>` warning (suppressed for the absent default
+  captive-portal sibling when the other shipped captive-portal package is
+  installed) so cross-ROM defaults never emit permanent day-1 noise or break
+  startup. In `whitelist` mode, missing entries warn while valid entries stay
+  active; only a non-empty whitelist that resolves to zero installed UIDs is
+  rejected (§23.1). Shared-UID expansion is shown explicitly by `check` and
+  `status`.
 - A list entry beginning with `@` names a file inside `config/`, one entry per
   line, `#` starting a comment. **Whether an entry is a path is decided by the
   leading `@` alone** — never by testing whether it parses as a CIDR, which
@@ -171,25 +173,25 @@ Rules:
 
 ### 27.2.3 Bootstrap engine configuration
 
-The packaged path is `etc/default-template.json`; the repository source is `module/template.json`; the installed device path is `config/template.json`. The default retains the original DNS splitting, fakeip, `clash_mode`, official upstream SagerNet `.srs` rule-sets (`SagerNet/sing-geosite`, `SagerNet/sing-geoip`), and outbound menus: `PROXY` selects `HK`/`TW`/`JP`/`SG`/`US`, and `GLOBAL` selects `PROXY`. Adding a node source MUST NOT rewrite these menus.
+The packaged path is `etc/default-template.json`; the repository source is `module/template.json`; the installed device path is `config/template.json`. The default retains the original DNS splitting, fakeip, `clash_mode`, official upstream SagerNet `.srs` rule-sets (`SagerNet/sing-geosite`, `SagerNet/sing-geoip`), and outbound menus: `PROXY` puts an `AUTO` `urltest` group first ahead of `HK`/`TW`/`JP`/`SG`/`US`, and `GLOBAL` selects `PROXY`. Adding a node source MUST NOT rewrite these menus.
 
-Four properties MUST hold for the defaults (`cargo xtask template-check` checks each one and then runs one real `check` with the official sing-box):
+Four properties MUST hold for the defaults (`cargo xtask template-check` checks each one and then runs real `check` passes with the official sing-box):
 
 | Constraint | Why |
 |---|---|
 | No `inbounds` | Flux injects two tproxy inbounds at runtime; a template inbound would compete for their listeners |
 | No **active** `experimental.clash_api` | The default opens no control port. The original's block is carried in the file **commented out**, so the panel is discoverable without being enabled behind the user's back; §27.2.4 defines the rules once they uncomment it |
-| The five regional groups start empty; `PROXY` and `GLOBAL` keep their written menus | Generation fills empty groups and appends nodes (§28.2); it never replaces a nonempty menu. When nodes exist but some regional groups match none, empty groups are pruned from parent selectors (`PROXY`/`GLOBAL`/`AUTO`) if populated siblings remain, or filled with an internal `block` outbound (`flux-empty-group`) if directly referenced — never `DIRECT` — with a `region_empty:<tag>` warning. With zero nodes overall, Flux reports `engine_config_unfilled` |
-| fakeip ranges avoid the reserved destinations and the private prefixes the shipped `flux.toml` lists as direct | The shipped configuration sends the entire ULA `fc00::/7` direct; a fakeip inside it is sent Direct, silently breaking all IPv6 fakeip. Determine containment from parsed prefixes against the reserved set and `PRIVATE_PREFIXES` of `flux_core::cidr`, not string prefixes—both `fd00::/8` and `FD00::/8` MUST be rejected |
+| `AUTO` and the five regional groups start empty; `PROXY` and `GLOBAL` keep their written menus | Generation fills `AUTO` with every node and fills regional groups by region key (§28.2); it never replaces a nonempty menu. When nodes exist but some regional groups match none, empty groups are pruned from parent selectors (`PROXY`/`GLOBAL`/`AUTO`) if populated siblings remain, or filled with an internal `block` outbound (`flux-empty-group`) if directly referenced — never `DIRECT` — with a `region_empty:<tag>` warning. If `route.final` can only reach `flux-empty-group` with zero reachable proxy nodes (e.g. a custom template without `AUTO`), or with zero nodes overall, Flux refuses the candidate as `engine_config_unfilled` |
+| fakeip ranges do not overlap the reserved destinations or the private prefixes the shipped `flux.toml` lists as direct | The shipped configuration sends the entire ULA `fc00::/7` direct; an overlapping fakeip prefix sends fakeip traffic Direct, silently breaking IPv6 fakeip. Determine symmetric overlap (`flux_core::cidr::overlaps`) from parsed prefixes against the reserved set and `PRIVATE_PREFIXES`, not string prefixes—both `fd00::/8`, `FD00::/8`, and wider overlaps like `fc00::/6` MUST be rejected |
 
-The template ships with no server, no subscription and no credential: its five
+The template ships with no server, no subscription and no credential: `AUTO` and its five
 regional groups are empty, waiting for manual nodes or a subscription (§28.2).
 Until something fills them there is nothing to run, and `check` says exactly
-that — `engine_config_unfilled`, naming the groups. A manual node participates
-in a regional group when its name matches that region. A user can also name it
-explicitly in an existing menu or add an empty `AUTO` selector to receive all
-nodes. Such menu edits belong to the user. Flux never rewrites the user's
-template during an upgrade.
+that — `engine_config_unfilled`, naming the groups. Because `AUTO` receives
+every node and selects the lowest-latency healthy outbound, both multi-region
+subscriptions and single-node / non-five-region providers work immediately
+without editing the template. Flux never rewrites the user's template during an
+upgrade.
 
 **The user edits this template; they do not replace it with a finished config.**
 Flux generates `run/sing-box.<generation>.json` from the template plus available
@@ -200,10 +202,13 @@ part of the generated JSON. The source template remains untouched.
 ### 27.2.4 Optional `clash_api`
 
 Flux packages no WebUI and manages no zashboard. `webroot/index.html` is a
-single redirect page: opened from the manager's module list, it reads the
-controller address and secret the user configured and navigates there, so
-neither has to be typed (§28.8); when no `clash_api` is configured the page
-says so rather than redirecting into a connection failure.
+single self-contained page: opened from the manager's module list, it queries
+`fluxd status --json` and, when `clash_api` is configured, reads the controller
+address and secret and navigates there so neither has to be typed (§28.8); when
+no `clash_api` is configured (or the engine is not active yet), it renders the
+already-fetched read-only status summary (state, traffic, generation, uplinks,
+counters, warnings, and last error) with no write controls instead of redirecting
+into a connection failure.
 
 The template carries the original's block, commented, at the end of `experimental`, with `secret` blank and both costs of enabling it stated in place: on Android every app holding INTERNET can reach `127.0.0.1`, so an empty secret hands any of them the proxy's controls; and `external_ui_download_url` has the engine fetch and unpack a zip at run time with no digest to check it against, through the proxy, into the engine's working directory (`/data/adb/flux-rs`). Commenting rather than omitting is what keeps "the shipped default is the original's template" true: the only difference is that this block is inert until the user acts.
 
@@ -304,11 +309,10 @@ The diagnostic bundle MUST NOT claim "cleaned" unless a fresh actual enumeration
 A fresh install follows this deterministic order:
 
 1. The installer creates the state root and the two missing bootstrap configuration files;
-2. It creates `disable` in the module directory, so **the module appears off in the manager immediately after installation**, and installation itself captures no traffic;
-3. The user edits `config/flux.toml` and `config/template.json` to add node sources (`[nodes] sources`). If the module is enabled before any node source is configured, the Capability/Bootstrap Gate (§23.1, C17) reports `engine_config_unfilled` and keeps traffic **Direct** rather than locking out the phone;
-4. Enable the module in the manager (or run `fluxd enable`; both write the same file), then reboot once after the first installation;
-5. The daemon verifies device capability, assembles the available manual and remote nodes, and validates the complete generated candidate before activation (§28.6). It fetches a subscription only when one is configured, as itself — the fetch is not a selected app's and is not held. On cold start with no valid candidate yet (or on an incompatible device), Flux stays `Inactive` and leaves traffic **Direct** with its concrete error token. Once capable and a valid non-empty candidate is ready (including on every subsequent reboot with cached/manual nodes), Flux arms the policy **before** starting `sing-box` and holds it fail-closed across engine crashes, reloads, and daemon crashes until the switch is turned off or `[ssid]` pauses it (§2.2);
-6. Use `fluxd status` or the manager description to confirm the engine and, per family, the uplink being proxied; use `fluxd check` for configuration and capability diagnostics.
+2. Fresh installs stay enabled in the manager (upgrades preserve whatever `disable` switch the user already chose). Installation itself captures no traffic, and on boot with empty `[nodes] sources`, the Capability/Bootstrap Gate (§23.1, C17) reports `engine_config_unfilled` and keeps traffic **Direct** while watching `config/` via `inotify` — so one reboot after flashing is enough;
+3. After rebooting once, the user edits `config/flux.toml` to add node sources (`[nodes] sources`) and optionally customizes `config/template.json`; `fluxd` picks up the save automatically without a second reboot;
+4. The daemon verifies device capability, assembles the available manual and remote nodes, and validates the complete generated candidate before activation (§28.6). It fetches subscriptions directly by default (or falls back through the active proxy when `[nodes.fetch] proxy = "auto"` is explicitly opted in). On cold start with no valid candidate yet (or on an incompatible device), Flux stays `Inactive` and leaves traffic **Direct** with its concrete error token. Once capable and a valid non-empty candidate is ready (including on every subsequent reboot with cached/manual nodes), Flux arms the policy **before** starting `sing-box` and holds it fail-closed across engine crashes, reloads, and daemon crashes until the switch is turned off or `[ssid]` pauses it (§2.2);
+5. Use `fluxd status`, the manager description, or the read-only WebUI page to confirm the engine and, per family, the uplink being proxied; use `fluxd check` for configuration and capability diagnostics.
 
 `check` is a diagnostic command, not a prerequisite for enabling: the activation
 transaction owns validation. It is read-only and cannot fetch a subscription.
@@ -316,11 +320,11 @@ Before any node source supplies nodes, the shipped template therefore reports
 `engine_config_unfilled`, naming its empty groups (§27.2.3); the user need not
 run and interpret that incomplete check as an installation step.
 
-The installer MUST explain step 2 clearly; otherwise users will mistake "shown as disabled after installation" for an installation failure. An upgrade does not recreate this file: an enabled module remains enabled.
+**Only one reboot is required after flashing.** Once `fluxd` is running, editing
+`config/flux.toml` or toggling the module switch in the manager takes effect
+immediately without another reboot.
 
-**The initial enablement in step 5 requires one reboot.** A disabled module does not execute `service.sh`, so no daemon is yet listening for the switch; immediate effect requires the daemon to already be running. Every subsequent toggle takes effect immediately.
-
-After enabling in the manager and completing the first reboot:
+After flashing and completing that reboot:
 
 ```sh
 FLUXD=/data/adb/modules/Flux-rs/bin/fluxd

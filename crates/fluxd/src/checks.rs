@@ -9,6 +9,7 @@
 //! effective config for the engine check, which lands in a fresh temp path
 //! and is removed before returning.
 
+use std::collections::BTreeMap;
 use std::io::{self, Read};
 use std::path::Path;
 
@@ -16,8 +17,9 @@ use crate::configuration::describe_flux_error;
 use flux_core::admission::UidRange;
 use flux_core::cidr::{Ipv4Cidr, Ipv6Cidr, PRIVATE_PREFIXES};
 use flux_core::config::{ConfigError, FluxConfig, ListMode};
-use flux_core::engine_config::{self, EngineParams, MAX_ENGINE_CONFIG_BYTES};
+use flux_core::engine_config::{self, EngineParams, GeneratedConfig, MAX_ENGINE_CONFIG_BYTES};
 use flux_core::selector::PackageIndex;
+use flux_core::subscription::RemoteSource;
 
 use crate::engine_process::{self as engine, EngineSpec};
 use crate::layout::{read_capped, Layout};
@@ -43,7 +45,7 @@ impl CheckReport {
 /// CLI-only; the daemon must use [`quick_check`].
 pub fn full_check(layout: &Layout, spec: &EngineSpec) -> CheckReport {
     let (mut report, flux, generated) = quick_check_inner(layout, spec);
-    run_engine_check(spec, generated.as_ref(), &mut report);
+    run_engine_check(layout, spec, generated.as_ref(), &mut report);
     check_vpn_providers(flux.as_ref(), &mut report);
     report
 }
@@ -65,9 +67,6 @@ fn quick_check_inner(
     let flux = check_flux_toml(layout, &mut report);
     let generated = check_template_json(layout, flux.as_ref(), &mut report);
     if let (Some(flux), Some(generated)) = (flux.as_ref(), generated.as_ref()) {
-        if let Err(error) = validate_fakeip_bypass(flux, generated) {
-            report.errors.push(error);
-        }
         report
             .warnings
             .extend(private_space_warning(flux, generated));
@@ -103,17 +102,9 @@ fn check_vpn_providers(flux: Option<&FluxConfig>, report: &mut CheckReport) {
     if resolved.ranges.is_empty() {
         return;
     }
-    let vpn_pkgs = crate::packages::query_vpn_service_packages();
-    if vpn_pkgs.is_empty() {
+    let vpn_services = crate::packages::query_vpn_service_packages(&resolved.users);
+    if vpn_services.is_empty() {
         return;
-    }
-    let mut vpn_services = std::collections::BTreeSet::new();
-    for pkg in vpn_pkgs {
-        for &user_id in &resolved.users {
-            if crate::packages::user_package_present(user_id, &pkg) {
-                vpn_services.insert((user_id, pkg.clone()));
-            }
-        }
     }
     report
         .warnings
@@ -319,112 +310,205 @@ fn resolve_app_policy_from(
     Ok((resolved.ranges, warnings))
 }
 
+/// Output of [`compile_engine_candidate`], the single compilation path shared
+/// by `fluxd check` and the daemon reactor.
+pub(crate) struct CompiledCandidate {
+    pub generated: GeneratedConfig,
+    pub source_warnings: Vec<String>,
+}
+
+/// Error returned by [`compile_engine_candidate`], carrying any source/cache
+/// warnings gathered before compilation failed so corrupt-cache diagnostics
+/// remain visible alongside errors like `subscription_cache_missing`.
+pub(crate) struct CompileError {
+    pub token: String,
+    pub detail: Option<String>,
+    pub source_warnings: Vec<String>,
+}
+
+impl CompileError {
+    fn new(token: impl Into<String>, detail: Option<String>, source_warnings: Vec<String>) -> Self {
+        Self {
+            token: token.into(),
+            detail,
+            source_warnings,
+        }
+    }
+}
+
+/// Compiles `template.json` + node sources into a structurally validated
+/// engine configuration candidate, verifying UTF-8, JSONC, remote snapshots,
+/// group fill, `cache_file.path` completion, §9.1/§9.6 `build_effective`
+/// invariants, and §9.0 `fakeip`/bypass non-overlap.
+///
+/// Shared by both `fluxd check` and `reactor::read_engine_config` so `ArmGate`
+/// and CLI checks can never disagree on whether a candidate is legal.
+pub(crate) fn compile_engine_candidate(
+    layout: &Layout,
+    flux: Option<&FluxConfig>,
+    pending_raw: Option<&BTreeMap<RemoteSource, Vec<u8>>>,
+) -> Result<CompiledCandidate, CompileError> {
+    let path = layout.template_json();
+    let bytes = match read_capped(&path, MAX_ENGINE_CONFIG_BYTES + 1) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            return Err(CompileError::new(
+                "engine_config_missing",
+                Some(format!("{} does not exist", path.display())),
+                Vec::new(),
+            ));
+        }
+        Err(e) => {
+            return Err(CompileError::new(
+                format!(
+                    "engine_config_unreadable:{}",
+                    e.raw_os_error()
+                        .map(|n| n.to_string())
+                        .unwrap_or_else(|| format!("{:?}", e.kind()))
+                ),
+                Some(format!(
+                    "template.json unreadable: {e} ({})",
+                    path.display()
+                )),
+                Vec::new(),
+            ));
+        }
+    };
+    if bytes.len() > MAX_ENGINE_CONFIG_BYTES {
+        return Err(CompileError::new(
+            "engine_config_too_large",
+            Some(format!("{} exceeds the 8 MiB limit", path.display())),
+            Vec::new(),
+        ));
+    }
+    let text = String::from_utf8(bytes).map_err(|_| {
+        CompileError::new(
+            "engine_config_invalid",
+            Some("template.json is not UTF-8".to_string()),
+            Vec::new(),
+        )
+    })?;
+    let template = engine_config::parse_jsonc(&text).map_err(|e| {
+        CompileError::new(
+            "engine_config_invalid",
+            Some(format!("template.json: {e}")),
+            Vec::new(),
+        )
+    })?;
+
+    let mut source_warnings = Vec::new();
+    let mut snapshots_available = 0usize;
+    let nodes = match flux {
+        Some(flux) => {
+            let snapshots = source_snapshots(layout, &flux.nodes, pending_raw);
+            snapshots_available = snapshots.raw.len();
+            source_warnings.extend(snapshots.warnings);
+            let assembled =
+                match flux_core::subscription::assemble_nodes_with_warnings(&flux.nodes, |source| {
+                    snapshots.raw.get(source).map(|raw| raw.as_ref())
+                }) {
+                    Ok(assembled) => assembled,
+                    Err(error) => {
+                        let (token, detail) = subscription_error_status(&error);
+                        return Err(CompileError::new(token, Some(detail), source_warnings));
+                    }
+                };
+            source_warnings.extend(assembled.warnings);
+            assembled.nodes
+        }
+        None => Vec::new(),
+    };
+
+    let mut generated = match engine_config::generate_from_template(&template, &nodes) {
+        Ok(generated) => generated,
+        Err(error) => {
+            if matches!(error, engine_config::EngineConfigError::UnfilledGroups(_))
+                && flux.is_some_and(|f| snapshots_available < f.nodes.remote_sources().count())
+            {
+                return Err(CompileError::new(
+                    "subscription_cache_missing",
+                    Some(
+                        "no available input fills the template groups; waiting for the configured subscription"
+                            .to_string(),
+                    ),
+                    source_warnings,
+                ));
+            }
+            let token = match error {
+                engine_config::EngineConfigError::UnfilledGroups(_) => "engine_config_unfilled",
+                _ => "engine_config_invalid",
+            };
+            return Err(CompileError::new(
+                token,
+                Some(engine::describe_config_error(&error)),
+                source_warnings,
+            ));
+        }
+    };
+
+    engine_config::complete_cache_path(
+        &mut generated.value,
+        &layout.engine_cache().to_string_lossy(),
+    );
+
+    // Enforce §9.1/§9.6 structural constraints (no user-supplied inbounds, no
+    // reserved inbound tags) BEFORE ArmGate or `sing-box check -c`.
+    let dummy_params = EngineParams {
+        generation: 0,
+        port_v4: flux_core::engine_config::LISTEN_PORT_MIN,
+        port_v6: flux_core::engine_config::LISTEN_PORT_MIN + 1,
+    };
+    if let Err(e) = engine_config::build_effective(&generated.value, &dummy_params) {
+        return Err(CompileError::new(
+            "engine_config_invalid",
+            Some(engine::describe_config_error(&e)),
+            source_warnings,
+        ));
+    }
+
+    if let Some(flux) = flux {
+        if let Err(error) = validate_fakeip_bypass(flux, &generated.value) {
+            return Err(CompileError::new(
+                "fakeip_bypass_overlap",
+                Some(error),
+                source_warnings,
+            ));
+        }
+    }
+
+    Ok(CompiledCandidate {
+        generated,
+        source_warnings,
+    })
+}
+
 fn check_template_json(
     layout: &Layout,
     flux: Option<&FluxConfig>,
     report: &mut CheckReport,
 ) -> Option<serde_json::Value> {
-    let path = layout.template_json();
-    let bytes = match read_capped(&path, MAX_ENGINE_CONFIG_BYTES + 1) {
-        Ok(bytes) => bytes,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            report.errors.push(format!(
-                "engine_config_missing: {} does not exist",
-                path.display()
-            ));
-            return None;
-        }
-        Err(e) => {
-            report.errors.push(format!(
-                "template.json unreadable: {e} ({})",
-                path.display()
-            ));
-            return None;
-        }
-    };
-    if bytes.len() > MAX_ENGINE_CONFIG_BYTES {
-        report.errors.push(format!(
-            "engine_config_too_large: {} exceeds the 8 MiB limit",
-            path.display()
-        ));
-        return None;
-    }
-    let text = match String::from_utf8(bytes) {
-        Ok(text) => text,
-        Err(_) => {
-            report
-                .errors
-                .push("engine_config_invalid: template.json is not UTF-8".to_string());
-            return None;
-        }
-    };
-    let user = match engine_config::parse_jsonc(&text) {
-        Ok(user) => user,
-        Err(e) => {
-            report
-                .errors
-                .push(format!("engine_config_invalid: template.json: {e}"));
-            return None;
-        }
-    };
-
-    let nodes = match flux {
-        Some(flux) => {
-            let snapshots = source_snapshots(layout, &flux.nodes, None);
-            report.warnings.extend(snapshots.warnings);
-            match flux_core::subscription::assemble_nodes(&flux.nodes, |source| {
-                snapshots.raw.get(source).map(|raw| raw.as_ref())
-            }) {
-                Ok(nodes) => nodes,
-                Err(error) => {
-                    let (token, detail) = subscription_error_status(&error);
-                    report.errors.push(format!("{token}: {detail}"));
-                    return None;
-                }
+    let compiled = match compile_engine_candidate(layout, flux, None) {
+        Ok(compiled) => compiled,
+        Err(err) => {
+            report.warnings.extend(err.source_warnings);
+            match err.detail {
+                Some(detail) if detail.starts_with(&err.token) => report.errors.push(detail),
+                Some(detail) => report.errors.push(format!("{}: {detail}", err.token)),
+                None => report.errors.push(err.token),
             }
-        }
-        None => Vec::new(),
-    };
-    let generated = match engine_config::generate_from_template(&user, &nodes) {
-        Ok(generated) => generated,
-        Err(error) => {
-            let token = match error {
-                engine_config::EngineConfigError::UnfilledGroups(_) => "engine_config_unfilled",
-                _ => "engine_config_invalid",
-            };
-            report.errors.push(format!(
-                "{token}: {}",
-                engine::describe_config_error(&error)
-            ));
             return None;
         }
     };
-    for tag in &generated.empty_groups {
+    report.warnings.extend(compiled.source_warnings);
+    for tag in &compiled.generated.empty_groups {
         report.warnings.push(format!(
             "region_empty:{tag}: no nodes matched regional group `{tag}`; pruned from parent selectors or bound to block"
         ));
     }
-    let mut generated = generated.value;
-    engine_config::complete_cache_path(&mut generated, &layout.engine_cache().to_string_lossy());
-
-    // The §9.1/§9.6 structural constraints, via the same builder the daemon
-    // uses. Dummy params: the ports only shape the injected inbounds.
-    let params = EngineParams {
-        generation: 0,
-        port_v4: flux_core::engine_config::LISTEN_PORT_MIN,
-        port_v6: flux_core::engine_config::LISTEN_PORT_MIN + 1,
-    };
-    if let Err(e) = engine_config::build_effective(&generated, &params) {
-        report.errors.push(format!(
-            "engine_config_invalid: {}",
-            engine::describe_config_error(&e)
-        ));
-        return None;
-    }
-
+    let generated = compiled.generated.value;
     if !engine_config::has_dns_hijack_rule(&generated) {
         report.warnings.push(
-            "template.json has no DNS hijack rule: selected apps' DNS may leak to the physical network"
+            "template.json has no hijack-dns rule: selected apps' captured :53 DNS traffic will be forwarded verbatim instead of routed by domain rules"
                 .to_string(),
         );
     }
@@ -449,7 +533,7 @@ pub fn sing_box_warnings(user: &serde_json::Value) -> Vec<String> {
     if !unreferenced.is_empty() {
         warnings.push(format!(
             "nodes_unreferenced: {} node(s) are in the configuration but no group selects them, \
-             starting with `{}`; selected apps still egress direct until a group lists them",
+             starting with `{}`; those nodes are unused until a group selects them",
             unreferenced.len(),
             unreferenced[0]
         ));
@@ -563,14 +647,14 @@ pub fn validate_fakeip_bypass(flux: &FluxConfig, user: &serde_json::Value) -> Re
 
     for fake in &fake_v4 {
         for bypass in reserved_v4.iter().chain(policy_v4.iter()) {
-            if overlaps_v4(*fake, *bypass) {
+            if fake.overlaps(*bypass) {
                 return Err(format!("fakeip_bypass_overlap:{fake} intersects {bypass}"));
             }
         }
     }
     for fake in &fake_v6 {
         for bypass in reserved_v6.iter().chain(policy_v6.iter()) {
-            if overlaps_v6(*fake, *bypass) {
+            if fake.overlaps(*bypass) {
                 return Err(format!("fakeip_bypass_overlap:{fake} intersects {bypass}"));
             }
         }
@@ -630,32 +714,17 @@ fn visit_json(
     }
 }
 
-fn overlaps_v4(left: Ipv4Cidr, right: Ipv4Cidr) -> bool {
-    let prefix = left.prefix_len().min(right.prefix_len());
-    let mask = match prefix {
-        0 => 0,
-        32 => u32::MAX,
-        bits => u32::MAX << (32 - bits),
-    };
-    u32::from(left.addr()) & mask == u32::from(right.addr()) & mask
-}
-
-fn overlaps_v6(left: Ipv6Cidr, right: Ipv6Cidr) -> bool {
-    let prefix = left.prefix_len().min(right.prefix_len());
-    let mask = match prefix {
-        0 => 0,
-        128 => u128::MAX,
-        bits => u128::MAX << (128 - bits),
-    };
-    u128::from(left.addr()) & mask == u128::from(right.addr()) & mask
-}
-
 /// The subprocess half of the full check: builds a real effective config with
-/// dummy ports into a throwaway temp file and runs `sing-box check -c` on it,
-/// under the engine-check deadline. Skipped when the prior structural checks
-/// already failed (running the engine on known-bad input adds noise, not
-/// information).
-fn run_engine_check(spec: &EngineSpec, user: Option<&serde_json::Value>, report: &mut CheckReport) {
+/// dummy ports into a private throwaway file under `layout.run_dir()` (0700)
+/// and runs `sing-box check -c` on it, under the engine-check deadline.
+/// Skipped when the prior structural checks already failed (running the engine
+/// on known-bad input adds noise, not information).
+fn run_engine_check(
+    layout: &Layout,
+    spec: &EngineSpec,
+    user: Option<&serde_json::Value>,
+    report: &mut CheckReport,
+) {
     if !report.errors.is_empty() || !spec.binary.exists() {
         return;
     }
@@ -671,7 +740,7 @@ fn run_engine_check(spec: &EngineSpec, user: Option<&serde_json::Value>, report:
         return;
     };
 
-    let tmp = match write_check_config(&effective) {
+    let tmp = match write_check_config(layout, &effective) {
         Ok(path) => path,
         Err(e) => {
             report.warnings.push(format!(
@@ -691,15 +760,20 @@ fn run_engine_check(spec: &EngineSpec, user: Option<&serde_json::Value>, report:
     }
 }
 
-/// Writes a root-safe throwaway config in the shared temp directory. The name
-/// is unpredictable and creation is `O_EXCL|O_NOFOLLOW` with mode 0600, so a
-/// symlink or pre-existing path can never be overwritten by `fluxd check`.
-fn write_check_config(effective: &serde_json::Value) -> io::Result<std::path::PathBuf> {
+/// Writes a root-safe throwaway config inside `layout.run_dir()` (0700 private
+/// directory, never world-accessible `/data/local/tmp`). Creation uses
+/// `O_CREAT|O_EXCL|O_NOFOLLOW|O_CLOEXEC` with mode 0600, and any leftover
+/// `check-<nonce>.json` from a `SIGKILL`ed check is swept on daemon cold start.
+fn write_check_config(
+    layout: &Layout,
+    effective: &serde_json::Value,
+) -> io::Result<std::path::PathBuf> {
     use std::io::Write;
     use std::os::unix::fs::OpenOptionsExt;
 
     let bytes = serde_json::to_vec_pretty(effective)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    let dir = layout.run_dir();
     for _ in 0..8 {
         let mut nonce = [0u8; 8];
         // SAFETY: nonce is writable for its full length.
@@ -708,8 +782,8 @@ fn write_check_config(effective: &serde_json::Value) -> io::Result<std::path::Pa
         {
             return Err(io::Error::last_os_error());
         }
-        let name = format!("flux-check-{}.json", u64::from_ne_bytes(nonce));
-        let path = std::env::temp_dir().join(name);
+        let name = format!("check-{}.json", u64::from_ne_bytes(nonce));
+        let path = dir.join(name);
         match std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -1112,9 +1186,18 @@ com.example.beta 10200 0 /data/user/0/com.example.beta\n";
                 },
             ]
         );
-        assert!(warnings
+        assert!(
+            warnings.is_empty(),
+            "absent captive-portal sibling should be suppressed when GMS sibling is installed: {warnings:?}"
+        );
+        let bl_missing = FluxConfig::parse(
+            b"[apps]\nmode = \"blacklist\"\nlist = [\"com.google.android.captiveportallogin\", \"com.example.missing\"]\n",
+        )
+        .unwrap();
+        let (_, missing_warnings) = resolve_app_policy_from(&bl_missing, pkgs, &[0]).unwrap();
+        assert!(missing_warnings
             .iter()
-            .any(|w| w.starts_with("app_not_installed:com.android.captiveportallogin")));
+            .any(|w| w.starts_with("app_not_installed:com.example.missing")));
 
         // Decision 2A whitelist: all missing fails with selector_empty_after_resolve.
         let wl_empty =

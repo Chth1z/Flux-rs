@@ -1,9 +1,9 @@
 // Flux-rs bootstrap configuration (blueprint §9.6, §27.2.3).
 //
-// This is the original Flux module's conf/template.json, unchanged except for
-// five forced differences, so both projects present users the same shape: five
-// regional groups that the subscription fills, with PROXY as the menu over
-// them.
+// This is based on the original Flux module's conf/template.json, with a
+// built-in AUTO urltest group in front of the five regional groups so both
+// multi-region subscriptions and single-node / non-regional providers work
+// out of the box without editing this file, plus five forced differences:
 //
 //   * no "inbounds": Flux injects exactly two tproxy inbounds of its own into
 //     an immutable per-generation copy, and a template inbound would compete
@@ -23,14 +23,16 @@
 //   * "route.rule_set" points directly to official upstream SagerNet rule-set
 //     repositories rather than third-party proxy mirrors.
 //
-// The five regional groups ship empty, exactly as the original's do. Flux
-// fills each from the subscription by the same region keys (blueprint §28.2),
-// so a subscription update needs no manual merge. A group the provider has no
-// node for — say US on an Asia-only plan — is pruned from parent menus such as
-// PROXY (and blocked if referenced directly), never silently turned into
-// DIRECT. Until there is at least one node, this file is a template rather
-// than a configuration: Flux refuses to start the engine and says so, instead
-// of handing sing-box a config it rejects outright.
+// AUTO and the five regional groups ship empty. Flux fills AUTO with every
+// node (selecting the fastest healthy node automatically) and fills each
+// regional group from the subscription by the same region keys (blueprint
+// §28.2), so a subscription update needs no manual merge. A regional group
+// the provider has no node for — say US on an Asia-only plan, or all five on
+// a self-hosted European VPS — is pruned from parent menus such as PROXY (and
+// blocked if referenced directly), never silently turned into DIRECT. Until
+// there is at least one node, this file is a template rather than a
+// configuration: Flux refuses to start the engine and says so, instead of
+// handing sing-box a config it rejects outright.
 //
 // This file is yours. Replace it with any complete supported sing-box
 // configuration, then run `fluxd check`. Flux never rewrites it.
@@ -94,6 +96,7 @@
       "type": "selector",
       "tag": "PROXY",
       "outbounds": [
+        "AUTO",
         "HK",
         "TW",
         "JP",
@@ -108,6 +111,15 @@
       "outbounds": [
         "PROXY"
       ]
+    },
+    {
+      "type": "urltest",
+      "tag": "AUTO",
+      "outbounds": [],
+      "url": "https://www.gstatic.com/generate_204",
+      "interval": "5m",
+      "tolerance": 50,
+      "interrupt_exist_connections": true
     },
     {
       "type": "selector",

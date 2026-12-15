@@ -5,7 +5,9 @@
 //! representation into official sing-box outbound objects, and applies the
 //! fixed refinement pipeline without performing I/O.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+use std::sync::OnceLock;
 
 use base64::{
     engine::general_purpose::{
@@ -20,44 +22,62 @@ use url::{form_urlencoded, Host, Url};
 
 use crate::config::{NodeConfig, RefinementConfig};
 use crate::engine_config::RefinedNode;
-use std::collections::BTreeMap;
 
 const INFRASTRUCTURE_TYPES: &[&str] = &["selector", "urltest", "direct", "block", "dns"];
 
-// Keep the order and expressions aligned with Flux-original's
-// scripts/updater.sh UPDATER_COUNTRY_MAP. A tag may intentionally belong to
-// more than one group.
+// Country group keys aligned with Flux-original's UPDATER_COUNTRY_MAP.
+// Two- and three-letter ASCII ISO codes require non-letter boundaries so words
+// like "Plus" (us), "Node" (no/de), or "Provider" (id/de) never misclassify a
+// node into an unrelated country, while `JP01`, `HKG-01`, `香港JP` still match.
 const COUNTRY_PATTERNS: &[(&str, &str)] = &[
-    ("HK", "香港|港|hk|hongkong|hong kong"),
-    ("TW", "台湾|台|tw|taiwan"),
-    ("JP", "日本|日|jp|japan"),
-    ("SG", "新加坡|新|sg|singapore"),
-    ("US", "美国|美|us|usa|united states|america"),
-    ("KR", "韩国|韩|kr|korea|south korea"),
-    ("UK", "英国|英|uk|gb|united kingdom|britain"),
-    ("DE", "德国|德|de|germany"),
-    ("FR", "法国|法|fr|france"),
-    ("CA", "加拿大|加|ca|canada"),
-    ("AU", "澳大利亚|澳洲|澳|au|australia"),
-    ("RU", "俄罗斯|俄|ru|russia"),
-    ("NL", "荷兰|荷|nl|netherlands"),
-    ("IN", "印度|印|in|india"),
-    ("TR", "土耳其|土|tr|turkey|turkiye"),
-    ("IT", "意大利|意|it|italy"),
-    ("CH", "瑞士|ch|switzerland"),
-    ("SE", "瑞典|se|sweden"),
-    ("BR", "巴西|br|brazil"),
-    ("AR", "阿根廷|ar|argentina"),
-    ("VN", "越南|vn|vietnam"),
-    ("TH", "泰国|th|thailand"),
-    ("PH", "菲律宾|菲|ph|philippines"),
-    ("MY", "马来西亚|马来|my|malaysia"),
-    ("ID", "印尼|印度尼西亚|id|indonesia"),
-    ("ES", "西班牙|西|es|spain"),
-    ("PL", "波兰|pl|poland"),
-    ("FI", "芬兰|fi|finland"),
-    ("NO", "挪威|no|norway"),
-    ("DK", "丹麦|dk|denmark"),
+    (
+        "HK",
+        "香港|港|(?:^|[^a-z])(?:hk|hkg)(?:$|[^a-z])|hongkong|hong kong",
+    ),
+    ("TW", "台湾|台|(?:^|[^a-z])(?:tw|twn)(?:$|[^a-z])|taiwan"),
+    ("JP", "日本|日|(?:^|[^a-z])(?:jp|jpn)(?:$|[^a-z])|japan"),
+    (
+        "SG",
+        "新加坡|新|(?:^|[^a-z])(?:sg|sgp)(?:$|[^a-z])|singapore",
+    ),
+    (
+        "US",
+        "美国|美|(?:^|[^a-z])(?:us|usa)(?:$|[^a-z])|united states|america",
+    ),
+    (
+        "KR",
+        "韩国|韩|(?:^|[^a-z])(?:kr|kor)(?:$|[^a-z])|korea|south korea",
+    ),
+    (
+        "UK",
+        "英国|英|(?:^|[^a-z])(?:uk|gb|gbr)(?:$|[^a-z])|united kingdom|britain",
+    ),
+    ("DE", "德国|德|(?:^|[^a-z])(?:de|deu)(?:$|[^a-z])|germany"),
+    ("FR", "法国|法|(?:^|[^a-z])(?:fr|fra)(?:$|[^a-z])|france"),
+    ("CA", "加拿大|加|(?:^|[^a-z])(?:ca|can)(?:$|[^a-z])|canada"),
+    (
+        "AU",
+        "澳大利亚|澳洲|澳|(?:^|[^a-z])(?:au|aus)(?:$|[^a-z])|australia",
+    ),
+    ("RU", "俄罗斯|俄|(?:^|[^a-z])ru(?:$|[^a-z])|russia"),
+    ("NL", "荷兰|荷|(?:^|[^a-z])nl(?:$|[^a-z])|netherlands"),
+    ("IN", "印度|印|(?:^|[^a-z])in(?:$|[^a-z])|india"),
+    ("TR", "土耳其|土|(?:^|[^a-z])tr(?:$|[^a-z])|turkey|turkiye"),
+    ("IT", "意大利|意|(?:^|[^a-z])it(?:$|[^a-z])|italy"),
+    ("CH", "瑞士|(?:^|[^a-z])ch(?:$|[^a-z])|switzerland"),
+    ("SE", "瑞典|(?:^|[^a-z])se(?:$|[^a-z])|sweden"),
+    ("BR", "巴西|(?:^|[^a-z])br(?:$|[^a-z])|brazil"),
+    ("AR", "阿根廷|(?:^|[^a-z])ar(?:$|[^a-z])|argentina"),
+    ("VN", "越南|(?:^|[^a-z])vn(?:$|[^a-z])|vietnam"),
+    ("TH", "泰国|(?:^|[^a-z])th(?:$|[^a-z])|thailand"),
+    ("PH", "菲律宾|菲|(?:^|[^a-z])ph(?:$|[^a-z])|philippines"),
+    ("MY", "马来西亚|马来|(?:^|[^a-z])my(?:$|[^a-z])|malaysia"),
+    ("ID", "印尼|印度尼西亚|(?:^|[^a-z])id(?:$|[^a-z])|indonesia"),
+    ("ES", "西班牙|西|(?:^|[^a-z])es(?:$|[^a-z])|spain"),
+    ("PL", "波兰|(?:^|[^a-z])pl(?:$|[^a-z])|poland"),
+    ("FI", "芬兰|(?:^|[^a-z])fi(?:$|[^a-z])|finland"),
+    ("NO", "挪威|(?:^|[^a-z])no(?:$|[^a-z])|norway"),
+    ("DK", "丹麦|(?:^|[^a-z])dk(?:$|[^a-z])|denmark"),
 ];
 
 /// Why subscription bytes could not become a non-empty refined node set.
@@ -240,11 +260,13 @@ pub struct NodePolicy {
     exclude: Option<Regex>,
     renames: Vec<(Regex, String)>,
     groups: Vec<(String, Regex)>,
+    overridden_groups: BTreeSet<String>,
 }
 
 impl PartialEq for NodePolicy {
     fn eq(&self, other: &Self) -> bool {
         self.config == other.config
+            && self.overridden_groups == other.overridden_groups
             && self
                 .groups
                 .iter()
@@ -311,18 +333,25 @@ impl NodePolicy {
                     .map_err(|_| SubscriptionError::InvalidGroupPattern(index))
             })
             .collect::<Result<_, _>>()?;
+        let overridden_groups: BTreeSet<String> = overrides.keys().cloned().collect();
         Ok(Self {
             config,
             exclude,
             renames,
             groups,
+            overridden_groups,
         })
     }
 
-    fn groups(&self, tag: &str) -> Vec<String> {
+    fn groups_for(&self, pre_cleanup_tag: &str, final_tag: &str) -> Vec<String> {
+        let flags = flag_emoji_groups(pre_cleanup_tag);
         self.groups
             .iter()
-            .filter(|(_, regex)| regex.is_match(tag))
+            .filter(|(group, regex)| {
+                (!self.overridden_groups.contains(group) && flags.contains(&group.as_str()))
+                    || regex.is_match(pre_cleanup_tag)
+                    || (final_tag != pre_cleanup_tag && regex.is_match(final_tag))
+            })
             .map(|(group, _)| group.clone())
             .collect()
     }
@@ -330,14 +359,35 @@ impl NodePolicy {
     /// Parses one explicit URI without provider name cleanup.
     pub fn manual(&self, uri: &str) -> Result<RefinedNode, String> {
         let outbound = parse_uri(uri)?;
-        let groups = self.groups(outbound["tag"].as_str().expect("URI parser supplies tag"));
+        let tag = outbound["tag"].as_str().expect("URI parser supplies tag");
+        let groups = self.groups_for(tag, tag);
         Ok(RefinedNode { outbound, groups })
     }
 
     /// Parses and refines one remote response with this candidate's policy.
     pub fn remote(&self, bytes: &[u8]) -> Result<Vec<RefinedNode>, SubscriptionError> {
-        self.refine(parse_subscription(bytes)?)
+        self.remote_with_warnings(bytes).map(|(nodes, _)| nodes)
     }
+
+    /// Parses and refines one remote response, returning any non-fatal warnings
+    /// for skipped unsupported URI lines in a multi-line subscription.
+    pub fn remote_with_warnings(
+        &self,
+        bytes: &[u8],
+    ) -> Result<(Vec<RefinedNode>, Vec<String>), SubscriptionError> {
+        let (outbounds, warnings) = parse_subscription_with_warnings(bytes)?;
+        let nodes = self.refine(outbounds)?;
+        Ok((nodes, warnings))
+    }
+}
+
+/// Output of [`assemble_nodes_with_warnings`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AssembledNodes {
+    /// Merged nodes in source order.
+    pub nodes: Vec<RefinedNode>,
+    /// Non-fatal warnings (such as unsupported URI lines skipped in a remote batch).
+    pub warnings: Vec<String>,
 }
 
 /// Assembles available inputs in source order and rejects ambiguous tags.
@@ -346,7 +396,17 @@ pub fn assemble_nodes<'a>(
     config: &NodeConfig,
     response: impl Fn(&RemoteSource) -> Option<&'a [u8]>,
 ) -> Result<Vec<RefinedNode>, SubscriptionError> {
+    assemble_nodes_with_warnings(config, response).map(|out| out.nodes)
+}
+
+/// Same as [`assemble_nodes`], also returning non-fatal warnings from remote
+/// subscriptions that skipped individual unsupported URI lines.
+pub fn assemble_nodes_with_warnings<'a>(
+    config: &NodeConfig,
+    response: impl Fn(&RemoteSource) -> Option<&'a [u8]>,
+) -> Result<AssembledNodes, SubscriptionError> {
     let mut nodes = Vec::new();
+    let mut warnings = Vec::new();
     let mut tags = BTreeMap::<String, String>::new();
     for input in &config.sources {
         let (batch, position) = match input {
@@ -355,16 +415,17 @@ pub fn assemble_nodes<'a>(
                 let Some(bytes) = response(source) else {
                     continue;
                 };
-                (
-                    config
-                        .policy
-                        .remote(bytes)
-                        .map_err(|error| SubscriptionError::Source {
+                let (batch, source_warnings) =
+                    config.policy.remote_with_warnings(bytes).map_err(|error| {
+                        SubscriptionError::Source {
                             position: position.clone(),
                             error: Box::new(error),
-                        })?,
-                    position,
-                )
+                        }
+                    })?;
+                for warning in source_warnings {
+                    warnings.push(format!("{position}: {warning}"));
+                }
+                (batch, position)
             }
         };
         for (index, node) in batch.into_iter().enumerate() {
@@ -379,7 +440,7 @@ pub fn assemble_nodes<'a>(
             nodes.push(node);
         }
     }
-    Ok(nodes)
+    Ok(AssembledNodes { nodes, warnings })
 }
 
 /// Parses one manual URI using built-in grouping policy.
@@ -389,34 +450,77 @@ pub fn parse_manual_node(uri: &str) -> Result<RefinedNode, String> {
 
 /// Detects the provider format by content and returns unrefined outbounds.
 ///
-/// Valid sing-box JSON contributes its `.outbounds` array. Any other content
-/// must be a standard- or URL-safe-base64 encoded URI list.
+/// Valid sing-box JSON contributes its `.outbounds` array. Plain-text URI lists
+/// and standard- or URL-safe-base64 encoded URI lists are both accepted.
 pub fn parse_subscription(response: &[u8]) -> Result<Vec<Value>, SubscriptionError> {
+    parse_subscription_with_warnings(response).map(|(outbounds, _)| outbounds)
+}
+
+/// Same as [`parse_subscription`], returning non-fatal warnings when a
+/// multi-line URI list contains individual unsupported lines alongside valid
+/// proxy nodes. If zero valid lines survive, returns the first line error.
+pub fn parse_subscription_with_warnings(
+    response: &[u8],
+) -> Result<(Vec<Value>, Vec<String>), SubscriptionError> {
     let response = strip_utf8_bom(response);
     match serde_json::from_slice::<Value>(response) {
-        Ok(value) => return json_outbounds(value),
+        Ok(value) => return json_outbounds(value).map(|outbounds| (outbounds, Vec::new())),
         Err(error) if looks_like_json(response) => {
             return Err(SubscriptionError::JsonSyntax(error.to_string()));
         }
         Err(_) => {}
     }
 
+    if let Ok(text) = std::str::from_utf8(response) {
+        if looks_like_uri_list(text) {
+            return parse_uri_list(text);
+        }
+    }
+
     let decoded = decode_base64(response).map_err(SubscriptionError::InvalidBase64)?;
     let decoded = strip_utf8_bom(&decoded);
     let list = std::str::from_utf8(decoded).map_err(|_| SubscriptionError::DecodedListNotUtf8)?;
+    parse_uri_list(list)
+}
+
+fn looks_like_uri_list(text: &str) -> bool {
+    text.lines().any(|raw_line| {
+        let line = raw_line.trim();
+        !line.is_empty() && !line.starts_with('#') && line.contains("://")
+    })
+}
+
+fn parse_uri_list(list: &str) -> Result<(Vec<Value>, Vec<String>), SubscriptionError> {
     let mut outbounds = Vec::new();
+    let mut warnings = Vec::new();
+    let mut first_error = None;
     for (index, raw_line) in list.lines().enumerate() {
         let line = raw_line.trim();
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
-        let outbound = parse_uri(line).map_err(|reason| SubscriptionError::InvalidUri {
-            line: index + 1,
-            reason,
-        })?;
-        outbounds.push(outbound);
+        match parse_uri(line) {
+            Ok(outbound) => outbounds.push(outbound),
+            Err(reason) => {
+                if first_error.is_none() {
+                    first_error = Some(SubscriptionError::InvalidUri {
+                        line: index + 1,
+                        reason: reason.clone(),
+                    });
+                }
+                warnings.push(format!(
+                    "subscription_uri_skipped: line {}: {reason}",
+                    index + 1
+                ));
+            }
+        }
     }
-    Ok(outbounds)
+    if outbounds.is_empty() {
+        if let Some(error) = first_error {
+            return Err(error);
+        }
+    }
+    Ok((outbounds, warnings))
 }
 
 /// Applies the fixed refinement order and attaches Flux-original region keys.
@@ -433,6 +537,7 @@ impl NodePolicy {
         let exclude = &self.exclude;
         let renames = &self.renames;
         let mut refined = Vec::new();
+        let mut seen_tags = BTreeSet::new();
         for (index, mut outbound) in outbounds.into_iter().enumerate() {
             let object =
                 outbound
@@ -472,6 +577,10 @@ impl NodePolicy {
             for (pattern, replacement) in renames {
                 tag = pattern.replace_all(&tag, replacement.as_str()).into_owned();
             }
+            // Capture the post-rename tag before emoji stripping and truncation
+            // so flag-only tags (`🇭🇰 BGP-01`) and long provider prefixes still
+            // classify into the right regional group.
+            let pre_cleanup_tag = tag.clone();
 
             // 4. Emoji removal precedes multiplier normalisation.
             if config.strip_emoji {
@@ -485,12 +594,23 @@ impl NodePolicy {
                 tag = kind.to_string();
             }
 
-            // 6. Match jq's character-counted ellipsis truncation.
+            // 6. Match jq's character-counted ellipsis truncation, then
+            // disambiguate colliding remote tags cleanly (`Tag #2`, `Tag #3`).
             tag = truncate_tag(&tag, config.max_tag_length);
+            if !seen_tags.insert(tag.clone()) {
+                let base = tag.clone();
+                for n in 2usize.. {
+                    let candidate = disambiguate_tag(&base, n, config.max_tag_length);
+                    if seen_tags.insert(candidate.clone()) {
+                        tag = candidate;
+                        break;
+                    }
+                }
+            }
             object.insert("tag".to_string(), Value::String(tag.clone()));
 
-            // 7. Group only the final user-visible tag.
-            let groups = self.groups(&tag);
+            // 7. Group using flag emoji + pre-cleanup tag + final tag.
+            let groups = self.groups_for(&pre_cleanup_tag, &tag);
             refined.push(RefinedNode { outbound, groups });
         }
 
@@ -607,6 +727,13 @@ fn parse_vmess(line: &str) -> Result<Value, String> {
         if let Some(fingerprint) = json_string(source, "fp").filter(|value| !value.is_empty()) {
             tls.insert("utls".to_string(), utls(fingerprint));
         }
+        if let Some(alpn) = json_alpn(source) {
+            tls.insert("alpn".to_string(), Value::Array(alpn));
+        }
+        if let Some(insecure) = json_bool(source, &["allowInsecure", "allow_insecure", "insecure"])
+        {
+            tls.insert("insecure".to_string(), Value::Bool(insecure));
+        }
         outbound.insert("tls".to_string(), Value::Object(tls));
     }
     Ok(Value::Object(outbound))
@@ -617,7 +744,7 @@ fn vmess_transport(
     network: &str,
 ) -> Result<Option<Map<String, Value>>, String> {
     let mut transport = Map::new();
-    match network {
+    match network.to_ascii_lowercase().as_str() {
         "ws" => {
             transport.insert("type".to_string(), Value::String("ws".to_string()));
             insert_json_string(&mut transport, "path", source, "path");
@@ -641,6 +768,11 @@ fn vmess_transport(
             if let Some(host) = json_string(source, "host").filter(|host| !host.is_empty()) {
                 transport.insert("host".to_string(), Value::Array(vec![Value::String(host)]));
             }
+        }
+        "httpupgrade" => {
+            transport.insert("type".to_string(), Value::String("httpupgrade".to_string()));
+            insert_json_string(&mut transport, "path", source, "path");
+            insert_json_string(&mut transport, "host", source, "host");
         }
         "quic" => {
             transport.insert("type".to_string(), Value::String("quic".to_string()));
@@ -681,7 +813,7 @@ fn parse_url_outbound(line: &str, scheme: &str) -> Result<Value, String> {
                 &["packetEncoding", "packet_encoding"],
             );
             apply_transport(&mut outbound, &url)?;
-            apply_tls(&mut outbound, &url, false);
+            apply_tls(&mut outbound, &url, false)?;
         }
         "trojan" => {
             outbound.insert(
@@ -689,7 +821,7 @@ fn parse_url_outbound(line: &str, scheme: &str) -> Result<Value, String> {
                 Value::String(required_userinfo(&url, "trojan password")?),
             );
             apply_transport(&mut outbound, &url)?;
-            apply_tls(&mut outbound, &url, true);
+            apply_tls(&mut outbound, &url, true)?;
         }
         "hysteria" => parse_hysteria_fields(&mut outbound, &url)?,
         "hysteria2" => parse_hysteria2_fields(&mut outbound, &url)?,
@@ -713,28 +845,28 @@ fn parse_shadowsocks(line: &str) -> Result<Value, String> {
         decode_url_component(fragment)
     };
 
-    let (credentials, endpoint_text) = if let Some(at) = without_fragment.rfind('@') {
-        let userinfo = decode_url_component(&without_fragment[..at]);
+    let (authority, query) = without_fragment
+        .split_once('?')
+        .map_or((without_fragment, ""), |(head, query)| (head, query));
+    let (credentials, host_port) = if let Some(at) = authority.rfind('@') {
+        let userinfo = decode_url_component(&authority[..at]);
         let credentials = if userinfo.contains(':') {
             userinfo
         } else {
             decode_base64_text(&userinfo, "shadowsocks userinfo")?
         };
-        (credentials, without_fragment[at + 1..].to_string())
+        (credentials, authority[at + 1..].to_string())
     } else {
-        let (encoded, suffix) = without_fragment
-            .split_once('?')
-            .map_or((without_fragment, ""), |(encoded, query)| (encoded, query));
-        let legacy = decode_base64_text(encoded, "legacy shadowsocks payload")?;
+        let legacy = decode_base64_text(authority, "legacy shadowsocks payload")?;
         let (credentials, endpoint) = legacy
             .rsplit_once('@')
             .ok_or_else(|| "legacy shadowsocks payload has no endpoint".to_string())?;
-        let endpoint = if suffix.is_empty() {
-            endpoint.to_string()
-        } else {
-            format!("{endpoint}?{suffix}")
-        };
-        (credentials.to_string(), endpoint)
+        (credentials.to_string(), endpoint.to_string())
+    };
+    let endpoint_text = if query.is_empty() {
+        host_port
+    } else {
+        format!("{host_port}?{query}")
     };
     let (method, password) = credentials
         .split_once(':')
@@ -780,21 +912,27 @@ fn parse_hysteria_fields(outbound: &mut Map<String, Value>, url: &Url) -> Result
         &["downmbps", "down_mbps", "down"],
     )?;
     insert_query_string(outbound, "obfs", url, &["obfs", "obfsParam", "obfs_param"]);
-    apply_tls(outbound, url, true);
+    apply_tls(outbound, url, true)?;
     Ok(())
 }
 
 fn parse_hysteria2_fields(outbound: &mut Map<String, Value>, url: &Url) -> Result<(), String> {
-    for field in ["pinSHA256", "mport"] {
-        if query_value(url, &[field]).is_some() {
-            return Err(format!("unsupported hysteria2 query parameter '{field}'"));
-        }
+    if query_value(url, &["pinSHA256"]).is_some() {
+        return Err("unsupported hysteria2 query parameter 'pinSHA256'".to_string());
     }
     let password = userinfo(url)
         .or_else(|| query_value(url, &["password", "auth"]))
         .filter(|value| !value.is_empty())
         .ok_or_else(|| "hysteria2 URI has no password".to_string())?;
     outbound.insert("password".to_string(), Value::String(password));
+    if let Some(mport) = query_value(url, &["mport"]).filter(|value| !value.is_empty()) {
+        let ports = parse_hysteria2_mport(&mport)?;
+        outbound.remove("server_port");
+        outbound.insert(
+            "server_ports".to_string(),
+            Value::Array(ports.into_iter().map(Value::String).collect()),
+        );
+    }
     insert_query_u64(outbound, "up_mbps", url, &["upmbps", "up_mbps", "up"])?;
     insert_query_u64(
         outbound,
@@ -812,8 +950,46 @@ fn parse_hysteria2_fields(outbound: &mut Map<String, Value>, url: &Url) -> Resul
         }
         outbound.insert("obfs".to_string(), Value::Object(obfs));
     }
-    apply_tls(outbound, url, true);
+    apply_tls(outbound, url, true)?;
     Ok(())
+}
+
+/// Converts a Hysteria2 URI `mport` specification (`"20000-30000,443,50000:50010"`)
+/// into sing-box `server_ports` syntax (`"start:end"`, where single ports become
+/// `"port:port"`, matching `sing-box 1.14` strict port-range validation).
+fn parse_hysteria2_mport(spec: &str) -> Result<Vec<String>, String> {
+    let mut ranges = Vec::new();
+    for raw in spec.split(',') {
+        let token = raw.trim();
+        if token.is_empty() {
+            return Err("invalid hysteria2 mport".to_string());
+        }
+        let (start, end) =
+            if let Some((a, b)) = token.split_once('-').or_else(|| token.split_once(':')) {
+                let start = a
+                    .trim()
+                    .parse::<u16>()
+                    .map_err(|_| "invalid hysteria2 mport".to_string())?;
+                let end = b
+                    .trim()
+                    .parse::<u16>()
+                    .map_err(|_| "invalid hysteria2 mport".to_string())?;
+                (start, end)
+            } else {
+                let port = token
+                    .parse::<u16>()
+                    .map_err(|_| "invalid hysteria2 mport".to_string())?;
+                (port, port)
+            };
+        if start == 0 || start > end {
+            return Err("invalid hysteria2 mport".to_string());
+        }
+        ranges.push(format!("{start}:{end}"));
+    }
+    if ranges.is_empty() {
+        return Err("invalid hysteria2 mport".to_string());
+    }
+    Ok(ranges)
 }
 
 fn parse_tuic_fields(outbound: &mut Map<String, Value>, url: &Url) -> Result<(), String> {
@@ -847,7 +1023,7 @@ fn parse_tuic_fields(outbound: &mut Map<String, Value>, url: &Url) -> Result<(),
         &["zero_rtt_handshake", "zero-rtt-handshake"],
     );
     insert_query_string(outbound, "heartbeat", url, &["heartbeat"]);
-    apply_tls(outbound, url, true);
+    apply_tls(outbound, url, true)?;
     Ok(())
 }
 
@@ -974,6 +1150,7 @@ fn query_bool(value: &str) -> bool {
 
 fn apply_transport(outbound: &mut Map<String, Value>, url: &Url) -> Result<(), String> {
     let Some(kind) = query_value(url, &["type", "network", "net"])
+        .map(|kind| kind.to_ascii_lowercase())
         .filter(|kind| !matches!(kind.as_str(), "" | "tcp" | "none"))
     else {
         return Ok(());
@@ -1043,14 +1220,20 @@ fn insert_query_u64_lossless(
     }
 }
 
-fn apply_tls(outbound: &mut Map<String, Value>, url: &Url, default_enabled: bool) {
-    let security = query_value(url, &["security"]);
-    let enabled = default_enabled
-        || security
-            .as_deref()
-            .is_some_and(|value| matches!(value, "tls" | "reality"));
+fn apply_tls(
+    outbound: &mut Map<String, Value>,
+    url: &Url,
+    default_enabled: bool,
+) -> Result<(), String> {
+    let security = query_value(url, &["security"]).map(|value| value.to_ascii_lowercase());
+    let (enabled, is_reality) = match security.as_deref() {
+        None | Some("") | Some("none") => (default_enabled, false),
+        Some("tls") => (true, false),
+        Some("reality") => (true, true),
+        Some(_) => return Err("unsupported URI security".to_string()),
+    };
     if !enabled {
-        return;
+        return Ok(());
     }
 
     let mut tls = Map::new();
@@ -1079,7 +1262,7 @@ fn apply_tls(outbound: &mut Map<String, Value>, url: &Url, default_enabled: bool
     {
         tls.insert("utls".to_string(), utls(fingerprint));
     }
-    if security.as_deref() == Some("reality") {
+    if is_reality {
         let mut reality = Map::new();
         reality.insert("enabled".to_string(), Value::Bool(true));
         insert_query_string(&mut reality, "public_key", url, &["pbk", "public_key"]);
@@ -1087,6 +1270,7 @@ fn apply_tls(outbound: &mut Map<String, Value>, url: &Url, default_enabled: bool
         tls.insert("reality".to_string(), Value::Object(reality));
     }
     outbound.insert("tls".to_string(), Value::Object(tls));
+    Ok(())
 }
 
 fn utls(fingerprint: String) -> Value {
@@ -1142,6 +1326,71 @@ fn insert_json_string(
     }
 }
 
+fn json_alpn(source: &Map<String, Value>) -> Option<Vec<Value>> {
+    match source.get("alpn")? {
+        Value::String(text) => {
+            let items: Vec<Value> = text
+                .split(',')
+                .map(str::trim)
+                .filter(|item| !item.is_empty())
+                .map(|item| Value::String(item.to_string()))
+                .collect();
+            (!items.is_empty()).then_some(items)
+        }
+        Value::Array(array) => {
+            let items: Vec<Value> = array
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::trim)
+                .filter(|item| !item.is_empty())
+                .map(|item| Value::String(item.to_string()))
+                .collect();
+            (!items.is_empty()).then_some(items)
+        }
+        _ => None,
+    }
+}
+
+fn json_bool(source: &Map<String, Value>, keys: &[&str]) -> Option<bool> {
+    for key in keys {
+        if let Some(value) = source.get(*key) {
+            match value {
+                Value::Bool(flag) => return Some(*flag),
+                Value::Number(n) => return Some(n.as_u64() != Some(0)),
+                Value::String(s) if !s.is_empty() => return Some(query_bool(s)),
+                _ => {}
+            }
+        }
+    }
+    None
+}
+
+/// Decodes Unicode Regional Indicator pairs (`🇭🇰` -> `"HK"`, `🇬🇧` -> `"UK"`, …)
+/// matching any built-in country group key in [`COUNTRY_PATTERNS`].
+fn flag_emoji_groups(tag: &str) -> Vec<&'static str> {
+    let chars: Vec<char> = tag.chars().collect();
+    let mut found = Vec::new();
+    let mut i = 0;
+    while i + 1 < chars.len() {
+        let a = u32::from(chars[i]);
+        let b = u32::from(chars[i + 1]);
+        if (0x1F1E6..=0x1F1FF).contains(&a) && (0x1F1E6..=0x1F1FF).contains(&b) {
+            let pair = [b'A' + (a - 0x1F1E6) as u8, b'A' + (b - 0x1F1E6) as u8];
+            let code = std::str::from_utf8(&pair).unwrap_or("");
+            let mapped = if code == "GB" { "UK" } else { code };
+            if let Some(&(key, _)) = COUNTRY_PATTERNS.iter().find(|&&(k, _)| k == mapped) {
+                if !found.contains(&key) {
+                    found.push(key);
+                }
+            }
+            i += 2;
+        } else {
+            i += 1;
+        }
+    }
+    found
+}
+
 fn strip_emoji(tag: &str) -> String {
     tag.chars()
         .filter(|character| {
@@ -1154,8 +1403,10 @@ fn strip_emoji(tag: &str) -> String {
                     | 0x1F680..=0x1F6FF
                     | 0x1F700..=0x1FAFF
                     | 0x20E3
+                    | 0x23F0..=0x23FA
                     | 0x2600..=0x27BF
-                    | 0x2E80..=0x2EFF
+                    | 0x2B50
+                    | 0x2B55
                     | 0xFE0F
                     | 0x200D
             )
@@ -1164,10 +1415,16 @@ fn strip_emoji(tag: &str) -> String {
 }
 
 fn normalise_tag(tag: &str) -> String {
-    let currency = Regex::new(r"[$¥]([0-9]+(\.[0-9]+)?)[ \t]*([xX]|倍率?)?")
-        .expect("constant multiplier regex is valid");
-    let suffix = Regex::new(r"([0-9]+(\.[0-9]+)?)[ \t]*(倍率?|[xX])")
-        .expect("constant multiplier regex is valid");
+    static CURRENCY: OnceLock<Regex> = OnceLock::new();
+    static SUFFIX: OnceLock<Regex> = OnceLock::new();
+    let currency = CURRENCY.get_or_init(|| {
+        Regex::new(r"[$¥]([0-9]+(\.[0-9]+)?)[ \t]*([xX]|倍率?)?")
+            .expect("constant multiplier regex is valid")
+    });
+    let suffix = SUFFIX.get_or_init(|| {
+        Regex::new(r"([0-9]+(\.[0-9]+)?)[ \t]*(倍率?|[xX])")
+            .expect("constant multiplier regex is valid")
+    });
     let tag = currency.replace_all(tag, "${1}x");
     let tag = suffix.replace_all(&tag, "${1}x");
     tag.split_whitespace().collect::<Vec<_>>().join(" ")
@@ -1183,6 +1440,17 @@ fn truncate_tag(tag: &str, max_length: usize) -> String {
     let mut truncated = tag.chars().take(max_length - 3).collect::<String>();
     truncated.push_str("...");
     truncated
+}
+
+fn disambiguate_tag(base: &str, index: usize, max_length: usize) -> String {
+    let suffix = format!(" #{index}");
+    let suffix_len = suffix.chars().count();
+    let prefix: String = if max_length > suffix_len {
+        base.chars().take(max_length - suffix_len).collect()
+    } else {
+        base.to_string()
+    };
+    format!("{}{suffix}", prefix.trim_end())
 }
 
 #[cfg(test)]
@@ -1233,11 +1501,17 @@ rename = [{match = "old", replace = "remote"}]"#,
 
     #[test]
     fn unsupported_uri_semantics_are_not_downgraded() {
-        for query in ["type=xhttp", "type=kcp", "encryption=mlkem768x25519plus"] {
+        for query in [
+            "type=xhttp",
+            "type=kcp",
+            "encryption=mlkem768x25519plus",
+            "security=xtls",
+            "security=shadowtls",
+        ] {
             let error =
                 parse_manual_node(&format!("vless://placeholder@example.invalid:443?{query}"))
                     .unwrap_err();
-            assert!(error.contains("unsupported"));
+            assert!(error.contains("unsupported"), "{query}: {error}");
             assert!(!error.contains("placeholder"));
         }
         let payload = STANDARD.encode(
@@ -1246,14 +1520,103 @@ rename = [{match = "old", replace = "remote"}]"#,
         assert!(parse_manual_node(&format!("vmess://{payload}"))
             .unwrap_err()
             .contains("transport"));
-        for field in ["pinSHA256", "mport"] {
-            let error = parse_manual_node(&format!(
-                "hy2://placeholder@example.invalid:443?{field}=private-placeholder"
-            ))
-            .unwrap_err();
-            assert!(error.contains(field));
-            assert!(!error.contains("private-placeholder"));
-        }
+        let error = parse_manual_node(
+            "hy2://placeholder@example.invalid:443?pinSHA256=private-placeholder",
+        )
+        .unwrap_err();
+        assert!(error.contains("pinSHA256"));
+        assert!(!error.contains("private-placeholder"));
+        assert!(
+            parse_manual_node("hy2://placeholder@example.invalid:443?mport=30000-20000").is_err()
+        );
+    }
+
+    #[test]
+    fn hysteria2_mport_converts_to_sing_box_server_ports_and_removes_server_port() {
+        let node = parse_manual_node(
+            "hy2://secret@hy2.example:443?mport=20000-30000,443,50000:50010&sni=front.example#HY2",
+        )
+        .unwrap();
+        assert!(node.outbound.get("server_port").is_none());
+        assert_eq!(
+            node.outbound["server_ports"],
+            json!(["20000:30000", "443:443", "50000:50010"])
+        );
+    }
+
+    #[test]
+    fn case_insensitive_security_transport_vmess_tls_and_ss_plugin_at_sign_work() {
+        let vless = parse_one(
+            "vless://00000000-0000-0000-0000-000000000002@vless.example:443?security=REALITY&type=WS&pbk=pk&sid=01#Tag",
+        );
+        assert_eq!(vless["transport"]["type"], "ws");
+        assert_eq!(vless["tls"]["reality"]["enabled"], true);
+
+        let vmess_payload = STANDARD.encode(
+            json!({
+                "add": "vmess.example", "port": 443, "id": "uuid-1",
+                "net": "WS", "tls": "TLS", "alpn": "h2,http/1.1", "allowInsecure": true
+            })
+            .to_string(),
+        );
+        let vmess = parse_one(&format!("vmess://{vmess_payload}"));
+        assert_eq!(vmess["transport"]["type"], "ws");
+        assert_eq!(vmess["tls"]["alpn"], json!(["h2", "http/1.1"]));
+        assert_eq!(vmess["tls"]["insecure"], true);
+
+        let creds = STANDARD.encode("aes-256-gcm:pass");
+        let ss = parse_one(&format!(
+            "ss://{creds}@ss.example:8388?plugin=v2ray-plugin%3Bhost%3Da@b.example#SS"
+        ));
+        assert_eq!(ss["server"], "ss.example");
+        assert_eq!(ss["plugin"], "v2ray-plugin");
+        assert_eq!(ss["plugin_opts"], "host=a@b.example");
+    }
+
+    #[test]
+    fn plain_text_uri_list_and_mixed_unsupported_lines_succeed_with_warnings() {
+        let plain =
+            b"# comment\ntrojan://pw@a.example:443#JP-1\nanytls://pw@b.example:443#Unsupported\n";
+        let (outbounds, warnings) = parse_subscription_with_warnings(plain).unwrap();
+        assert_eq!(outbounds.len(), 1);
+        assert_eq!(outbounds[0]["tag"], "JP-1");
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].contains("line 3") && warnings[0].contains("anytls"));
+    }
+
+    #[test]
+    fn flag_emoji_and_pre_truncation_grouping_plus_remote_tag_disambiguation() {
+        let mut cfg = config();
+        cfg.strip_emoji = true;
+        cfg.max_tag_length = 16;
+        let refined = refine_nodes(
+            vec![
+                node("trojan", "\u{1F1ED}\u{1F1F0} BGP-01"),
+                node("trojan", "\u{1F1F8}\u{1F1EC} BGP-01"),
+                node("trojan", "VeryLongProviderPrefix Japan"),
+            ],
+            &cfg,
+        )
+        .unwrap();
+        assert_eq!(refined[0].outbound["tag"], "BGP-01");
+        assert_eq!(refined[0].groups, vec!["HK"]);
+        assert_eq!(refined[1].outbound["tag"], "BGP-01 #2");
+        assert_eq!(refined[1].groups, vec!["SG"]);
+        assert_eq!(refined[2].groups, vec!["JP"]);
+
+        // CJK radicals (0x2E80..=0x2EFF) must NOT be stripped by strip_emoji.
+        assert_eq!(strip_emoji("\u{2E84}\u{2B50}\u{23F0}node"), "\u{2E84}node");
+
+        // Explicit `[nodes.groups]` override takes precedence over built-in flag matching.
+        let custom = NodePolicy::compile(
+            cfg,
+            &BTreeMap::from([("HK".to_string(), "special-only".to_string())]),
+        )
+        .unwrap();
+        let out = custom
+            .refine(vec![node("trojan", "\u{1F1ED}\u{1F1F0} BGP-01")])
+            .unwrap();
+        assert!(out[0].groups.is_empty(), "{:?}", out[0].groups);
     }
 
     #[test]
@@ -1478,11 +1841,12 @@ rename = [{match = "old", replace = "remote"}]"#,
     }
 
     #[test]
-    fn truncation_runs_before_region_grouping() {
+    fn region_grouping_survives_truncation_and_flag_stripping() {
         let mut config = config();
         config.max_tag_length = 5;
         let refined = refine_nodes(vec![node("trojan", "abcdef Japan")], &config).unwrap();
-        assert!(refined[0].groups.is_empty());
+        assert_eq!(refined[0].outbound["tag"], "ab...");
+        assert_eq!(refined[0].groups, vec!["JP"]);
     }
 
     #[test]

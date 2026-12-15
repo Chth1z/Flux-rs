@@ -8,7 +8,7 @@
 - **生效期严格持闭 + 冷启动能力/引导门控**：硬件/SELinux 不兼容或零节点未配置态 fail-loud 直连，避免首装锁死手机；一旦具备能力且候选有效（含带缓存重启），先武装规则与 `RTN_UNREACHABLE` 地板再启引擎，此后全程持闭至开关关闭、`stop` 或 `[ssid]` 暂停。无 daemon 时 `stop`/`disable` 自行清掉带 `RTPROT_FLUX`（`202`）标记的对象。
 - **配置与多用户边界**：仅两份用户文件——`config/flux.toml`（整合原 `advanced.toml`，升级自动折叠并备份）与 `config/template.json`；`[capture]` 仅 `wifi`/`cellular` 两布尔；裸包名经 `/data/user_de/` 覆盖全部活跃 Android 用户，出厂排除两个认证门户包、保留四段私网直连（用户可删），`:53` 强制进表 `20261` 由引擎接管。
 - **官方引擎与动态页对齐**：永远原样分发官方未修改 `sing-box`（从不打补丁或重编）；运行期由 `flux_core::elf` 按宿主 `sysconf(_SC_PAGESIZE)` 动态校验 `PT_LOAD` 对齐与同余。
-- **订阅拉取边界（已定案，Stage C 落地）**：默认严格直连；支持显式 opt-in `[nodes.fetch] proxy = "auto"`，在用户明确选择且本地引擎已就绪时允许经本地引擎回退拉取被墙订阅。
+- **订阅拉取边界（已定案并落地）**：默认严格直连（`proxy = "direct"`）；支持显式 opt-in `[nodes.fetch] proxy = "auto"`，在直连发生可重试传输失败且本地引擎已激活时，经单次线程局部 `SYS_setresuid` 回退借用已选 App UID 走既有 `sk_lookup` 平面拉取，零新增监听端口与入站。
 
 ## 2. 已永久否决的路线（禁止复活）
 

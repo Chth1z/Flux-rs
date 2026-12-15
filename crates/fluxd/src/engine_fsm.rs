@@ -24,7 +24,8 @@ use flux_core::subscription::RemoteSource;
 use crate::engine_process::{
     drain_output_head, draw_ports, generated_bytes_equal, has_exited, is_retryable, signal, spawn,
     spawn_check, terminate, verify_process_identity, write_effective, EngineCheck, EngineChild,
-    EngineError, EngineSpec, CHECK_DEADLINE, READY_DEADLINE, TERMINATE_GRACE,
+    EngineError, EngineSpec, CHECK_DEADLINE, COLD_RULE_SET_READY_DEADLINE, READY_DEADLINE,
+    TERMINATE_GRACE,
 };
 use crate::epoll::{Poller, Timer};
 use crate::layout::Layout;
@@ -1002,7 +1003,8 @@ impl EngineSupervisor {
             Err(error) => self.begin_candidate_failure(plan, error, spec, poller, log),
             Ok(child) => match self.register_tx_child(&child, poller) {
                 Ok(()) => {
-                    self.enter_starting(child, StartRole::Candidate(plan));
+                    let ready_budget = ready_deadline_for(&plan.user, spec);
+                    self.enter_starting(child, StartRole::Candidate(plan), ready_budget);
                     EngineEvent::None
                 }
                 Err(e) => {
@@ -1021,11 +1023,11 @@ impl EngineSupervisor {
         }
     }
 
-    fn enter_starting(&mut self, child: EngineChild, role: StartRole) {
+    fn enter_starting(&mut self, child: EngineChild, role: StartRole, ready_budget: Duration) {
         self.state = EngineState::Starting {
             child,
             role,
-            deadline: Instant::now() + READY_DEADLINE,
+            deadline: Instant::now() + ready_budget,
             backoff: Duration::from_millis(10),
         };
         self.timer.arm(Duration::from_millis(10));
@@ -1207,11 +1209,16 @@ impl EngineSupervisor {
             Err(recovery_error) => self.finish_transaction_error(error, Some(recovery_error)),
             Ok(child) => match self.register_tx_child(&child, poller) {
                 Ok(()) => {
+                    let ready_budget = self
+                        .current_user
+                        .as_ref()
+                        .map_or(READY_DEADLINE, |user| ready_deadline_for(user, spec));
                     self.enter_starting(
                         child,
                         StartRole::Recovery {
                             candidate_error: error,
                         },
+                        ready_budget,
                     );
                     EngineEvent::None
                 }
@@ -1437,6 +1444,34 @@ fn cleanup_cancelled_start_role(role: &StartRole) {
         if let Some(old) = &plan.old {
             let _ = fs::remove_file(&old.effective);
         }
+    }
+}
+
+/// Returns [`COLD_RULE_SET_READY_DEADLINE`] when `user` declares remote
+/// rule sets and its cache database is not yet populated on disk, otherwise
+/// the tight warm [`READY_DEADLINE`].
+fn ready_deadline_for(user: &serde_json::Value, spec: &EngineSpec) -> Duration {
+    if !engine_config::has_remote_rule_set(user) {
+        return READY_DEADLINE;
+    }
+    let cache_warm = user
+        .pointer("/experimental/cache_file")
+        .and_then(serde_json::Value::as_object)
+        .filter(|cache| cache.get("enabled").and_then(serde_json::Value::as_bool) == Some(true))
+        .and_then(|cache| cache.get("path").and_then(serde_json::Value::as_str))
+        .filter(|path| !path.is_empty())
+        .is_some_and(|path| {
+            let resolved = if PathBuf::from(path).is_absolute() {
+                PathBuf::from(path)
+            } else {
+                spec.workdir.join(path)
+            };
+            fs::metadata(resolved).is_ok_and(|meta| meta.is_file() && meta.len() > 0)
+        });
+    if cache_warm {
+        READY_DEADLINE
+    } else {
+        COLD_RULE_SET_READY_DEADLINE
     }
 }
 

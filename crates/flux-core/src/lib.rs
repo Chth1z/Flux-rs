@@ -36,6 +36,7 @@ pub mod ssid;
 pub mod steer;
 pub mod subscription;
 pub mod version;
+pub mod zip;
 
 /// Product version, kept in lockstep with the workspace manifest.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

@@ -27,7 +27,7 @@ use flux_core::control_wire::{
     counter_hints, Counters, EngineStatus, PolicyCounts, Request, Response, RootManagerStatus,
     State, Traffic,
 };
-use flux_core::engine_config::{self, GeneratedConfig, MAX_ENGINE_CONFIG_BYTES};
+use flux_core::engine_config::{self, GeneratedConfig};
 use flux_core::runtime::{
     project, ArmDecision, ArmGate, CommittedView, DesiredMode, DisplayKind, Observation, Phase,
 };
@@ -37,7 +37,7 @@ use flux_core::subscription::RemoteSource;
 use crate::checks;
 use crate::control::{ControlEvent, ControlPool, DispatchOutcome};
 use crate::engine_fsm::{EngineEvent, EngineSupervisor, EngineTokens};
-use crate::engine_process::{self, EngineError, EngineSpec};
+use crate::engine_process::{EngineError, EngineSpec};
 use crate::epoll::{Poller, SignalFd, Timer, MAX_EVENTS};
 use crate::layout::{InstanceLock, Layout, LockError};
 use crate::logger::Logger;
@@ -413,6 +413,18 @@ impl Reactor {
 
     fn steering(&self) -> bool {
         self.dataplane.status().armed && self.engine.child().is_some_and(|child| child.registered)
+    }
+
+    /// Selected non-root app UID available for `[nodes.fetch] proxy = "auto"`
+    /// when Flux is actively steering traffic to a registered engine.
+    fn subscription_fallback_uid(&self) -> Option<u32> {
+        if !self.steering() {
+            return None;
+        }
+        self.current_policy
+            .as_ref()
+            .and_then(|policy| policy.desired.uid_ranges.first())
+            .map(|range| range.first)
     }
 
     fn observation(&self) -> Observation {
@@ -1288,6 +1300,7 @@ impl Reactor {
 
         // Gate 4: schedule bootstrap subscription fetch BEFORE Decision 1A gate
         // so fresh installs with remote URLs stay Direct while downloading.
+        let fallback_uid = self.subscription_fallback_uid();
         let mut candidate_generated = if want_engine {
             match engine_flux.as_ref() {
                 Some(flux) => {
@@ -1296,6 +1309,7 @@ impl Reactor {
                         &flux.nodes,
                         self.subscription_active(),
                         engine_busy,
+                        fallback_uid,
                         &mut self.dataplane,
                         &mut self.logger,
                     ) {
@@ -1329,6 +1343,16 @@ impl Reactor {
                             }
                             self.logger
                                 .log("engine generation is waiting for a source response");
+                            None
+                        }
+                        Err((token, detail)) if token == "fakeip_bypass_overlap" => {
+                            self.logger
+                                .log(&format!("engine candidate rejected: {token}"));
+                            if self.engine.current_user().is_none() && candidate_policy.is_some() {
+                                self.diag.policy_error = Some((token.clone(), detail.clone()));
+                                candidate_policy = None;
+                            }
+                            self.diag.engine_error = Some((token, detail));
                             None
                         }
                         Err((token, detail)) => {
@@ -1558,10 +1582,12 @@ impl Reactor {
             ));
         }
         let flux = crate::configuration::load(&self.layout)?;
+        let fallback_uid = self.subscription_fallback_uid();
         self.subscription.start_fetch(
             &flux.nodes,
             false,
             self.engine.is_busy(),
+            fallback_uid,
             "manual refresh",
             &mut self.dataplane,
             &mut self.logger,
@@ -1584,10 +1610,12 @@ impl Reactor {
         if config.remote_sources().next().is_none() {
             return;
         }
+        let fallback_uid = self.subscription_fallback_uid();
         if let Err((token, detail)) = self.subscription.start_fetch(
             &config,
             self.layout.disabled(),
             self.engine.is_busy(),
+            fallback_uid,
             reason,
             &mut self.dataplane,
             &mut self.logger,
@@ -1599,11 +1627,13 @@ impl Reactor {
 
     fn handle_subscription_result(&mut self) {
         let authority = crate::configuration::load(&self.layout);
+        let fallback_uid = self.subscription_fallback_uid();
         match self.subscription.on_worker_result(
             &self.layout,
             authority,
             self.subscription_active(),
             self.engine.is_busy(),
+            fallback_uid,
             &mut self.dataplane,
             &mut self.logger,
         ) {
@@ -1649,12 +1679,14 @@ impl Reactor {
         else {
             return;
         };
+        let fallback_uid = self.subscription_fallback_uid();
         let outcome = self.subscription.configure(
             &self.layout,
             &config,
             sources_changed,
             self.subscription_active(),
             self.engine.is_busy(),
+            fallback_uid,
             &mut self.dataplane,
             &mut self.logger,
         );
@@ -1743,85 +1775,20 @@ impl Reactor {
         &mut self,
         flux: &FluxConfig,
     ) -> Result<GeneratedConfig, (String, Option<String>)> {
-        let path = self.layout.template_json();
-        let bytes = match crate::layout::read_capped(&path, MAX_ENGINE_CONFIG_BYTES + 1) {
-            Ok(bytes) => bytes,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                return Err((
-                    "engine_config_missing".to_string(),
-                    Some(format!("{} does not exist", path.display())),
-                ));
-            }
-            Err(e) => {
-                return Err((
-                    format!(
-                        "engine_config_unreadable:{}",
-                        e.raw_os_error()
-                            .map(|n| n.to_string())
-                            .unwrap_or_else(|| format!("{:?}", e.kind()))
-                    ),
-                    Some(e.to_string()),
-                ));
-            }
-        };
-        if bytes.len() > MAX_ENGINE_CONFIG_BYTES {
-            return Err((
-                "engine_config_too_large".to_string(),
-                Some(format!("{} exceeds the 8 MiB limit", path.display())),
-            ));
-        }
-        let text = String::from_utf8(bytes).map_err(|_| {
-            (
-                "engine_config_invalid".to_string(),
-                Some("template.json is not UTF-8".to_string()),
-            )
-        })?;
-        let template = engine_config::parse_jsonc(&text)
-            .map_err(|e| ("engine_config_invalid".to_string(), Some(e.to_string())))?;
-
-        let snapshots = crate::subscription::source_snapshots(
+        match checks::compile_engine_candidate(
             &self.layout,
-            &flux.nodes,
+            Some(flux),
             self.subscription.pending_raw(),
-        );
-        self.diag.source_warnings = snapshots.warnings;
-        let nodes = flux_core::subscription::assemble_nodes(&flux.nodes, |source| {
-            snapshots.raw.get(source).map(|raw| raw.as_ref())
-        })
-        .map_err(|error| {
-            let (token, detail) = crate::subscription::subscription_error_status(&error);
-            (token, Some(detail))
-        })?;
-
-        engine_config::generate_from_template(&template, &nodes)
-            .map(|mut generated| {
-                engine_config::complete_cache_path(
-                    &mut generated.value,
-                    &self.layout.engine_cache().to_string_lossy(),
-                );
-                generated
-            })
-            .map_err(|error| {
-                if matches!(error, engine_config::EngineConfigError::UnfilledGroups(_))
-                    && snapshots.raw.len() < flux.nodes.remote_sources().count()
-                {
-                    return (
-                        "subscription_cache_missing".to_string(),
-                        Some(
-                            "no available input fills the template groups; waiting for the configured subscription"
-                                .to_string(),
-                        ),
-                    );
-                }
-                let token = match error {
-                    engine_config::EngineConfigError::UnfilledGroups(_) => "engine_config_unfilled",
-                    _ => "engine_config_invalid",
-                };
-                (
-                    token.to_string(),
-                    Some(engine_process::describe_config_error(&error)),
-                )
-            })
+        ) {
+            Ok(compiled) => {
+                self.diag.source_warnings = compiled.source_warnings;
+                Ok(compiled.generated)
+            }
+            Err(err) => {
+                self.diag.source_warnings = err.source_warnings;
+                Err((err.token, err.detail))
+            }
+        }
     }
 
     fn current_ssid_policy(&self, candidate: Option<&PolicyCandidate>) -> Option<SsidPolicy> {
@@ -2023,8 +1990,10 @@ impl Reactor {
         warnings.extend(self.ssid.warnings(disabled));
         warnings.extend(self.diag.config_warnings.iter().cloned());
         warnings.extend(self.diag.source_warnings.iter().cloned());
-        if let Some(warning) = self.private_dns.warning() {
-            warnings.push(warning);
+        if !disabled {
+            if let Some(warning) = self.private_dns.warning() {
+                warnings.push(warning);
+            }
         }
 
         let counters = match self.dataplane.counters() {

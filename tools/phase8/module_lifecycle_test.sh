@@ -143,7 +143,7 @@ install_module() {
 FRESH="$WORK/fresh"
 FRESH_RUNTIME="$WORK/fresh-runtime"
 install_module "$FRESH" "$FRESH_RUNTIME"
-[ -f "$FRESH/disable" ] || fail 'fresh install must land as a disabled module'
+[ ! -e "$FRESH/disable" ] || fail 'fresh install should stay enabled (Decision 1A stays Direct until nodes are configured)'
 [ ! -e "$FRESH_RUNTIME/disable" ] || fail 'the runtime root must not hold a second switch'
 [ -f "$FRESH_RUNTIME/config/flux.toml" ] || fail 'fresh install did not seed flux.toml'
 [ -f "$FRESH_RUNTIME/config/template.json" ] || fail 'fresh install did not seed template.json'
@@ -229,12 +229,13 @@ install_module "$WORK/config-only-module" "$CONFIG_ONLY"
 cmp "$WORK/expected-flux.toml" "$CONFIG_ONLY/config/flux.toml" || fail 'config-only upgrade rewrote main'
 
 # A leftover runtime directory is not an installed configuration. Bootstrap it
-# disabled while retaining unrelated files and the existing run directory.
+# enabled (fail-loud Direct until nodes are configured) while retaining
+# unrelated files and the existing run directory.
 RESIDUE="$WORK/residue-runtime"
 mkdir -p "$RESIDUE/run"
 echo retain >"$RESIDUE/run/unrelated"
 install_module "$WORK/residue-module" "$RESIDUE"
-[ -f "$WORK/residue-module/disable" ] || fail 'configuration-free residue was treated as an upgrade'
+[ ! -e "$WORK/residue-module/disable" ] || fail 'residue bootstrap unexpectedly forced disable'
 [ "$(cat "$RESIDUE/run/unrelated")" = retain ] || fail 'installation cleared unrelated run data'
 [ -f "$RESIDUE/config/flux.toml" ] || fail 'residue bootstrap omitted flux.toml'
 [ ! -e "$RESIDUE/config/advanced.toml" ] || fail 'residue bootstrap created retired advanced.toml'

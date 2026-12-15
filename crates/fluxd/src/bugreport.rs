@@ -47,18 +47,21 @@ pub struct BugreportOptions {
 /// Collects the report and writes the zip. Returns the written path.
 pub fn run(layout: &Layout, options: &BugreportOptions) -> io::Result<PathBuf> {
     let redact_on = !options.raw;
-    let mut zip = ZipWriter::new();
+    let mut entries = Vec::new();
     let now = SystemTime::now();
 
     let commit = option_env!("FLUX_COMMIT").unwrap_or("unknown");
-    zip.add("meta.txt", meta_text(commit, now).as_bytes());
+    entries.push(zip_entry("meta.txt", meta_text(commit, now).into_bytes()));
 
     // Daemon status over the control socket; absence is itself a finding.
     let status = match control_status(layout) {
         Ok(json) => json,
         Err(e) => format!("{{\"error\":\"daemon not reachable: {e}\"}}\n"),
     };
-    zip.add("status.json", maybe_redact(&status, redact_on).as_bytes());
+    entries.push(zip_entry(
+        "status.json",
+        maybe_redact_json(&status, redact_on).into_bytes(),
+    ));
 
     // The full local check, engine subprocess included.
     let spec = EngineSpec::product(layout);
@@ -75,36 +78,42 @@ pub fn run(layout: &Layout, options: &BugreportOptions) -> io::Result<PathBuf> {
     for warning in &report.warnings {
         check_text.push_str(&format!("warning: {warning}\n"));
     }
-    zip.add("check.txt", maybe_redact(&check_text, redact_on).as_bytes());
+    entries.push(zip_entry(
+        "check.txt",
+        maybe_redact(&check_text, redact_on).into_bytes(),
+    ));
 
     // Daemon log tail. The engine's captured output lives here too (§13.3).
     let log_tail = tail_file(&layout.log_file(), LOG_TAIL_BYTES)
         .unwrap_or_else(|e| format!("(log unreadable: {e})\n"));
-    zip.add(
+    entries.push(zip_entry(
         "fluxd.log.txt",
-        maybe_redact(&log_tail, redact_on).as_bytes(),
-    );
+        maybe_redact(&log_tail, redact_on).into_bytes(),
+    ));
 
     // Kernel facts, read-only.
     let proc_version =
         fs::read_to_string("/proc/version").unwrap_or_else(|e| format!("(unreadable: {e})\n"));
-    zip.add("proc-version.txt", proc_version.as_bytes());
+    entries.push(zip_entry("proc-version.txt", proc_version.into_bytes()));
 
     // Installed Magisk/KernelSU modules: id/name/version plus flag files.
     // No redaction needed — module.prop carries no addresses.
-    zip.add("modules.txt", modules_inventory().as_bytes());
+    entries.push(zip_entry("modules.txt", modules_inventory().into_bytes()));
 
     // Read-only network observation is collected in-process. The manual Phase
     // 0 probe feeds its output through this binary's same redactor.
     let observe = capture_network_observation();
-    zip.add("observe.txt", maybe_redact(&observe, redact_on).as_bytes());
+    entries.push(zip_entry(
+        "observe.txt",
+        maybe_redact(&observe, redact_on).into_bytes(),
+    ));
 
     match fs::read("/proc/config.gz") {
-        Ok(config) => zip.add("proc-config.gz", &config),
-        Err(e) => zip.add(
+        Ok(config) => entries.push(zip_entry("proc-config.gz", config)),
+        Err(e) => entries.push(zip_entry(
             "proc-config.txt",
-            format!("(/proc/config.gz unreadable: {e})\n").as_bytes(),
-        ),
+            format!("(/proc/config.gz unreadable: {e})\n").into_bytes(),
+        )),
     }
 
     // dmesg needs root on Android; a failure is recorded, not fatal.
@@ -118,16 +127,22 @@ pub fn run(layout: &Layout, options: &BugreportOptions) -> io::Result<PathBuf> {
     } else {
         dmesg
     };
-    zip.add("dmesg.txt", maybe_redact(&dmesg, redact_on).as_bytes());
+    entries.push(zip_entry(
+        "dmesg.txt",
+        maybe_redact(&dmesg, redact_on).into_bytes(),
+    ));
 
     if options.with_logcat {
         let logcat = capture_command("logcat", &["-d", "-b", "all"], CAPTURE_DEADLINE)
             .map(|out| filter_flux_lines(&out))
             .unwrap_or_else(|e| format!("(logcat failed: {e})\n"));
-        zip.add("logcat.txt", maybe_redact(&logcat, redact_on).as_bytes());
+        entries.push(zip_entry(
+            "logcat.txt",
+            maybe_redact(&logcat, redact_on).into_bytes(),
+        ));
     }
 
-    zip.add("README.txt", readme_text(options).as_bytes());
+    entries.push(zip_entry("README.txt", readme_text(options).into_bytes()));
 
     let stamp = now
         .duration_since(SystemTime::UNIX_EPOCH)
@@ -150,8 +165,19 @@ pub fn run(layout: &Layout, options: &BugreportOptions) -> io::Result<PathBuf> {
         flux_core::VERSION,
         if redact_on { "redacted" } else { "RAW" }
     );
-    write_exclusive_file(&path, &zip.finish(now, comment.as_bytes()))?;
+    let (dos_date, dos_time) = flux_core::zip::dos_datetime(i64::try_from(stamp).unwrap_or(0));
+    let archive =
+        flux_core::zip::build_with_comment(&entries, dos_date, dos_time, comment.as_bytes());
+    write_exclusive_file(&path, &archive)?;
     Ok(path)
+}
+
+fn zip_entry(name: &str, data: Vec<u8>) -> flux_core::zip::Entry {
+    flux_core::zip::Entry {
+        name: name.to_string(),
+        mode: 0o600,
+        data,
+    }
 }
 
 fn meta_text(commit: &str, now: SystemTime) -> String {
@@ -378,15 +404,21 @@ fn tail_file(path: &Path, max: u64) -> io::Result<String> {
     use std::io::Seek;
     let mut file = fs::File::open(path)?;
     let len = file.metadata()?.len();
-    if len > max {
+    let seeked = len > max;
+    if seeked {
         file.seek(io::SeekFrom::Start(len - max))?;
     }
-    let mut buf = String::new();
-    file.take(max).read_to_string(&mut buf).or_else(|_| {
-        buf = "(log tail is not valid UTF-8)".to_string();
-        Ok::<usize, io::Error>(0)
-    })?;
-    Ok(buf)
+    let mut bytes = Vec::new();
+    file.take(max).read_to_end(&mut bytes)?;
+    // If we seeked into the middle of a multi-byte UTF-8 character, skip the
+    // leading continuation bytes (at most 3) instead of discarding the whole log.
+    let mut start = 0usize;
+    if seeked {
+        while start < bytes.len() && start < 3 && (bytes[start] & 0xC0) == 0x80 {
+            start += 1;
+        }
+    }
+    Ok(String::from_utf8_lossy(&bytes[start..]).into_owned())
 }
 
 fn maybe_redact(text: &str, on: bool) -> String {
@@ -394,6 +426,46 @@ fn maybe_redact(text: &str, on: bool) -> String {
         redact(text)
     } else {
         text.to_string()
+    }
+}
+
+/// Redacts only string leaf values inside a JSON document so `status.json`
+/// stays guaranteed valid JSON while scrubbing IPs, domains, and credentials.
+fn maybe_redact_json(text: &str, on: bool) -> String {
+    if !on {
+        return text.to_string();
+    }
+    match serde_json::from_str::<serde_json::Value>(text) {
+        Ok(mut value) => {
+            redact_json_value(&mut value);
+            match serde_json::to_string(&value) {
+                Ok(mut out) => {
+                    out.push('\n');
+                    out
+                }
+                Err(_) => redact(text),
+            }
+        }
+        Err(_) => redact(text),
+    }
+}
+
+fn redact_json_value(value: &mut serde_json::Value) {
+    match value {
+        serde_json::Value::String(s) => {
+            *s = redact(s);
+        }
+        serde_json::Value::Array(items) => {
+            for item in items {
+                redact_json_value(item);
+            }
+        }
+        serde_json::Value::Object(map) => {
+            for val in map.values_mut() {
+                redact_json_value(val);
+            }
+        }
+        _ => {}
     }
 }
 
@@ -444,9 +516,118 @@ fn write_exclusive_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
     options.open(path)?.write_all(bytes)
 }
 
-/// URL userinfo / query, Authorization, assignment secrets, and node tags.
+/// URL opaque payloads, userinfo / path+query, Authorization, assignment secrets, and node tags.
 fn redact_credentials(line: &str) -> String {
-    redact_tags(&redact_assignments(&redact_queries(&redact_userinfo(line))))
+    redact_tags(&redact_assignments(&redact_queries(&redact_http_paths(
+        &redact_userinfo(&redact_opaque_uris(line)),
+    ))))
+}
+
+/// Masks opaque base64 URI payloads (`vmess://...` and legacy `ss://<b64>`
+/// without `@`) that otherwise bypass userinfo/query redaction.
+fn redact_opaque_uris(line: &str) -> String {
+    let bytes = line.as_bytes();
+    let mut out = String::with_capacity(line.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let matched = if bytes[i..].len() >= 8
+            && bytes[i..i + 8].eq_ignore_ascii_case(b"vmess://")
+            && (i == 0 || !bytes[i - 1].is_ascii_alphanumeric())
+        {
+            Some((8usize, true))
+        } else if bytes[i..].len() >= 5
+            && bytes[i..i + 5].eq_ignore_ascii_case(b"ss://")
+            && (i == 0 || !bytes[i - 1].is_ascii_alphanumeric())
+        {
+            Some((5usize, false))
+        } else {
+            None
+        };
+        if let Some((prefix_len, always_opaque)) = matched {
+            let start = i + prefix_len;
+            let mut end = start;
+            let mut has_at = false;
+            while end < bytes.len()
+                && !bytes[end].is_ascii_whitespace()
+                && !matches!(bytes[end], b'"' | b'\'' | b')' | b']' | b'>' | b',')
+            {
+                if bytes[end] == b'@' {
+                    has_at = true;
+                }
+                end += 1;
+            }
+            if always_opaque || !has_at {
+                out.push_str(&line[i..start]);
+                out.push_str("[payload-redacted]");
+                i = end;
+                continue;
+            }
+        }
+        let width = utf8_len(bytes[i]);
+        out.push_str(&line[i..(i + width).min(bytes.len())]);
+        i += width;
+    }
+    out
+}
+
+/// Masks paths (and attached query/fragment) on `http://` and `https://` URLs
+/// because subscription providers commonly embed auth tokens directly in URL paths.
+fn redact_http_paths(line: &str) -> String {
+    let bytes = line.as_bytes();
+    let mut out = String::with_capacity(line.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let prefix_len = if bytes[i..].len() >= 8
+            && bytes[i..i + 8].eq_ignore_ascii_case(b"https://")
+            && (i == 0 || !bytes[i - 1].is_ascii_alphanumeric())
+        {
+            Some(8usize)
+        } else if bytes[i..].len() >= 7
+            && bytes[i..i + 7].eq_ignore_ascii_case(b"http://")
+            && (i == 0 || !bytes[i - 1].is_ascii_alphanumeric())
+        {
+            Some(7usize)
+        } else {
+            None
+        };
+        if let Some(plen) = prefix_len {
+            let mut j = i + plen;
+            let mut slash = None;
+            let mut query = None;
+            let mut bracket_depth = 0usize;
+            while j < bytes.len()
+                && !bytes[j].is_ascii_whitespace()
+                && !matches!(bytes[j], b'"' | b'\'' | b')' | b'>' | b',')
+            {
+                if bytes[j] == b'[' {
+                    bracket_depth += 1;
+                } else if bytes[j] == b']' {
+                    if bracket_depth == 0 {
+                        break;
+                    }
+                    bracket_depth -= 1;
+                } else if bytes[j] == b'/' && slash.is_none() && query.is_none() {
+                    slash = Some(j);
+                } else if bytes[j] == b'?' && query.is_none() {
+                    query = Some(j);
+                }
+                j += 1;
+            }
+            if let Some(s) = slash {
+                out.push_str(&line[i..s]);
+                out.push_str("/[path-redacted]");
+                if let Some(q) = query {
+                    out.push_str(&line[q..j]);
+                }
+                i = j;
+                continue;
+            }
+        }
+        let width = utf8_len(bytes[i]);
+        out.push_str(&line[i..(i + width).min(bytes.len())]);
+        i += width;
+    }
+    out
 }
 
 fn redact_userinfo(line: &str) -> String {
@@ -511,7 +692,18 @@ fn redact_queries(line: &str) -> String {
     out
 }
 
-const SECRET_KEYS: [&[u8]; 4] = [b"authorization", b"password", b"secret", b"token"];
+const SECRET_KEYS: [&[u8]; 10] = [
+    b"authorization",
+    b"password",
+    b"secret",
+    b"token",
+    b"uuid",
+    b"auth_str",
+    b"auth",
+    b"public_key",
+    b"private_key",
+    b"pbk",
+];
 
 fn redact_assignments(line: &str) -> String {
     let bytes = line.as_bytes();
@@ -525,6 +717,10 @@ fn redact_assignments(line: &str) -> String {
         {
             out.push_str(&line[i..i + key.len()]);
             i += key.len();
+            if i < bytes.len() && matches!(bytes[i], b'"' | b'\'') {
+                out.push(bytes[i] as char);
+                i += 1;
+            }
             while i < bytes.len() && bytes[i].is_ascii_whitespace() {
                 out.push(bytes[i] as char);
                 i += 1;
@@ -536,22 +732,29 @@ fn redact_assignments(line: &str) -> String {
                     out.push(bytes[i] as char);
                     i += 1;
                 }
-                out.push_str("[credential-redacted]");
                 if key.eq_ignore_ascii_case(b"authorization") {
+                    out.push_str("[credential-redacted]");
                     while i < bytes.len() && bytes[i] != b'\n' {
                         i += 1;
                     }
                 } else if i < bytes.len() && (bytes[i] == b'"' || bytes[i] == b'\'') {
                     let quote = bytes[i];
+                    out.push(quote as char);
+                    out.push_str("[credential-redacted]");
                     i += 1;
                     while i < bytes.len() && bytes[i] != quote && bytes[i] != b'\n' {
                         i += 1;
                     }
                     if i < bytes.len() && bytes[i] == quote {
+                        out.push(quote as char);
                         i += 1;
                     }
                 } else {
-                    while i < bytes.len() && !bytes[i].is_ascii_whitespace() {
+                    out.push_str("[credential-redacted]");
+                    while i < bytes.len()
+                        && !bytes[i].is_ascii_whitespace()
+                        && !matches!(bytes[i], b',' | b'}' | b']')
+                    {
                         i += 1;
                     }
                 }
@@ -579,6 +782,9 @@ fn redact_tags(line: &str) -> String {
         if key_at(bytes, i, b"tag") {
             let after_key = i + 3;
             let mut j = after_key;
+            if j < bytes.len() && matches!(bytes[j], b'"' | b'\'') {
+                j += 1;
+            }
             while j < bytes.len() && bytes[j].is_ascii_whitespace() {
                 j += 1;
             }
@@ -606,23 +812,18 @@ fn redact_tags(line: &str) -> String {
                     j += 1;
                 }
                 let tag = &line[start..j];
+                if let Some(quote) = quote {
+                    out.push(quote as char);
+                }
                 if SAFE_TAGS.contains(&tag) {
-                    if let Some(quote) = quote {
-                        out.push(quote as char);
-                    }
                     out.push_str(tag);
-                    if let Some(quote) = quote {
-                        if j < bytes.len() && bytes[j] == quote {
-                            out.push(quote as char);
-                            j += 1;
-                        }
-                    }
                 } else {
                     out.push_str("[node-redacted]");
-                    if let Some(quote) = quote {
-                        if j < bytes.len() && bytes[j] == quote {
-                            j += 1;
-                        }
+                }
+                if let Some(quote) = quote {
+                    if j < bytes.len() && bytes[j] == quote {
+                        out.push(quote as char);
+                        j += 1;
                     }
                 }
                 i = j;
@@ -698,8 +899,30 @@ fn is_domain_like(token: &str) -> bool {
     {
         return false;
     }
+    let lower = token.to_ascii_lowercase();
+    if [
+        "packages.list",
+        "control.sock",
+        "daemon.lock",
+        "supervisor.lock",
+        "sing-box.db",
+        "module.prop",
+        "settings_global.xml",
+        "flux.toml.original",
+        "advanced.toml.original",
+        "service.log",
+    ]
+    .contains(&lower.as_str())
+    {
+        return false;
+    }
     let suffix = labels[labels.len() - 1].to_ascii_lowercase();
-    if ["json", "toml", "log", "txt", "zip", "srs", "rs", "md", "so"].contains(&suffix.as_str()) {
+    if [
+        "json", "toml", "log", "txt", "zip", "srs", "rs", "md", "so", "list", "sock", "lock", "db",
+        "prop", "xml", "original", "sh", "cfg", "conf",
+    ]
+    .contains(&suffix.as_str())
+    {
         return false;
     }
     suffix.len() >= 2 && suffix.bytes().all(|byte| byte.is_ascii_alphabetic())
@@ -757,14 +980,24 @@ fn utf8_len(b: u8) -> usize {
 }
 
 fn classify_and_mask(token: &str) -> String {
-    if let Some(masked) = mask_ipv4(token) {
-        return masked;
+    // Strip trailing sentence dots freely, and strip at most ONE trailing
+    // punctuation colon (e.g. `fe80::1:` or `2001:db8:::`), never stripping
+    // the compressed `::` suffix of IPv6 prefixes like `240e:390:abcd::/64`.
+    let mut trimmed = token.trim_end_matches('.');
+    if trimmed.ends_with(":::") || (trimmed.ends_with(':') && !trimmed.ends_with("::")) {
+        trimmed = &trimmed[..trimmed.len() - 1];
     }
-    if is_mac(token) {
-        return "[mac-redacted]".to_string();
-    }
-    if is_ipv6_like(token) {
-        return "[v6-redacted]".to_string();
+    let trail = &token[trimmed.len()..];
+    if !trimmed.is_empty() {
+        if let Some(masked) = mask_ipv4(trimmed) {
+            return format!("{masked}{trail}");
+        }
+        if is_mac(trimmed) {
+            return format!("[mac-redacted]{trail}");
+        }
+        if is_ipv6_like(trimmed) {
+            return format!("[v6-redacted]{trail}");
+        }
     }
     token.to_string()
 }
@@ -825,110 +1058,6 @@ fn is_ipv6_like(token: &str) -> bool {
     has_hex_letter && groups_ok && colons >= 3
 }
 
-// ----------------------------------------------------------------- zip writer
-
-/// Minimal stored-format zip writer: local headers, central directory, EOCD
-/// with a build-identity comment. No compression — diagnostics are small.
-struct ZipWriter {
-    data: Vec<u8>,
-    entries: Vec<(String, u32, u32, u32)>, // name, crc, size, local offset
-}
-
-impl ZipWriter {
-    fn new() -> Self {
-        Self {
-            data: Vec::new(),
-            entries: Vec::new(),
-        }
-    }
-
-    fn add(&mut self, name: &str, content: &[u8]) {
-        let offset = self.data.len() as u32;
-        let crc = crc32(content);
-        let size = content.len() as u32;
-        self.data.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
-        self.data.extend_from_slice(&20u16.to_le_bytes()); // version needed
-        self.data.extend_from_slice(&0u16.to_le_bytes()); // flags
-        self.data.extend_from_slice(&0u16.to_le_bytes()); // method: stored
-        self.data.extend_from_slice(&0u16.to_le_bytes()); // mod time (set in cdir)
-        self.data.extend_from_slice(&0u16.to_le_bytes()); // mod date
-        self.data.extend_from_slice(&crc.to_le_bytes());
-        self.data.extend_from_slice(&size.to_le_bytes()); // compressed
-        self.data.extend_from_slice(&size.to_le_bytes()); // uncompressed
-        self.data
-            .extend_from_slice(&(name.len() as u16).to_le_bytes());
-        self.data.extend_from_slice(&0u16.to_le_bytes()); // extra len
-        self.data.extend_from_slice(name.as_bytes());
-        self.data.extend_from_slice(content);
-        self.entries.push((name.to_string(), crc, size, offset));
-    }
-
-    fn finish(self, now: SystemTime, comment: &[u8]) -> Vec<u8> {
-        let (dos_time, dos_date) = dos_datetime(now);
-        let mut out = self.data;
-        let cdir_offset = out.len() as u32;
-        for (name, crc, size, offset) in &self.entries {
-            out.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
-            out.extend_from_slice(&20u16.to_le_bytes()); // made by
-            out.extend_from_slice(&20u16.to_le_bytes()); // needed
-            out.extend_from_slice(&0u16.to_le_bytes()); // flags
-            out.extend_from_slice(&0u16.to_le_bytes()); // method
-            out.extend_from_slice(&dos_time.to_le_bytes());
-            out.extend_from_slice(&dos_date.to_le_bytes());
-            out.extend_from_slice(&crc.to_le_bytes());
-            out.extend_from_slice(&size.to_le_bytes());
-            out.extend_from_slice(&size.to_le_bytes());
-            out.extend_from_slice(&(name.len() as u16).to_le_bytes());
-            out.extend_from_slice(&0u16.to_le_bytes()); // extra
-            out.extend_from_slice(&0u16.to_le_bytes()); // comment
-            out.extend_from_slice(&0u16.to_le_bytes()); // disk
-            out.extend_from_slice(&0u16.to_le_bytes()); // int attrs
-            out.extend_from_slice(&0o100600u32.to_le_bytes()); // ext attrs (rw-------)
-            out.extend_from_slice(&offset.to_le_bytes());
-            out.extend_from_slice(name.as_bytes());
-        }
-        let cdir_size = out.len() as u32 - cdir_offset;
-        out.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
-        out.extend_from_slice(&0u16.to_le_bytes()); // this disk
-        out.extend_from_slice(&0u16.to_le_bytes()); // cdir disk
-        let count = self.entries.len() as u16;
-        out.extend_from_slice(&count.to_le_bytes());
-        out.extend_from_slice(&count.to_le_bytes());
-        out.extend_from_slice(&cdir_size.to_le_bytes());
-        out.extend_from_slice(&cdir_offset.to_le_bytes());
-        out.extend_from_slice(&(comment.len() as u16).to_le_bytes());
-        out.extend_from_slice(comment);
-        out
-    }
-}
-
-fn dos_datetime(t: SystemTime) -> (u16, u16) {
-    let secs = t
-        .duration_since(SystemTime::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs();
-    let days = (secs / 86_400) as i64;
-    let rem = secs % 86_400;
-    let (h, m, s) = (rem / 3600, (rem % 3600) / 60, rem % 60);
-    let (year, month, day) = crate::time::civil_from_days(days);
-    let year = year.clamp(1980, 2107) as u16;
-    let time = ((h as u16) << 11) | ((m as u16) << 5) | ((s as u16) / 2);
-    let date = ((year - 1980) << 9) | ((month as u16) << 5) | (day as u16);
-    (time, date)
-}
-
-fn crc32(data: &[u8]) -> u32 {
-    let mut crc = !0u32;
-    for byte in data {
-        crc ^= u32::from(*byte);
-        for _ in 0..8 {
-            let mask = (crc & 1).wrapping_neg();
-            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
-        }
-    }
-    !crc
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -936,10 +1065,20 @@ mod tests {
     #[test]
     fn redaction_masks_addresses_but_not_timestamps() {
         let input = "peer 192.168.1.5:8443 via fe80::1 mac aa:bb:cc:dd:ee:11 cookie \"123456789: at 12:34:56 host api.example.com package com.example.app template.json\n\
-                     plain 10.0.0.1 and version 1.2.3 and 300.1.2.3 stay sane\n";
+                     plain 10.0.0.1 and version 1.2.3 and 300.1.2.3 stay sane\n\
+                     trailing 192.168.1.5. and fe80::1: and 240e:390:abcd::/64 and 2001:db8::/32 and fe80::/64 and 2001:db8::: plus packages.list control.sock daemon.lock sing-box.db module.prop\n";
         let out = redact(input);
         assert!(out.contains("192.x.x.x:8443"), "{out}");
-        assert!(out.contains("[v6-redacted]"), "{out}");
+        assert!(out.contains("192.x.x.x."), "{out}");
+        assert!(out.contains("[v6-redacted]:"), "{out}");
+        assert!(out.contains("[v6-redacted]/64"), "{out}");
+        assert!(out.contains("[v6-redacted]/32"), "{out}");
+        assert!(
+            !out.contains("240e:390"),
+            "ISP IPv6 prefix must be masked: {out}"
+        );
+        assert!(!out.contains("2001:db8"), "{out}");
+        assert!(!out.contains("fe80::"), "{out}");
         assert!(out.contains("[mac-redacted]"), "{out}");
         assert!(out.contains("\"[cookie-redacted]:"), "{out}");
         assert!(out.contains("12:34:56"), "timestamps must survive: {out}");
@@ -953,28 +1092,63 @@ mod tests {
         assert!(!out.contains("123456789"), "{out}");
         assert!(!out.contains("api.example.com"), "{out}");
         assert!(!out.contains("com.example.app"), "{out}");
-        assert!(
-            out.contains("template.json"),
-            "file names remain diagnostic: {out}"
-        );
+        for keep in [
+            "template.json",
+            "packages.list",
+            "control.sock",
+            "daemon.lock",
+            "sing-box.db",
+            "module.prop",
+        ] {
+            assert!(out.contains(keep), "{keep} should stay diagnostic: {out}");
+        }
     }
 
     #[test]
     fn canary_secret_does_not_survive_default_redaction() {
         const CANARY: &str = "flux-canary-7f3a9c1b";
         let input = format!(
-            "fetch https://user:{CANARY}@example.invalid/sub?token={CANARY}\n\
+            "fetch https://user:{CANARY}@example.invalid/api/{CANARY}/sub?token={CANARY}\n\
              Authorization: Bearer {CANARY}\n\
-             tls handshake failed password={CANARY}\n\
+             tls handshake failed password={CANARY} uuid={CANARY} pbk={CANARY} auth_str={CANARY}\n\
+             {{\"secret\": \"{CANARY}\", \"password\": \"{CANARY}\", \"tag\": \"{CANARY}\"}}\n\
+             vmess://{CANARY} and ss://{CANARY}\n\
              outbound tag={CANARY} beside tag=DIRECT\n"
         );
         let out = redact(&input);
         assert!(!out.contains(CANARY), "{out}");
         assert!(out.contains("[userinfo-redacted]"), "{out}");
+        assert!(out.contains("[path-redacted]"), "{out}");
         assert!(out.contains("[query-redacted]"), "{out}");
         assert!(out.contains("[credential-redacted]"), "{out}");
+        assert!(out.contains("[payload-redacted]"), "{out}");
         assert!(out.contains("[node-redacted]"), "{out}");
         assert!(out.contains("tag=DIRECT"), "{out}");
+    }
+
+    #[test]
+    fn structured_status_json_redaction_stays_valid_json() {
+        let raw = r#"{"ok":true,"state":"Active","warnings":["peer 192.168.1.5 failed on api.example.com"],"last_error":null}"#;
+        let redacted = maybe_redact_json(raw, true);
+        let parsed: serde_json::Value =
+            serde_json::from_str(&redacted).expect("redacted status.json must remain valid JSON");
+        assert_eq!(parsed["ok"], true);
+        assert_eq!(parsed["state"], "Active");
+        let warning = parsed["warnings"][0].as_str().unwrap();
+        assert!(!warning.contains("192.168.1.5") && warning.contains("192.x.x.x"));
+        assert!(!warning.contains("api.example.com"));
+    }
+
+    #[test]
+    fn tail_file_handles_mid_utf8_character_boundary() {
+        let path = std::env::temp_dir().join(format!("flux-tail-utf8-{}.log", std::process::id()));
+        // Each Chinese character is 3 UTF-8 bytes; slicing 5 bytes from the end
+        // lands right inside a multi-byte sequence.
+        fs::write(&path, "前缀中文日志tail\n").unwrap();
+        let tailed = tail_file(&path, 8).unwrap();
+        assert!(tailed.ends_with("tail\n"), "{tailed:?}");
+        assert!(!tailed.contains("not valid UTF-8"), "{tailed:?}");
+        let _ = fs::remove_file(&path);
     }
 
     #[test]
@@ -1009,11 +1183,14 @@ mod tests {
     }
 
     #[test]
-    fn zip_output_is_structurally_valid() {
-        let mut zip = ZipWriter::new();
-        zip.add("a.txt", b"hello");
-        zip.add("dir/b.txt", b"world");
-        let bytes = zip.finish(SystemTime::UNIX_EPOCH, b"test comment");
+    fn shared_zip_output_is_structurally_valid() {
+        let entries = vec![
+            zip_entry("a.txt", b"hello".to_vec()),
+            zip_entry("dir/b.txt", b"world".to_vec()),
+        ];
+        let (dos_date, dos_time) = flux_core::zip::dos_datetime(0);
+        let bytes =
+            flux_core::zip::build_with_comment(&entries, dos_date, dos_time, b"test comment");
         // Local header magic at 0.
         assert_eq!(&bytes[0..4], &0x0403_4b50u32.to_le_bytes());
         // EOCD magic present with the comment at the very end.
@@ -1022,11 +1199,5 @@ mod tests {
         assert!(bytes.ends_with(b"test comment"));
         // Entry count in the EOCD.
         assert_eq!(bytes[eocd + 10], 2);
-    }
-
-    #[test]
-    fn crc32_matches_the_reference_vector() {
-        // The canonical test vector: crc32("123456789") = 0xCBF43926.
-        assert_eq!(crc32(b"123456789"), 0xCBF4_3926);
     }
 }

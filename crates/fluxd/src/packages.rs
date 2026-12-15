@@ -214,69 +214,76 @@ pub(crate) fn private_dns_warning_from(path: &Path) -> Option<String> {
         .map(str::to_string)
 }
 
-/// Whether `package` has a per-user data directory under `user_id` without
-/// invoking Binder. User `0` is always treated as present for packages already
-/// returned by `cmd package query-services --user 0`.
-pub fn user_package_present(user_id: u32, package: &str) -> bool {
-    if user_id == 0 {
-        return true;
-    }
-    if cfg!(debug_assertions)
-        && std::env::var_os("FLUX_TEST_USERS").is_some()
-        && std::env::var_os("FLUX_TEST_USERS_DIR").is_none()
-    {
-        return true;
-    }
-    user_dirs()
-        .iter()
-        .any(|root| root.join(user_id.to_string()).join(package).exists())
-}
-
-/// Hard deadline for the single advisory `cmd package` query in `fluxd check`
-/// (blueprint §11.3: best-effort, never blocks or fails a gate).
+/// Hard deadline per Android user for the advisory `cmd package` query in
+/// `fluxd check` (blueprint §11.3: best-effort, never blocks or fails a gate).
 #[cfg(any(target_os = "linux", target_os = "android"))]
-const VPN_QUERY_DEADLINE: std::time::Duration = std::time::Duration::from_secs(2);
+const VPN_QUERY_PER_USER_DEADLINE: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Shared total wall-clock budget across all active Android users for
+/// `query_vpn_service_packages`.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+const VPN_QUERY_TOTAL_BUDGET: std::time::Duration = std::time::Duration::from_secs(4);
 
 /// Maximum stdout captured from the advisory `cmd package` query.
 #[cfg(any(target_os = "linux", target_os = "android"))]
 const MAX_VPN_QUERY_BYTES: usize = 512 * 1024;
 
 /// Best-effort advisory query for installed packages declaring a service with
-/// `android.permission.BIND_VPN_SERVICE` (blueprint §11.3, §24.3).
+/// `android.permission.BIND_VPN_SERVICE` across all `users` (blueprint §11.3,
+/// §24.3, Decision 4A).
 ///
 /// CLI `fluxd check` only — the daemon reactor never calls this. Runs at most
-/// one bounded `cmd package` subprocess and degrades silently to an empty set
-/// on any spawn error, non-zero exit, or timeout.
+/// one bounded `cmd package query-services --user <id>` per active user under
+/// a shared wall-clock budget and degrades silently on any spawn error,
+/// non-zero exit, or timeout.
 #[cfg(any(target_os = "linux", target_os = "android"))]
-pub fn query_vpn_service_packages() -> BTreeSet<String> {
-    if cfg!(debug_assertions) {
-        if let Some(cmd) = std::env::var_os("FLUX_TEST_CMD_PACKAGE") {
+pub fn query_vpn_service_packages(users: &[u32]) -> BTreeSet<(u32, String)> {
+    let deadline = std::time::Instant::now() + VPN_QUERY_TOTAL_BUDGET;
+    let mut found = BTreeSet::new();
+    let test_cmd = if cfg!(debug_assertions) {
+        std::env::var_os("FLUX_TEST_CMD_PACKAGE")
+    } else {
+        None
+    };
+    for &user_id in users {
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        let budget = VPN_QUERY_PER_USER_DEADLINE.min(remaining);
+        let user_arg = user_id.to_string();
+        let pkgs = if let Some(cmd) = &test_cmd {
             let cmd_str = cmd.to_string_lossy();
-            return query_vpn_service_packages_with(
+            query_vpn_service_packages_with(
                 &cmd_str,
                 &[
                     "query-services",
                     "--user",
-                    "0",
+                    &user_arg,
                     "-a",
                     "android.net.VpnService",
                 ],
-                VPN_QUERY_DEADLINE,
-            );
+                budget,
+            )
+        } else {
+            query_vpn_service_packages_with(
+                "cmd",
+                &[
+                    "package",
+                    "query-services",
+                    "--user",
+                    &user_arg,
+                    "-a",
+                    "android.net.VpnService",
+                ],
+                budget,
+            )
+        };
+        for pkg in pkgs {
+            found.insert((user_id, pkg));
         }
     }
-    query_vpn_service_packages_with(
-        "cmd",
-        &[
-            "package",
-            "query-services",
-            "--user",
-            "0",
-            "-a",
-            "android.net.VpnService",
-        ],
-        VPN_QUERY_DEADLINE,
-    )
+    found
 }
 
 #[cfg(any(target_os = "linux", target_os = "android"))]

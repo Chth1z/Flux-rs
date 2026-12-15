@@ -143,6 +143,12 @@ impl Ipv4Cidr {
             && u32::from(other.addr) & mask32(self.prefix_len) == u32::from(self.addr)
     }
 
+    /// Whether `self` and `other` share at least one IPv4 address (symmetric).
+    pub fn overlaps(self, other: Self) -> bool {
+        let mask = mask32(self.prefix_len.min(other.prefix_len));
+        u32::from(self.addr) & mask == u32::from(other.addr) & mask
+    }
+
     /// Whether `address` is inside this prefix.
     pub fn contains(self, address: Ipv4Addr) -> bool {
         u32::from(address) & mask32(self.prefix_len) == u32::from(self.addr)
@@ -203,6 +209,12 @@ impl Ipv6Cidr {
     pub fn contains_prefix(self, other: &Self) -> bool {
         other.prefix_len >= self.prefix_len
             && u128::from(other.addr) & mask128(self.prefix_len) == u128::from(self.addr)
+    }
+
+    /// Whether `self` and `other` share at least one IPv6 address (symmetric).
+    pub fn overlaps(self, other: Self) -> bool {
+        let mask = mask128(self.prefix_len.min(other.prefix_len));
+        u128::from(self.addr) & mask == u128::from(other.addr) & mask
     }
 
     /// Whether `address` is inside this prefix.
@@ -355,6 +367,16 @@ mod tests {
         let host = Ipv6Cidr::parse("2001:db8::2/128").unwrap();
         assert!(host.contains("2001:db8::2".parse().unwrap()));
         assert!(!host.contains("2001:db8::3".parse().unwrap()));
+
+        // Symmetric overlap catches wider fakeip ranges like `fc00::/6` vs `fc00::/7`.
+        let wider_v6 = Ipv6Cidr::parse("fc00::/6").unwrap();
+        assert!(ula.overlaps(wider_v6));
+        assert!(wider_v6.overlaps(ula));
+        assert!(!ula.overlaps(host));
+        let wider_v4 = Ipv4Cidr::parse("192.0.0.0/8").unwrap();
+        assert!(lan.overlaps(wider_v4));
+        assert!(wider_v4.overlaps(lan));
+        assert!(!lan.overlaps(Ipv4Cidr::parse("10.0.0.0/8").unwrap()));
     }
 
     #[test]

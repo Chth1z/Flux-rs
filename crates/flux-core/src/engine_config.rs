@@ -351,10 +351,70 @@ pub fn generate_from_template(
         .and_then(Value::as_array_mut)
         .expect("template outbounds was checked");
     outbounds.extend(nodes.iter().map(|node| node.outbound.clone()));
+
+    // Fail closed if `route.final` reaches `EMPTY_GROUP_TAG` without reaching
+    // any actual proxy outbound: reporting `Active` while the default route
+    // blackholes 100% of traffic into `block` would violate fail-loud honesty.
+    if !nodes.is_empty() && !empty_groups.is_empty() {
+        if let Some(final_tag) = generated.pointer("/route/final").and_then(Value::as_str) {
+            if route_target_only_blocks(&generated, final_tag) {
+                return Err(EngineConfigError::UnfilledGroups(empty_groups));
+            }
+        }
+    }
+
     Ok(GeneratedConfig {
         value: generated,
         empty_groups,
     })
+}
+
+/// True when `target_tag` in `generated.outbounds` reaches [`EMPTY_GROUP_TAG`]
+/// and reaches zero real proxy outbounds (e.g. a custom template without `AUTO`
+/// whose regional groups all matched zero nodes).
+fn route_target_only_blocks(generated: &Value, target_tag: &str) -> bool {
+    let Some(outbounds) = generated.get("outbounds").and_then(Value::as_array) else {
+        return false;
+    };
+    let mut visited = std::collections::BTreeSet::new();
+    let mut stack = vec![target_tag];
+    let mut reaches_empty_block = false;
+    let mut reaches_proxy = false;
+
+    while let Some(tag) = stack.pop() {
+        if !visited.insert(tag) {
+            continue;
+        }
+        if tag == EMPTY_GROUP_TAG {
+            reaches_empty_block = true;
+            continue;
+        }
+        let Some(object) = outbounds
+            .iter()
+            .filter_map(Value::as_object)
+            .find(|obj| obj.get("tag").and_then(Value::as_str) == Some(tag))
+        else {
+            continue;
+        };
+        let kind = object
+            .get("type")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        match kind {
+            "selector" | "urltest" => {
+                if let Some(members) = object.get("outbounds").and_then(Value::as_array) {
+                    for member in members.iter().filter_map(Value::as_str) {
+                        stack.push(member);
+                    }
+                }
+            }
+            "direct" | "block" | "dns" | "" => {}
+            _ => {
+                reaches_proxy = true;
+            }
+        }
+    }
+    reaches_empty_block && !reaches_proxy
 }
 
 fn contains_exact_tag(value: &Value, expected: &str) -> bool {
@@ -529,6 +589,21 @@ pub fn has_private_rule(config: &Value) -> bool {
 /// must carry (blueprint §1.3.4, §9.6).
 pub fn has_sniff_rule(config: &Value) -> bool {
     route_rules(config).is_some_and(|rules| rules.iter().any(|rule| rule_action_is(rule, "sniff")))
+}
+
+/// Whether the config declares any `"type": "remote"` rule set under `route.rule_set`.
+///
+/// Cold-booting a config with remote rule sets before `sing-box.db` exists
+/// requires downloading those rule sets before `sing-box` binds its inbound
+/// listeners.
+pub fn has_remote_rule_set(config: &Value) -> bool {
+    config
+        .pointer("/route/rule_set")
+        .and_then(Value::as_array)
+        .is_some_and(|sets| {
+            sets.iter()
+                .any(|entry| entry.get("type").and_then(Value::as_str) == Some("remote"))
+        })
 }
 
 fn route_rules(config: &Value) -> Option<&Vec<Value>> {
@@ -823,6 +898,26 @@ mod tests {
         assert_eq!(outbounds[3]["outbounds"], json!([EMPTY_GROUP_TAG]));
         assert_eq!(unreferenced_node_tags(&generated.value), ["Paris"]);
         assert!(build_effective(&generated.value, &params()).is_ok());
+
+        // Case 3: custom template without `AUTO` whose `route.final` can ONLY
+        // reach `EMPTY_GROUP_TAG` (zero reachable proxy nodes) refuses cleanly
+        // instead of reporting `Active` over a total `block` blackhole.
+        let blackhole_template = json!({
+            "outbounds": [
+                { "type": "direct", "tag": "DIRECT" },
+                { "type": "selector", "tag": "PROXY", "outbounds": ["HK", "US"] },
+                { "type": "selector", "tag": "HK", "outbounds": [] },
+                { "type": "selector", "tag": "US", "outbounds": [] }
+            ],
+            "route": { "final": "PROXY" }
+        });
+        assert_eq!(
+            generate_from_template(&blackhole_template, &eu_node),
+            Err(EngineConfigError::UnfilledGroups(vec![
+                "HK".to_string(),
+                "US".to_string()
+            ]))
+        );
     }
 
     #[test]
@@ -1056,8 +1151,8 @@ mod tests {
             "the template must not ship a clash_api listener"
         );
 
-        // The regional groups ship empty: they are the subscription's to fill,
-        // and until it has a node the candidate is refused rather than run.
+        // AUTO and the regional groups ship empty: they are the subscription's
+        // to fill, and until it has a node the candidate is refused rather than run.
         let empty: Vec<&str> = config["outbounds"]
             .as_array()
             .expect("outbounds array")
@@ -1072,13 +1167,29 @@ mod tests {
             })
             .map(|outbound| outbound["tag"].as_str().unwrap_or_default())
             .collect();
-        assert_eq!(empty, ["HK", "TW", "JP", "SG", "US"]);
+        assert_eq!(empty, ["AUTO", "HK", "TW", "JP", "SG", "US"]);
         assert_eq!(
             generate_from_template(&config, &[]),
             Err(EngineConfigError::UnfilledGroups(
                 empty.iter().map(|tag| (*tag).to_string()).collect()
             ))
         );
+        assert!(has_remote_rule_set(&config));
+
+        // A single non-regional node (e.g. a self-hosted European VPS) fills
+        // AUTO, prunes the five empty regional groups cleanly, and leaves zero
+        // unreferenced nodes.
+        let vps = vec![RefinedNode {
+            outbound: json!({ "type": "trojan", "tag": "MyVPS", "server": "192.0.2.1" }),
+            groups: vec!["DE".to_string()],
+        }];
+        let filled = generate_from_template(&config, &vps).expect("non-regional node works");
+        assert_eq!(filled.empty_groups, ["HK", "TW", "JP", "SG", "US"]);
+        assert!(unreferenced_node_tags(&filled.value).is_empty());
+        assert_eq!(filled.value["outbounds"][1]["outbounds"], json!(["AUTO"]));
+        assert_eq!(filled.value["outbounds"][3]["tag"], "AUTO");
+        assert_eq!(filled.value["outbounds"][3]["outbounds"], json!(["MyVPS"]));
+        assert!(build_effective(&filled.value, &params()).is_ok());
 
         // The IPv6 fakeip range must stay out of fc00::/7: the shipped
         // flux.toml lists ULA as direct, so a fakeip inside it would be sent

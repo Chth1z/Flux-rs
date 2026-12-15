@@ -47,18 +47,9 @@ if [ "$ARCH" != "arm64" ]; then
 	abort "! Aborting."
 fi
 
-# Kernel floor is 5.15 (blueprint Q3). This is an install-time courtesy check
-# on the version string; the real gate is the activation-time capability probe,
-# because vendor kernels backport freely and a version string proves nothing.
-KREL=$(uname -r)
-KMAJ=${KREL%%.*}
-KREST=${KREL#*.}
-KMIN=${KREST%%.*}
-if [ "$KMAJ" -lt 5 ] || { [ "$KMAJ" -eq 5 ] && [ "$KMIN" -lt 15 ]; }; then
-	ui_print "! Kernel $KREL is below the 5.15 floor."
-	abort "! Aborting."
-fi
-ui_print "- Kernel $KREL"
+# Report the running kernel string only; real kernel capability verification
+# happens at activation by actually performing the operations (blueprint §4).
+ui_print "- Kernel $(uname -r)"
 
 # Manager. MAGISK_VER_CODE is not trustworthy here (§13.2.0).
 if [ "$KSU" = "true" ]; then
@@ -113,16 +104,17 @@ fi
 rm -f "$DEFAULTS/default-flux.toml" "$DEFAULTS/default-template.json"
 rmdir "$DEFAULTS"
 
-# Installation itself must never start capturing traffic. The switch is the
-# manager's own module toggle, so a fresh install lands as a disabled module and
-# the user turns it on in the manager UI after configuring. Upgrades must not
-# touch it: whatever the user chose stays chosen.
-if [ "$FRESH_INSTALL" = 1 ]; then
-	: >"$MODPATH/disable"
-elif [ "$CURRENT_RUST" = true ]; then
-	[ ! -e "$CURRENT_MODULE/disable" ] || : >"$MODPATH/disable"
-elif [ "$PREVIOUS_RUST" = true ]; then
-	[ ! -e "$PREVIOUS_MODULE/disable" ] || : >"$MODPATH/disable"
+# Installation itself never starts capturing traffic. On a fresh install,
+# Decision 1A's ArmGate keeps an unconfigured Flux-rs fail-loud Direct with
+# zero kernel policy while watching config/ via inotify, so one reboot after
+# flashing is enough — no artificial fresh-install disable file is needed.
+# Upgrades preserve whatever switch state the user chose.
+if [ "$FRESH_INSTALL" = 0 ]; then
+	if [ "$CURRENT_RUST" = true ]; then
+		[ ! -e "$CURRENT_MODULE/disable" ] || : >"$MODPATH/disable"
+	elif [ "$PREVIOUS_RUST" = true ]; then
+		[ ! -e "$PREVIOUS_MODULE/disable" ] || : >"$MODPATH/disable"
+	fi
 fi
 
 # Changing the Rust module id transfers ownership of the same state root.
@@ -136,10 +128,9 @@ fi
 
 ui_print "- Runtime files initialized."
 if [ "$FRESH_INSTALL" = 1 ]; then
-	ui_print "- Flux-rs is installed, but disabled; nothing is proxied yet."
-	ui_print "- 1. Edit /data/adb/flux-rs/config/flux.toml and /data/adb/flux-rs/config/template.json."
-	ui_print "- 2. Enable this module in your root manager."
-	ui_print "- Reboot once after first enabling it; later toggles take effect immediately."
-	ui_print "- 3. Read the module status in your manager, or run /data/adb/modules/Flux-rs/bin/fluxd status."
-	ui_print "- Flux validates the complete configuration before activation; use fluxd check for diagnostics."
+	ui_print "- Flux-rs is installed; nothing is proxied until you add nodes (traffic stays Direct)."
+	ui_print "- 1. Reboot once so fluxd starts and watches /data/adb/flux-rs/config/."
+	ui_print "- 2. Add your subscription URL or node URIs to /data/adb/flux-rs/config/flux.toml."
+	ui_print "-    fluxd validates and activates automatically upon save; no second reboot needed."
+	ui_print "- 3. Read live status in your manager, or run /data/adb/modules/Flux-rs/bin/fluxd status."
 fi

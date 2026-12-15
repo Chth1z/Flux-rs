@@ -39,7 +39,7 @@ const TOP_LEVEL_KEYS: &[&str] = &["apps", "cidr", "ssid", "capture", "nodes", "l
 const CAPTURE_KEYS: &[&str] = &["wifi", "cellular"];
 const DIMENSION_KEYS: &[&str] = &["mode", "list"];
 const NODES_KEYS: &[&str] = &["sources", "fetch", "refine", "groups"];
-const FETCH_KEYS: &[&str] = &["interval", "timeout", "retries", "user_agent"];
+const FETCH_KEYS: &[&str] = &["interval", "timeout", "retries", "user_agent", "proxy"];
 const REFINEMENT_KEYS: &[&str] = &["exclude_pattern", "rename", "strip_emoji", "max_tag_length"];
 const RENAME_KEYS: &[&str] = &["match", "replace"];
 const LOG_KEYS: &[&str] = &["max_size_mib", "retain"];
@@ -81,6 +81,30 @@ pub struct RenameRule {
     pub replace: String,
 }
 
+/// Whether subscription fetches may fall back through the active Flux proxy
+/// when direct transport fails.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FetchProxy {
+    /// Always fetch directly from the physical network (default).
+    #[default]
+    Direct,
+    /// Try direct first; on retryable transport/DNS/TLS/timeout failure while
+    /// Flux is actively steering traffic, retry once using an already-selected
+    /// app UID so the fetch traverses Flux's existing `sk_lookup` plane with
+    /// zero extra loopback ports or engine inbounds.
+    Auto,
+}
+
+impl FetchProxy {
+    /// Stable TOML spelling.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Direct => "direct",
+            Self::Auto => "auto",
+        }
+    }
+}
+
 /// Shared acquisition policy for remote node sources (§11.2.4).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FetchConfig {
@@ -92,6 +116,8 @@ pub struct FetchConfig {
     pub retries: u32,
     /// Empty selects the built-in versioned user agent.
     pub user_agent: String,
+    /// Direct-only (`direct`) or direct-then-proxy fallback (`auto`).
+    pub proxy: FetchProxy,
 }
 
 impl Default for FetchConfig {
@@ -101,6 +127,7 @@ impl Default for FetchConfig {
             timeout: 10,
             retries: 2,
             user_agent: String::new(),
+            proxy: FetchProxy::Direct,
         }
     }
 }
@@ -405,32 +432,51 @@ impl FluxConfig {
         packages: &PackageIndex,
         active_users: &[u32],
     ) -> Result<ResolvedApps, ConfigError> {
-        let mut users: BTreeSet<u32> = active_users
+        let mut active: BTreeSet<u32> = active_users
             .iter()
             .copied()
             .filter(|&user_id| user_id <= USER_ID_MAX)
             .collect();
-        users.insert(0);
-        for selector in &self.apps {
-            if let UserScope::One(user_id) = selector.scope() {
-                users.insert(user_id);
+        active.insert(0);
+
+        let mut reported_users = active.clone();
+        if self.apps_mode == ListMode::Whitelist {
+            for selector in &self.apps {
+                if let UserScope::One(user_id) = selector.scope() {
+                    reported_users.insert(user_id);
+                }
             }
         }
+
+        // Default flux.toml excludes both GMS and AOSP captive-portal packages.
+        // Suppress the noisy day-1 missing-package warning for the absent
+        // sibling when the device has the other one installed.
+        let has_installed_captive_sibling = self.apps_mode == ListMode::Blacklist
+            && self.apps.iter().any(|selector| {
+                selector.scope() == UserScope::AllActive
+                    && DEFAULT_CAPTIVE_PORTAL_PACKAGES.contains(&selector.package())
+                    && packages.app_id(selector.package()).is_some()
+            });
 
         let mut listed_uids = BTreeSet::new();
         let mut warnings = Vec::new();
         for selector in &self.apps {
             let Some(app_id) = packages.app_id(selector.package()) else {
-                warnings.push(SelectionWarning::NotInstalled {
-                    selector: selector.canonical(),
-                    package: selector.package().to_string(),
-                });
+                let suppress_captive_sibling = has_installed_captive_sibling
+                    && selector.scope() == UserScope::AllActive
+                    && DEFAULT_CAPTIVE_PORTAL_PACKAGES.contains(&selector.package());
+                if !suppress_captive_sibling {
+                    warnings.push(SelectionWarning::NotInstalled {
+                        selector: selector.canonical(),
+                        package: selector.package().to_string(),
+                    });
+                }
                 continue;
             };
 
             let target_users: Vec<u32> = match selector.scope() {
                 UserScope::One(user_id) => vec![user_id],
-                UserScope::AllActive => users.iter().copied().collect(),
+                UserScope::AllActive => active.iter().copied().collect(),
             };
             let mut representative_uid = None;
             for user_id in target_users {
@@ -468,7 +514,10 @@ impl FluxConfig {
                 uid_ranges(&listed_uids)
             }
             ListMode::Blacklist => {
-                let base: Vec<UidRange> = users
+                // Only subtract from genuinely active users; an explicit
+                // `userId:pkg` naming an inactive user must never fabricate a
+                // phantom `[userId*100000+10000..=userId*100000+19999]` range.
+                let base: Vec<UidRange> = active
                     .iter()
                     .copied()
                     .map(UidRange::user_app_range)
@@ -483,7 +532,7 @@ impl FluxConfig {
 
         Ok(ResolvedApps {
             ranges,
-            users: users.into_iter().collect(),
+            users: reported_users.into_iter().collect(),
             warnings,
         })
     }
@@ -766,6 +815,21 @@ fn parse_nodes(
                 "nodes.fetch.user_agent contains a control character".into(),
             ));
         }
+        fetch_policy.proxy = match fetch.get("proxy") {
+            None => FetchProxy::Direct,
+            Some(toml::Value::String(mode)) if mode == "direct" => FetchProxy::Direct,
+            Some(toml::Value::String(mode)) if mode == "auto" => FetchProxy::Auto,
+            Some(toml::Value::String(mode)) => {
+                return Err(ConfigError::InvalidValue(format!(
+                    "nodes.fetch.proxy '{mode}' must be 'direct' or 'auto'"
+                )))
+            }
+            Some(_) => {
+                return Err(ConfigError::WrongType(
+                    "nodes.fetch.proxy must be a string".into(),
+                ))
+            }
+        };
     }
 
     let mut groups = BTreeMap::new();
@@ -1347,13 +1411,65 @@ max_tag_length = 48
             ]
         );
         assert_eq!(resolved.selected_uid_count(), 19_998);
+        // The absent captive-portal sibling is suppressed because the device
+        // already has the GMS captive-portal package installed.
+        assert!(resolved.warnings.is_empty(), "{:?}", resolved.warnings);
+
+        // An explicit missing user app still emits NotInstalled, and an
+        // explicit `userId:pkg` for an inactive user must NOT fabricate a
+        // phantom blacklist range for that inactive user.
+        let with_inactive_user = FluxConfig::parse(
+            b"[apps]\nmode = \"blacklist\"\nlist = [\"10:com.keep\", \"com.missing.app\"]\n",
+        )
+        .unwrap();
+        let resolved_u0 = with_inactive_user.resolve_apps(&packages, &[0]).unwrap();
+        assert_eq!(resolved_u0.users, vec![0]);
         assert_eq!(
-            resolved.warnings,
-            vec![SelectionWarning::NotInstalled {
-                selector: "com.android.captiveportallogin".to_string(),
-                package: "com.android.captiveportallogin".to_string(),
+            resolved_u0.ranges,
+            vec![UidRange {
+                first: 10_000,
+                last: 19_999
             }]
         );
+        assert_eq!(
+            resolved_u0.warnings,
+            vec![SelectionWarning::NotInstalled {
+                selector: "com.missing.app".to_string(),
+                package: "com.missing.app".to_string(),
+            }]
+        );
+    }
+
+    #[test]
+    fn fetch_proxy_accepts_direct_and_auto_and_rejects_other_values() {
+        assert_eq!(
+            FluxConfig::parse(b"").unwrap().nodes.fetch.proxy,
+            FetchProxy::Direct
+        );
+        assert_eq!(
+            FluxConfig::parse(b"[nodes.fetch]\nproxy = 'direct'\n")
+                .unwrap()
+                .nodes
+                .fetch
+                .proxy,
+            FetchProxy::Direct
+        );
+        assert_eq!(
+            FluxConfig::parse(b"[nodes.fetch]\nproxy = 'auto'\n")
+                .unwrap()
+                .nodes
+                .fetch
+                .proxy,
+            FetchProxy::Auto
+        );
+        assert!(matches!(
+            FluxConfig::parse(b"[nodes.fetch]\nproxy = 'always'\n"),
+            Err(ConfigError::InvalidValue(_))
+        ));
+        assert!(matches!(
+            FluxConfig::parse(b"[nodes.fetch]\nproxy = true\n"),
+            Err(ConfigError::WrongType(_))
+        ));
     }
 
     #[test]

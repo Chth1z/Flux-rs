@@ -19,7 +19,7 @@ use ureq::tls::{Certificate, RootCerts, TlsConfig};
 use crate::epoll::Timer;
 use crate::layout::{read_capped, write_private_replace, Layout};
 use crate::logger::Logger;
-use flux_core::config::{FetchConfig, FluxConfig, NodeConfig};
+use flux_core::config::{FetchConfig, FetchProxy, FluxConfig, NodeConfig};
 use flux_core::subscription::{NodeSource, RemoteSource};
 
 /// Accepted input snapshots for one immutable candidate. Missing/unreadable
@@ -142,6 +142,11 @@ pub struct FetchRequest {
     pub policy: FetchConfig,
     /// Coordinator epoch; a late result with a different epoch is discarded.
     pub epoch: u64,
+    /// When `policy.proxy == FetchProxy::Auto` and Flux is actively steering
+    /// traffic, a selected non-root app UID used on a one-shot fallback thread
+    /// via raw `SYS_setresuid` so retryable direct failures transparently ride
+    /// Flux's existing `sk_lookup` plane with zero extra ports or inbounds.
+    pub fallback_uid: Option<u32>,
 }
 
 /// One completed request, including the URL whose result it represents.
@@ -390,11 +395,13 @@ impl SubscriptionManager {
         self.state.default_route_was_ready = route_ready;
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn start_fetch(
         &mut self,
         config: &NodeConfig,
         disabled: bool,
         engine_busy: bool,
+        fallback_uid: Option<u32>,
         reason: &str,
         dataplane: &mut crate::dataplane::Manager,
         logger: &mut Logger,
@@ -426,6 +433,9 @@ impl SubscriptionManager {
             sources: config.remote_sources().cloned().collect(),
             policy: config.fetch.clone(),
             epoch: self.state.fetch_epoch,
+            fallback_uid: (config.fetch.proxy == FetchProxy::Auto)
+                .then_some(fallback_uid)
+                .flatten(),
         };
         match self.worker.start(request) {
             Ok(true) => {
@@ -442,12 +452,14 @@ impl SubscriptionManager {
 
     /// Reconciles the refresh timer schedule and immediately launches a
     /// bootstrap fetch when a newly introduced remote source has no cache yet.
+    #[allow(clippy::too_many_arguments)]
     pub fn ensure_schedule(
         &mut self,
         layout: &Layout,
         config: &NodeConfig,
         active: bool,
         engine_busy: bool,
+        fallback_uid: Option<u32>,
         dataplane: &mut crate::dataplane::Manager,
         logger: &mut Logger,
     ) -> Result<(), (String, Option<String>)> {
@@ -475,6 +487,7 @@ impl SubscriptionManager {
                     config,
                     !active,
                     engine_busy,
+                    fallback_uid,
                     "new source configuration",
                     dataplane,
                     logger,
@@ -493,6 +506,7 @@ impl SubscriptionManager {
         sources_changed: bool,
         active: bool,
         engine_busy: bool,
+        fallback_uid: Option<u32>,
         dataplane: &mut crate::dataplane::Manager,
         logger: &mut Logger,
     ) -> ConfigureOutcome {
@@ -504,7 +518,15 @@ impl SubscriptionManager {
             };
         }
         let error = self
-            .ensure_schedule(layout, config, active, engine_busy, dataplane, logger)
+            .ensure_schedule(
+                layout,
+                config,
+                active,
+                engine_busy,
+                fallback_uid,
+                dataplane,
+                logger,
+            )
             .err();
         if let Err(err) = prune_cache(layout, config) {
             logger.log(&format!("source cache cleanup: {err}"));
@@ -526,12 +548,14 @@ impl SubscriptionManager {
     }
 
     /// Processes a completed worker fetch when epoll signals `event_fd`.
+    #[allow(clippy::too_many_arguments)]
     pub fn on_worker_result(
         &mut self,
         layout: &Layout,
         authority: Result<FluxConfig, (String, Option<String>)>,
         active: bool,
         engine_busy: bool,
+        fallback_uid: Option<u32>,
         dataplane: &mut crate::dataplane::Manager,
         logger: &mut Logger,
     ) -> FetchCompletion {
@@ -551,7 +575,15 @@ impl SubscriptionManager {
             }
         };
         let config = &flux.nodes;
-        let _ = self.ensure_schedule(layout, config, active, engine_busy, dataplane, logger);
+        let _ = self.ensure_schedule(
+            layout,
+            config,
+            active,
+            engine_busy,
+            fallback_uid,
+            dataplane,
+            logger,
+        );
         if !active || config.remote_sources().next().is_none() {
             self.state.pending_raw = None;
             return FetchCompletion::DiscardedDisabled;
@@ -579,8 +611,11 @@ impl SubscriptionManager {
             });
             let Some(position) = position else { continue };
             match result {
-                Ok(bytes) => match config.policy.remote(&bytes) {
-                    Ok(_) => {
+                Ok(bytes) => match config.policy.remote_with_warnings(&bytes) {
+                    Ok((_, warnings)) => {
+                        for warning in warnings {
+                            logger.log(&format!("{position}: {warning}"));
+                        }
                         raw.insert(source, bytes);
                     }
                     Err(error) => {
@@ -699,11 +734,8 @@ fn ensure_crypto_provider() {
 fn fetch(request: FetchRequest) -> FetchResult {
     let epoch = request.epoch;
     let deadline = std::time::Instant::now() + MAX_FETCH_BATCH;
-    let roots = load_android_roots();
-    let agent = fetch_agent(
-        &request.policy,
-        roots.as_ref().map(Vec::as_slice).unwrap_or(&[]),
-    );
+    let roots = load_android_roots().map(Arc::new);
+    let empty_certs: Arc<Vec<Certificate<'static>>> = Arc::new(Vec::new());
     let mut used = 0usize;
     let sources = request
         .sources
@@ -728,16 +760,30 @@ fn fetch(request: FetchRequest) -> FetchResult {
                     }),
                 );
             }
+            let is_https = source
+                .url()
+                .split_once(':')
+                .is_some_and(|(scheme, _)| scheme.eq_ignore_ascii_case("https"));
             let result = match &roots {
-                Err(error)
-                    if source
-                        .url()
-                        .split_once(':')
-                        .is_some_and(|(scheme, _)| scheme.eq_ignore_ascii_case("https")) =>
-                {
-                    Err(error.clone())
-                }
-                _ => fetch_source(&agent, &source, request.policy.retries, remaining),
+                Err(error) if is_https => Err(error.clone()),
+                Ok(certs) => fetch_source(
+                    &request.policy,
+                    certs,
+                    &source,
+                    is_https,
+                    remaining,
+                    deadline,
+                    request.fallback_uid,
+                ),
+                Err(_) => fetch_source(
+                    &request.policy,
+                    &empty_certs,
+                    &source,
+                    false,
+                    remaining,
+                    deadline,
+                    request.fallback_uid,
+                ),
             };
             if let Ok(bytes) = &result {
                 used = used.saturating_add(bytes.len());
@@ -748,7 +794,12 @@ fn fetch(request: FetchRequest) -> FetchResult {
     FetchResult { sources, epoch }
 }
 
-fn fetch_agent(policy: &FetchConfig, certs: &[Certificate<'static>]) -> ureq::Agent {
+fn fetch_agent(
+    policy: &FetchConfig,
+    certs: &[Certificate<'static>],
+    https_only: bool,
+    timeout: Duration,
+) -> ureq::Agent {
     ensure_crypto_provider();
     let tls = TlsConfig::builder()
         .root_certs(RootCerts::new_with_certs(certs))
@@ -760,7 +811,8 @@ fn fetch_agent(policy: &FetchConfig, certs: &[Certificate<'static>]) -> ureq::Ag
     };
     ureq::Agent::config_builder()
         .proxy(None)
-        .timeout_global(Some(Duration::from_secs(policy.timeout)))
+        .https_only(https_only)
+        .timeout_global(Some(timeout))
         .user_agent(user_agent)
         .tls_config(tls)
         .build()
@@ -768,30 +820,126 @@ fn fetch_agent(policy: &FetchConfig, certs: &[Certificate<'static>]) -> ureq::Ag
 }
 
 fn fetch_source(
-    agent: &ureq::Agent,
+    policy: &FetchConfig,
+    certs: &Arc<Vec<Certificate<'static>>>,
     source: &RemoteSource,
-    retries: u32,
+    is_https: bool,
     remaining_batch: usize,
+    deadline: std::time::Instant,
+    fallback_uid: Option<u32>,
 ) -> Result<Vec<u8>, FetchError> {
-    let attempts = u64::from(retries) + 1;
+    let attempts = u64::from(policy.retries) + 1;
+    let mut last_failure: Option<(u64, &'static str, String)> = None;
     for attempt in 1..=attempts {
-        match fetch_once(agent, source.url(), remaining_batch) {
+        let remaining_time = deadline.saturating_duration_since(std::time::Instant::now());
+        if remaining_time.is_zero() {
+            return Err(FetchError {
+                token: "subscription_fetch_failed:deadline_exceeded".into(),
+                detail: "the fetch batch reached its wall-clock limit".into(),
+            });
+        }
+        let timeout = Duration::from_secs(policy.timeout).min(remaining_time);
+        let agent = fetch_agent(policy, certs, is_https, timeout);
+        match fetch_once(&agent, source.url(), remaining_batch) {
             Ok(bytes) => return Ok(bytes),
-            Err((reason, detail)) if !retryable_fetch(reason, &detail) || attempt == attempts => {
+            Err((reason, detail)) if !retryable_fetch(reason, &detail) => {
                 return Err(FetchError {
                     token: format!("subscription_fetch_failed:{reason}"),
                     detail: format!("attempt {attempt}/{attempts}: {detail}"),
-                })
+                });
             }
-            Err(_) => {}
+            Err((reason, detail)) => {
+                last_failure = Some((attempt, reason, detail));
+            }
         }
     }
-    unreachable!("there is always at least one attempt")
+
+    let (attempt, reason, detail) = last_failure.expect("at least one attempt ran");
+
+    // Optional `[nodes.fetch] proxy = "auto"`: when direct transport failed
+    // with a retryable error while Flux is actively steering traffic, retry
+    // once from a short-lived thread whose thread-local UID is switched via raw
+    // `SYS_setresuid` to an already-selected app UID (zero extra ports/inbounds).
+    if policy.proxy == FetchProxy::Auto {
+        if let Some(uid) = fallback_uid {
+            let remaining_time = deadline.saturating_duration_since(std::time::Instant::now());
+            if !remaining_time.is_zero() {
+                match fetch_via_selected_uid(
+                    uid,
+                    policy.clone(),
+                    Arc::clone(certs),
+                    source.url().to_string(),
+                    is_https,
+                    remaining_batch,
+                    Duration::from_secs(policy.timeout).min(remaining_time),
+                ) {
+                    Ok(bytes) => return Ok(bytes),
+                    Err((proxy_reason, proxy_detail)) => {
+                        return Err(FetchError {
+                            token: format!("subscription_fetch_failed:{reason}"),
+                            detail: format!(
+                                "attempt {attempt}/{attempts}: {detail}; proxy fallback ({proxy_reason}): {proxy_detail}"
+                            ),
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    Err(FetchError {
+        token: format!("subscription_fetch_failed:{reason}"),
+        detail: format!("attempt {attempt}/{attempts}: {detail}"),
+    })
+}
+
+/// Runs one HTTP(S) fetch on a dedicated OS thread whose kernel task `cred`
+/// UID is switched with raw `SYS_setresuid(uid, uid, uid)` (never glibc/bionic
+/// `setresuid(2)`, which broadcasts `SIGSETXID` process-wide). The thread
+/// inherits the already-loaded root certificates in memory and exits
+/// immediately after returning its result.
+fn fetch_via_selected_uid(
+    uid: u32,
+    policy: FetchConfig,
+    certs: Arc<Vec<Certificate<'static>>>,
+    url: String,
+    is_https: bool,
+    remaining_batch: usize,
+    timeout: Duration,
+) -> Result<Vec<u8>, (&'static str, String)> {
+    let (tx, rx) = mpsc::sync_channel(1);
+    let handle = std::thread::Builder::new()
+        .name("flux-sub-proxy".to_string())
+        .spawn(move || {
+            // SAFETY: Raw `SYS_setresuid` changes ONLY the calling Linux task's
+            // credentials without affecting any other thread in `fluxd`. This
+            // thread performs one bounded `ureq` call and exits immediately.
+            let rc = unsafe { libc::syscall(libc::SYS_setresuid, uid, uid, uid) };
+            let outcome = if rc != 0 {
+                Err((
+                    "proxy_uid",
+                    format!(
+                        "SYS_setresuid({uid}) failed: {}",
+                        io::Error::last_os_error()
+                    ),
+                ))
+            } else {
+                let agent = fetch_agent(&policy, &certs, is_https, timeout);
+                fetch_once(&agent, &url, remaining_batch)
+            };
+            let _ = tx.send(outcome);
+        })
+        .map_err(|error| ("worker", format!("spawn proxy fetch thread: {error}")))?;
+    let outcome = rx
+        .recv()
+        .map_err(|_| ("worker", "proxy fetch thread exited without result".into()))?;
+    let _ = handle.join();
+    outcome
 }
 
 fn retryable_fetch(reason: &str, detail: &str) -> bool {
     match reason {
-        "too_large" | "url" => false,
+        "too_large" | "url" | "tls_downgrade" => false,
         "http" if detail.contains("HTTP status 4") => false,
         _ => true,
     }
@@ -813,9 +961,10 @@ fn classify(error: &ureq::Error) -> (&'static str, String) {
         ureq::Error::Pem(inner) => ("tls", format!("root certificate PEM: {inner:?}")),
         ureq::Error::Io(inner) => classify_io(inner),
         ureq::Error::BadUri(_) => ("url", "the subscription URL is malformed".to_string()),
-        ureq::Error::RequireHttpsOnly(_) => {
-            ("url", "the subscription URL is not https".to_string())
-        }
+        ureq::Error::RequireHttpsOnly(_) => (
+            "tls_downgrade",
+            "https subscription refused non-https redirect or scheme".to_string(),
+        ),
         ureq::Error::TooManyRedirects | ureq::Error::RedirectFailed => {
             ("redirect", format!("{error}"))
         }
@@ -849,25 +998,12 @@ fn fetch_once(
 ) -> Result<Vec<u8>, (&'static str, String)> {
     let cap = remaining_batch.min(MAX_SUBSCRIPTION_BYTES);
     let mut response = agent.get(url).call().map_err(|error| classify(&error))?;
-    let bytes = response
+    response
         .body_mut()
         .with_config()
-        .limit(u64::try_from(cap.saturating_add(1)).expect("the subscription limit fits in u64"))
+        .limit(u64::try_from(cap).expect("the subscription limit fits in u64"))
         .read_to_vec()
-        .map_err(|_| {
-            (
-                "body",
-                "subscription response body could not be read".to_string(),
-            )
-        })?;
-    if bytes.len() > cap {
-        Err((
-            "too_large",
-            format!("subscription response exceeds the {cap}-byte remaining batch limit"),
-        ))
-    } else {
-        Ok(bytes)
-    }
+        .map_err(|error| classify(&error))
 }
 
 fn load_android_roots() -> Result<Vec<Certificate<'static>>, FetchError> {
@@ -883,12 +1019,10 @@ fn load_android_roots() -> Result<Vec<Certificate<'static>>, FetchError> {
             if !metadata.is_file() {
                 continue;
             }
-            let Ok(pem) = fs::read(entry.path()) else {
+            let Ok(bytes) = fs::read(entry.path()) else {
                 continue;
             };
-            if let Ok(certificate) = Certificate::from_pem(&pem) {
-                certs.push(certificate);
-            }
+            parse_certificates(&bytes, &mut certs);
         }
     }
     if certs.is_empty() {
@@ -901,6 +1035,73 @@ fn load_android_roots() -> Result<Vec<Certificate<'static>>, FetchError> {
         });
     }
     Ok(certs)
+}
+
+/// Loads all PEM certificate blocks from `bytes`, or falls back to parsing
+/// `bytes` as a single DER-encoded X.509 certificate (Android user CAs under
+/// `/data/misc/user/0/cacerts-added/` may be stored in DER or PEM).
+fn parse_certificates(bytes: &[u8], out: &mut Vec<Certificate<'static>>) {
+    const BEGIN: &[u8] = b"-----BEGIN CERTIFICATE-----";
+    const END: &[u8] = b"-----END CERTIFICATE-----";
+    let mut found_pem = false;
+    let mut offset = 0usize;
+    while let Some(rel_start) = find_subslice(&bytes[offset..], BEGIN) {
+        let start = offset + rel_start;
+        let Some(rel_end) = find_subslice(&bytes[start..], END) else {
+            break;
+        };
+        let end = start + rel_end + END.len();
+        if let Ok(cert) = Certificate::from_pem(&bytes[start..end]) {
+            out.push(cert.to_owned());
+            found_pem = true;
+        }
+        offset = end;
+    }
+    if !found_pem {
+        if let Ok(cert) = Certificate::from_pem(bytes) {
+            out.push(cert.to_owned());
+        } else if is_der_sequence(bytes) {
+            out.push(Certificate::from_der(bytes).to_owned());
+        }
+    }
+}
+
+/// Checks whether `bytes` is a single definite-length ASN.1 DER SEQUENCE TLV
+/// spanning the entire buffer (avoiding mistaking plain text starting with
+/// ASCII `'0'` (`0x30`) for a DER-encoded X.509 certificate).
+fn is_der_sequence(bytes: &[u8]) -> bool {
+    if bytes.len() < 2 || bytes[0] != 0x30 {
+        return false;
+    }
+    let len_byte = bytes[1];
+    let (header_len, body_len) = if len_byte & 0x80 == 0 {
+        (2usize, len_byte as usize)
+    } else {
+        let count = (len_byte & 0x7f) as usize;
+        if count == 0 || count > 4 || bytes.len() < 2 + count {
+            return false;
+        }
+        // DER requires minimal-length encoding: leading length byte cannot be 0,
+        // and long form must represent a length >= 128.
+        if bytes[2] == 0 {
+            return false;
+        }
+        let mut len = 0usize;
+        for &b in &bytes[2..2 + count] {
+            len = (len << 8) | (b as usize);
+        }
+        if len < 0x80 {
+            return false;
+        }
+        (2 + count, len)
+    };
+    body_len > 0 && header_len.checked_add(body_len) == Some(bytes.len())
+}
+
+fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack
+        .windows(needle.len())
+        .position(|window| window == needle)
 }
 
 fn signal(event: &OwnedFd) {
@@ -983,7 +1184,83 @@ mod tests {
     fn four_xx_and_oversize_are_not_retried() {
         assert!(!super::retryable_fetch("http", "HTTP status 404"));
         assert!(!super::retryable_fetch("too_large", "limit"));
+        assert!(!super::retryable_fetch("tls_downgrade", "downgrade"));
         assert!(super::retryable_fetch("http", "HTTP status 503"));
         assert!(super::retryable_fetch("timeout", "timed out during send"));
+    }
+
+    #[test]
+    fn oversize_body_returns_too_large_and_is_not_retried() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let hits_srv = Arc::clone(&hits);
+        let done_srv = Arc::clone(&done);
+        let server = std::thread::spawn(move || {
+            for mut stream in listener.incoming().flatten() {
+                if done_srv.load(Ordering::SeqCst) {
+                    break;
+                }
+                hits_srv.fetch_add(1, Ordering::SeqCst);
+                let mut req = [0u8; 512];
+                let _ = stream.read(&mut req);
+                let body = vec![b'A'; 200];
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(head.as_bytes());
+                let _ = stream.write_all(&body);
+            }
+        });
+
+        let source =
+            flux_core::subscription::RemoteSource::parse(&format!("http://127.0.0.1:{port}/sub"))
+                .unwrap();
+        let policy = flux_core::config::FetchConfig {
+            retries: 2,
+            timeout: 5,
+            ..Default::default()
+        };
+        let err = super::fetch_source(
+            &policy,
+            &Arc::new(Vec::new()),
+            &source,
+            false,
+            64,
+            std::time::Instant::now() + std::time::Duration::from_secs(5),
+            None,
+        )
+        .unwrap_err();
+        done.store(true, Ordering::SeqCst);
+        let _ = std::net::TcpStream::connect(("127.0.0.1", port));
+        let _ = server.join();
+        assert_eq!(err.token, "subscription_fetch_failed:too_large");
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            1,
+            "oversize response must never be retried"
+        );
+    }
+
+    #[test]
+    fn der_sequence_validation_rejects_ascii_zero_and_accepts_tlv() {
+        assert!(!super::is_der_sequence(b"0000-not-a-cert"));
+        assert!(!super::is_der_sequence(b"0"));
+        assert!(!super::is_der_sequence(&[0x30, 0x00]));
+        assert!(!super::is_der_sequence(&[0x30, 0x80, 0x01]));
+        assert!(!super::is_der_sequence(&[0x30, 0x81, 0x05, 1, 2, 3, 4, 5]));
+        assert!(super::is_der_sequence(&[0x30, 0x03, 0x02, 0x01, 0x01]));
+        let mut long = vec![0x30, 0x81, 0x80];
+        long.extend(std::iter::repeat_n(0x01u8, 0x80));
+        assert!(super::is_der_sequence(&long));
+        long.push(0x00);
+        assert!(!super::is_der_sequence(&long));
     }
 }

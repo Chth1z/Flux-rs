@@ -3888,20 +3888,22 @@ its credentials.
 
 ## 28.3 Subscription input formats
 
-Two, distinguished **by content**, never by file extension, URL suffix or the
-`Content-Type` header:
+Three content-detected formats (never decided by file extension, URL suffix or
+the `Content-Type` header):
 
 - **Already sing-box JSON** — take `.outbounds`. Measured: providers return a
   complete config when the request carries a `sing-box` user agent.
-- **Base64-encoded URI list** — decode, then parse each line as `vmess`,
-  `vless`, `trojan`, `hysteria`, `hysteria2`, `tuic`, `ss`, `socks` or `http`.
+- **Plain-text or base64-encoded URI list** — decode if base64, then parse each
+  line as `vmess`, `vless`, `trojan`, `hysteria`, `hysteria2`, `tuic`, `ss`,
+  `socks` or `http`.
 
 Manual list entries use the same URI parser directly. `hy2` is an alias of
-`hysteria2`. A URI conversion MUST preserve protocol semantics: unsupported
-transports or VLESS encryption other than absent/`none` are errors in the
-current converter, never silently converted into ordinary TCP or unencrypted
-VLESS. Hysteria2 authentication is the entire percent-decoded URI userinfo,
-including an encoded username/password separator.
+`hysteria2` (including `mport` converted to sing-box `server_ports`). A URI
+conversion MUST preserve protocol semantics: unsupported transports, unknown
+`security=` values, or VLESS encryption other than absent/`none` are errors in
+the converter, never silently downgraded into ordinary TCP or plaintext.
+Hysteria2 authentication is the entire percent-decoded URI userinfo, including
+an encoded username/password separator.
 
 URI support is the intersection of an exact conversion and the installed
 official engine's capabilities. Engine upgrades need no Flux version allowlist;
@@ -3909,14 +3911,15 @@ the actual engine checks the generated configuration. Native sing-box JSON in
 the template or subscription can express features beyond the URI converter.
 `snell` was listed here through 0.9.5 and is not: it is Surge-proprietary and
 appears nowhere in sing-box, so under §1.1's unmodified official binary a snell
-node could never connect. Parsing one would have produced a candidate that fails
-`sing-box check` — safe, because §28.6 keeps the current generation, but the user
-would be left with a subscription that never applies and no statement of why.
+node could never connect.
 
-A line whose scheme is not in this list **fails the parse, naming the line
-number and the scheme**. It is not skipped: a silently dropped node is a node
-the user paid for and cannot see is missing. The failure costs nothing
-operationally, because §28.6 keeps the running generation either way.
+In a manual list, any unsupported or malformed URI line fails the candidate
+explicitly. In a multi-line remote subscription that contains valid proxy nodes,
+individual unsupported URI lines are skipped with explicit
+`subscription_uri_skipped` warnings (naming line number and reason, never
+secrets) so one unsupported scheme does not discard an otherwise healthy
+provider list; if zero valid nodes survive, the parse fails naming the first
+failing line number and reason.
 
 URI parsing MUST live in `flux-core`: pure logic, no libc, no syscalls.
 It therefore has unit tests that run on any development host with no device and
@@ -3937,8 +3940,11 @@ matching `updater.sh` Phase A/B:
 4. optionally strip emoji;
 5. normalise multiplier notation (`$2.0`, `2.0倍率`, `2.0X` all become `2.0x`)
    and collapse runs of whitespace;
-6. truncate to `max_tag_length`;
-7. group by the configured matching expressions (§11.2.4), for the fill step of §28.2.
+6. truncate to `max_tag_length` and deterministically disambiguate colliding
+   refined tags within the same remote source (`Tag #2`, `Tag #3`);
+7. group using flag emoji, the post-rename pre-cleanup tag, and the final tag
+   against the configured matching expressions (§11.2.4), for the fill step of
+   §28.2.
 
 **Step 2 is the one that earns its place.** Providers put announcements —
 expiry dates, traffic quotas, contact links — into the node list as fake
@@ -4011,9 +4017,12 @@ reference:
 
 - the redirect URL carries the controller address and secret the user
   configured, so neither has to be typed;
-- when no `clash_api` is configured, the page says so instead of redirecting
-  into a connection failure, and points at the commented block in the template
-  that turns it on (§27.2.4) rather than describing keys to invent.
+- when no `clash_api` is configured (or the engine is not active), the page
+  renders the already-fetched `fluxd status --json` as a compact read-only
+  status summary (state, traffic, generation, uplinks, counters, warnings, and
+  last error — no write controls) instead of redirecting into a connection
+  failure, and points at the commented block in the template that enables
+  `clash_api` (§27.2.4).
 
 **Where the page gets that information.** Not from a file Flux writes: §27.1.2
 allows Flux exactly two writes in the module directory, and §27.2.3 ships no
