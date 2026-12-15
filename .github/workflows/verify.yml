@@ -54,8 +54,9 @@ jobs:
       - name: Data plane in a network namespace
         run: |
           set -eu
-          cargo test -p fluxd --test plane --no-run 2>&1 | tee plane-build.log
-          bin=$(sed -n 's/.*Executable tests\/plane.rs (\(.*\))$/\1/p' plane-build.log | tail -n 1)
+          bin=$(cargo test -p fluxd --test plane --no-run --message-format=json \
+            | jq -r 'select(.reason == "compiler-artifact" and .target.name == "plane") | .executable // empty' \
+            | tail -n 1)
           test -x "$bin"
           sudo env FLUX_PLANE_TEST=netns RUST_BACKTRACE=1 "$bin" | tee plane.log
           grep -qx PLANE_OK plane.log
