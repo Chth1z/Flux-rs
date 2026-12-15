@@ -78,6 +78,8 @@ fn name_is_cellular(name: &str) -> bool {
         || prefix_token(name, "rmnet_data")
         || prefix_token(name, "ccmni")
         || prefix_token(name, "pdp_ip")
+        || prefix_token(name, "wwan")
+        || prefix_token(name, "seth_lte")
 }
 
 fn name_is_downstream(name: &str) -> bool {
@@ -130,10 +132,13 @@ mod tests {
         assert_eq!(classify("rmnet0", None, None), EgressClass::Cellular);
         assert_eq!(classify("ccmni0", None, None), EgressClass::Cellular);
         assert_eq!(classify("pdp_ip0", None, None), EgressClass::Cellular);
+        assert_eq!(classify("wwan0", None, None), EgressClass::Cellular);
+        assert_eq!(classify("seth_lte0", None, None), EgressClass::Cellular);
         assert_eq!(
             classify("wwan0", Some("rmnet"), None),
             EgressClass::Cellular
         );
+        assert_eq!(classify("wwanx", None, None), EgressClass::Other);
     }
 
     #[test]

@@ -49,6 +49,8 @@ mod install;
 #[cfg(any(target_os = "linux", target_os = "android"))]
 mod layout;
 #[cfg(any(target_os = "linux", target_os = "android"))]
+mod listeners;
+#[cfg(any(target_os = "linux", target_os = "android"))]
 mod logger;
 #[cfg(any(target_os = "linux", target_os = "android", test))]
 mod netlink;

@@ -6,17 +6,14 @@
 //!
 //! 1. Cold start — the transaction closes: effective file written, check run,
 //!    spawn, 4/4 sockets verified by pid+inode (§17.5 exit criterion 1).
-//! 2. Q2 reproduced explicitly (§16.10.2, exit criterion 2): the four sockets
-//!    found via sock_diag, each inode present in `/proc/<pid>/fd`.
+//! 2. Direct kernel listener verification (§9.5): all four sockets found via
+//!    `/proc/<pid>/fd` + `pidfd_getfd(2)` + `getsockname` + `SO_ACCEPTCONN`.
 //! 3. Hot switch — new generation promoted, old pid gone, old file deleted.
 //! 4. Failed candidate — step 6 restarts the old generation from its
 //!    untouched file; the candidate error is preserved.
 //! 5. Graceful stop — SIGTERM path, effective file removed.
 //! 6. Cold-start failure — a crashing engine yields `engine_exited`, no child.
 //! 7. A live but never-ready candidate is terminated and cannot become orphaned.
-//!
-//! Requires a kernel with `udp_diag` (CI runners and devices have it; some
-//! sandboxes do not — the run degrades to a skip with a loud note).
 
 // The src modules are compiled into this test crate directly (fluxd is a
 // binary crate, there is no library to link). Only part of their surface is
@@ -33,14 +30,9 @@ mod epoll;
 #[path = "../src/layout.rs"]
 mod layout;
 
-// The path attribute on the inline module re-anchors its children's base
-// directory at the real src/netlink, so the child file resolves.
 #[cfg(any(target_os = "linux", target_os = "android"))]
-#[path = "../src/netlink"]
-mod netlink {
-    pub mod sock_diag;
-    pub mod wire;
-}
+#[path = "../src/listeners.rs"]
+mod listeners;
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
 #[path = "../src/engine.rs"]
@@ -64,11 +56,12 @@ fn main() {
 mod tests {
     use std::fs;
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+    use std::os::fd::AsRawFd;
     use std::time::{Duration, Instant};
 
     use crate::engine::{self, EngineChild, EngineError, EngineSpec, Readiness};
     use crate::layout::Layout;
-    use crate::netlink::sock_diag::{find_inode, pid_owns_inode, SocketExpectation};
+    use crate::listeners::{find_verified_listeners, SocketExpectation};
     use flux_core::engine_config::{build_effective, EngineParams};
 
     struct GenerationOutcome {
@@ -78,8 +71,7 @@ mod tests {
         log: Vec<String>,
     }
 
-    /// Test-local wait on the bounded `probe_ready` helper. The reactor drives
-    /// the same ProbeReady machine from epoll instead of calling this.
+    /// Test-local wait on the direct `probe_ready` helper.
     fn wait_sockets(child: &mut EngineChild, spec: &EngineSpec) -> Result<(), EngineError> {
         let deadline = Instant::now() + engine::READY_DEADLINE;
         let mut backoff = Duration::from_millis(10);
@@ -311,20 +303,13 @@ mod tests {
     }
 
     pub fn run_all() {
-        if !udp_diag_supported() {
-            println!(
-                "engine_lifecycle: SKIPPED — this kernel has no udp_diag handler \
-                 (sandbox?); CI runners and devices run the full scenario"
-            );
-            return;
-        }
-
         let layout = temp_layout();
         let spec = EngineSpec {
             binary: std::env::current_exe().expect("own path"),
             workdir: layout.root().to_path_buf(),
             listen_v4: Ipv4Addr::LOCALHOST,
             listen_v6: Ipv6Addr::LOCALHOST,
+            require_transparent: false,
         };
         let user = serde_json::json!({
             "outbounds": [ { "type": "direct", "tag": "direct" } ]
@@ -351,17 +336,6 @@ mod tests {
         let layout = Layout::at(dir);
         layout.ensure().expect("layout");
         layout
-    }
-
-    /// Whether this kernel can enumerate UDP sockets via sock_diag.
-    fn udp_diag_supported() -> bool {
-        let probe = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind probe");
-        let exp = SocketExpectation {
-            protocol: libc::IPPROTO_UDP as u8,
-            addr: IpAddr::V4(Ipv4Addr::LOCALHOST),
-            port: probe.local_addr().unwrap().port(),
-        };
-        matches!(find_inode(&exp), Ok(Some(_)))
     }
 
     fn expectations(spec: &EngineSpec, child: &EngineChild) -> [SocketExpectation; 4] {
@@ -414,21 +388,27 @@ mod tests {
         child
     }
 
-    /// §16.10.2 (Q2), reproduced as a product check rather than a lab
-    /// measurement: all four sockets found by exact (family, protocol, addr,
-    /// port), every inode present in `/proc/<pid>/fd`.
+    /// Direct listener verification via `/proc/<pid>/fd` + `pidfd_getfd(2)`.
     fn q2_reproduced(spec: &EngineSpec, child: EngineChild) -> EngineChild {
-        for exp in expectations(spec, &child) {
-            let inode = find_inode(&exp)
-                .expect("sock_diag dump")
-                .unwrap_or_else(|| panic!("socket must exist: {exp:?}"));
-            assert!(
-                pid_owns_inode(child.pid, inode).expect("read /proc/<pid>/fd"),
-                "inode {inode} must appear in /proc/{}/fd ({exp:?})",
-                child.pid
-            );
-        }
-        println!("PASS Q2: 4 sockets, inodes match /proc/{}/fd", child.pid);
+        let exps = expectations(spec, &child);
+        let scan = find_verified_listeners(
+            child.pid,
+            child.pidfd.as_raw_fd(),
+            &exps,
+            spec.require_transparent,
+        )
+        .expect("find_verified_listeners");
+        assert_eq!(
+            scan.verified(),
+            4,
+            "all 4 sockets must verify via pidfd_getfd for pid {}",
+            child.pid
+        );
+        assert!(scan.into_ready().is_ok());
+        println!(
+            "PASS §9.5: 4 sockets verified via pidfd_getfd for pid {}",
+            child.pid
+        );
         child
     }
 

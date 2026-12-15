@@ -2488,14 +2488,9 @@ Flux does not use sing-box's `SIGHUP`, whose success cannot be confirmed synchro
 
 ## 9.5 Listener readiness without sleeping or parsing logs
 
-Enumerate the four exact sockets — two families by two protocols — through `NETLINK_SOCK_DIAG` (`SOCK_DIAG_BY_FAMILY`, `inet_diag`), and cross-check each socket's inode against `/proc/<candidate-pid>/fd/*`. This establishes control-plane evidence that the four sockets are held by the candidate **at the moment of promotion**, and nothing more. What keeps a listener honest afterwards is the slot it is registered in, which the kernel empties when the socket closes (§7.4); there is **no periodic diag polling**.
+Inspect `/proc/<candidate-pid>/fd` of the exact supervised candidate, duplicate candidate socket descriptors through `pidfd_getfd(2)`, and verify the kernel socket facts directly: `SO_DOMAIN`, `SO_TYPE`, `SO_PROTOCOL`, exact `getsockname(2)` address and port, `SO_ACCEPTCONN == 1` for TCP listeners, and `IP_TRANSPARENT == 1` / `IPV6_TRANSPARENT == 1` in production. Because `pidfd_getfd(2)` reads directly from the candidate's descriptor table and checks kernel socket options on the exact descriptors that will be inserted into `SOCKMAP`, readiness requires no system-wide `NETLINK_SOCK_DIAG` scan, rejects non-transparent decoy sockets on the same port, and eliminates TOCTOU between verification and atomic 4-slot registration. The duplicated descriptors are dropped immediately after registration so the engine remains the sole owner and each slot empties itself when the socket closes (§7.4); there is **no periodic socket polling**.
 
-The enumeration is a `ProbeReady` state machine on a non-blocking `NETLINK_SOCK_DIAG` socket in the reactor epoll set. Each datagram is fed through the dump-completeness gate of §8.9.8: a dump without `NLMSG_DONE`, or with `NLM_F_DUMP_INTR`, truncation or a negative DONE status, is Incomplete and MUST NOT be treated as "socket absent". The reactor MUST return to epoll after each datagram so disable, stop and pidfd remain serviceable during the probe. The 5 s timerfd is a cap on the whole probe, not a way to interrupt a blocking `recv`. `find_inode` is a bounded helper for tests; production readiness MUST NOT call it from the reactor thread.
-
-Resetting the flows that are about to lose capture is a separate, one-shot use
-of the same family: dump TCP, then `SOCK_DESTROY` (type 21) for the sockets
-§7.6 names. It MUST NOT be periodic, MUST NOT call `ss`, and MUST destroy
-nothing when the dump is incomplete.
+Resetting the flows that are about to lose capture is a separate, one-shot use of `NETLINK_SOCK_DIAG`: dump active TCP client connections (via an active-client `idiag_states` bitmask excluding `LISTEN`/`TIME_WAIT`/`CLOSE`) and connected UDP sockets (`TCP_ESTABLISHED`, covering QUIC/HTTP3), then send `SOCK_DESTROY` (type 21) for the sockets §7.6 names, both before and once after applying the route transition. It MUST NOT be periodic, MUST NOT call `ss`, and MUST destroy nothing when the dump is incomplete.
 
 A timerfd MAY re-check with a bounded backoff while the candidate starts — 10, 20, 40 ms rising to a 250 ms cap, with a total deadline of 5 s — cancelled the moment readiness or failure is decided. It is not steady-state polling and MUST NOT be extended into a health probe.
 
@@ -2604,13 +2599,14 @@ a field there must not leave a contradictory pseudo-definition here (`../enginee
 | `flux-core/steer.rs`, `bpf.rs` | Four map descriptors become the steering program | Pure computation; a flow that is not Flux's passes untouched (§7) |
 | `flux-core/subscription.rs`, `engine_config.rs` | Typed node sources and available provider responses form one ordered pool, then combine with the user template | No I/O; provider cleanup never rewrites manual names; generation changes only permitted fields (§28.2); runtime completion owns the two listener tuples and default cache path (§9.1, §9.6) |
 | `fluxd/bpf.rs` | Owns every `bpf(2)` call | Objects live exactly as long as the descriptors returned; nothing is pinned (§12) |
-| `fluxd/dataplane.rs` | Owns the anchor, the steering objects, the policy in force and the last-read network facts | One writer of kernel state (§8.7); a policy stays in force from `enforce` to `withdraw`, whatever fails in between; a failure costs capture routes and never the floor; a flow is reset before it loses capture (§7.6) |
-| `fluxd/engine.rs` | Owns an immutable candidate file and each child/pidfd | Check the exact file that will run, from the same working directory `run` uses; readiness is a preemptible ProbeReady; child exit is confirmed before a replacement starts (§9.4, §9.5) |
+| `fluxd/dataplane.rs` | Owns the anchor, the steering objects, the policy in force, pending withdrawals and the last-read network facts | One writer of kernel state (§8.7); a policy stays in force from `enforce` until kernel observation confirms `withdraw` removed all Flux-tagged objects; a failure or incomplete `self_addr` sync costs capture routes and never the floor; live TCP and connected UDP flows are reset when losing capture (§7.6) |
+| `fluxd/listeners.rs` | Inspects `/proc/<pid>/fd` via `pidfd_getfd(2)` and kernel socket options | Verifies exact `(domain, protocol, addr, port)`, `SO_ACCEPTCONN == 1` for TCP, and `IP_TRANSPARENT`/`IPV6_TRANSPARENT == 1` in production before atomic 4-slot `SOCKMAP` registration (§9.5) |
+| `fluxd/engine.rs` | Owns an immutable candidate file and each child/pidfd | Check the exact file that will run, from the same working directory `run` uses; readiness inspects the candidate's own descriptors directly with bounded backoff; child exit is confirmed before a replacement starts (§9.4, §9.5) |
 | `fluxd/subscription.rs` | One immutable fetch batch/result and selection of pending or accepted source-addressed responses | At most one blocking worker; it cannot mutate reactor state, cache files or a generation. A matching pending response takes precedence over that source's disk cache; diagnostics and runtime use the same source/error rules (§28.6) |
 | `fluxd/reactor.rs` | Owns top-level state, pending events and engine transactions | Executes the Commands of §26; the network is not one of its stimuli (§10.4) |
 | `fluxd/time.rs` | A timestamp supplied by the caller | Pure formatting shared by logs and diagnostics; neither consumer depends on the reactor to format dates |
-| `fluxd/netlink/route.rs` | Typed writes, tagged dumps and route queries | A delete names every selector; an interrupted dump is read again; an incomplete one is an error, never "absent" (§8.9) |
-| `fluxd/netlink/sock_diag.rs` | Four listener dumps become inodes only after a complete dump; a TCP dump becomes the flows to reset | Incomplete dumps cannot conclude absence and destroy nothing; the reactor returns to epoll between datagrams (§9.5, §7.6) |
+| `fluxd/netlink/route.rs` | Typed writes, tagged dumps and route queries | A delete names every selector; an interrupted dump drains to `NLMSG_DONE` before retrying; an incomplete one is an error, never "absent" (§8.9) |
+| `fluxd/netlink/sock_diag.rs` | Active-TCP and connected-UDP dumps become the flows to reset via `SOCK_DESTROY` | Incomplete dumps destroy nothing; state masks filter inactive sockets in the kernel (§9.5, §7.6) |
 | `flux-core/snapshot.rs` | Dump completeness evidence becomes a TrustedSnapshot; switch observation is Present / Absent / Unreadable | Incomplete dumps cannot be constructed as trusted; Unreadable is not Absent |
 | `fluxd/layout.rs` | State paths and bounded file operations | Callers share filesystem operations without depending on a diagnostic command; the switch is three-state (§11.1) |
 | `fluxd/watch.rs` | inotify watches on stable parent directories | MOVE_SELF / DELETE_SELF / IGNORED rebuild; overflow rereads every authority |
@@ -2655,7 +2651,6 @@ One thread, one epoll. The sources:
 | pidfd | sing-box exiting |
 | signalfd | `SIGTERM` and `SIGINT` to stop, `SIGHUP` to reload |
 | control socket | CLI requests |
-| `NETLINK_SOCK_DIAG` (non-blocking) | listener readiness while Waiting (`ProbeReady`) |
 | timerfd | configuration debounce, readiness backoff, the 1/2/4/8/30 s crash backoff, and the subscription refresh of §29.3 |
 | child stdout pipe | output of `sing-box check`, **non-blocking**, with a deadline |
 | eventfd | completion of a subscription fetch on its worker thread (§28.3); the reactor never blocks on the network |
@@ -3663,7 +3658,7 @@ logs it and MUST NOT invent handling.
 | nl80211: connect, roam or disconnect | ignore | re-read the SSID set (§29.2); if it now pauses, **withdraw the policy**; if it no longer pauses, converge | re-read the SSID set; if it now pauses, **withdraw the policy first**, stop the engine, go Inactive (§29.5); otherwise no action |
 | pidfd: engine exited | should not occur | record, restart with backoff (if `Paused`, stay `Paused` with no restart) | go Inactive, restart with backoff, new generation. **Nothing is withdrawn**: what the policy sends to the proxy is held until then (§2.2) |
 | timerfd: backoff expired | — | converge | converge |
-| timerfd: readiness backoff | — | re-arm SOCK_DIAG ProbeReady | same |
+| timerfd: readiness backoff | — | inspect candidate listeners via `pidfd_getfd` (§9.5) | same |
 | rtnetlink: anything | **not in this table** | **not in this table** | **not in this table** |
 
 Internally the table has six phases, because two of the three states need

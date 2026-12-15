@@ -64,7 +64,6 @@ const TOK_RTNETLINK: u64 = 14;
 const TOK_SUBSCRIPTION_RESULT: u64 = 17;
 const TOK_SUBSCRIPTION_TIMER: u64 = 18;
 const TOK_NL80211: u64 = 19;
-const TOK_SOCK_DIAG: u64 = 20;
 const TOK_CONTROL_CONN_BASE: u64 = 1_024;
 
 #[derive(Debug, Clone)]
@@ -104,9 +103,11 @@ impl DomainDiagnostics {
         self.status_error().is_none()
     }
 
-    fn clear_on_disable(&mut self) {
+    fn clear_on_disable(&mut self, preserve_dataplane: bool) {
         self.capability_error = None;
-        self.dataplane_error = None;
+        if !preserve_dataplane {
+            self.dataplane_error = None;
+        }
         self.engine_error = None;
     }
 
@@ -239,7 +240,6 @@ impl Reactor {
             tx_out: TOK_TX_OUT,
             check_pidfd: TOK_CHECK_PIDFD,
             check_out: TOK_CHECK_OUT,
-            sock_diag: TOK_SOCK_DIAG,
         })?;
         let subscription = SubscriptionManager::new()?;
         let dataplane = crate::dataplane::Manager::open()?;
@@ -393,12 +393,6 @@ impl Reactor {
                     self.debounce_timer.arm(DEBOUNCE);
                 }
             }
-            TOK_SOCK_DIAG => {
-                let ev = self
-                    .engine
-                    .on_sock_diag(&self.spec, &self.poller, &mut |m| self.logger.log(m));
-                self.handle_engine_event(ev);
-            }
             TOK_SUBSCRIPTION_RESULT => self.handle_subscription_result(),
             TOK_SUBSCRIPTION_TIMER => {
                 self.subscription.drain_timer();
@@ -428,7 +422,7 @@ impl Reactor {
             engine_present: self.engine.has_child(),
             steering: self.steering(),
             awaiting_commit: self.engine.awaiting_commit(),
-            convergence_busy: self.engine.is_busy(),
+            convergence_busy: self.engine.is_busy() || self.dataplane.withdraw_pending(),
         }
     }
 
@@ -511,8 +505,18 @@ impl Reactor {
     }
 
     fn withdraw_policy(&mut self, context: &str) {
-        if let Err(error) = self.dataplane.withdraw() {
-            self.logger.log(&format!("{context}: {error}"));
+        match self.dataplane.withdraw() {
+            Ok(()) => {
+                self.diag.dataplane_error = None;
+            }
+            Err(error) => {
+                self.record_dataplane_error(context, error);
+                if !self.shutdown_requested {
+                    // Retry directly via debounce even in Disabled/Stopping/Paused
+                    // phases where `Stimulus::Settled` is a no-op.
+                    self.debounce_timer.arm(DEBOUNCE);
+                }
+            }
         }
     }
 
@@ -539,7 +543,8 @@ impl Reactor {
         self.engine_config_changed = true;
         self.cancel_backoff();
         if is_disable && !self.engine.has_child() && !self.engine.is_busy() {
-            self.diag.clear_on_disable();
+            self.diag
+                .clear_on_disable(self.dataplane.withdraw_pending());
         }
     }
 
@@ -635,6 +640,15 @@ impl Reactor {
 
     fn handle_debounce(&mut self) {
         self.debounce_timer.drain();
+        if self.dataplane.withdraw_pending() && !self.shutdown_requested {
+            self.withdraw_policy("retry pending data-plane teardown");
+            if self.dataplane.withdraw_pending() {
+                return;
+            }
+            if self.layout.disabled() && !self.engine.has_child() && !self.engine.is_busy() {
+                self.diag.clear_on_disable(false);
+            }
+        }
         let route_changed = std::mem::take(&mut self.route_changed);
         if let Some(stimulus) = self.take_debounce_stimulus() {
             self.apply_stimulus(stimulus, "debounced filesystem/Wi-Fi change");
@@ -685,8 +699,15 @@ impl Reactor {
     }
 
     fn handle_rtnetlink(&mut self) {
+        let was_withdraw_pending = self.dataplane.withdraw_pending();
         match self.dataplane.on_network_event() {
             Ok(false) => {}
+            Ok(true) if was_withdraw_pending && !self.dataplane.withdraw_pending() => {
+                self.diag.dataplane_error = None;
+                if self.layout.disabled() && !self.engine.has_child() && !self.engine.is_busy() {
+                    self.diag.clear_on_disable(false);
+                }
+            }
             Ok(true) if self.diag.dataplane_error.is_some() => {
                 self.route_changed = true;
                 self.policy_retry_available = true;
@@ -973,7 +994,8 @@ impl Reactor {
             }
             EngineEvent::Cancelled => {
                 if self.layout.disabled() {
-                    self.diag.clear_on_disable();
+                    self.diag
+                        .clear_on_disable(self.dataplane.withdraw_pending());
                     self.complete_convergence_controls();
                 } else if !self.shutdown_requested {
                     self.converge("post-cancel enable");
@@ -1055,16 +1077,33 @@ impl Reactor {
         if !self.engine.awaiting_commit() && child.registered {
             return;
         }
-        let result = match child.listeners {
-            Some(inodes) => {
-                self.dataplane
-                    .register_listeners(child.pid, child.pidfd.as_raw_fd(), inodes)
-            }
-            None => Err(crate::dataplane::DataplaneError {
-                code: "engine_not_ready".to_string(),
-                detail: "the engine's listeners were not verified".to_string(),
+        let child_pid = child.pid;
+        let child_pidfd = child.pidfd.as_raw_fd();
+        let expectations = self.spec.expectations(&child.params);
+        let listeners_result = match self.engine.take_listeners() {
+            Some(listeners) => Ok(listeners),
+            None => crate::listeners::find_verified_listeners(
+                child_pid,
+                child_pidfd,
+                &expectations,
+                self.spec.require_transparent,
+            )
+            .map_err(|error| crate::dataplane::DataplaneError {
+                code: "listener_take".to_string(),
+                detail: format!("listener inspection failed: {error}"),
+            })
+            .and_then(|scan| {
+                scan.into_ready()
+                    .map_err(|verified| crate::dataplane::DataplaneError {
+                        code: "engine_not_ready".to_string(),
+                        detail: format!(
+                            "only {verified}/4 verified listeners are held by the engine"
+                        ),
+                    })
             }),
         };
+        let result =
+            listeners_result.and_then(|listeners| self.dataplane.register_listeners(&listeners));
         match result {
             Ok(()) => {
                 self.engine.mark_registered();
@@ -1887,7 +1926,14 @@ impl Reactor {
         let error = self.diag.status_error();
         match view.display {
             // The wording is §27.1.3's, character for character.
-            DisplayKind::Stopping => "🤔 [STOPPING] 正在停止".into(),
+            DisplayKind::Stopping => {
+                if self.dataplane.withdraw_pending() && self.traffic() == Traffic::Held {
+                    let token = error.unwrap_or("withdraw_incomplete");
+                    format!("🤯 [FAILED] {token} · 选中的应用已断网")
+                } else {
+                    "🤔 [STOPPING] 正在停止".into()
+                }
+            }
             DisplayKind::Stopped => "😴 [STOPPED] 已停用".into(),
             DisplayKind::Paused => "😴 [PAUSED] 当前 Wi-Fi 不符合启用条件".into(),
             DisplayKind::Failed => {
@@ -1955,6 +2001,9 @@ impl Reactor {
                         "disable is pending: the engine has not confirmed termination".to_string(),
                     );
                 }
+                if self.dataplane.withdraw_pending() {
+                    warnings.extend(self.dataplane.status().warnings.iter().cloned());
+                }
             }
             Presence::Unreadable => {
                 warnings.push(format!(
@@ -2015,7 +2064,7 @@ impl Reactor {
             counters,
             warnings,
             hints,
-            last_error: if self.ssid.is_paused() {
+            last_error: if self.ssid.is_paused() && !self.dataplane.withdraw_pending() {
                 None
             } else {
                 self.diag.status_error().map(str::to_string)

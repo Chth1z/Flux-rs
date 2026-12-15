@@ -757,6 +757,7 @@ mod tests {
             workdir: std::env::temp_dir(),
             listen_v4: Ipv4Addr::LOCALHOST,
             listen_v6: Ipv6Addr::LOCALHOST,
+            require_transparent: false,
         }
     }
 

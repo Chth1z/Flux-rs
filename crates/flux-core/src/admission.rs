@@ -461,6 +461,21 @@ impl Network {
                 .map(|uplink| (uplink.class, IpAddr::V6(uplink.source))),
         }
     }
+
+    /// Whether at least one default uplink exists and every existing uplink
+    /// belongs to a class that `capture` turned off.
+    pub fn all_uplinks_excluded(&self, capture: CaptureConfig) -> bool {
+        let mut saw_any = false;
+        for family in Family::ALL {
+            if let Some((class, _)) = self.uplink(family) {
+                saw_any = true;
+                if admits(capture, class) {
+                    return false;
+                }
+            }
+        }
+        saw_any
+    }
 }
 
 /// Whether `capture` proxies flows while the default network is of `class`.
@@ -644,9 +659,12 @@ fn send_to_proxy(
     anchor: Option<u32>,
 ) {
     let uplink = network.uplink(dst.family());
-    // `[capture]` turned this class of default network off: direct by
-    // configuration, so neither an answer nor a floor.
-    if uplink.is_some_and(|(class, _)| !admits(policy.capture, class)) {
+    // `[capture]` turned this family's default network off, or turned off
+    // every default network the device currently has: direct by configuration,
+    // so neither an answer nor a floor (matches `Traffic::of` and §24.1).
+    if uplink.is_some_and(|(class, _)| !admits(policy.capture, class))
+        || (uplink.is_none() && network.all_uplinks_excluded(policy.capture))
+    {
         return;
     }
     plan.routes
@@ -1311,6 +1329,43 @@ mod tests {
         assert!(!admits(policy.capture, EgressClass::Wifi));
         assert!(!admits(policy.capture, EgressClass::Cellular));
         assert!(admits(policy.capture, EgressClass::Downstream));
+    }
+
+    #[test]
+    fn single_stack_excluded_uplink_leaves_missing_family_unfloored_while_offline_stays_floored() {
+        let mut policy = policy(&[10_100]);
+        policy.capture = CaptureConfig {
+            wifi: false,
+            cellular: true,
+        };
+
+        // IPv4-only Wi-Fi with wifi=false: every present uplink is excluded,
+        // so neither IPv4 nor the absent IPv6 family gets a floor.
+        let v4_only_wifi = Network {
+            v4: Some(uplink4(EgressClass::Wifi)),
+            v6: None,
+        };
+        assert!(v4_only_wifi.all_uplinks_excluded(policy.capture));
+        let plan_wifi = plan(&policy, &v4_only_wifi, Some(ANCHOR_IF));
+        for table in [TABLE, LOOKUP_TABLE] {
+            assert_eq!(
+                count(&plan_wifi, table, is_local) + count(&plan_wifi, table, is_floor),
+                0
+            );
+        }
+        assert_eq!(
+            plan_wifi
+                .observed()
+                .outcome(10_100, TCP, HTTPS, "2001:db8:9::1".parse().unwrap()),
+            Outcome::Direct
+        );
+
+        // Truly offline (no uplink in either family): still fail-closed on both.
+        let offline = Network::default();
+        assert!(!offline.all_uplinks_excluded(policy.capture));
+        let plan_offline = plan(&policy, &offline, Some(ANCHOR_IF));
+        assert!(floored(&plan_offline, Prefix::default_of(Family::V4)));
+        assert!(floored(&plan_offline, Prefix::default_of(Family::V6)));
     }
 
     #[test]

@@ -15,10 +15,11 @@
 //!
 //! Liveness is pidfd only. There is no heartbeat, no polling of any kind; the
 //! bounded readiness backoff exists only during candidate startup and dies
-//! with the reactor transaction (§9.5). SOCK_DIAG is a ProbeReady state
-//! machine on epoll; the reactor MUST NOT block in `recv`. The §9.4
-//! Checking → Waiting → Stopping machine lives here; the reactor only drives
-//! it from epoll.
+//! with the reactor transaction (§9.5). Readiness inspects `/proc/<pid>/fd`
+//! via `pidfd_getfd(2)` and verifies `getsockname`, `SO_ACCEPTCONN` and
+//! `IP_TRANSPARENT`/`IPV6_TRANSPARENT` directly on the candidate's sockets.
+//! The §9.4 Checking → Waiting → Stopping machine lives here; the reactor only
+//! drives it from epoll.
 
 use std::fs;
 use std::io::{self, Write};
@@ -36,9 +37,7 @@ use flux_core::runtime::Generations;
 
 use crate::epoll::{Poller, Timer};
 use crate::layout::Layout;
-use crate::netlink::sock_diag::{
-    dump_retryable, pid_owns_inode, ProbeReady, ProbeStep, SocketExpectation,
-};
+use crate::listeners::{find_verified_listeners, SocketExpectation};
 
 /// Grace period between `SIGTERM` and `SIGKILL` on a normal stop (§9.4 step 3).
 pub const TERMINATE_GRACE: Duration = Duration::from_secs(3);
@@ -170,6 +169,10 @@ pub struct EngineSpec {
     pub listen_v4: Ipv4Addr,
     /// IPv6 listener address the readiness check expects.
     pub listen_v6: Ipv6Addr,
+    /// Whether readiness requires `IP_TRANSPARENT` / `IPV6_TRANSPARENT`.
+    /// Always true in release builds and production; false only in debug-only
+    /// unprivileged test bypass mode where fake engines cannot set TPROXY.
+    pub require_transparent: bool,
 }
 
 /// Environment overrides for the listener addresses. Test hooks with the same
@@ -192,11 +195,15 @@ impl EngineSpec {
             .ok()
             .and_then(|s| s.parse().ok())
             .unwrap_or(LISTEN_V6);
+        let test_bypass = cfg!(debug_assertions)
+            && std::env::var_os("FLUX_TEST_SKIP_DATAPLANE").as_deref()
+                == Some(std::ffi::OsStr::new("1"));
         Self {
             binary: layout.engine_binary(),
             workdir: layout.root().to_path_buf(),
             listen_v4,
             listen_v6,
+            require_transparent: !test_bypass,
         }
     }
 
@@ -209,6 +216,7 @@ impl EngineSpec {
             workdir,
             listen_v4: Ipv4Addr::UNSPECIFIED,
             listen_v6: Ipv6Addr::UNSPECIFIED,
+            require_transparent: false,
         }
     }
 
@@ -262,9 +270,11 @@ pub struct EngineChild {
     pub spawned_at: Instant,
     /// How many of the four sockets the last readiness pass verified.
     pub sockets_verified: u8,
-    /// Inodes of the four listeners, in slot order, once readiness has proven
-    /// this process owns all of them. What the steering program is given.
-    pub listeners: Option<[u32; 4]>,
+    /// Verified listener descriptors, in slot order (`tcp4, udp4, tcp6, udp6`),
+    /// held transiently between readiness promotion and `register_listeners`.
+    /// Consumed immediately upon registration so `fluxd` never retains extra
+    /// references to the engine's sockets.
+    pub listeners: Option<[OwnedFd; 4]>,
     /// Whether the steering program has been given them.
     pub registered: bool,
 }
@@ -280,7 +290,6 @@ pub enum EngineError {
     SpawnFailed(String),
     Exited { exit: String, output_head: String },
     NotReady { verified: u8 },
-    SocketOwnerMismatch { inode: u32 },
     Io(io::Error),
 }
 
@@ -298,7 +307,6 @@ impl EngineError {
             EngineError::NotReady { verified } => {
                 format!("engine_not_ready:{verified}/4 sockets")
             }
-            EngineError::SocketOwnerMismatch { .. } => "engine_socket_owner_mismatch".to_string(),
             EngineError::WriteEffective(_) | EngineError::Io(_) => "engine_io_error".to_string(),
         }
     }
@@ -316,9 +324,6 @@ impl EngineError {
                 (!output_head.is_empty()).then(|| output_head.clone())
             }
             EngineError::SpawnFailed(detail) => Some(detail.clone()),
-            EngineError::SocketOwnerMismatch { inode } => Some(format!(
-                "socket inode {inode} is not held by the candidate pid"
-            )),
             EngineError::WriteEffective(e) | EngineError::Io(e) => Some(e.to_string()),
             EngineError::BinaryMissing(_) | EngineError::NotReady { .. } => None,
         }
@@ -929,42 +934,15 @@ pub fn verify_process_identity(child: &mut EngineChild, spec: &EngineSpec) -> io
     Ok(true)
 }
 
+#[cfg(test)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Readiness {
     Pending { verified: u8 },
     Ready,
 }
 
-/// Cross-check SOCK_DIAG inodes against `/proc/<pid>/fd`.
-pub fn verify_listener_inodes(
-    child: &mut EngineChild,
-    inodes: [Option<u32>; 4],
-) -> Result<Readiness, EngineError> {
-    let mut verified = 0u8;
-    let mut all_present = true;
-    for inode in inodes {
-        match inode {
-            Some(inode) => match pid_owns_inode(child.pid, inode) {
-                Ok(true) => verified += 1,
-                Ok(false) => return Err(EngineError::SocketOwnerMismatch { inode }),
-                Err(e) => return Err(EngineError::Io(e)),
-            },
-            None => all_present = false,
-        }
-    }
-    child.sockets_verified = verified;
-    match inodes {
-        [Some(tcp4), Some(udp4), Some(tcp6), Some(udp6)] if all_present && verified == 4 => {
-            child.listeners = Some([tcp4, udp4, tcp6, udp6]);
-            Ok(Readiness::Ready)
-        }
-        _ => Ok(Readiness::Pending { verified }),
-    }
-}
-
-/// One readiness pass for tests: identity, then a bounded ProbeReady.
-/// The reactor MUST NOT call this; it drives ProbeReady from epoll so a dump
-/// cannot block disable (§9.5).
+/// Inspects `/proc/<pid>/fd` via `pidfd_getfd` and kernel socket options for
+/// the four expected listeners (§9.5).
 #[cfg(test)]
 pub fn probe_ready(child: &mut EngineChild, spec: &EngineSpec) -> Result<Readiness, EngineError> {
     if has_exited(&child.pidfd) {
@@ -977,26 +955,23 @@ pub fn probe_ready(child: &mut EngineChild, spec: &EngineSpec) -> Result<Readine
     if !verify_process_identity(child, spec).map_err(EngineError::Io)? {
         return Ok(Readiness::Pending { verified: 0 });
     }
-
-    let mut probe = ProbeReady::start(spec.expectations(&child.params)).map_err(EngineError::Io)?;
-    let deadline = Instant::now() + Duration::from_secs(3);
-    loop {
-        match probe.on_readable().map_err(EngineError::Io)? {
-            ProbeStep::Wait => {
-                let remaining = deadline.saturating_duration_since(Instant::now());
-                if remaining.is_zero() || !poll_readable(probe.as_raw_fd(), remaining) {
-                    return Err(EngineError::Io(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "incomplete sock_diag dump (no NLMSG_DONE)",
-                    )));
-                }
-            }
-            ProbeStep::Pending { inodes, .. } => {
-                return verify_listener_inodes(child, inodes);
-            }
-            ProbeStep::Ready { inodes } => {
-                return verify_listener_inodes(child, inodes.map(Some));
-            }
+    let expectations = spec.expectations(&child.params);
+    let scan = find_verified_listeners(
+        child.pid,
+        child.pidfd.as_raw_fd(),
+        &expectations,
+        spec.require_transparent,
+    )
+    .map_err(EngineError::Io)?;
+    match scan.into_ready() {
+        Ok(sockets) => {
+            child.sockets_verified = 4;
+            child.listeners = Some(sockets);
+            Ok(Readiness::Ready)
+        }
+        Err(verified) => {
+            child.sockets_verified = verified;
+            Ok(Readiness::Pending { verified })
         }
     }
 }
@@ -1079,7 +1054,6 @@ pub(crate) fn is_retryable(e: &EngineError) -> bool {
     match e {
         EngineError::Exited { .. }
         | EngineError::NotReady { .. }
-        | EngineError::SocketOwnerMismatch { .. }
         | EngineError::SpawnFailed(_)
         | EngineError::WriteEffective(_)
         | EngineError::Io(_) => true,
@@ -1107,7 +1081,6 @@ pub(crate) struct EngineTokens {
     pub tx_out: u64,
     pub check_pidfd: u64,
     pub check_out: u64,
-    pub sock_diag: u64,
 }
 
 /// Terminal or handoff event emitted by [`EngineSupervisor`] back to the reactor.
@@ -1140,13 +1113,12 @@ pub(crate) enum EngineEvent {
 }
 
 /// Owns the running engine child, the event-driven §9.4 transaction FSM
-/// (`Checking -> Waiting -> Stopping -> Recovery`), the `SOCK_DIAG` probe,
-/// generation numbering and child output line buffering.
+/// (`Checking -> Waiting -> Stopping -> Recovery`), generation numbering, and
+/// child output line buffering.
 pub(crate) struct EngineSupervisor {
     child: Option<EngineChild>,
     tx: Option<EngineTransaction>,
     activation_role: Option<WaitRole>,
-    diag_probe: Option<ProbeReady>,
     cancel_requested: bool,
     timer: Timer,
     line_buf: Vec<u8>,
@@ -1164,7 +1136,6 @@ impl EngineSupervisor {
             child: None,
             tx: None,
             activation_role: None,
-            diag_probe: None,
             cancel_requested: false,
             timer: Timer::new()?,
             line_buf: Vec::new(),
@@ -1234,6 +1205,10 @@ impl EngineSupervisor {
                 .current_user
                 .as_ref()
                 .is_none_or(|current| !generated_bytes_equal(current, candidate))
+    }
+
+    pub fn take_listeners(&mut self) -> Option<[OwnedFd; 4]> {
+        self.child.as_mut().and_then(|child| child.listeners.take())
     }
 
     pub fn mark_registered(&mut self) {
@@ -1614,91 +1589,6 @@ impl EngineSupervisor {
         self.tx = Some(transaction);
     }
 
-    pub fn on_sock_diag(
-        &mut self,
-        spec: &EngineSpec,
-        poller: &Poller,
-        log: &mut dyn FnMut(&str),
-    ) -> EngineEvent {
-        let Some(mut probe) = self.diag_probe.take() else {
-            return EngineEvent::None;
-        };
-        let Some(EngineTransaction::Waiting {
-            mut child,
-            role,
-            deadline,
-            backoff,
-        }) = self.tx.take()
-        else {
-            self.detach_diag_probe(poller, probe);
-            return EngineEvent::None;
-        };
-
-        if self.cancel_requested {
-            self.detach_diag_probe(poller, probe);
-            cleanup_cancelled_wait_role(&role);
-            self.begin_stop(child, StopNext::Cancelled, poller, log);
-            return EngineEvent::None;
-        }
-        if has_exited(&child.pidfd) {
-            self.detach_diag_probe(poller, probe);
-            return self.finish_waiting_exit(child, role, spec, poller, log);
-        }
-        if Instant::now() >= deadline {
-            self.detach_diag_probe(poller, probe);
-            let verified = child.sockets_verified;
-            self.fail_waiting(child, role, EngineError::NotReady { verified }, poller, log);
-            return EngineEvent::None;
-        }
-
-        match probe.on_readable() {
-            Ok(ProbeStep::Wait) => {
-                self.diag_probe = Some(probe);
-                self.park_waiting(child, role, deadline, backoff);
-                EngineEvent::None
-            }
-            Ok(ProbeStep::Pending { verified, inodes }) => {
-                child.sockets_verified = verified;
-                self.detach_diag_probe(poller, probe);
-                match verify_listener_inodes(&mut child, inodes) {
-                    Ok(Readiness::Ready) => self.promote_ready_child(child, role, poller, log),
-                    Ok(Readiness::Pending { .. }) => {
-                        self.rearm_waiting(child, role, deadline, backoff);
-                        EngineEvent::None
-                    }
-                    Err(error) => {
-                        self.fail_waiting(child, role, error, poller, log);
-                        EngineEvent::None
-                    }
-                }
-            }
-            Ok(ProbeStep::Ready { inodes }) => {
-                self.detach_diag_probe(poller, probe);
-                match verify_listener_inodes(&mut child, inodes.map(Some)) {
-                    Ok(Readiness::Ready) => self.promote_ready_child(child, role, poller, log),
-                    Ok(Readiness::Pending { .. }) => {
-                        self.rearm_waiting(child, role, deadline, backoff);
-                        EngineEvent::None
-                    }
-                    Err(error) => {
-                        self.fail_waiting(child, role, error, poller, log);
-                        EngineEvent::None
-                    }
-                }
-            }
-            Err(error) if dump_retryable(&error) => {
-                self.detach_diag_probe(poller, probe);
-                self.rearm_waiting(child, role, deadline, backoff);
-                EngineEvent::None
-            }
-            Err(error) => {
-                self.detach_diag_probe(poller, probe);
-                self.fail_waiting(child, role, EngineError::Io(error), poller, log);
-                EngineEvent::None
-            }
-        }
-    }
-
     pub fn on_active_pidfd(
         &mut self,
         spec: &EngineSpec,
@@ -1755,7 +1645,6 @@ impl EngineSupervisor {
     /// Cancels any in-flight check/wait/stop and terminates the running child.
     pub fn cancel_work(&mut self, poller: &Poller, log: &mut dyn FnMut(&str)) {
         self.cancel_requested = true;
-        self.drop_diag_probe(poller);
         let Some(transaction) = self.tx.take() else {
             if let Some(role) = self.activation_role.take() {
                 cleanup_cancelled_wait_role(&role);
@@ -1923,55 +1812,46 @@ impl EngineSupervisor {
 
         match verify_process_identity(&mut child, spec) {
             Err(error) => {
+                if has_exited(&child.pidfd) {
+                    return self.finish_waiting_exit(child, role, spec, poller, log);
+                }
                 self.fail_waiting(child, role, EngineError::Io(error), poller, log);
                 return EngineEvent::None;
             }
             Ok(false) => {
-                self.drop_diag_probe(poller);
                 self.rearm_waiting(child, role, deadline, backoff);
                 return EngineEvent::None;
             }
             Ok(true) => {}
         }
 
-        if self.diag_probe.is_some() {
-            self.park_waiting(child, role, deadline, backoff);
-            return EngineEvent::None;
-        }
-
-        match ProbeReady::start(spec.expectations(&child.params)) {
+        let expectations = spec.expectations(&child.params);
+        match find_verified_listeners(
+            child.pid,
+            child.pidfd.as_raw_fd(),
+            &expectations,
+            spec.require_transparent,
+        ) {
             Err(error) => {
-                self.fail_waiting(child, role, EngineError::Io(error), poller, log);
-            }
-            Ok(probe) => {
-                if let Err(error) = poller.add(probe.as_raw_fd(), self.tokens.sock_diag) {
-                    self.fail_waiting(child, role, EngineError::Io(error), poller, log);
-                    return EngineEvent::None;
+                if has_exited(&child.pidfd) {
+                    return self.finish_waiting_exit(child, role, spec, poller, log);
                 }
-                self.diag_probe = Some(probe);
-                self.park_waiting(child, role, deadline, backoff);
+                self.fail_waiting(child, role, EngineError::Io(error), poller, log);
+                EngineEvent::None
             }
+            Ok(scan) => match scan.into_ready() {
+                Ok(sockets) => {
+                    child.sockets_verified = 4;
+                    child.listeners = Some(sockets);
+                    self.promote_ready_child(child, role, poller, log)
+                }
+                Err(verified) => {
+                    child.sockets_verified = verified;
+                    self.rearm_waiting(child, role, deadline, backoff);
+                    EngineEvent::None
+                }
+            },
         }
-        EngineEvent::None
-    }
-
-    fn park_waiting(
-        &mut self,
-        child: EngineChild,
-        role: WaitRole,
-        deadline: Instant,
-        backoff: Duration,
-    ) {
-        let wait = deadline
-            .saturating_duration_since(Instant::now())
-            .max(Duration::from_millis(1));
-        self.tx = Some(EngineTransaction::Waiting {
-            child,
-            role,
-            deadline,
-            backoff,
-        });
-        self.timer.arm(wait);
     }
 
     fn rearm_waiting(
@@ -2020,7 +1900,6 @@ impl EngineSupervisor {
         poller: &Poller,
         log: &mut dyn FnMut(&str),
     ) -> EngineEvent {
-        self.drop_diag_probe(poller);
         self.flush_line(child.pid, log);
         let output_head = drain_output_head(&mut child);
         let exit = terminate(&child, Duration::ZERO).unwrap_or_else(|e| format!("reap-error:{e}"));
@@ -2042,7 +1921,6 @@ impl EngineSupervisor {
         poller: &Poller,
         log: &mut dyn FnMut(&str),
     ) -> EngineEvent {
-        self.drop_diag_probe(poller);
         if let Err(e) = self.retag_child(&child, self.tokens.pidfd, self.tokens.out, poller) {
             let next = match role {
                 WaitRole::Candidate(plan) => StopNext::Recover {
@@ -2059,7 +1937,7 @@ impl EngineSupervisor {
         }
         self.timer.disarm();
         log(&format!(
-            "generation {}: 4/4 sockets verified by pid+inode (pid {}, starttime {})",
+            "generation {}: 4/4 listeners verified via pidfd_getfd (pid {}, starttime {})",
             child.params.generation, child.pid, child.start_time
         ));
         self.child = Some(child);
@@ -2122,12 +2000,14 @@ impl EngineSupervisor {
 
     fn begin_stop(
         &mut self,
-        child: EngineChild,
+        mut child: EngineChild,
         next: StopNext,
         poller: &Poller,
         log: &mut dyn FnMut(&str),
     ) {
-        self.drop_diag_probe(poller);
+        // Release any duplicated listener descriptors immediately so `fluxd`
+        // never keeps sockets/ports alive while the engine is shutting down.
+        child.listeners = None;
         if let Err(e) = self.retag_child(&child, self.tokens.tx_pidfd, self.tokens.tx_out, poller) {
             log(&format!("cannot retag engine supervision fds: {e}"));
         }
@@ -2233,7 +2113,6 @@ impl EngineSupervisor {
     }
 
     fn finish_cancelled(&mut self, poller: &Poller, log: &mut dyn FnMut(&str)) -> EngineEvent {
-        self.drop_diag_probe(poller);
         self.tx = None;
         self.timer.disarm();
         if let Some(child) = self.child.take() {
@@ -2258,16 +2137,6 @@ impl EngineSupervisor {
             recovery_error,
             retryable,
         }
-    }
-
-    fn drop_diag_probe(&mut self, poller: &Poller) {
-        if let Some(probe) = self.diag_probe.take() {
-            self.detach_diag_probe(poller, probe);
-        }
-    }
-
-    fn detach_diag_probe(&self, poller: &Poller, probe: ProbeReady) {
-        let _ = poller.del(probe.as_raw_fd());
     }
 
     fn register_tx_child(&self, child: &EngineChild, poller: &Poller) -> io::Result<()> {

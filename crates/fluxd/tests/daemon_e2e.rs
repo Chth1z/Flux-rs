@@ -27,9 +27,6 @@
 //!     configs never included (exit criterion 5).
 //! 11. `fluxd stop`: daemon exits cleanly, control socket removed, no
 //!     effective file left behind; `status` then fails with a clear message.
-//!
-//! On kernels without `udp_diag` (some sandboxes) the engine cannot verify
-//! its sockets; the run degrades to the daemon-only subset and says so.
 
 #[path = "common/fake_engine.rs"]
 mod fake_engine;
@@ -70,7 +67,6 @@ fn main() {
 mod tests {
     use std::collections::BTreeSet;
     use std::io::Read;
-    use std::net::Ipv4Addr;
     use std::os::unix::process::CommandExt;
     use std::path::{Path, PathBuf};
     use std::process::{Child, Command, Stdio};
@@ -143,13 +139,7 @@ mod tests {
     }
 
     pub fn run_all() {
-        let full = udp_diag_supported();
-        if !full {
-            println!(
-                "daemon_e2e: kernel has no udp_diag handler (sandbox?) — running \
-                 the daemon-only subset; CI runners and devices run the full flow"
-            );
-        }
+        let full = true;
 
         let mut root = std::env::temp_dir();
         root.push(format!("flux-e2e-{}", std::process::id()));
@@ -1477,70 +1467,6 @@ mod tests {
             let mut text = String::new();
             let _ = file.read_to_string(&mut text);
             eprintln!("--- fluxd.log ---\n{text}\n--- end fluxd.log ---");
-        }
-    }
-
-    /// Whether this kernel can enumerate UDP sockets via `NETLINK_SOCK_DIAG`.
-    /// Probed exactly like production does, but through a raw request here to
-    /// avoid pulling the src modules into this test crate as well.
-    fn udp_diag_supported() -> bool {
-        use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-        let probe = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).expect("probe bind");
-        let port = probe.local_addr().unwrap().port();
-
-        // SAFETY: plain socket(2); the fd is immediately owned.
-        let fd = unsafe {
-            libc::socket(
-                libc::AF_NETLINK,
-                libc::SOCK_RAW | libc::SOCK_CLOEXEC,
-                libc::NETLINK_SOCK_DIAG,
-            )
-        };
-        if fd < 0 {
-            return false;
-        }
-        // SAFETY: just returned by the kernel, not owned elsewhere.
-        let sock = unsafe { OwnedFd::from_raw_fd(fd) };
-
-        let mut msg = [0u8; 72];
-        msg[0..4].copy_from_slice(&72u32.to_ne_bytes());
-        msg[4..6].copy_from_slice(&20u16.to_ne_bytes()); // SOCK_DIAG_BY_FAMILY
-        let flags = (libc::NLM_F_REQUEST | libc::NLM_F_DUMP) as u16;
-        msg[6..8].copy_from_slice(&flags.to_ne_bytes());
-        msg[8..12].copy_from_slice(&1u32.to_ne_bytes());
-        msg[16] = libc::AF_INET as u8;
-        msg[17] = libc::IPPROTO_UDP as u8;
-        msg[20..24].copy_from_slice(&u32::MAX.to_ne_bytes());
-        // SAFETY: msg is valid for its length for the duration of the call.
-        let sent = unsafe { libc::send(sock.as_raw_fd(), msg.as_ptr().cast(), msg.len(), 0) };
-        if sent != msg.len() as isize {
-            return false;
-        }
-
-        let mut buf = vec![0u8; 64 * 1024];
-        let mut found = false;
-        loop {
-            // SAFETY: buf is valid for its length for the duration of the call.
-            let n = unsafe { libc::recv(sock.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len(), 0) };
-            if n <= 0 {
-                return false;
-            }
-            let mut offset = 0usize;
-            while offset + 16 <= n as usize {
-                let len = u32::from_ne_bytes(buf[offset..offset + 4].try_into().unwrap()) as usize;
-                let kind = u16::from_ne_bytes(buf[offset + 4..offset + 6].try_into().unwrap());
-                if kind == libc::NLMSG_DONE as u16 || kind == libc::NLMSG_ERROR as u16 {
-                    return found;
-                }
-                if len >= 16 + 6 {
-                    let sport =
-                        u16::from_be_bytes(buf[offset + 20..offset + 22].try_into().unwrap());
-                    if sport == port {
-                        found = true;
-                    }
-                }
-                offset += (len + 3) & !3;
-            }
         }
     }
 }

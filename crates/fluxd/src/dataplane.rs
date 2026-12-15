@@ -22,8 +22,8 @@
 //! after a foreign flush are all that one function.
 //!
 //! One invariant spans transitions: **a flow never changes path mid-life.**
-//! Before capture is withdrawn from anything, the live TCP connections that
-//! would be stranded half-way between the engine and the network are reset.
+//! Before capture is withdrawn from anything, live TCP and connected UDP flows
+//! that would be stranded half-way between the engine and the network are reset.
 
 #![cfg_attr(not(any(target_os = "linux", target_os = "android")), allow(dead_code))]
 
@@ -43,7 +43,7 @@ mod platform {
     use flux_core::admission::{
         self, admits, Family, Network, Observed, Op, Plan, Policy, PortRange, Prefix, Route, Rule,
         UidRange, Uplink, Verdict, ANCHOR, ANSWER_METRIC, DNS_PORT, FLOOR_METRIC,
-        LOOKUP_RULE_PRIORITY, LOOKUP_TABLE, PUBLIC_V4, PUBLIC_V6, TABLE, TCP, UDP,
+        LOOKUP_RULE_PRIORITY, LOOKUP_TABLE, PUBLIC_V4, PUBLIC_V6, TABLE, UDP,
     };
     use flux_core::config::{CaptureConfig, ListMode};
     use flux_core::control_wire::{Counters, UplinkStatus};
@@ -51,6 +51,7 @@ mod platform {
     use flux_core::steer::{self, Slot};
 
     use crate::bpf;
+    use crate::listeners::SYS_PIDFD_GETFD;
     use crate::netlink::{self, sock_diag, DrainResult, EventSocket, Link, Rtnl};
 
     /// A failure with a stable token for `status` and a sentence for a human.
@@ -146,10 +147,16 @@ mod platform {
         anchor: Option<Anchor>,
         policy: Option<Policy>,
         network: Network,
-        /// The class of an interface does not change while it exists, and
-        /// asking nl80211 on every route event would be the one expensive
-        /// step of a sync.
-        classes: BTreeMap<(u32, String), EgressClass>,
+        /// True when a withdrawal was requested (`policy == None`) but the
+        /// kernel could not yet be verified empty of Flux-tagged rules/routes.
+        /// While set, `in_force` stays true and `on_network_event` retries.
+        withdraw_pending: bool,
+        /// Retained selected-UID count while `withdraw_pending` holds so
+        /// `Traffic::of` reports `held` instead of falsely reporting `direct`.
+        withdraw_pending_selected: u32,
+        /// Whether `self_v4`/`self_v6` were populated cleanly on the last sync.
+        /// When false, `RTN_LOCAL` capture routes are withheld fail-closed.
+        addresses_valid: bool,
         /// What the last flow reset reported, if it reported anything.
         reset_note: Option<String>,
         status: DataplaneStatus,
@@ -170,7 +177,9 @@ mod platform {
                 anchor: None,
                 policy: None,
                 network: Network::default(),
-                classes: BTreeMap::new(),
+                withdraw_pending: false,
+                withdraw_pending_selected: 0,
+                addresses_valid: false,
                 reset_note: None,
                 status: DataplaneStatus::default(),
                 capability_ok: false,
@@ -227,6 +236,12 @@ mod platform {
             &self.status
         }
 
+        /// Whether a requested withdrawal has not yet been confirmed empty in
+        /// the kernel (orphan rules or floor routes still pending cleanup).
+        pub fn withdraw_pending(&self) -> bool {
+            self.withdraw_pending
+        }
+
         /// Puts `policy` in force and holds the kernel to it.
         ///
         /// **Decision 1A cold-start guard:** If no policy was previously in
@@ -240,8 +255,10 @@ mod platform {
         /// the proxy is delivered to this device or has no route, even across
         /// transient anchor/network errors.
         pub fn enforce(&mut self, policy: &Policy) -> Result<(), DataplaneError> {
-            let cold_start = self.policy.is_none();
+            let cold_start = self.policy.is_none() && !self.withdraw_pending;
             self.policy = Some(policy.clone());
+            self.withdraw_pending = false;
+            self.withdraw_pending_selected = 0;
             if self.test_bypass {
                 self.project();
                 return Ok(());
@@ -254,47 +271,91 @@ mod platform {
         ///
         /// This is the only way a policy stops being in force while this
         /// process lives. Nothing that goes wrong calls it; only a reason the
-        /// configuration gives does.
+        /// configuration gives does. If the kernel cannot be verified empty of
+        /// Flux-tagged objects yet, `withdraw_pending` stays set so `status`
+        /// keeps reporting `in_force = true` (`held`) instead of lying `direct`.
         pub fn withdraw(&mut self) -> Result<(), DataplaneError> {
+            let previous_selected = self
+                .policy
+                .as_ref()
+                .map_or(self.withdraw_pending_selected, Policy::selected_uid_count);
             self.policy = None;
             if self.test_bypass {
+                self.withdraw_pending = false;
+                self.withdraw_pending_selected = 0;
+                self.addresses_valid = false;
+                self.reset_note = None;
                 self.project();
                 return Ok(());
             }
-            let result = self.reconcile(None);
-            self.anchor = None;
-            self.steer = None;
-            self.network = Network::default();
+            let result = self.finish_withdraw(previous_selected);
             self.project();
             result
         }
 
-        /// Hands the engine's four listeners to the steering program.
+        fn finish_withdraw(&mut self, fallback_selected: u32) -> Result<(), DataplaneError> {
+            let rec = self.reconcile(None);
+            self.anchor = None;
+            self.steer = None;
+            self.network = Network::default();
+            self.addresses_valid = false;
+            match self.rtnl.observed() {
+                Ok(observed) if observed.rules.is_empty() && observed.routes.is_empty() => {
+                    self.withdraw_pending = false;
+                    self.withdraw_pending_selected = 0;
+                    rec
+                }
+                Ok(observed) => {
+                    self.withdraw_pending = true;
+                    let remaining = if observed.rules.is_empty() {
+                        0
+                    } else {
+                        observed
+                            .rules
+                            .iter()
+                            .filter_map(|rule| rule.uids)
+                            .map(|range| range.last.saturating_sub(range.first).saturating_add(1))
+                            .max()
+                            .unwrap_or(fallback_selected.max(1))
+                    };
+                    self.withdraw_pending_selected = remaining;
+                    rec.and_then(|()| {
+                        Err(DataplaneError::new(
+                            "withdraw_incomplete",
+                            format!(
+                                "kernel still holds {} rule(s) and {} route(s) under Flux's tag",
+                                observed.rules.len(),
+                                observed.routes.len()
+                            ),
+                        ))
+                    })
+                }
+                Err(error) => {
+                    self.withdraw_pending = true;
+                    self.withdraw_pending_selected = fallback_selected.max(1);
+                    rec.and_then(|()| Err(DataplaneError::io("admission_dump", error)))
+                }
+            }
+        }
+
+        /// Atomically hands the engine's four pre-verified listener descriptors
+        /// to the steering program's `SOCKMAP` in slot order (`tcp4, udp4, tcp6,
+        /// udp6`), rolling back partial slots on failure.
         ///
-        /// `inodes` are the sockets readiness verified, in slot order. Each is
-        /// taken from the engine by descriptor and proven to be that socket
-        /// before it is registered, so a descriptor number reused in between
-        /// cannot put a different socket in the slot. A registered socket
-        /// leaves its slot by itself when the engine closes it or dies.
+        /// The caller drops its duplicated descriptors right after this call so
+        /// the engine stays the sole owner of its sockets and each slot clears
+        /// itself when the engine closes a socket or exits.
         pub fn register_listeners(
             &mut self,
-            pid: i32,
-            pidfd: RawFd,
-            inodes: [u32; 4],
+            listeners: &[OwnedFd; 4],
         ) -> Result<(), DataplaneError> {
             if self.test_bypass {
                 return Ok(());
             }
             let steer = self.steer.as_ref().ok_or_else(steer_missing)?;
-            for (slot, inode) in Slot::ALL.into_iter().zip(inodes) {
-                let socket = take_socket(pid, pidfd, inode).map_err(|error| {
-                    DataplaneError::io(&format!("listener_take:{}", slot.as_str()), error)
-                })?;
-                steer.register(slot, &socket).map_err(|error| {
-                    DataplaneError::io(&format!("listener_register:{}", slot.as_str()), error)
-                })?;
-            }
-            Ok(())
+            steer.register_all(listeners).map_err(|(slot, error)| {
+                DataplaneError::io(&format!("listener_register:{}", slot.as_str()), error)
+            })
         }
 
         /// Reacts to rtnetlink. Returns whether anything changed.
@@ -310,8 +371,14 @@ mod platform {
                 Ok(DrainResult::Changed | DrainResult::Resync) => true,
                 Err(error) => return Err(DataplaneError::io("rtnetlink_events", error)),
             };
-            if changed && !self.test_bypass && self.policy.is_some() {
-                self.sync_with_cold_guard(false)?;
+            if changed && !self.test_bypass {
+                if self.policy.is_some() {
+                    self.sync_with_cold_guard(false)?;
+                } else if self.withdraw_pending {
+                    let result = self.finish_withdraw(self.withdraw_pending_selected);
+                    self.project();
+                    result?;
+                }
             }
             Ok(changed)
         }
@@ -364,6 +431,7 @@ mod platform {
                 self.steer = None;
                 self.policy = None;
                 self.network = Network::default();
+                self.addresses_valid = false;
                 self.project();
                 return armed;
             }
@@ -381,15 +449,42 @@ mod platform {
                 {
                     Ok(addresses) => {
                         if let Some(steer) = self.steer.as_mut() {
-                            addr_res = steer
-                                .add_addresses(&addresses)
-                                .map_err(|error| DataplaneError::io("self_addresses", error));
+                            addr_res = match steer.add_addresses(&addresses) {
+                                Ok(()) => Ok(()),
+                                Err(error)
+                                    if matches!(
+                                        error.raw_os_error(),
+                                        Some(libc::E2BIG | libc::ENOSPC)
+                                    ) =>
+                                {
+                                    // Hash map hit capacity due to accumulated vanished
+                                    // addresses: prune vanished entries first, then retry.
+                                    steer
+                                        .prune_addresses(&addresses)
+                                        .and_then(|()| steer.add_addresses(&addresses))
+                                        .map_err(|error| {
+                                            DataplaneError::io("self_addresses", error)
+                                        })
+                                }
+                                Err(error) => Err(DataplaneError::io("self_addresses", error)),
+                            };
                         }
                         observed_addresses = Some(addresses);
                     }
                     Err(error) => addr_res = Err(error),
                 }
             }
+
+            if cold_start && addr_res.is_err() {
+                self.anchor = None;
+                self.steer = None;
+                self.policy = None;
+                self.network = Network::default();
+                self.addresses_valid = false;
+                self.project();
+                return addr_res;
+            }
+            self.addresses_valid = self.steer.is_some() && addr_res.is_ok();
 
             let net_res = match self.read_network() {
                 Ok(network) => {
@@ -399,11 +494,18 @@ mod platform {
                 Err(error) => Err(error),
             };
 
-            let anchor = self.anchor.as_ref().map(|anchor| anchor.ifindex);
+            // Never hang RTN_LOCAL capture routes when self_v4/self_v6 could
+            // not be populated completely: withhold the anchor so the C15
+            // RTN_UNREACHABLE floor holds fail-closed instead.
+            let anchor = if self.addresses_valid {
+                self.anchor.as_ref().map(|anchor| anchor.ifindex)
+            } else {
+                None
+            };
             let written = self.reconcile(anchor);
 
             let mut prune_res: Result<(), DataplaneError> = Ok(());
-            if written.is_ok() {
+            if written.is_ok() && self.addresses_valid {
                 if let (Some(steer), Some(addresses)) =
                     (self.steer.as_mut(), observed_addresses.as_deref())
                 {
@@ -458,42 +560,50 @@ mod platform {
                 .observed()
                 .map_err(|error| DataplaneError::io("admission_dump", error))?;
             let ops = admission::transition(&observed, &desired);
-            if ops.iter().any(withdraws) {
-                self.reset_leaving_flows(&observed, &desired);
+            let had_withdrawal = ops.iter().any(withdraws);
+            let mut reset_report = sock_diag::DestroyReport::default();
+            let mut reset_error: Option<io::Error> = None;
+            if had_withdrawal {
+                match reset_leaving_flows(&observed, &desired) {
+                    Ok(report) => reset_report.merge(report),
+                    Err(error) => reset_error = Some(error),
+                }
+            } else {
+                self.reset_note = None;
             }
             let mut refused = None;
+            let mut apply_err = None;
             for op in ops {
                 match self.rtnl.apply(op) {
                     Ok(()) => {}
                     Err(error) if captures(&op) => {
                         refused.get_or_insert(DataplaneError::io(op_name(&op), error));
                     }
-                    Err(error) => return Err(DataplaneError::io(op_name(&op), error)),
+                    Err(error) => {
+                        apply_err = Some(DataplaneError::io(op_name(&op), error));
+                        break;
+                    }
                 }
             }
+            if had_withdrawal {
+                if apply_err.is_none() {
+                    // Post-apply sweep closes the race where an app reconnected
+                    // during a multi-op FIB rewrite before its route changed.
+                    match reset_leaving_flows(&observed, &desired) {
+                        Ok(report) => reset_report.merge(report),
+                        Err(error) => {
+                            if reset_error.is_none() {
+                                reset_error = Some(error);
+                            }
+                        }
+                    }
+                }
+                self.reset_note = format_reset_note(reset_report, reset_error);
+            }
+            if let Some(error) = apply_err {
+                return Err(error);
+            }
             refused.map_or(Ok(()), Err)
-        }
-
-        /// Resets live TCP that `observed` delivers to the engine and
-        /// `desired` would not. Best effort: a failure is a warning, because
-        /// the alternative to resetting a flow is only that it breaks later.
-        fn reset_leaving_flows(&mut self, observed: &Observed, desired: &Plan) {
-            let after = desired.observed();
-            let leaving = |uid: u32, destination: IpAddr, port: u16| {
-                observed.admits(uid, TCP, port, destination)
-                    && !after.admits(uid, TCP, port, destination)
-            };
-            self.reset_note = match sock_diag::destroy_tcp_where(leaving) {
-                Ok(report) if report.destroyed + report.already_gone > 0 => Some(format!(
-                    "sock_destroy: destroyed={} gone={}",
-                    report.destroyed, report.already_gone
-                )),
-                Ok(_) => None,
-                Err(error) if sock_diag::dump_retryable(&error) => Some(
-                    "sock_destroy_incomplete: live TCP leaving the proxy was not reset".to_string(),
-                ),
-                Err(error) => Some(format!("sock_destroy_failed:{error}")),
-            };
         }
 
         /// Asks the kernel how uid 0 — the engine — would reach a public
@@ -513,13 +623,16 @@ mod platform {
                 .rtnl
                 .links()
                 .map_err(|error| DataplaneError::io("link_dump", error))?;
+            // Query nl80211 fresh per network change instead of caching forever
+            // so a transient dump interruption can never poison [capture] wifi.
+            let iftypes = wireless_iftypes();
             let mut network = Network::default();
             if let Some(netlink::Egress {
                 ifindex,
                 source: IpAddr::V4(source),
             }) = v4
             {
-                let (ifname, class) = self.classify(ifindex, &links);
+                let (ifname, class) = classify_uplink(ifindex, &links, &iftypes);
                 network.v4 = Some(Uplink {
                     source,
                     ifindex,
@@ -532,7 +645,7 @@ mod platform {
                 source: IpAddr::V6(source),
             }) = v6
             {
-                let (ifname, class) = self.classify(ifindex, &links);
+                let (ifname, class) = classify_uplink(ifindex, &links, &iftypes);
                 network.v6 = Some(Uplink {
                     source,
                     ifindex,
@@ -541,29 +654,6 @@ mod platform {
                 });
             }
             Ok(network)
-        }
-
-        /// Name and class of the interface `ifindex`. A CLAT interface is
-        /// classified as the interface it translates for.
-        fn classify(&mut self, ifindex: u32, links: &[Link]) -> (String, EgressClass) {
-            let Some(link) = links.iter().find(|link| link.ifindex == ifindex) else {
-                return (format!("if{ifindex}"), EgressClass::Other);
-            };
-            let (subject, name, kind) = match egress::clat_base(&link.name) {
-                Some(base) => match links.iter().find(|other| other.name == base) {
-                    Some(parent) => (parent.ifindex, parent.name.as_str(), parent.kind.as_deref()),
-                    None => (link.ifindex, base, link.kind.as_deref()),
-                },
-                None => (link.ifindex, link.name.as_str(), link.kind.as_deref()),
-            };
-            let class = *self
-                .classes
-                .entry((subject, name.to_string()))
-                .or_insert_with(|| {
-                    let iftype = wireless_iftypes().get(&subject).copied();
-                    egress::classify(name, kind, iftype)
-                });
-            (link.name.clone(), class)
         }
 
         /// Rebuilds `status` from the state it describes.
@@ -602,18 +692,24 @@ mod platform {
                     ));
                 }
             }
+            if self.withdraw_pending {
+                warnings.push(
+                    "withdraw_pending: kernel rules or floor routes could not be cleared yet; retrying"
+                        .to_string(),
+                );
+            }
             warnings.extend(self.reset_note.clone());
 
             self.status = DataplaneStatus {
-                in_force: policy.is_some(),
+                in_force: policy.is_some() || self.withdraw_pending,
                 // The daemon E2E has no kernel to arm; there a policy in
                 // force stands for one.
                 armed: if self.test_bypass {
                     policy.is_some()
                 } else {
-                    self.steer.is_some() && self.anchor.is_some()
+                    self.steer.is_some() && self.anchor.is_some() && self.addresses_valid
                 },
-                selected: policy.map_or(0, Policy::selected_uid_count),
+                selected: policy.map_or(self.withdraw_pending_selected, Policy::selected_uid_count),
                 uid_ranges: policy.map_or(0, Policy::uid_range_count),
                 cidr_mode: policy.map_or(ListMode::Blacklist, |policy| policy.cidr_mode),
                 cidrs_v4: policy.map_or(0, |policy| policy.cidrs_v4.len() as u32),
@@ -691,6 +787,64 @@ mod platform {
 
     fn steer_missing() -> DataplaneError {
         DataplaneError::new("steer_not_loaded", "the steering program is not attached")
+    }
+
+    /// Resets live TCP and connected UDP flows that `observed` delivers to the
+    /// engine and `desired` would not.
+    fn reset_leaving_flows(
+        observed: &Observed,
+        desired: &Plan,
+    ) -> io::Result<sock_diag::DestroyReport> {
+        let after = desired.observed();
+        let leaving = |uid: u32, protocol: u8, destination: IpAddr, port: u16| {
+            observed.admits(uid, protocol, port, destination)
+                && !after.admits(uid, protocol, port, destination)
+        };
+        sock_diag::destroy_flows_where(leaving)
+    }
+
+    fn format_reset_note(
+        report: sock_diag::DestroyReport,
+        error: Option<io::Error>,
+    ) -> Option<String> {
+        if let Some(error) = error {
+            if sock_diag::dump_retryable(&error) {
+                return Some(
+                    "sock_destroy_incomplete: live flows leaving the proxy were not all reset"
+                        .to_string(),
+                );
+            }
+            return Some(format!("sock_destroy_failed:{error}"));
+        }
+        if report.destroyed + report.already_gone > 0 {
+            Some(format!(
+                "sock_destroy: destroyed={} gone={}",
+                report.destroyed, report.already_gone
+            ))
+        } else {
+            None
+        }
+    }
+
+    /// Name and class of the interface `ifindex`. A CLAT interface is
+    /// classified as the interface it translates for.
+    fn classify_uplink(
+        ifindex: u32,
+        links: &[Link],
+        iftypes: &BTreeMap<u32, u32>,
+    ) -> (String, EgressClass) {
+        let Some(link) = links.iter().find(|link| link.ifindex == ifindex) else {
+            return (format!("if{ifindex}"), EgressClass::Other);
+        };
+        let (subject, name, kind) = match egress::clat_base(&link.name) {
+            Some(base) => match links.iter().find(|other| other.name == base) {
+                Some(parent) => (parent.ifindex, parent.name.as_str(), parent.kind.as_deref()),
+                None => (link.ifindex, base, link.kind.as_deref()),
+            },
+            None => (link.ifindex, link.name.as_str(), link.kind.as_deref()),
+        };
+        let iftype = iftypes.get(&subject).copied();
+        (link.name.clone(), egress::classify(name, kind, iftype))
     }
 
     /// Whether a write can take capture away from a flow.
@@ -944,6 +1098,20 @@ mod platform {
                 &(slot as u32).to_ne_bytes(),
                 &(socket.as_raw_fd() as u64).to_ne_bytes(),
             )
+        }
+
+        /// Registers all four pre-verified listener descriptors, rolling back
+        /// earlier slots if a later slot update fails.
+        fn register_all(&self, sockets: &[OwnedFd; 4]) -> Result<(), (Slot, io::Error)> {
+            for (idx, (slot, socket)) in Slot::ALL.into_iter().zip(sockets.iter()).enumerate() {
+                if let Err(error) = self.register(slot, socket) {
+                    for rollback in &Slot::ALL[..idx] {
+                        let _ = self.listeners.delete(&(*rollback as u32).to_ne_bytes());
+                    }
+                    return Err((slot, error));
+                }
+            }
+            Ok(())
         }
 
         fn counters(&self) -> io::Result<Counters> {
@@ -1284,51 +1452,15 @@ mod platform {
 
         drop(dup);
         drop(pidfd);
+        // Write an explicit release byte instead of relying on pipe EOF: in a
+        // multi-threaded process, a concurrent `fork()` on another thread can
+        // inherit `hold_write` and prevent EOF (ABBA pipe deadlock).
+        let release: u8 = 1;
+        // SAFETY: `hold_write` is a live pipe write end and `release` is 1 byte.
+        let _ = unsafe { libc::write(hold_write.as_raw_fd(), (&release as *const u8).cast(), 1) };
         drop(hold_write);
         reaper.wait();
         Ok(())
-    }
-
-    /// `pidfd_getfd(2)`. The number is the same on every architecture Flux
-    /// builds for, and not every libc names it.
-    const SYS_PIDFD_GETFD: libc::c_long = 438;
-
-    /// Duplicates the engine's socket with inode `inode` into this process.
-    fn take_socket(pid: i32, pidfd: RawFd, inode: u32) -> io::Result<OwnedFd> {
-        let wanted = format!("socket:[{inode}]");
-        for entry in fs::read_dir(format!("/proc/{pid}/fd"))? {
-            let entry = entry?;
-            let Ok(target) = fs::read_link(entry.path()) else {
-                continue;
-            };
-            if target.as_os_str() != wanted.as_str() {
-                continue;
-            }
-            let Some(number) = entry
-                .file_name()
-                .to_str()
-                .and_then(|name| name.parse::<i32>().ok())
-            else {
-                continue;
-            };
-            // SAFETY: raw pidfd_getfd(2); a non-negative result is a new
-            // descriptor in this process that nothing else owns.
-            let raw = unsafe { libc::syscall(SYS_PIDFD_GETFD, pidfd, number, 0u32) };
-            if raw < 0 {
-                return Err(io::Error::last_os_error());
-            }
-            // SAFETY: see above.
-            let socket = unsafe { OwnedFd::from_raw_fd(raw as RawFd) };
-            // The engine may have closed and reused that number since the
-            // directory was read. The inode is the identity.
-            if socket_inode(&socket)? == u64::from(inode) {
-                return Ok(socket);
-            }
-        }
-        Err(io::Error::new(
-            io::ErrorKind::NotFound,
-            format!("the engine holds no descriptor for socket inode {inode}"),
-        ))
     }
 
     fn socket_inode(socket: &OwnedFd) -> io::Result<u64> {
@@ -1380,7 +1512,7 @@ mod platform {
     #[cfg(test)]
     mod tests {
         use super::*;
-        use flux_core::admission::RULE_PRIORITY;
+        use flux_core::admission::{RULE_PRIORITY, TCP};
 
         #[test]
         fn only_writes_that_can_strand_a_flow_ask_for_a_reset() {

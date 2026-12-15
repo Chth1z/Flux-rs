@@ -136,18 +136,28 @@ impl GenlSocket {
     }
 
     /// Takes the authoritative interface snapshot after multicast is joined.
+    /// Retries boundedly when the kernel marks the dump interrupted
+    /// (`NLM_F_DUMP_INTR`) during concurrent wireless link/station changes.
     pub fn dump_interfaces(&mut self, family: u16) -> io::Result<Vec<WirelessInterface>> {
-        let seq = self.socket.next_seq();
+        const DUMP_ATTEMPTS: usize = 8;
         let header = GenlMsgHdr {
             cmd: NL80211_CMD_GET_INTERFACE,
             version: 1,
             reserved: 0,
         };
-        let request =
-            MessageBuilder::new(family, NLM_F_REQUEST | NLM_F_DUMP, seq, as_bytes(&header))
-                .finish();
-        self.socket
-            .dump(request, seq)?
+        let mut attempts_left = DUMP_ATTEMPTS;
+        let messages = loop {
+            let seq = self.socket.next_seq();
+            let request =
+                MessageBuilder::new(family, NLM_F_REQUEST | NLM_F_DUMP, seq, as_bytes(&header))
+                    .finish();
+            attempts_left -= 1;
+            match self.socket.dump(request, seq) {
+                Err(error) if error.kind() == io::ErrorKind::Interrupted && attempts_left > 0 => {}
+                result => break result?,
+            }
+        };
+        messages
             .into_iter()
             .map(|message| {
                 if message.kind != family {

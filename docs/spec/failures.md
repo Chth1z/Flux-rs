@@ -63,11 +63,10 @@ traffic.
 | Subscription content yields zero non-infrastructure outbounds | count after refinement (§28.4) | Refuse the candidate, keep the current generation (cold start with no prior cache: **Direct**) | `"subscription_empty"` — an error page can be valid JSON and can pass `check` while containing no node |
 | `sing-box check` fails | Child exit code + stderr | Cold start (never armed): `Inactive`, **Direct**; hot update: retain the current generation | `"engine_check_failed"` + first several lines of stderr |
 | Engine fails to start (after policy has been armed) | pidfd becomes readable immediately | Retry with backoff (1/2/4/8/30 s); **held** meanwhile | `"engine_exited:code=1"` |
-| The 4 sockets do not appear before the deadline (after policy has been armed) | Timed-out SOCK_DIAG ProbeReady with backoff | Stop the candidate; `Inactive`, **held**; the engine transaction's recovery and backoff apply (§9.4) | `"engine_not_ready:2/4 sockets"` |
-| SOCK_DIAG dump is incomplete (`NLMSG_DONE` missing, `NLM_F_DUMP_INTR`, truncated) | Completeness gate; retry until the readiness deadline | Do **not** treat as absent; disable and stop remain serviceable between datagrams | still Waiting, then `"engine_not_ready"` if the deadline expires |
-| Socket inode does not belong to the candidate pid | Cross-check `/proc/<pid>/fd` | Stop the candidate; `Inactive` | `"engine_socket_owner_mismatch"` |
-| A verified listener cannot be taken from the engine | `pidfd_getfd` fails, or no descriptor of the engine has that inode any more | Stop the candidate; recovery and backoff as for any engine failure | `"listener_take:<slot>:<errno>"` |
-| A listener is refused by its slot | errno from the SOCKMAP update | the same | `"listener_register:<slot>:<errno>"` |
+| The 4 sockets do not appear (or lack `SO_ACCEPTCONN` / `IP_TRANSPARENT`) before the deadline (after policy has been armed) | Bounded `/proc/<pid>/fd` + `pidfd_getfd` + `getsockopt` backoff (§9.5) | Stop the candidate; `Inactive`, **held**; the engine transaction's recovery and backoff apply (§9.4) | `"engine_not_ready:2/4 sockets"` |
+| A verified listener cannot be taken from the engine (`pidfd_getfd` denied or failed) | `pidfd_getfd(2)` / `/proc/<pid>/fd` inspection | Stop the candidate; recovery and backoff as for any engine failure | `"engine_io_error"` / `"listener_take"` |
+| A listener is refused by its slot | errno from the SOCKMAP update (earlier slots rolled back) | the same | `"listener_register:<slot>:<errno>"` |
+| Withdrawal cannot yet clear every Flux-tagged rule or floor route | Post-withdraw `rtnl.observed()` check | Keep `in_force = true`, `traffic = held`, warn `withdraw_pending`, and retry on rtnetlink / debounce until kernel is verified empty | `"withdraw_incomplete"` |
 
 ## 23.2 Runtime: already active
 
@@ -208,9 +207,10 @@ There is no per-interface array. `status` reports the engine's uplink per family
 | Isolated capability probe fell back because `unshare(CLONE_NEWNET)` was denied | `"probe_unshare_denied: isolated netns capability probe was denied; fell back to unattached checks"` (§12.5) |
 | `[capture]` wifi and cellular are both false | `"capture_all_off: [capture] wifi and cellular are both false; selected apps are never proxied"` |
 | `[cidr]` is a blacklist that does not cover all of private address space, and the engine configuration has no `ip_is_private` rule | `"private_follows_final: private address space is not listed as direct in [cidr] and template.json has no ip_is_private rule; a selected app's local-network traffic follows the engine's final outbound"` (§11.2.3) |
-| Live TCP was reset because capture was withdrawn from it | `"sock_destroy: destroyed=2 gone=0"` |
-| A complete TCP `SOCK_DIAG` dump could not be assembled before a withdrawal | `"sock_destroy_incomplete: live TCP leaving the proxy was not reset"` |
+| Live TCP or connected UDP was reset because capture was withdrawn from it | `"sock_destroy: destroyed=2 gone=0"` |
+| A complete `SOCK_DIAG` dump could not be assembled when withdrawing capture | `"sock_destroy_incomplete: live flows leaving the proxy were not all reset"` |
 | `SOCK_DESTROY` itself failed after a complete dump | `"sock_destroy_failed:<error>"` |
+| Withdrawal left Flux-tagged kernel rules or floor routes pending cleanup | `"withdraw_pending: kernel rules or floor routes could not be cleared yet; retrying"` |
 | `[ssid]` has entries but `nl80211` is unavailable or the interface dump failed | `"ssid_unreadable: Wi-Fi state cannot be read; the [ssid] list is not applied"` (§29.5 — activation is not blocked) |
 | The `[ssid]` dimension is holding Flux inactive | `"ssid_paused: the connected Wi-Fi network is excluded by [ssid]; Flux resumes when it changes"` |
 | `fluxd check` was not run as root | `"kernel_unchecked: the data plane can only be probed as root"` |

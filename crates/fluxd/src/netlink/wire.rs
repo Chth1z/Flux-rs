@@ -23,6 +23,9 @@ pub(crate) const NLM_F_CREATE: u16 = 0x0400;
 
 const NLA_F_NESTED: u16 = 1 << 15;
 const NLA_TYPE_MASK: u16 = !(NLA_F_NESTED | (1 << 14));
+#[cfg(any(target_os = "linux", target_os = "android"))]
+const INITIAL_RECV_BUF: usize = 32 * 1024;
+#[cfg(any(target_os = "linux", target_os = "android"))]
 const MAX_DATAGRAM: usize = 1024 * 1024;
 /// Level-triggered drain budget. Exhaustion is treated as overrun so the
 /// reactor returns to epoll with a resync dirty bit (rc.3 R08).
@@ -345,6 +348,7 @@ pub(crate) struct RequestSocket {
     seq: u32,
     nonblocking: bool,
     pending: Vec<RawMessage>,
+    recv_buf: Vec<u8>,
 }
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -386,6 +390,7 @@ impl RequestSocket {
             seq: 0,
             nonblocking,
             pending: Vec::new(),
+            recv_buf: vec![0u8; INITIAL_RECV_BUF],
         })
     }
 
@@ -457,10 +462,11 @@ impl RequestSocket {
 
     pub fn dump(&mut self, request: Vec<u8>, seq: u32) -> io::Result<Vec<RawMessage>> {
         self.send(&request)?;
-        let mut out = Vec::new();
+        let mut acc = DumpAcc::default();
         loop {
-            match feed_dump(out, &self.recv(seq)?, false)? {
-                DumpFeed::NeedMore(next) => out = next,
+            let messages = self.recv(seq)?;
+            match feed_dump(acc, &messages, false)? {
+                DumpFeed::NeedMore(next) => acc = next,
                 DumpFeed::Complete(done) => return Ok(done),
             }
         }
@@ -522,14 +528,12 @@ impl RequestSocket {
     }
 
     fn recv_matching(&mut self, seq: u32) -> io::Result<Vec<RawMessage>> {
-        let mut bytes = vec![0u8; MAX_DATAGRAM];
-        let (read, truncated) = recv_datagram(self.fd.as_raw_fd(), &mut bytes)?;
+        let (read, truncated) = recv_datagram_into(self.fd.as_raw_fd(), &mut self.recv_buf)?;
         if truncated {
             return Err(dump_truncated());
         }
-        bytes.truncate(read);
         let mut matching = Vec::new();
-        for message in parse_datagram(&bytes)? {
+        for message in parse_datagram(&self.recv_buf[..read])? {
             if message.seq != seq {
                 if self.nonblocking {
                     self.pending.push(message);
@@ -550,7 +554,7 @@ impl RequestSocket {
     pub fn drain_messages(&mut self) -> io::Result<(Vec<RawMessage>, bool)> {
         debug_assert!(self.nonblocking);
         let mut pending = std::mem::take(&mut self.pending);
-        let (mut received, resync) = drain_messages(self.fd.as_raw_fd())?;
+        let (mut received, resync) = drain_messages(self.fd.as_raw_fd(), &mut self.recv_buf)?;
         pending.append(&mut received);
         Ok((pending, resync))
     }
@@ -615,11 +619,10 @@ impl NonblockingSocket {
 }
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
-fn drain_messages(fd: RawFd) -> io::Result<(Vec<RawMessage>, bool)> {
+fn drain_messages(fd: RawFd, buf: &mut Vec<u8>) -> io::Result<(Vec<RawMessage>, bool)> {
     let mut messages = Vec::new();
     loop {
-        let mut bytes = vec![0u8; MAX_DATAGRAM];
-        let (read, truncated) = match recv_datagram(fd, &mut bytes) {
+        let (read, truncated) = match recv_datagram_into(fd, buf) {
             Ok(pair) => pair,
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
                 return Ok((messages, false));
@@ -632,8 +635,7 @@ fn drain_messages(fd: RawFd) -> io::Result<(Vec<RawMessage>, bool)> {
         if truncated {
             return Ok((Vec::new(), true));
         }
-        bytes.truncate(read);
-        for message in parse_datagram(&bytes)? {
+        for message in parse_datagram(&buf[..read])? {
             if message.kind == NLMSG_OVERRUN {
                 return Ok((Vec::new(), true));
             }
@@ -671,26 +673,68 @@ fn wait_fd(fd: RawFd, events: libc::c_short) -> io::Result<()> {
     }
 }
 
+/// One datagram via `MSG_PEEK | MSG_TRUNC` sizing + `recvmsg` so `buf` is
+/// reused across calls without allocating 1 MiB per datagram, while still
+/// growing up to [`MAX_DATAGRAM`] and consuming oversized datagrams cleanly
+/// (blueprint §8.9.8).
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn recv_datagram_into(fd: RawFd, buf: &mut Vec<u8>) -> io::Result<(usize, bool)> {
+    let peek = loop {
+        // SAFETY: zero-length buffer with MSG_PEEK | MSG_TRUNC asks the kernel
+        // for the full size of the next netlink datagram without copying or
+        // consuming it.
+        let n = unsafe {
+            libc::recv(
+                fd,
+                std::ptr::null_mut(),
+                0,
+                libc::MSG_PEEK | libc::MSG_TRUNC,
+            )
+        };
+        if n >= 0 {
+            break n as usize;
+        }
+        let error = io::Error::last_os_error();
+        if error.kind() != io::ErrorKind::Interrupted {
+            return Err(error);
+        }
+    };
+    let needed = peek.min(MAX_DATAGRAM);
+    if needed > buf.len() {
+        let grown = needed
+            .checked_next_power_of_two()
+            .unwrap_or(MAX_DATAGRAM)
+            .min(MAX_DATAGRAM);
+        buf.resize(grown, 0);
+    }
+    recv_datagram(fd, buf)
+}
+
 /// One datagram via `recvmsg` so `MSG_TRUNC` is visible (blueprint §8.9.8).
 #[cfg(any(target_os = "linux", target_os = "android"))]
 fn recv_datagram(fd: RawFd, bytes: &mut [u8]) -> io::Result<(usize, bool)> {
-    let mut iov = libc::iovec {
-        iov_base: bytes.as_mut_ptr().cast(),
-        iov_len: bytes.len(),
-    };
-    // SAFETY: `msghdr` is a C struct of integer and pointer fields. A
-    // zeroed instance is an empty message; we fill `msg_iov` before the call.
-    let mut msg = unsafe { std::mem::zeroed::<libc::msghdr>() };
-    msg.msg_iov = &mut iov;
-    msg.msg_iovlen = 1;
-    // SAFETY: `msg` points at one iovec covering `bytes`; the kernel writes
-    // at most `bytes.len()` and reports truncation in `msg_flags`.
-    let read = unsafe { libc::recvmsg(fd, &mut msg, 0) };
-    if read < 0 {
-        return Err(io::Error::last_os_error());
+    loop {
+        let mut iov = libc::iovec {
+            iov_base: bytes.as_mut_ptr().cast(),
+            iov_len: bytes.len(),
+        };
+        // SAFETY: `msghdr` is a C struct of integer and pointer fields. A
+        // zeroed instance is an empty message; we fill `msg_iov` before the call.
+        let mut msg = unsafe { std::mem::zeroed::<libc::msghdr>() };
+        msg.msg_iov = &mut iov;
+        msg.msg_iovlen = 1;
+        // SAFETY: `msg` points at one iovec covering `bytes`; the kernel writes
+        // at most `bytes.len()` and reports truncation in `msg_flags`.
+        let read = unsafe { libc::recvmsg(fd, &mut msg, 0) };
+        if read >= 0 {
+            let truncated = msg.msg_flags & libc::MSG_TRUNC != 0;
+            return Ok((read as usize, truncated));
+        }
+        let error = io::Error::last_os_error();
+        if error.kind() != io::ErrorKind::Interrupted {
+            return Err(error);
+        }
     }
-    let truncated = msg.msg_flags & libc::MSG_TRUNC != 0;
-    Ok((read as usize, truncated))
 }
 
 fn parse_datagram(bytes: &[u8]) -> io::Result<Vec<RawMessage>> {
@@ -756,16 +800,29 @@ fn parse_done_status(payload: &[u8]) -> i32 {
     }
 }
 
+/// Accumulator for one incremental netlink dump.
+///
+/// When the kernel sets `NLM_F_DUMP_INTR` mid-dump, `nlk->cb_running` stays
+/// true until `NLMSG_DONE` is read; returning early would wedge subsequent
+/// dumps on the same socket with `-EBUSY`. We instead record `interrupted`,
+/// discard tainted items, and keep draining until `NLMSG_DONE` finishes the
+/// kernel callback before surfacing `ErrorKind::Interrupted`.
+#[derive(Debug, Default)]
+pub(crate) struct DumpAcc {
+    pub items: Vec<RawMessage>,
+    pub interrupted: bool,
+}
+
 /// Incremental dump assembly. A datagram without `NLMSG_DONE` is not a
-/// successful empty dump: "not seen" is not "absent" (blueprint §8.9.8, §9.5).
+/// successful empty dump: "not seen" is not "absent" (blueprint §8.9.8).
 #[derive(Debug)]
 pub(crate) enum DumpFeed {
-    NeedMore(Vec<RawMessage>),
+    NeedMore(DumpAcc),
     Complete(Vec<RawMessage>),
 }
 
 pub(crate) fn feed_dump(
-    mut items: Vec<RawMessage>,
+    mut acc: DumpAcc,
     messages: &[RawMessage],
     truncated: bool,
 ) -> io::Result<DumpFeed> {
@@ -774,28 +831,35 @@ pub(crate) fn feed_dump(
     }
     for message in messages {
         match message.kind {
-            NLMSG_DONE => return finish_dump(items, message, false).map(DumpFeed::Complete),
+            NLMSG_DONE => {
+                return finish_dump(acc.items, message, acc.interrupted, false)
+                    .map(DumpFeed::Complete);
+            }
             NLMSG_ERROR => parse_ack(&message.payload)?,
             NLMSG_OVERRUN => return Err(overrun()),
             NLMSG_NOOP => {}
             _ => {
                 if message.flags & NLM_F_DUMP_INTR != 0 {
-                    return Err(dump_interrupted());
+                    acc.interrupted = true;
+                    acc.items.clear();
+                } else if !acc.interrupted {
+                    acc.items.push(message.clone());
                 }
-                items.push(message.clone());
             }
         }
     }
-    Ok(DumpFeed::NeedMore(items))
+    Ok(DumpFeed::NeedMore(acc))
 }
 
 fn finish_dump(
     items: Vec<RawMessage>,
     done: &RawMessage,
+    prior_interrupted: bool,
     truncated: bool,
 ) -> io::Result<Vec<RawMessage>> {
-    let interrupted =
-        done.flags & NLM_F_DUMP_INTR != 0 || items.iter().any(|m| m.flags & NLM_F_DUMP_INTR != 0);
+    let interrupted = prior_interrupted
+        || done.flags & NLM_F_DUMP_INTR != 0
+        || items.iter().any(|m| m.flags & NLM_F_DUMP_INTR != 0);
     let done_status = parse_done_status(&done.payload);
     flux_core::snapshot::TrustedSnapshot::try_from_parts(
         items,
@@ -825,13 +889,6 @@ fn finish_dump(
 
 fn overrun() -> io::Error {
     io::Error::other("netlink dump overrun; a full resynchronization is required")
-}
-
-fn dump_interrupted() -> io::Error {
-    io::Error::new(
-        io::ErrorKind::Interrupted,
-        "netlink dump interrupted (NLM_F_DUMP_INTR)",
-    )
 }
 
 fn dump_truncated() -> io::Error {
@@ -897,25 +954,27 @@ mod tests {
 
     #[test]
     fn dump_done_zero_is_complete() {
-        let out = finish_dump(Vec::new(), &done_message(0, 0), false).unwrap();
+        let out = finish_dump(Vec::new(), &done_message(0, 0), false, false).unwrap();
         assert!(out.is_empty());
     }
 
     #[test]
     fn dump_done_negative_is_incomplete() {
-        let error = finish_dump(Vec::new(), &done_message(0, -2), false).unwrap_err();
+        let error = finish_dump(Vec::new(), &done_message(0, -2), false, false).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::InvalidData);
         assert!(error.to_string().contains("done_status=-2"));
     }
 
     #[test]
     fn dump_intr_flag_is_incomplete() {
-        let error = finish_dump(Vec::new(), &done_message(NLM_F_DUMP_INTR, 0), false).unwrap_err();
+        let error =
+            finish_dump(Vec::new(), &done_message(NLM_F_DUMP_INTR, 0), false, false).unwrap_err();
         assert!(error.to_string().contains("interrupted=true"));
         // Interrupted and nothing else: worth reading again.
         assert_eq!(error.kind(), io::ErrorKind::Interrupted);
         // Interrupted and failed: not.
-        let error = finish_dump(Vec::new(), &done_message(NLM_F_DUMP_INTR, -2), false).unwrap_err();
+        let error =
+            finish_dump(Vec::new(), &done_message(NLM_F_DUMP_INTR, -2), false, false).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::InvalidData);
     }
 
@@ -928,13 +987,13 @@ mod tests {
             pid: 0,
             payload: Vec::new(),
         };
-        let error = finish_dump(vec![item], &done_message(0, 0), false).unwrap_err();
+        let error = finish_dump(vec![item], &done_message(0, 0), false, false).unwrap_err();
         assert!(error.to_string().contains("interrupted=true"));
     }
 
     #[test]
     fn dump_truncation_is_incomplete() {
-        let error = finish_dump(Vec::new(), &done_message(0, 0), true).unwrap_err();
+        let error = finish_dump(Vec::new(), &done_message(0, 0), false, true).unwrap_err();
         assert!(error.to_string().contains("truncated=true"));
     }
 
@@ -951,16 +1010,22 @@ mod tests {
     #[test]
     fn dump_without_done_is_need_more_not_complete() {
         let item = data_message(16);
-        match feed_dump(Vec::new(), &[item], false).unwrap() {
-            DumpFeed::NeedMore(items) => assert_eq!(items.len(), 1),
+        match feed_dump(DumpAcc::default(), &[item], false).unwrap() {
+            DumpFeed::NeedMore(acc) => {
+                assert_eq!(acc.items.len(), 1);
+                assert!(!acc.interrupted);
+            }
             DumpFeed::Complete(_) => panic!("a dump without NLMSG_DONE is not complete"),
         }
     }
 
     #[test]
     fn empty_datagram_is_need_more_not_absence() {
-        match feed_dump(Vec::new(), &[], false).unwrap() {
-            DumpFeed::NeedMore(items) => assert!(items.is_empty()),
+        match feed_dump(DumpAcc::default(), &[], false).unwrap() {
+            DumpFeed::NeedMore(acc) => {
+                assert!(acc.items.is_empty());
+                assert!(!acc.interrupted);
+            }
             DumpFeed::Complete(_) => panic!("silence is not a complete dump"),
         }
     }
@@ -968,9 +1033,38 @@ mod tests {
     #[test]
     fn dump_done_after_items_is_complete() {
         let item = data_message(16);
-        match feed_dump(vec![item], &[done_message(0, 0)], false).unwrap() {
+        let acc = DumpAcc {
+            items: vec![item],
+            interrupted: false,
+        };
+        match feed_dump(acc, &[done_message(0, 0)], false).unwrap() {
             DumpFeed::Complete(items) => assert_eq!(items.len(), 1),
             DumpFeed::NeedMore(_) => panic!("NLMSG_DONE must complete a clean dump"),
         }
+    }
+
+    #[test]
+    fn dump_intr_mid_stream_drains_until_done_before_returning_interrupted() {
+        let first = data_message(16);
+        let mut tainted = data_message(16);
+        tainted.flags = NLM_F_DUMP_INTR;
+        let trailing = data_message(16);
+
+        let acc = match feed_dump(DumpAcc::default(), &[first], false).unwrap() {
+            DumpFeed::NeedMore(acc) => acc,
+            DumpFeed::Complete(_) => panic!("not done yet"),
+        };
+        // Seeing NLM_F_DUMP_INTR mid-dump must NOT abort before NLMSG_DONE;
+        // it clears buffered items and keeps draining so the kernel clears cb_running.
+        let acc = match feed_dump(acc, &[tainted, trailing], false).unwrap() {
+            DumpFeed::NeedMore(acc) => acc,
+            DumpFeed::Complete(_) => panic!("still awaiting NLMSG_DONE"),
+        };
+        assert!(acc.interrupted);
+        assert!(acc.items.is_empty());
+
+        let err = feed_dump(acc, &[done_message(0, 0)], false).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::Interrupted);
+        assert!(err.to_string().contains("interrupted=true"));
     }
 }

@@ -32,6 +32,8 @@
 mod bpf;
 #[path = "../src/dataplane.rs"]
 mod dataplane;
+#[path = "../src/listeners.rs"]
+mod listeners;
 #[path = "../src/netlink/mod.rs"]
 mod netlink;
 
@@ -51,7 +53,7 @@ use flux_core::cidr::{Ipv4Cidr, Ipv6Cidr};
 use flux_core::config::ListMode;
 use flux_core::engine_config::{LISTEN_V4, LISTEN_V6};
 
-use netlink::sock_diag::{find_inode, SocketExpectation};
+use listeners::{find_verified_listeners, SocketExpectation};
 use netlink::Answer;
 
 /// A UID no Android package holds, and nothing on a Linux host runs as.
@@ -100,11 +102,16 @@ fn main() {
     isolated_probe_and_no_host_mutation(netns);
     if netns {
         cold_start_arm_failure_leaves_no_floor();
+        nlm_f_dump_intr_drains_without_ebusy();
+        non_transparent_decoy_listener_rejected();
     }
 
     in_force_before_any_engine(&mut manager);
     let engine = Engine::spawn();
     capture_and_boundaries(&mut manager, &engine);
+    if netns {
+        connected_udp_reset_on_capture_withdrawal(&mut manager);
+    }
     policy_edits(&mut manager);
     if netns {
         multi_user_range_subtraction(&mut manager);
@@ -181,9 +188,222 @@ fn cold_start_arm_failure_leaves_no_floor() {
 }
 
 fn register(manager: &mut dataplane::Manager, engine: &Engine) {
+    let expectations = Engine::expectations();
+    let listeners =
+        find_verified_listeners(engine.pid, engine.pidfd.as_raw_fd(), &expectations, true)
+            .expect("find_verified_listeners")
+            .into_ready()
+            .expect("all 4 transparent listeners verified");
     manager
-        .register_listeners(engine.pid, engine.pidfd.as_raw_fd(), engine.inodes)
+        .register_listeners(&listeners)
         .expect("register listeners");
+}
+
+/// Regression (Stage A): concurrent FIB mutation triggers real kernel
+/// `NLM_F_DUMP_INTR` mid-dump; `RequestSocket::dump` must drain to `NLMSG_DONE`
+/// so retries on the same `Rtnl` socket never wedge with `-EBUSY`.
+fn nlm_f_dump_intr_drains_without_ebusy() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+
+    println!("# NLM_F_DUMP_INTR mid-dump drains cleanly without -EBUSY");
+    // Seed 300 dummy routes in table 219 so `observed()` spans multiple
+    // netlink dump datagrams and overlaps real kernel mutations.
+    for i in 0..300u32 {
+        let third = (i / 250) + 1;
+        let fourth = (i % 250) + 1;
+        let dst = format!("198.51.{third}.{fourth}/32");
+        ip(&["route", "replace", "blackhole", &dst, "table", "219"]);
+    }
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_mut = Arc::clone(&stop);
+    let mutator = std::thread::spawn(move || {
+        let mut toggle = false;
+        let mut n = 0u32;
+        while !stop_mut.load(Ordering::Relaxed) {
+            let dst = format!("198.51.100.{}/32", (n % 200) + 1);
+            let args: &[&str] = if toggle {
+                &["route", "replace", "blackhole", &dst, "table", "219"]
+            } else {
+                &["route", "del", "blackhole", &dst, "table", "219"]
+            };
+            let _ = Command::new("ip").args(args).status();
+            toggle = !toggle;
+            n = n.wrapping_add(1);
+        }
+    });
+
+    let mut rtnl = netlink::Rtnl::open().expect("open rtnl");
+    for round in 0..40 {
+        rtnl.observed()
+            .unwrap_or_else(|e| panic!("observed() round {round} failed (EBUSY wedge?): {e}"));
+        rtnl.links()
+            .unwrap_or_else(|e| panic!("links() round {round} failed: {e}"));
+        rtnl.addresses()
+            .unwrap_or_else(|e| panic!("addresses() round {round} failed: {e}"));
+    }
+
+    stop.store(true, Ordering::Relaxed);
+    mutator.join().expect("mutator thread");
+    let _ = Command::new("ip")
+        .args(["route", "flush", "table", "219"])
+        .status();
+}
+
+/// Regression (Stage A): `find_verified_listeners(..., true)` rejects
+/// non-`IP_TRANSPARENT` decoy sockets bound to the exact expected addresses
+/// and ports, while accepting real `IP_TRANSPARENT` listeners.
+fn non_transparent_decoy_listener_rejected() {
+    println!("# non-transparent decoy listener rejected by pidfd_getfd check");
+    let (mut ready_r, mut ready_w) = pipe();
+    let (mut hold_r, mut hold_w) = pipe();
+    let decoy_port_v4: u16 = 61_711;
+    let decoy_port_v6: u16 = 61_712;
+
+    let pid = child(|| {
+        let tcp4 =
+            std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, decoy_port_v4)).expect("decoy tcp4");
+        let udp4 = UdpSocket::bind((Ipv4Addr::LOCALHOST, decoy_port_v4)).expect("decoy udp4");
+        let tcp6 =
+            std::net::TcpListener::bind((Ipv6Addr::LOCALHOST, decoy_port_v6)).expect("decoy tcp6");
+        let udp6 = UdpSocket::bind((Ipv6Addr::LOCALHOST, decoy_port_v6)).expect("decoy udp6");
+        ready_w.write_all(b"1").expect("ready");
+        let mut byte = [0u8; 1];
+        let _ = hold_r.read(&mut byte);
+        drop((tcp4, udp4, tcp6, udp6));
+    });
+
+    let mut byte = [0u8; 1];
+    assert_eq!(ready_r.read(&mut byte).expect("decoy ready"), 1);
+
+    // SAFETY: raw pidfd_open on our live child.
+    let raw_pidfd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0u32) };
+    assert!(raw_pidfd >= 0);
+    // SAFETY: fresh owned pidfd.
+    let pidfd = unsafe { OwnedFd::from_raw_fd(raw_pidfd as RawFd) };
+
+    let exps = [
+        SocketExpectation {
+            protocol: libc::IPPROTO_TCP as u8,
+            addr: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            port: decoy_port_v4,
+        },
+        SocketExpectation {
+            protocol: libc::IPPROTO_UDP as u8,
+            addr: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            port: decoy_port_v4,
+        },
+        SocketExpectation {
+            protocol: libc::IPPROTO_TCP as u8,
+            addr: IpAddr::V6(Ipv6Addr::LOCALHOST),
+            port: decoy_port_v6,
+        },
+        SocketExpectation {
+            protocol: libc::IPPROTO_UDP as u8,
+            addr: IpAddr::V6(Ipv6Addr::LOCALHOST),
+            port: decoy_port_v6,
+        },
+    ];
+
+    let relaxed = find_verified_listeners(pid, pidfd.as_raw_fd(), &exps, false).expect("relaxed");
+    assert_eq!(relaxed.verified(), 4, "decoy holds all 4 plain sockets");
+
+    let strict = find_verified_listeners(pid, pidfd.as_raw_fd(), &exps, true).expect("strict");
+    assert_eq!(
+        strict.verified(),
+        0,
+        "require_transparent must reject all 4 non-IP_TRANSPARENT decoy sockets"
+    );
+
+    let _ = hold_w.write_all(b"1");
+    reap(pid);
+}
+
+/// Regression (Stage A): withdrawing capture resets live connected UDP sockets
+/// (QUIC/HTTP3) via `SOCK_DESTROY`, and a subsequent non-withdrawing reconcile
+/// clears the stale `reset_note` warning.
+fn connected_udp_reset_on_capture_withdrawal(manager: &mut dataplane::Manager) {
+    println!("# connected UDP (QUIC) reset on capture withdrawal + reset_note clears");
+    let (mut ready_r, mut ready_w) = pipe();
+    let (mut go_r, mut go_w) = pipe();
+    let (mut out_r, mut out_w) = pipe();
+
+    let pid = child(|| {
+        // SAFETY: drop to PROBE_UID so the socket is captured by policy.
+        unsafe {
+            assert_eq!(libc::setgid(PROBE_UID), 0);
+            assert_eq!(libc::setuid(PROBE_UID), 0);
+        }
+        let dst: SocketAddr = DST_V4.parse().unwrap();
+        let sock = UdpSocket::bind("0.0.0.0:0").expect("bind udp");
+        sock.connect(dst).expect("connect udp");
+        sock.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        sock.send(b"hello").expect("initial send");
+        let mut buf = [0u8; 256];
+        let n = sock.recv(&mut buf).expect("initial captured reply");
+        assert!(n > 0);
+        ready_w.write_all(b"1").expect("signal ready");
+
+        // Wait until parent withdraws capture from DST_V4.
+        let mut go = [0u8; 1];
+        assert_eq!(go_r.read(&mut go).expect("wait go"), 1);
+
+        // If the kernel supports UDP SOCK_DESTROY, the next send/recv fails
+        // immediately (ECONNABORTED / EDESTADDRREQ / ENOTCONN).
+        let outcome = match sock.send(b"after-withdraw") {
+            Ok(_) => match sock.recv(&mut buf) {
+                Ok(_) => "alive".to_string(),
+                Err(e) => format!("recv_err:{:?}:{:?}", e.kind(), e.raw_os_error()),
+            },
+            Err(e) => format!("send_err:{:?}:{:?}", e.kind(), e.raw_os_error()),
+        };
+        let _ = out_w.write_all(outcome.as_bytes());
+    });
+    drop(out_w);
+
+    let mut b = [0u8; 1];
+    assert_eq!(ready_r.read(&mut b).expect("child ready"), 1);
+
+    // Withdraw capture from DST_V4 by putting 203.0.113.0/24 into direct list.
+    let mut bypass = base_policy();
+    bypass.cidrs_v4 = vec![Ipv4Cidr::parse("203.0.113.0/24").unwrap()];
+    manager.enforce(&bypass).expect("enforce bypass");
+    let warnings_after_withdraw = manager.status().warnings.clone();
+
+    go_w.write_all(b"1").expect("go");
+    let mut outcome = String::new();
+    out_r.read_to_string(&mut outcome).expect("read outcome");
+    reap(pid);
+
+    println!(
+        "  connected UDP post-withdrawal outcome: {outcome}; warnings: {warnings_after_withdraw:?}"
+    );
+    if warnings_after_withdraw
+        .iter()
+        .any(|w| w.starts_with("sock_destroy: destroyed="))
+    {
+        assert!(
+            outcome.starts_with("send_err:") || outcome.starts_with("recv_err:"),
+            "destroyed connected UDP must error instead of staying alive: {outcome}"
+        );
+    } else {
+        println!("  note: kernel reported no UDP SOCK_DESTROY count (likely CONFIG_INET_DIAG_DESTROY disabled for UDP)");
+    }
+
+    // Re-enforcing base_policy widens capture (no withdrawal): stale reset_note MUST clear.
+    manager
+        .enforce(&base_policy())
+        .expect("restore base_policy");
+    assert!(
+        !manager
+            .status()
+            .warnings
+            .iter()
+            .any(|w| w.starts_with("sock_destroy")),
+        "stale reset_note must clear on non-withdrawing reconcile: {:?}",
+        manager.status().warnings
+    );
 }
 
 /// A policy is in force from the moment it is enforced, with no engine in
@@ -1158,8 +1378,6 @@ fn udp_probe(dst: &str, datagrams: usize) -> String {
 struct Engine {
     pid: i32,
     pidfd: OwnedFd,
-    /// Listener inodes in slot order, found the way the daemon finds them.
-    inodes: [u32; 4],
 }
 
 impl Drop for Engine {
@@ -1173,6 +1391,31 @@ impl Drop for Engine {
 }
 
 impl Engine {
+    fn expectations() -> [SocketExpectation; 4] {
+        [
+            SocketExpectation {
+                protocol: libc::IPPROTO_TCP as u8,
+                addr: IpAddr::V4(LISTEN_V4),
+                port: PORT_V4,
+            },
+            SocketExpectation {
+                protocol: libc::IPPROTO_UDP as u8,
+                addr: IpAddr::V4(LISTEN_V4),
+                port: PORT_V4,
+            },
+            SocketExpectation {
+                protocol: libc::IPPROTO_TCP as u8,
+                addr: IpAddr::V6(LISTEN_V6),
+                port: PORT_V6,
+            },
+            SocketExpectation {
+                protocol: libc::IPPROTO_UDP as u8,
+                addr: IpAddr::V6(LISTEN_V6),
+                port: PORT_V6,
+            },
+        ]
+    }
+
     /// The four transparent listeners, in slot order: tcp4, udp4, tcp6, udp6.
     fn listeners() -> [OwnedFd; 4] {
         let v4 = SocketAddr::new(IpAddr::V4(LISTEN_V4), PORT_V4);
@@ -1195,25 +1438,10 @@ impl Engine {
         // SAFETY: raw pidfd_open(2) on this process's own child.
         let pidfd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0u32) };
         assert!(pidfd >= 0, "pidfd_open: {}", io::Error::last_os_error());
-        let expect = |protocol: i32, addr: IpAddr, port: u16| {
-            find_inode(&SocketExpectation {
-                protocol: protocol as u8,
-                addr,
-                port,
-            })
-            .expect("sock_diag")
-            .expect("the engine's listener exists")
-        };
         Self {
             pid,
             // SAFETY: just returned by the kernel and owned by nothing else.
             pidfd: unsafe { OwnedFd::from_raw_fd(pidfd as RawFd) },
-            inodes: [
-                expect(libc::IPPROTO_TCP, IpAddr::V4(LISTEN_V4), PORT_V4),
-                expect(libc::IPPROTO_UDP, IpAddr::V4(LISTEN_V4), PORT_V4),
-                expect(libc::IPPROTO_TCP, IpAddr::V6(LISTEN_V6), PORT_V6),
-                expect(libc::IPPROTO_UDP, IpAddr::V6(LISTEN_V6), PORT_V6),
-            ],
         }
     }
 }
