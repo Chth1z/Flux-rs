@@ -41,7 +41,9 @@ mod configuration;
 #[cfg(any(target_os = "linux", target_os = "android"))]
 mod control;
 #[cfg(any(target_os = "linux", target_os = "android"))]
-mod engine;
+mod engine_fsm;
+#[cfg(any(target_os = "linux", target_os = "android"))]
+mod engine_process;
 #[cfg(any(target_os = "linux", target_os = "android"))]
 mod epoll;
 #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -150,7 +152,7 @@ fn dispatch(command: &str, rest: &[String]) -> ExitCode {
 
     use flux_core::control_wire::{Request, Response, State, Traffic};
 
-    use crate::engine::EngineSpec;
+    use crate::engine_process::EngineSpec;
     use crate::layout::Layout;
 
     /// One request against the running daemon, or a readable refusal.
@@ -448,11 +450,17 @@ fn dispatch(command: &str, rest: &[String]) -> ExitCode {
 
         "stop" => match ask(&layout, Request::Stop) {
             Ok(_) => {
+                // Wait briefly for both reactor and supervisor locks to release
+                // so callers like `uninstall.sh` never race a still-exiting tree.
+                let _ = layout.wait_locks_released(Duration::from_secs(5));
                 println!("fluxd: daemon stopping");
                 ExitCode::SUCCESS
             }
             Err(message) => {
-                let lock_held = layout.instance_lock_held();
+                // If the reactor crashed and the supervisor is sleeping in
+                // restart backoff, terminate it before checking locks & sweeping.
+                layout.stop_backoff_supervisor(Duration::from_secs(5));
+                let lock_held = layout.supervisor_lock_held() || layout.instance_lock_held();
                 let swept = if lock_held {
                     eprintln!("{message}");
                     false
@@ -516,7 +524,10 @@ fn dispatch(command: &str, rest: &[String]) -> ExitCode {
                         println!("fluxd: disabled (switch persisted; daemon did not reply)");
                         // A live daemon acts on the file. Without one, off
                         // still has to mean off.
-                        if !layout.instance_lock_held() && !sweep_leftovers() {
+                        if !layout.supervisor_lock_held()
+                            && !layout.instance_lock_held()
+                            && !sweep_leftovers()
+                        {
                             return ExitCode::FAILURE;
                         }
                         ExitCode::SUCCESS

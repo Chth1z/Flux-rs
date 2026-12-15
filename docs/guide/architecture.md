@@ -64,8 +64,8 @@
 
 | crate | 内容 | 约束 |
 |---|---|---|
-| `flux-core` | 统一配置解析、多用户范围减法 selector、CIDR 与保留集、**准入规划（`admission`）、导向程序与它的宿主解释器（`steer`、`bpf`）、动态 ELF 页校验（`elf`）、Android 诊断解析（`android`）**、出口分类、wire 类型、版本算术、节点解析与空组修剪/`block` 组装、订阅精修、SSID 判定、§26 生命周期表与冷启动门控（`runtime::step`、`ArmGate`） | 无 `libc`、无系统调用、`unsafe` 禁止。测试在任何主机上跑 |
-| `fluxd` | 精简 reactor + `epoll`/`ssid` 模块、netlink、`bpf(2)`、跨进程隔离探针与数据面唯一写入者（`dataplane::Manager`，含三步 `self_addr` 同步）、引擎监督、监督进程 | 唯一碰内核的 crate |
+| `flux-core` | 统一配置解析、多用户范围减法 selector、CIDR 与保留集、**准入规划（`admission`）、导向程序与它的宿主解释器（`steer`、`bpf`）、动态 ELF 页校验（`elf`）、Android 诊断解析（`android`）**、出口分类、wire 类型、版本算术、节点解析与空组修剪/`block` 组装、订阅精修、SSID 判定、§26 目标模式/相位投影与冷启动门控（`runtime::DesiredMode`、`Phase::observe`、`ArmGate`） | 无 `libc`、无系统调用、`unsafe` 禁止。测试在任何主机上跑 |
+| `fluxd` | 水平触发对账 reactor + `epoll`/`ssid` 模块、netlink、`bpf(2)`、`pidfd_getfd` 监听核验（`listeners`）、跨进程隔离探针与数据面唯一写入者（`dataplane::Manager`，含三步 `self_addr` 同步）、拆分的进程原语与代数引擎状态机（`engine_process`/`engine_fsm`）、持 `supervisor.lock` 的监督进程 | 唯一碰内核的 crate |
 | `xtask` | 构建、打包、冻结清单、发布、文档机检 | 只在开发主机上跑，不发布 |
 
 `fluxd → flux-core`，`xtask → flux-core`，永不反向。构建里没有一行 C。没有 platform、testkit、backend-registry 这类 crate，也没有为单一实现准备的 trait 抽象层。
@@ -103,7 +103,7 @@ CLI 退出码把三件事拆开（`docs/spec/interaction.md` §27.3.4）：请�
 
 ## 两个进程
 
-`service.sh` 只启动一个进程就退场。那个进程是**监督进程**：它把自己的二进制（`/proc/self/exe`）重新执行一遍作为 **reactor**，然后只做两件事——等它退出、转发信号。reactor 才是蓝图其余部分描述的那个守护进程：持 `run/daemon.lock`、开控制 socket、拥有全部内核对象、跑状态机。reactor 崩了，监督进程按 1/2/4/8/30 s 退避重启它；reactor 以 0 退出（`fluxd stop`），监督进程跟着退出；reactor 以 3 退出（锁已被别的实例持有），监督进程不重启。杀掉监督进程不影响代理——reactor 拥有一切，它就是那个实例（§13.2.2）。reactor 不在的那段时间，选中的应用面对的是它留下的地板，所以退避的第一档是一秒这件事对用户有意义。
+`service.sh` 只启动一个进程就退场。那个进程是**监督进程**：它全程持有 `run/supervisor.lock`（覆盖退避睡眠窗口，确保 `fluxd stop`/升级/卸载绝不与退避复活竞态），把自己的二进制（`/proc/self/exe`）重新执行一遍作为 **reactor**，然后只做两件事——等它退出、转发信号。reactor 才是蓝图其余部分描述的那个守护进程：持 `run/daemon.lock`、开控制 socket、拥有全部内核对象、跑水平触发对账循环。reactor 崩了，监督进程按 1/2/4/8/30 s 退避重启它；reactor 以 0 退出（`fluxd stop`），监督进程跟着退出；reactor 以 3 退出（锁已被别的实例持有），监督进程不重启。杀掉监督进程不影响代理——reactor 拥有一切，它就是那个实例（§13.2.2）。reactor 不在的那段时间，选中的应用面对的是它留下的地板，所以退避的第一档是一秒这件事对用户有意义。
 
 ## 失败语义
 
@@ -131,7 +131,7 @@ CLI 退出码把三件事拆开（`docs/spec/interaction.md` §27.3.4）：请�
 
 reactor 是单线程 epoll，没有周期性轮询。事件源：rtnetlink、inotify、pidfd、signalfd、控制 socket、timerfd、订阅工作线程的 eventfd，以及 `[ssid]` 非空时的 nl80211 generic netlink（§10.4）。空闲时没有任何唤醒。
 
-三个对外状态：`Disabled`、`Inactive`、`Active`。策略先生效——导向程序挂上、锚建立、规则与路由写好——然后才轮到引擎；进入 `Active` 的唯一途径是一代引擎的四个监听 socket 经过身份核对、登记进 slot（§10.1）。`Inactive` 因此有两种读法，`status` 的 `traffic` 字段把它们分开：`held`（策略生效、没有引擎，选中的应用被留住）与 `direct`（没有策略生效）。内部的六个阶段与十种刺激是一张表（§26，`flux_core::runtime::step`）：表里每一格都写了，三个不可能出现的组合返回「不存在」而不是随便挑一个动作；撤回策略的命令只出现在开关关闭、`stop` 与 `[ssid]` 暂停这三种刺激的格子里，宿主测试对整张表断言这一点。
+三个对外状态：`Disabled`、`Inactive`、`Active`。策略先生效——导向程序挂上、锚建立、规则与路由写好——然后才轮到引擎；进入 `Active` 的唯一途径是一代引擎的四个监听 socket 经过 `pidfd_getfd` 身份核对、登记进 slot（§10.1）。`Inactive` 因此有两种读法，`status` 的 `traffic` 字段把它们分开：`held`（策略生效、没有引擎，选中的应用被留住）与 `direct`（没有策略生效）。内部不存在平行的影子状态：reactor 依据三项权威输入派生出唯一的 `DesiredMode`（`Shutdown > Disabled > SsidPaused > Run`），引擎生命周期由单一的代数枚举 `EngineState` 表达，对外状态与 `module.prop` 统一经 `Phase::observe` 从已提交事实实时投影（§26）——只要仍有引擎退场或未验证清零的策略撤回（`withdraw_pending`），绝不谎报 `Disabled` 或 `Paused`。撤回策略只允许发生在 `Shutdown`、`Disabled` 与 `SsidPaused` 三种目标模式下，引擎崩溃或热切换绝不撤回。
 
 **网络变化不是状态机的刺激。** 换网、断网、地址变化只让 `reconcile` 重新读一次事实并写入差异；`Active` 不因此离开。一个地址族没有上行，就没有它的捕获路由，地板作答——和没装 Flux 时应用在那个地址族上没有路由是同一件事。连着 `[ssid]` 列出的 Wi-Fi 时，Flux 走的是开关关掉时那一次转移，只是状态报 `Inactive` 并说明原因（§29.5）。
 

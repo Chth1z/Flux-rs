@@ -51,7 +51,7 @@ LOG="$RUNTIME_ROOT/service.log"
 	echo "--- $(date '+%Y-%m-%d %H:%M:%S') boot"
 	echo "manager=$MANAGER version=$MANAGER_VER mode=$MANAGER_MODE"
 	echo "kernel=$(uname -r)"
-} >>"$LOG" 2>&1
+} >"$LOG" 2>&1
 chown 0:0 "$LOG"
 chmod 0600 "$LOG"
 

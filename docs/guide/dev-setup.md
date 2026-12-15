@@ -66,7 +66,7 @@ CARGO_TARGET_DIR=/tmp/flux-linux   sh tools/phase8/module_lifecycle_test.sh
 
 最后一行也要带上 target 目录：这个测试会自己 `cargo build` 一个宿主 `fluxd` 来跑真实的安装流程，不带就会建到 Windows 的 `target/` 里去。
 
-`cargo test --workspace` 里 `daemon_e2e` 与 `engine_lifecycle` 会真的起一个 `fluxd daemon`（测试二进制自己冒充 sing-box），跑完应无残留：`pgrep -a fluxd` 为空。这两套不需要 root，也不碰内核里的数据面。`plane` 与 `daemon_device` 在没设对应环境变量时只打印 `skipped`。
+`cargo test --workspace` 里 `daemon_e2e` 会真的起一个 `fluxd daemon`（测试二进制自己冒充 sing-box），跑完应无残留：`pgrep -a fluxd` 为空。这套不需要 root，也不碰内核里的数据面。`plane`、`daemon_netns` 与 `daemon_device` 在没设对应环境变量时只打印 `skipped`。
 
 **数据面，在自己造的网络命名空间里**（需要 root 和 `/dev/net/tun`）：
 

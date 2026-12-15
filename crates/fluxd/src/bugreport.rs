@@ -24,7 +24,7 @@ use std::time::{Duration, SystemTime};
 use flux_core::control_wire::{self, Request};
 
 use crate::checks;
-use crate::engine::EngineSpec;
+use crate::engine_process::EngineSpec;
 use crate::layout::Layout;
 
 /// Bytes of the daemon log tail included.

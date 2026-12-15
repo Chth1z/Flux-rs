@@ -160,6 +160,46 @@ pub fn private_dns_warning() -> Option<String> {
     private_dns_warning_from(&settings_global_path())
 }
 
+/// Stat-cached reader for `settings_global.xml` so `status` on the reactor
+/// thread pays a single `stat(2)` instead of reading and parsing up to 4 MiB
+/// on every control request.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+#[derive(Debug, Default)]
+pub struct PrivateDnsCache {
+    stamp: Option<(PathBuf, u64, u64, i64, i64, u64)>,
+    warning: Option<String>,
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+impl PrivateDnsCache {
+    pub fn warning(&mut self) -> Option<String> {
+        let path = settings_global_path();
+        self.warning_from(&path)
+    }
+
+    pub(crate) fn warning_from(&mut self, path: &Path) -> Option<String> {
+        use std::os::unix::fs::MetadataExt;
+        let Ok(meta) = std::fs::metadata(path) else {
+            self.stamp = None;
+            self.warning = None;
+            return None;
+        };
+        let stamp = (
+            path.to_path_buf(),
+            meta.dev(),
+            meta.ino(),
+            meta.mtime(),
+            meta.mtime_nsec(),
+            meta.len(),
+        );
+        if self.stamp.as_ref() != Some(&stamp) {
+            self.warning = private_dns_warning_from(path);
+            self.stamp = Some(stamp);
+        }
+        self.warning.clone()
+    }
+}
+
 pub(crate) fn private_dns_warning_from(path: &Path) -> Option<String> {
     let file = std::fs::File::open(path).ok()?;
     let mut bytes = Vec::new();

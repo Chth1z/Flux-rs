@@ -32,6 +32,8 @@ struct SsidTransport {
 pub struct SsidMonitor {
     transport: Option<SsidTransport>,
     setup_failure: Option<SsidPolicy>,
+    last_policy: Option<SsidPolicy>,
+    evaluated: bool,
     status: Option<SsidStatus>,
     paused: bool,
     wifi_changed: bool,
@@ -53,9 +55,32 @@ impl SsidMonitor {
         self.wifi_changed
     }
 
+    /// Whether [`evaluate`](Self::evaluate) must run for `policy`.
+    ///
+    /// Skips redundant `nl80211` dumps (for example right after an engine exits
+    /// following `SsidPause`) when neither Wi-Fi nor the `[ssid]` policy
+    /// changed and an evaluation already ran since startup or the last disable.
+    pub fn needs_evaluation(&self, policy: Option<&SsidPolicy>, retry_setup: bool) -> bool {
+        let normalized = policy.filter(|p| !p.entries.is_empty());
+        if self.wifi_changed || !self.evaluated {
+            return true;
+        }
+        if self.last_policy.as_ref() != normalized {
+            return true;
+        }
+        retry_setup
+            && normalized.is_some()
+            && (self.transport.is_none()
+                || self
+                    .status
+                    .as_ref()
+                    .is_some_and(|status| status.connected.is_none()))
+    }
+
     /// Clears the paused flag when the module switch disables Flux.
     pub fn clear_pause_for_disable(&mut self) {
         self.paused = false;
+        self.evaluated = false;
         if let Some(status) = self.status.as_mut() {
             status.paused = false;
             status.matched_entry = None;
@@ -106,11 +131,15 @@ impl SsidMonitor {
         let Some(policy) = policy.filter(|policy| !policy.entries.is_empty()) else {
             self.close_transport(poller, logger);
             self.setup_failure = None;
+            self.last_policy = None;
+            self.evaluated = true;
             self.status = None;
             self.paused = false;
             self.wifi_changed = false;
             return (false, false);
         };
+        self.last_policy = Some(policy.clone());
+        self.evaluated = true;
 
         // A remembered setup failure is retried when the policy that failed
         // changes, or when a policy edit asks for another attempt; otherwise

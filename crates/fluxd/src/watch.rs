@@ -126,11 +126,20 @@ impl PackagesWatch {
 pub fn classify(
     event: &WatchEvent,
     module_wd: i32,
+    root_wd: i32,
     config_wd: i32,
     packages: PackagesWatch,
     packages_name: &str,
 ) -> Option<WatchAction> {
-    classify_with_users(event, module_wd, config_wd, packages, packages_name, &[])
+    classify_with_users(
+        event,
+        module_wd,
+        root_wd,
+        config_wd,
+        packages,
+        packages_name,
+        &[],
+    )
 }
 
 /// Maps one inotify event onto a [`WatchAction`], including watches on Android
@@ -138,6 +147,7 @@ pub fn classify(
 pub fn classify_with_users(
     event: &WatchEvent,
     module_wd: i32,
+    root_wd: i32,
     config_wd: i32,
     packages: PackagesWatch,
     packages_name: &str,
@@ -162,7 +172,7 @@ pub fn classify_with_users(
         }
         return crate::packages::parse_user_id(&event.name).map(|_| WatchAction::Policy);
     }
-    if event.wd != module_wd && event.wd != config_wd {
+    if event.wd != module_wd && event.wd != root_wd && event.wd != config_wd {
         // A watch that has since been replaced. Its last words are not news.
         return None;
     }
@@ -173,6 +183,13 @@ pub fn classify_with_users(
         if event.name == "disable" {
             return Some(WatchAction::Switch);
         }
+        // In test layouts where module_dir == runtime_root, `module_wd == root_wd`.
+        if root_wd == module_wd && event.name == "config" {
+            return Some(WatchAction::Rebuild);
+        }
+        return None;
+    }
+    if event.wd == root_wd {
         if event.name == "config" {
             return Some(WatchAction::Rebuild);
         }
@@ -187,6 +204,7 @@ pub fn classify_with_users(
 pub struct WatchSet {
     fd: OwnedFd,
     module_wd: i32,
+    root_wd: i32,
     config_wd: i32,
     packages_path: PathBuf,
     /// The last component of `packages_path`, as an event on its parent
@@ -223,6 +241,7 @@ impl WatchSet {
         let mut set = Self {
             fd,
             module_wd: -1,
+            root_wd: -1,
             config_wd: -1,
             packages_path: packages_path.to_path_buf(),
             packages_name: packages_path
@@ -242,10 +261,36 @@ impl WatchSet {
         self.fd.as_raw_fd()
     }
 
-    /// Re-adds watches on the current inodes.
+    /// Re-adds watches on the current inodes, removing stale descriptors and
+    /// watching `RUNTIME_ROOT` so replacing `config/` never blinds the daemon.
     pub fn rebuild(&mut self, layout: &Layout) -> io::Result<()> {
-        self.module_wd = add_watch(self.fd.as_raw_fd(), layout.module_dir(), MODULE_MASK)?;
-        self.config_wd = add_watch(self.fd.as_raw_fd(), &layout.config_dir(), CONFIG_MASK)?;
+        let fd = self.fd.as_raw_fd();
+        let old_wds = [self.module_wd, self.root_wd, self.config_wd];
+
+        let new_module_wd = add_watch(fd, layout.module_dir(), MODULE_MASK)?;
+        let new_root_wd = if layout.root() == layout.module_dir() {
+            new_module_wd
+        } else {
+            add_watch(fd, layout.root(), MODULE_MASK)?
+        };
+        // If `config/` was moved away mid-swap, keep `root_wd` armed so its
+        // recreation triggers another rebuild instead of aborting `rebuild()`.
+        let new_config_wd = match add_watch(fd, &layout.config_dir(), CONFIG_MASK) {
+            Ok(wd) => wd,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => -1,
+            Err(err) => return Err(err),
+        };
+
+        let active = [new_module_wd, new_root_wd, new_config_wd];
+        for old in old_wds {
+            if old >= 0 && !active.contains(&old) {
+                // SAFETY: removing a watch of this inotify instance; EINVAL is harmless.
+                unsafe { libc::inotify_rm_watch(fd, old as _) };
+            }
+        }
+        self.module_wd = new_module_wd;
+        self.root_wd = new_root_wd;
+        self.config_wd = new_config_wd;
         self.arm_packages();
         self.arm_user_dirs();
         Ok(())
@@ -301,7 +346,17 @@ impl WatchSet {
         loop {
             // SAFETY: buf is valid for its length; the fd is non-blocking.
             let n = unsafe { libc::read(self.fd.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len()) };
-            if n <= 0 {
+            if n < 0 {
+                let err = io::Error::last_os_error();
+                if err.kind() == io::ErrorKind::WouldBlock {
+                    break;
+                }
+                if err.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(err);
+            }
+            if n == 0 {
                 break;
             }
             let mut packages_changed = false;
@@ -309,6 +364,7 @@ impl WatchSet {
                 let action = classify_with_users(
                     &event,
                     self.module_wd,
+                    self.root_wd,
                     self.config_wd,
                     self.packages,
                     &self.packages_name,
@@ -382,7 +438,7 @@ mod tests {
     }
 
     fn classify_without_packages(event: &WatchEvent) -> Option<WatchAction> {
-        classify(event, 1, 2, PackagesWatch::Absent, LIST)
+        classify(event, 1, 10, 2, PackagesWatch::Absent, LIST)
     }
 
     #[test]
@@ -416,10 +472,13 @@ mod tests {
     }
 
     #[test]
-    fn config_directory_replacement_rebuilds() {
-        for mask in [IN_MOVED_FROM, IN_MOVED_TO] {
+    fn config_directory_replacement_rebuilds_via_runtime_root_not_module_dir() {
+        for mask in [IN_MOVED_FROM, IN_MOVED_TO, IN_CREATE] {
+            // Distinct module_dir (wd 1) no longer hosts `config/`: ignored.
+            assert_eq!(classify_without_packages(&event(1, mask, "config")), None);
+            // Runtime root (wd 10) hosts `config/`: triggers Rebuild.
             assert_eq!(
-                classify_without_packages(&event(1, mask, "config")),
+                classify_without_packages(&event(10, mask, "config")),
                 Some(WatchAction::Rebuild)
             );
         }
@@ -440,7 +499,7 @@ mod tests {
         // the replaced inode.
         for mask in [IN_CLOSE_WRITE, IN_ATTRIB, IN_DELETE_SELF, IN_IGNORED] {
             assert_eq!(
-                classify(&event(3, mask, ""), 1, 2, watching, LIST),
+                classify(&event(3, mask, ""), 1, 10, 2, watching, LIST),
                 Some(WatchAction::Policy)
             );
         }
@@ -450,17 +509,18 @@ mod tests {
     fn only_the_package_list_arriving_matters_while_its_parent_is_watched() {
         let watching = PackagesWatch::Parent(3);
         assert_eq!(
-            classify(&event(3, IN_MOVED_TO, LIST), 1, 2, watching, LIST),
+            classify(&event(3, IN_MOVED_TO, LIST), 1, 10, 2, watching, LIST),
             Some(WatchAction::Policy)
         );
         assert_eq!(
-            classify(&event(3, IN_CREATE, LIST), 1, 2, watching, LIST),
+            classify(&event(3, IN_CREATE, LIST), 1, 10, 2, watching, LIST),
             Some(WatchAction::Policy)
         );
         assert_eq!(
             classify(
                 &event(3, IN_MOVED_TO, "notification_policy.xml"),
                 1,
+                10,
                 2,
                 watching,
                 LIST
@@ -469,7 +529,7 @@ mod tests {
         );
         // The directory itself going away: look again.
         assert_eq!(
-            classify(&event(3, IN_DELETE_SELF, ""), 1, 2, watching, LIST),
+            classify(&event(3, IN_DELETE_SELF, ""), 1, 10, 2, watching, LIST),
             Some(WatchAction::Policy)
         );
     }
@@ -482,6 +542,7 @@ mod tests {
             classify(
                 &event(3, IN_IGNORED, ""),
                 1,
+                10,
                 2,
                 PackagesWatch::File(4),
                 LIST
@@ -496,6 +557,7 @@ mod tests {
             classify_with_users(
                 &event(9, IN_CREATE, "95"),
                 1,
+                10,
                 2,
                 PackagesWatch::Absent,
                 LIST,
@@ -507,6 +569,7 @@ mod tests {
             classify_with_users(
                 &event(9, IN_DELETE, "10"),
                 1,
+                10,
                 2,
                 PackagesWatch::Absent,
                 LIST,
@@ -518,6 +581,7 @@ mod tests {
             classify_with_users(
                 &event(9, IN_CREATE, ".tmp"),
                 1,
+                10,
                 2,
                 PackagesWatch::Absent,
                 LIST,
@@ -529,6 +593,7 @@ mod tests {
             classify_with_users(
                 &event(9, IN_CREATE, "1000"),
                 1,
+                10,
                 2,
                 PackagesWatch::Absent,
                 LIST,
@@ -540,6 +605,7 @@ mod tests {
             classify_with_users(
                 &event(9, IN_DELETE_SELF, ""),
                 1,
+                10,
                 2,
                 PackagesWatch::Absent,
                 LIST,
@@ -608,6 +674,34 @@ mod tests {
             let fixture = Fixture::new("open");
             let mut set = WatchSet::open(&fixture.layout).expect("inotify");
             set.rebuild(&fixture.layout).expect("rebuild");
+        }
+
+        #[test]
+        fn replacing_config_directory_in_separate_runtime_root_rearms_watches() {
+            let fixture = Fixture::new("cfg-swap");
+            let module_dir = fixture.root.join("module");
+            fs::create_dir_all(&module_dir).expect("module dir");
+            let layout = fixture.layout.clone().with_module_dir(module_dir);
+            let mut set =
+                WatchSet::open_with(&layout, &fixture.list, vec![fixture.user_de.clone()])
+                    .expect("inotify");
+
+            // Simulate backup/restore swapping `config/` out and creating a new one.
+            let moved = layout.root().join("config.old");
+            fs::rename(layout.config_dir(), &moved).expect("move config out");
+            assert!(poll_readable(set.as_raw_fd(), 2_000).is_some());
+            assert!(set.drain().expect("drain").contains(&WatchAction::Rebuild));
+            // Rebuilding while `config/` is momentarily absent must not fail.
+            set.rebuild(&layout).expect("rebuild during absent config");
+
+            fs::create_dir(layout.config_dir()).expect("recreate config");
+            assert!(poll_readable(set.as_raw_fd(), 2_000).is_some());
+            assert!(set.drain().expect("drain").contains(&WatchAction::Rebuild));
+            set.rebuild(&layout).expect("rebuild after recreate");
+
+            fs::write(layout.flux_toml(), b"[apps]\n").expect("write new config");
+            assert!(poll_readable(set.as_raw_fd(), 2_000).is_some());
+            assert!(set.drain().expect("drain").contains(&WatchAction::Config));
         }
 
         #[test]

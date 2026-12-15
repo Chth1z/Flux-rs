@@ -122,20 +122,129 @@ impl Layout {
         self.module_dir.join("disable")
     }
 
-    /// Single-instance lock (blueprint §10.3).
+    /// Single-instance reactor lock (blueprint §10.3).
     pub fn lock_path(&self) -> PathBuf {
         self.run_dir().join("daemon.lock")
     }
 
+    /// Supervisor-lifetime lock held across reactor restarts and backoff sleeps
+    /// so `stop` / `install` / `uninstall.sh` can never race a sleeping
+    /// supervisor and get resurrected.
+    pub fn supervisor_lock_path(&self) -> PathBuf {
+        self.run_dir().join("supervisor.lock")
+    }
+
     /// True when another process holds `daemon.lock`. Failure to inspect the
     /// lock is treated as held: `stop` must not claim success without proof
-    /// the daemon is gone.
+    /// the daemon is gone. Non-mutating: never creates, truncates, or writes
+    /// the lock file.
     pub fn instance_lock_held(&self) -> bool {
-        match InstanceLock::acquire(self) {
-            Err(LockError::Held(_)) => true,
-            Ok(_) => false,
-            Err(_) => true,
+        probe_lock_held(&self.lock_path())
+    }
+
+    /// True when a supervisor holds `supervisor.lock`. Non-mutating: never
+    /// creates, truncates, or writes the lock file.
+    pub fn supervisor_lock_held(&self) -> bool {
+        probe_lock_held(&self.supervisor_lock_path())
+    }
+
+    /// Reads the recorded PID from `run/daemon.lock` without taking `flock`
+    /// or modifying the file. Used only for diagnostic error messages when
+    /// another process already holds `supervisor.lock`.
+    pub fn read_daemon_lock_pid(&self) -> Option<String> {
+        read_lock_pid_readonly(&self.lock_path())
+    }
+
+    /// Waits up to `budget` for both `supervisor.lock` and `daemon.lock` to be
+    /// released (e.g., right after `Request::Stop` returned). Always checks
+    /// `supervisor.lock` first so `daemon.lock` is never probed while a
+    /// supervisor can still spawn a reactor.
+    pub fn wait_locks_released(&self, budget: std::time::Duration) -> bool {
+        let deadline = std::time::Instant::now() + budget;
+        loop {
+            if !self.supervisor_lock_held() && !self.instance_lock_held() {
+                return true;
+            }
+            if std::time::Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
         }
+    }
+
+    /// Terminates a supervisor sleeping in reactor-restart backoff when the
+    /// reactor's control socket is unreachable.
+    ///
+    /// Pins the candidate process with `pidfd_open(2)` **first** to prevent
+    /// PID-reuse TOCTOU, then verifies that (1) the pinned process actually
+    /// holds an open descriptor to our exact `supervisor.lock` `(dev, ino)`
+    /// and (2) its `/proc/<pid>/exe` matches our binary or has basename
+    /// `fluxd` / `fluxd (deleted)` (covering Magisk/KSU/APatch upgrades from
+    /// `modules_update/Flux-rs/bin/fluxd`), before sending `SIGTERM` through
+    /// `pidfd_send_signal(2)`.
+    pub fn stop_backoff_supervisor(&self, budget: std::time::Duration) {
+        if !self.supervisor_lock_held() {
+            return;
+        }
+        let lock_path = self.supervisor_lock_path();
+        let Some(holder) = read_lock_pid_readonly(&lock_path) else {
+            return;
+        };
+        let Ok(pid) = holder.parse::<i32>() else {
+            return;
+        };
+        // SAFETY: getpid has no preconditions and cannot fail.
+        let own_pid = unsafe { libc::getpid() };
+        if pid <= 1 || pid == own_pid {
+            return;
+        }
+        // 1. Pin process identity FIRST via pidfd_open(2).
+        // SAFETY: pidfd_open(2) returns a new fd owned below.
+        let raw_pidfd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0u32) };
+        if raw_pidfd < 0 {
+            return;
+        }
+        use std::os::fd::{FromRawFd, OwnedFd, RawFd};
+        // SAFETY: kernel returned a new owned pidfd.
+        let pidfd = unsafe { OwnedFd::from_raw_fd(raw_pidfd as RawFd) };
+        if pidfd_has_exited(pidfd.as_raw_fd()) {
+            return;
+        }
+
+        // 2. Verify AFTER pinning pidfd that this process holds our exact
+        //    `supervisor.lock` inode and is a `fluxd` binary.
+        let Ok(lock_meta) = fs::symlink_metadata(&lock_path) else {
+            return;
+        };
+        if !lock_meta.file_type().is_file() {
+            return;
+        }
+        if !pid_holds_inode(pid, lock_meta.dev(), lock_meta.ino()) {
+            return;
+        }
+        let Ok(holder_exe) = fs::read_link(format!("/proc/{pid}/exe")) else {
+            return;
+        };
+        if !is_fluxd_exe(&holder_exe) {
+            return;
+        }
+        if pidfd_has_exited(pidfd.as_raw_fd()) || !self.supervisor_lock_held() {
+            return;
+        }
+
+        // 3. Signal the pinned pidfd directly.
+        // SAFETY: pidfd is a valid open descriptor pinned to the verified supervisor.
+        let _ = unsafe {
+            libc::syscall(
+                libc::SYS_pidfd_send_signal,
+                pidfd.as_raw_fd(),
+                libc::SIGTERM,
+                std::ptr::null::<libc::c_void>(),
+                0u32,
+            )
+        };
+        drop(pidfd);
+        let _ = self.wait_locks_released(budget);
     }
 
     /// Control socket (blueprint §10.3).
@@ -329,31 +438,6 @@ impl Layout {
         Ok(removed)
     }
 
-    /// Removes the two exact temporary names used by subscription cache
-    /// replacement. A killed writer may leave one behind between fsync and
-    /// rename; no other name in `run/` is considered daemon-owned here.
-    pub fn clean_stale_subscription_temps(&self) -> io::Result<Vec<PathBuf>> {
-        let mut removed = Vec::new();
-        for path in [
-            self.run_dir().join(".subscription.raw.subscription.tmp"),
-            self.run_dir().join(".subscription.url.subscription.tmp"),
-        ] {
-            let meta = match fs::symlink_metadata(&path) {
-                Ok(meta) => meta,
-                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
-                Err(error) => return Err(error),
-            };
-            // SAFETY: geteuid has no preconditions and cannot fail.
-            let own_uid = unsafe { libc::geteuid() };
-            if meta.file_type().is_symlink() || !meta.is_file() || meta.uid() != own_uid {
-                continue;
-            }
-            fs::remove_file(&path)?;
-            removed.push(path);
-        }
-        Ok(removed)
-    }
-
     /// The engine binary: the module ships `sing-box` next to `fluxd`
     /// (blueprint §13.1); tests override via [`ENGINE_BIN_ENV`].
     pub fn engine_binary(&self) -> PathBuf {
@@ -492,6 +576,17 @@ impl InstanceLock {
     /// second instance must exit immediately without touching anything — no
     /// socket unlink, no object cleanup (blueprint §10.3, §23.1).
     pub fn acquire(layout: &Layout) -> Result<Self, LockError> {
+        Self::acquire_at(&layout.lock_path())
+    }
+
+    /// Takes `flock(LOCK_EX|LOCK_NB)` on `run/supervisor.lock` so at most one
+    /// supervisor process tree can run (and `stop`/`install` can synchronize
+    /// with a supervisor sleeping in reactor-restart backoff).
+    pub fn acquire_supervisor(layout: &Layout) -> Result<Self, LockError> {
+        Self::acquire_at(&layout.supervisor_lock_path())
+    }
+
+    fn acquire_at(path: &Path) -> Result<Self, LockError> {
         use std::io::{Read, Seek, Write};
 
         let mut file = fs::OpenOptions::new()
@@ -501,7 +596,7 @@ impl InstanceLock {
             .truncate(false)
             .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
             .mode(0o600)
-            .open(layout.lock_path())
+            .open(path)
             .map_err(LockError::Io)?;
 
         // SAFETY: flock on a valid owned fd; LOCK_NB makes it non-blocking.
@@ -528,6 +623,85 @@ impl InstanceLock {
 
         Ok(Self { _file: file })
     }
+}
+
+/// Non-mutating lock probe: opens `path` read-only (`O_NOFOLLOW | O_CLOEXEC`),
+/// never creates or truncates the file, returns `false` on `NotFound`, and
+/// tests `flock(LOCK_EX | LOCK_NB)` (dropping immediately when unlocked).
+/// Any non-`NotFound` error is treated conservatively as held.
+fn probe_lock_held(path: &Path) -> bool {
+    let file = match fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(path)
+    {
+        Ok(file) => file,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return false,
+        Err(_) => return true,
+    };
+    // SAFETY: `flock(2)` on a valid owned fd; non-blocking probe only.
+    let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+    rc != 0
+}
+
+/// Reads the PID text from a lock file without acquiring `flock` or mutating
+/// the file.
+fn read_lock_pid_readonly(path: &Path) -> Option<String> {
+    use std::io::Read;
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(path)
+        .ok()?;
+    let mut raw = String::new();
+    file.take(64).read_to_string(&mut raw).ok()?;
+    let trimmed = raw.trim();
+    (!trimmed.is_empty() && trimmed.bytes().all(|b| b.is_ascii_digit()))
+        .then(|| trimmed.to_string())
+}
+
+fn pidfd_has_exited(pidfd: std::os::fd::RawFd) -> bool {
+    let mut pfd = libc::pollfd {
+        fd: pidfd,
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    // SAFETY: `pfd` is a valid 1-element struct for zero-timeout poll(2).
+    let rc = unsafe { libc::poll(&mut pfd, 1, 0) };
+    rc > 0 && (pfd.revents & libc::POLLIN) != 0
+}
+
+/// Verifies that `pid` currently holds an open file descriptor referring to
+/// `(dev, ino)` (proving ownership of our exact `supervisor.lock` file).
+fn pid_holds_inode(pid: i32, dev: u64, ino: u64) -> bool {
+    let Ok(entries) = fs::read_dir(format!("/proc/{pid}/fd")) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let Ok(meta) = fs::metadata(entry.path()) else {
+            continue;
+        };
+        if meta.dev() == dev && meta.ino() == ino {
+            return true;
+        }
+    }
+    false
+}
+
+/// Returns `true` if `exe` resolves to our own binary or a `fluxd` binary
+/// (including `fluxd (deleted)` after an in-place module replacement, or a
+/// different module directory during Magisk/KernelSU/APatch upgrade from
+/// `modules_update/Flux-rs/bin/fluxd`).
+fn is_fluxd_exe(exe: &Path) -> bool {
+    if let Ok(own_exe) = std::env::current_exe().and_then(fs::canonicalize) {
+        if exe == own_exe {
+            return true;
+        }
+    }
+    let Some(name) = exe.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    name == "fluxd" || name == "fluxd (deleted)"
 }
 
 /// Durable private same-directory replacement, shared by accepted caches and installation.
@@ -734,37 +908,6 @@ mod tests {
     }
 
     #[test]
-    fn stale_subscription_temp_cleanup_is_strict() {
-        let layout = tmp_layout("subscription-temp");
-        layout.ensure().expect("create");
-        let run = layout.run_dir();
-        for name in [
-            ".subscription.raw.subscription.tmp",
-            ".subscription.url.subscription.tmp",
-        ] {
-            fs::write(run.join(name), b"stale").unwrap();
-        }
-        for name in [
-            ".subscription.raw.subscription.123",
-            ".subscription.raw.subscription.tmp.bak",
-            "subscription.raw",
-        ] {
-            fs::write(run.join(name), b"keep").unwrap();
-        }
-
-        let removed = layout.clean_stale_subscription_temps().unwrap();
-        assert_eq!(removed.len(), 2);
-        for name in [
-            ".subscription.raw.subscription.123",
-            ".subscription.raw.subscription.tmp.bak",
-            "subscription.raw",
-        ] {
-            assert!(run.join(name).exists(), "{name}");
-        }
-        fs::remove_dir_all(layout.root()).unwrap();
-    }
-
-    #[test]
     fn effective_name_matcher_is_exact() {
         assert!(is_effective_name(OsStr::new("sing-box.1.json")));
         assert!(is_effective_name(OsStr::new("sing-box.0.json")));
@@ -773,5 +916,43 @@ mod tests {
         assert!(!is_effective_name(OsStr::new("sing-box.json")));
         assert!(!is_effective_name(OsStr::new("Sing-box.1.json")));
         assert!(!is_effective_name(OsStr::new("effective-sing-box.1.json")));
+    }
+
+    #[test]
+    fn probe_lock_held_does_not_create_or_clobber_lock_file() {
+        let layout = tmp_layout("lock-probe");
+        layout.ensure().expect("create");
+        assert!(!layout.lock_path().exists());
+        assert!(!layout.instance_lock_held());
+        assert!(
+            !layout.lock_path().exists(),
+            "probing an absent lock file must never create it"
+        );
+
+        fs::write(layout.lock_path(), "4242\n").unwrap();
+        assert!(!layout.instance_lock_held());
+        assert_eq!(
+            layout.read_daemon_lock_pid().as_deref(),
+            Some("4242"),
+            "non-mutating probe must never truncate or overwrite existing lock contents"
+        );
+        fs::remove_dir_all(layout.root()).unwrap();
+    }
+
+    #[test]
+    fn is_fluxd_exe_matches_upgrade_and_deleted_paths() {
+        assert!(is_fluxd_exe(Path::new(
+            "/data/adb/modules/Flux-rs/bin/fluxd"
+        )));
+        assert!(is_fluxd_exe(Path::new(
+            "/data/adb/modules/flux_rs/bin/fluxd"
+        )));
+        assert!(is_fluxd_exe(Path::new(
+            "/data/adb/modules/Flux-rs/bin/fluxd (deleted)"
+        )));
+        assert!(!is_fluxd_exe(Path::new("/system/bin/sh")));
+        assert!(!is_fluxd_exe(Path::new(
+            "/data/adb/modules/Flux-rs/bin/sing-box"
+        )));
     }
 }

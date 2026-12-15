@@ -14,6 +14,8 @@ use std::os::unix::process::CommandExt;
 use std::process::Command;
 use std::time::{Duration, Instant};
 
+use crate::layout::{InstanceLock, Layout, LockError};
+
 /// A reactor that cannot acquire the single-instance lock must not restart.
 pub(crate) const LOCK_HELD_EXIT_CODE: u8 = 3;
 
@@ -83,6 +85,40 @@ fn decide_reactor_outcome(
 
 /// Runs the process supervisor and returns its process exit code.
 pub(crate) fn run() -> u8 {
+    let layout = Layout::product();
+    if let Err(error) = layout.ensure() {
+        log(format_args!("cannot prepare state root: {error}"));
+        return 1;
+    }
+    let _supervisor_lock = match InstanceLock::acquire_supervisor(&layout) {
+        Ok(lock) => lock,
+        Err(LockError::Held(sup_pid)) => {
+            // Read the recorded reactor pid read-only without taking `flock`
+            // on `daemon.lock`, so a second instance can never contend with or
+            // clobber a respawning reactor owned by the live supervisor.
+            let reactor_pid = layout.read_daemon_lock_pid();
+            match (reactor_pid, sup_pid) {
+                (Some(rpid), Some(spid)) => log(format_args!(
+                    "another fluxd instance is already running (pid {rpid} per run/daemon.lock, supervisor pid {spid})"
+                )),
+                (Some(rpid), None) => log(format_args!(
+                    "another fluxd instance is already running (pid {rpid} per run/daemon.lock)"
+                )),
+                (None, Some(spid)) => log(format_args!(
+                    "another fluxd instance is already running (supervisor pid {spid} per run/supervisor.lock)"
+                )),
+                (None, None) => log(format_args!(
+                    "another fluxd instance is already running (run/supervisor.lock is held)"
+                )),
+            }
+            return LOCK_HELD_EXIT_CODE;
+        }
+        Err(error) => {
+            log(format_args!("cannot acquire supervisor lock: {error}"));
+            return 1;
+        }
+    };
+
     let signal_set = match block_supervised_signals() {
         Ok(signal_set) => signal_set,
         Err(error) => {

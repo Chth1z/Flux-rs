@@ -4,7 +4,7 @@
 //! app selector resolution, CIDR canonicalisation, the admission planner and
 //! its transition order, the steering program and the assembler that builds
 //! it, uplink classification, dump completeness, the control-protocol wire
-//! types, the §26 lifecycle table (`runtime::step`), and version arithmetic.
+//! types, the §26 desired-mode lifecycle (`runtime::DesiredMode`, `Phase::observe`), and version arithmetic.
 //! It therefore compiles and tests on any host, including Windows.
 //!
 //! Boundaries that must not erode (blueprint §5):

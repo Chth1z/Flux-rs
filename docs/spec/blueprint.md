@@ -1361,7 +1361,7 @@ Flux-rs/
 │   │       ├── snapshot.rs        # TrustedSnapshot + Presence (incomplete ≠ absent)
 │   │       ├── engine_config.rs   # template validation, empty-region prune/block, assembly
 │   │       ├── control_wire.rs    # control protocol request/response types
-│   │       ├── runtime.rs         # §26 Phase / Stimulus / step / ArmGate / CommittedView
+│   │       ├── runtime.rs         # §26 DesiredMode / Phase::observe / ArmGate / CommittedView
 │   │       ├── subscription.rs    # URI/JSON parse, refine, assemble_nodes
 │   │       ├── migration.rs       # install-time TOML reshape (folds legacy advanced.toml)
 │   │       ├── ssid.rs            # [ssid] verdict, no SSID bytes on the wire
@@ -1373,25 +1373,26 @@ Flux-rs/
 │       │   ├── epoll.rs           # epoll, signalfd, timerfd, non-blocking fd helpers
 │       │   ├── ssid.rs            # nl80211 SSID cache, 1-shot timer, pause verdict
 │       │   ├── control.rs         # SOCK_SEQPACKET server, client, session FSM
-│       │   ├── reactor.rs         # thin event-loop adapter: Stimulus in, Commands out
-│       │   ├── watch.rs           # inotify WatchSet: config/, packages.list, /data/user_de/
-│       │   ├── packages.rs        # reads packages.list, /data/user_de/, settings_global.xml & check-only VPN query
-│       │   ├── netlink/           # rtnetlink, SOCK_DIAG, generic netlink; framing lives here only
-│       │   ├── bpf.rs             # raw bpf(2): maps, program load, netns link; nowhere else
-│       │   ├── dataplane.rs       # isolated probe, anchor, steering objects, 3-step self_addr & reconcile
-│       │   ├── engine.rs          # config write-out, check, spawn, §9.4 transaction
-│       │   ├── subscription.rs    # fetch worker + schedule/pending coordinator
-│       │   ├── configuration.rs   # path I/O over flux-core parsers
-│       │   ├── install.rs         # one-shot upgrade migration
-│       │   ├── supervisor.rs      # fork/restart policy; no Flux state
-│       │   ├── logger.rs          # write-time log retention
-│       │   ├── bugreport.rs       # the diagnostic archive and the shared redactor
-│       │   └── checks.rs          # shared binary/policy/capability checks without mutating runtime
-│       └── tests/
-│           ├── plane.rs           # the data plane against a real kernel (netns or device)
-│           ├── daemon_device.rs   # the daemon with the official engine, on a device
-│           ├── daemon_e2e.rs      # reactor and engine transactions, unprivileged
-│           └── engine_lifecycle.rs
+│   │       ├── reactor.rs         # level-triggered epoll reconciler over DesiredMode
+│   │       ├── watch.rs           # inotify WatchSet: runtime root, config/, packages.list, /data/user_de/
+│   │       ├── packages.rs        # reads packages.list, /data/user_de/, stat-cached settings_global.xml & check-only VPN query
+│   │       ├── netlink/           # rtnetlink, SOCK_DIAG, generic netlink; framing lives here only
+│   │       ├── bpf.rs             # raw bpf(2): maps, program load, netns link; nowhere else
+│   │       ├── dataplane.rs       # isolated probe, anchor, steering objects, 3-step self_addr & reconcile
+│   │       ├── engine_process.rs  # config write-out, port draw, check, fork/exec, pidfd signalling & identity
+│   │       ├── engine_fsm.rs      # algebraic §9.4 EngineState FSM with ownership-moved PendingSubBytes
+│   │       ├── subscription.rs    # fetch worker + schedule/staging coordinator
+│   │       ├── configuration.rs   # path I/O over flux-core parsers
+│   │       ├── install.rs         # one-shot upgrade migration
+│   │       ├── supervisor.rs      # fork/restart policy holding run/supervisor.lock; no Flux state
+│   │       ├── logger.rs          # write-time log retention with unlinked-inode recovery
+│   │       ├── bugreport.rs       # the diagnostic archive and the shared redactor
+│   │       └── checks.rs          # shared binary/policy/capability checks without mutating runtime
+│   │   └── tests/
+│   │       ├── plane.rs           # the data plane against a real kernel (netns or device)
+│   │       ├── daemon_netns.rs    # real daemon + real BPF/flux0/TPROXY data plane in root netns
+│   │       ├── daemon_device.rs   # the daemon with the official engine, on a device
+│   │       └── daemon_e2e.rs      # reactor and engine transactions, unprivileged
 ├── module/                        # the Magisk/KernelSU/APatch envelope
 └── xtask/                         # build, package, release; development host only
 ```
@@ -1410,13 +1411,15 @@ and **no trait abstraction may be created for a single implementation.**
 
 Module dependencies inside `fluxd`:
 `main → {supervisor, reactor} → {layout, control, packages, netlink, bpf,
-dataplane, engine, subscription, configuration, install, logger}`,
-with no reverse edge back to `reactor`. The top-level Phase lives in
-`flux-core::runtime`; the reactor is the epoll adapter that turns events into
-Stimulus, asks `step` for Commands, and executes them. Domain FSMs (engine
-generation, control sessions, subscription schedule) sit in their owning
-modules. The subscription worker owns only its request and transport. There is
-no mutable global coordination state.
+dataplane, listeners, engine_process, engine_fsm, subscription, configuration,
+install, logger}`,
+with no reverse edge back to `reactor`. The pure desired-mode precedence,
+`ArmGate` and `Phase::observe` projection live in `flux-core::runtime`;
+`reactor.rs` is the single-threaded level-triggered reconciler that drives the
+data plane and domain FSMs (algebraic `EngineState`, `ControlPool` sessions,
+`SsidMonitor`, `SubscriptionManager`) toward `DesiredMode`. The subscription
+worker owns only its request and transport. There is no mutable global
+coordination state.
 
 **The pure half of the data plane is in `flux-core`, and that is where it is
 proven.** `admission::plan` turns a policy and the kernel's facts into the
@@ -2601,9 +2604,9 @@ a field there must not leave a contradictory pseudo-definition here (`../enginee
 | `fluxd/bpf.rs` | Owns every `bpf(2)` call | Objects live exactly as long as the descriptors returned; nothing is pinned (§12) |
 | `fluxd/dataplane.rs` | Owns the anchor, the steering objects, the policy in force, pending withdrawals and the last-read network facts | One writer of kernel state (§8.7); a policy stays in force from `enforce` until kernel observation confirms `withdraw` removed all Flux-tagged objects; a failure or incomplete `self_addr` sync costs capture routes and never the floor; live TCP and connected UDP flows are reset when losing capture (§7.6) |
 | `fluxd/listeners.rs` | Inspects `/proc/<pid>/fd` via `pidfd_getfd(2)` and kernel socket options | Verifies exact `(domain, protocol, addr, port)`, `SO_ACCEPTCONN == 1` for TCP, and `IP_TRANSPARENT`/`IPV6_TRANSPARENT == 1` in production before atomic 4-slot `SOCKMAP` registration (§9.5) |
-| `fluxd/engine.rs` | Owns an immutable candidate file and each child/pidfd | Check the exact file that will run, from the same working directory `run` uses; readiness inspects the candidate's own descriptors directly with bounded backoff; child exit is confirmed before a replacement starts (§9.4, §9.5) |
-| `fluxd/subscription.rs` | One immutable fetch batch/result and selection of pending or accepted source-addressed responses | At most one blocking worker; it cannot mutate reactor state, cache files or a generation. A matching pending response takes precedence over that source's disk cache; diagnostics and runtime use the same source/error rules (§28.6) |
-| `fluxd/reactor.rs` | Owns top-level state, pending events and engine transactions | Executes the Commands of §26; the network is not one of its stimuli (§10.4) |
+| `fluxd/engine_process.rs`, `engine_fsm.rs` | Owns immutable candidate files, process primitives and a single algebraic `EngineState` FSM with ownership-moved pending subscription bytes | Check the exact file that will run, from the same working directory `run` uses; readiness inspects the candidate's own descriptors directly with bounded backoff; child exit is confirmed before a replacement starts; repeated cancellations never reset the `SIGTERM → SIGKILL` grace deadline (§9.4, §9.5) |
+| `fluxd/subscription.rs` | One immutable fetch batch/result and staging of validated remote responses | At most one blocking worker; it cannot mutate reactor state, cache files or a generation. Pending bytes move by ownership into `EngineSupervisor` when a candidate opens and are dropped automatically on failure or cancellation (§28.6) |
+| `fluxd/reactor.rs` | Single-threaded level-triggered reconciler over `DesiredMode` | Converges policy and engine toward `DesiredMode` (`Shutdown > Disabled > SsidPaused > Run`); the network is not a lifecycle mode (§10.4, §26) |
 | `fluxd/time.rs` | A timestamp supplied by the caller | Pure formatting shared by logs and diagnostics; neither consumer depends on the reactor to format dates |
 | `fluxd/netlink/route.rs` | Typed writes, tagged dumps and route queries | A delete names every selector; an interrupted dump drains to `NLMSG_DONE` before retrying; an incomplete one is an error, never "absent" (§8.9) |
 | `fluxd/netlink/sock_diag.rs` | Active-TCP and connected-UDP dumps become the flows to reset via `SOCK_DESTROY` | Incomplete dumps destroy nothing; state masks filter inactive sockets in the kernel (§9.5, §7.6) |
@@ -2619,7 +2622,7 @@ loop.
 
 ## 10.3 Single instance and the control protocol
 
-- The daemon holds `flock(LOCK_EX|LOCK_NB)` on `/data/adb/flux-rs/run/daemon.lock`. A second instance exits immediately **with code 3**, which its supervisor recognises as "do not restart" (§13.2.2): it MUST NOT unlink the control socket, MUST NOT start a second engine, and MUST NOT touch the first instance's objects. **Only the lock owner may inspect or delete a stale control socket** — the alternative is a losing instance destroying a working one's socket on the way out.
+- The reactor holds `flock(LOCK_EX|LOCK_NB)` on `/data/adb/flux-rs/run/daemon.lock`, and the supervisor holds `flock(LOCK_EX|LOCK_NB)` on `/data/adb/flux-rs/run/supervisor.lock` for its entire lifetime (including crash backoff). A second instance exits immediately **with code 3**, which its supervisor recognises as "do not restart" (§13.2.2): it MUST NOT unlink the control socket, MUST NOT start a second engine, and MUST NOT touch the first instance's objects. **Only the lock owner may inspect or delete a stale control socket** — the alternative is a losing instance destroying a working one's socket on the way out. `fluxd stop` and `fluxd install` wait for both locks to release (signalling an unreachable supervisor via `pidfd_send_signal` after verifying `/proc/<pid>/exe`) so a sleeping supervisor in crash backoff can never resurrect a ghost daemon after stop or upgrade.
 - The control socket is `/data/adb/flux-rs/run/control.sock`: `AF_UNIX` with `SOCK_SEQPACKET`, mode `0600`, and every request additionally checks `SO_PEERCRED.uid == 0`.
 - Encoding is **one single-line JSON document per SEQPACKET datagram**. SEQPACKET preserves message boundaries by construction, so no length prefix is needed. A datagram is at most 64 KiB. The types live in `flux-core/src/control_wire.rs`, so serialisation is unit-testable on any host.
 - **No request_id deduplication cache is needed.** The old v9 protocol maintained a 128-entry `(peer, request_id)` table plus a 30-second duplicate wait for mutating commands. All seven commands here are idempotent by construction — `enable` writes the file and reconverges, `reload` recomputes the desired state, `subscribe` fetches what the sources hold now, `stop` converges to stopped — so replaying one produces the same result as executing it once, and the entire mechanism was deleted. **A new command MUST preserve this property**; if it cannot be made idempotent, deduplication has to come back with it.
@@ -3237,12 +3240,14 @@ running system, which is the test (`../engineering.md`, section 9) for what belo
 ### 13.2.2 The daemon supervises itself
 
 `fluxd daemon` is two processes. The one `service.sh` starts is the
-**supervisor**; it re-executes its own binary — `/proc/self/exe`, so a module
-replaced on disk cannot change which image restarts — as the **reactor**, with
-`FLUX_SUPERVISOR=<pid>` in the environment as the only marker. The reactor is
-the daemon this document describes everywhere else: it takes `run/daemon.lock`,
-opens the control socket, owns every kernel object and runs the state machine of
-§26. The supervisor owns nothing and knows two things — exit codes and signals.
+**supervisor**; it acquires `run/supervisor.lock` for its entire lifetime
+(including crash-backoff sleeps) and re-executes its own binary —
+`/proc/self/exe`, so a module replaced on disk cannot change which image
+restarts — as the **reactor**, with `FLUX_SUPERVISOR=<pid>` in the environment
+as the only marker. The reactor is the daemon this document describes
+everywhere else: it takes `run/daemon.lock`, opens the control socket, owns
+every kernel object and runs the level-triggered reconciler of §26. The
+supervisor owns no Flux state and knows two things — exit codes and signals.
 
 | Reactor outcome | Supervisor action |
 |---|---|
@@ -3639,12 +3644,14 @@ to meet it rather than to argue it is minor.
 
 # Part 26: The reactor state machine
 
-Three top-level states (§10.1) by event, giving the action. This table is the
-direct basis for `flux_core::runtime::step`: `Phase + Stimulus → Phase +
-Commands`. `reactor.rs` decodes events, executes those Commands, and rebuilds
-`Phase` from `Observation` after I/O. **A combination absent from the table is a
-combination that should not occur**: `step` returns nothing for it; the adapter
-logs it and MUST NOT invent handling.
+Three top-level states (§10.1) by event, giving the action. The pure core
+(`flux_core::runtime`) defines the level-triggered desired operating mode
+`DesiredMode` (`Shutdown > Disabled > SsidPaused > Run`), the `ArmGate`
+cold-start boundary, and `Phase::observe` + `project`. `reactor.rs` decodes
+events, reconciles the data plane and the single algebraic `EngineState` FSM
+toward `DesiredMode`, and projects committed runtime facts directly through
+`Phase::observe` — eliminating shadow phase or switch booleans that can drift
+from real I/O state.
 
 | Event | `Disabled` | `Inactive` | `Active` |
 |---|---|---|---|
@@ -3683,14 +3690,14 @@ about the network, so "what changed" is not a question anybody has to answer.
 **Three invariants:**
 
 1. **A policy leaves the kernel for a reason the configuration gives, and for
-   no other.** `Withdraw` is the first command of every step that leaves the
-   three phases in which a policy can be in force, it is asked for by exactly
-   three stimuli — the switch going off, `stop`, and an `[ssid]` pause — and
-   by no other cell of the table. In particular the engine exiting, a
-   candidate failing and a backoff expiring never ask for it. Host tests
-   assert all three statements over the whole table. **The only way into
-   `Active`** is an engine generation's listeners being registered while the
-   capture routes are in place (§8.7 step 5); no stimulus jumps there.
+   no other.** `DesiredMode::withdraws_policy()` is `true` for exactly three
+   modes — `Shutdown`, `Disabled`, and `SsidPaused` — and `false` for `Run`.
+   The engine exiting, a candidate failing, or a backoff expiring never
+   withdraws the policy. Host tests assert `DesiredMode` precedence,
+   `Phase::observe` honesty under pending withdrawals and cancellation stops,
+   and `ArmGate` boundaries. **The only way into `Active`** is an engine
+   generation's listeners being registered while the capture routes are in
+   place (§8.7 step 5).
 2. **A policy transaction never changes the top-level state** (§10.5, D5), and
    neither does a network change. Only the switch, an `[ssid]` pause, an engine
    generation switch, or the engine exiting leaves `Active`.

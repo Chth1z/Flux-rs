@@ -33,23 +33,33 @@ pub fn run(layout: &Layout, defaults: &Path, legacy_app_default: bool) -> Result
     install_locked(layout, defaults, legacy_app_default)
 }
 
-fn stop_and_lock(layout: &Layout) -> Result<InstanceLock, String> {
-    match InstanceLock::acquire(layout) {
-        Ok(lock) => return Ok(lock),
-        Err(LockError::Io(error)) => return Err(format!("installation lock: {error}")),
-        Err(LockError::Held(_)) => {}
+fn stop_and_lock(layout: &Layout) -> Result<(InstanceLock, InstanceLock), String> {
+    if let Ok(sup_lock) = InstanceLock::acquire_supervisor(layout) {
+        if let Ok(daemon_lock) = InstanceLock::acquire(layout) {
+            return Ok((sup_lock, daemon_lock));
+        }
+        drop(sup_lock);
     }
     let response = crate::control::request(
         &layout.control_socket(),
         &Request::Stop,
-        Duration::from_secs(5),
+        Duration::from_secs(10),
     );
+    if response.is_err() {
+        // The reactor may be dead while its supervisor is sleeping in backoff;
+        // terminate that verified supervisor so it cannot resurrect mid-install.
+        layout.stop_backoff_supervisor(Duration::from_secs(5));
+    }
     // A daemon can exit between observing its lock and contacting its socket.
-    // Acquiring the same lock is the authority in both cases.
+    // Acquiring both locks is the authority in both cases.
     let deadline = Instant::now() + Duration::from_secs(15);
     loop {
-        match InstanceLock::acquire(layout) {
-            Ok(lock) => return Ok(lock),
+        match InstanceLock::acquire_supervisor(layout) {
+            Ok(sup_lock) => match InstanceLock::acquire(layout) {
+                Ok(daemon_lock) => return Ok((sup_lock, daemon_lock)),
+                Err(LockError::Io(error)) => return Err(format!("installation lock: {error}")),
+                Err(LockError::Held(_)) => {}
+            },
             Err(LockError::Io(error)) => return Err(format!("installation lock: {error}")),
             Err(LockError::Held(_)) => {}
         }

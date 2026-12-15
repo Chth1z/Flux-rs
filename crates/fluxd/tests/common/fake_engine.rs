@@ -4,11 +4,11 @@
 //! their own executable. When fluxd's spawn/check paths exec it with sing-box
 //! argv (`run -c <config>` / `check -c <config>`), [`maybe_run`] takes over
 //! before any test logic: it parses the effective config exactly as written by
-//! `engine::write_effective`, binds the four listener sockets in this single
-//! process — the same 2 family × 2 protocol shape the real engine holds, which
-//! is what the Q2 readiness check verifies — and parks until `SIGTERM`.
+//! `engine_process::write_effective`, binds the four listener sockets in this
+//! single process — the same 2 family × 2 protocol shape the real engine holds,
+//! which is what the readiness check verifies — and parks until `SIGTERM`.
 //!
-//! Failure injection, controlled by the parent's environment (inherited
+//! Failure injection & netns modes, controlled by environment (inherited
 //! through `execv`):
 //!
 //! * `FLUX_FAKE_CRASH=1`   — exit 7 immediately on `run` (cold-start failure).
@@ -18,10 +18,17 @@
 //! * `FLUX_FAKE_NOT_READY=1` — remain alive without binding any listener.
 //! * `FLUX_FAKE_READY_DELAY_MS=<n>` — delay listener creation so overlapping
 //!   control requests can exercise queued convergence deterministically.
+//! * `FLUX_FAKE_TRANSPARENT=1` — bind the exact `listen` addresses from
+//!   `inbounds` with `IP_TRANSPARENT` / `IPV6_TRANSPARENT` + `IPV6_V6ONLY`
+//!   (requires `CAP_NET_ADMIN`, used by root `daemon_netns`).
+//! * `FLUX_FAKE_ECHO=1` — accept TCP connections on both listeners and reply
+//!   with `FLUX_CAPTURED:<gen>\n` so `daemon_netns` proves live kernel
+//!   `sk_lookup` packet capture end-to-end.
 
 #![cfg_attr(not(any(target_os = "linux", target_os = "android")), allow(dead_code))]
 
-use std::net::{TcpListener, UdpSocket};
+use std::io::Write;
+use std::net::{Ipv4Addr, Ipv6Addr, TcpListener, UdpSocket};
 
 /// Runs the fake engine when argv says so; returns otherwise.
 pub fn maybe_run() {
@@ -84,29 +91,232 @@ fn run(config_path: &str) -> ! {
         .get("inbounds")
         .and_then(|v| v.as_array())
         .expect("fake-engine: inbounds injected");
-    let port = |tag: &str| -> u16 {
-        inbounds
+    let inbound = |tag: &str| -> (String, u16) {
+        let obj = inbounds
             .iter()
             .find(|i| i.get("tag").and_then(|t| t.as_str()) == Some(tag))
-            .and_then(|i| i.get("listen_port"))
+            .unwrap_or_else(|| panic!("fake-engine: no {tag} inbound"));
+        let addr = obj
+            .get("listen")
+            .and_then(|v| v.as_str())
+            .unwrap_or_else(|| panic!("fake-engine: no listen on {tag}"))
+            .to_string();
+        let port = obj
+            .get("listen_port")
             .and_then(|p| p.as_u64())
             .map(|p| p as u16)
-            .unwrap_or_else(|| panic!("fake-engine: no {tag} inbound"))
+            .unwrap_or_else(|| panic!("fake-engine: no listen_port on {tag}"));
+        (addr, port)
     };
-    let port_v4 = port("flux-in-v4");
-    let port_v6 = port("flux-in-v6");
+    let (addr_v4, port_v4) = inbound("flux-in-v4");
+    let (addr_v6, port_v6) = inbound("flux-in-v6");
 
-    // All four sockets held by THIS pid, like the real engine: that is what
-    // the pid+inode cross-check must see. Bound on loopback because the test
-    // spec expects loopback (non-root cannot bind the ABI tproxy addresses).
-    let _tcp4 = TcpListener::bind(("127.0.0.1", port_v4)).expect("fake-engine: tcp4");
-    let _udp4 = UdpSocket::bind(("127.0.0.1", port_v4)).expect("fake-engine: udp4");
-    let _tcp6 = TcpListener::bind(("::1", port_v6)).expect("fake-engine: tcp6");
-    let _udp6 = UdpSocket::bind(("::1", port_v6)).expect("fake-engine: udp6");
-    println!("fake-engine: listening (v4 {port_v4}, v6 {port_v6})");
+    let transparent =
+        std::env::var_os("FLUX_FAKE_TRANSPARENT").as_deref() == Some(std::ffi::OsStr::new("1"));
+    let echo = std::env::var_os("FLUX_FAKE_ECHO").as_deref() == Some(std::ffi::OsStr::new("1"));
 
-    // SIGTERM's default disposition (restored by the spawn path) terminates.
+    let (tcp4, _udp4, tcp6, _udp6) = if transparent {
+        let ip4: Ipv4Addr = addr_v4.parse().expect("fake-engine: valid v4 listen addr");
+        let ip6: Ipv6Addr = addr_v6.parse().expect("fake-engine: valid v6 listen addr");
+        bind_transparent(ip4, port_v4, ip6, port_v6)
+    } else {
+        // Bound on loopback when unprivileged (host E2E tests).
+        let tcp4 = TcpListener::bind(("127.0.0.1", port_v4)).expect("fake-engine: tcp4");
+        let udp4 = UdpSocket::bind(("127.0.0.1", port_v4)).expect("fake-engine: udp4");
+        let tcp6 = TcpListener::bind(("::1", port_v6)).expect("fake-engine: tcp6");
+        let udp6 = UdpSocket::bind(("::1", port_v6)).expect("fake-engine: udp6");
+        (tcp4, udp4, tcp6, udp6)
+    };
+
+    if echo {
+        let banner = format!("FLUX_CAPTURED:{port_v4}:{port_v6}\n");
+        let t4 = tcp4.try_clone().expect("clone tcp4");
+        let b4 = banner.clone();
+        std::thread::spawn(move || {
+            for stream in t4.incoming().flatten() {
+                let mut stream = stream;
+                let _ = stream.write_all(b4.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+        let t6 = tcp6.try_clone().expect("clone tcp6");
+        let b6 = banner;
+        std::thread::spawn(move || {
+            for stream in t6.incoming().flatten() {
+                let mut stream = stream;
+                let _ = stream.write_all(b6.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+    }
+
+    println!("fake-engine: listening (v4 {addr_v4}:{port_v4}, v6 [{addr_v6}]:{port_v6})");
+
+    // Keep original sockets alive; SIGTERM's default disposition terminates.
+    let _keep = (tcp4, _udp4, tcp6, _udp6);
     loop {
         std::thread::park();
     }
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn bind_transparent(
+    ip4: Ipv4Addr,
+    port_v4: u16,
+    ip6: Ipv6Addr,
+    port_v6: u16,
+) -> (TcpListener, UdpSocket, TcpListener, UdpSocket) {
+    use std::os::fd::{FromRawFd, OwnedFd};
+
+    fn make_v4(sock_type: libc::c_int, ip: Ipv4Addr, port: u16, listen: bool) -> OwnedFd {
+        // SAFETY: standard socket/setsockopt/bind/listen sequence with valid structs.
+        unsafe {
+            let fd = libc::socket(libc::AF_INET, sock_type | libc::SOCK_CLOEXEC, 0);
+            assert!(
+                fd >= 0,
+                "socket v4 failed: {}",
+                std::io::Error::last_os_error()
+            );
+            let one: libc::c_int = 1;
+            assert_eq!(
+                libc::setsockopt(
+                    fd,
+                    libc::SOL_SOCKET,
+                    libc::SO_REUSEADDR,
+                    std::ptr::addr_of!(one).cast(),
+                    std::mem::size_of_val(&one) as libc::socklen_t,
+                ),
+                0,
+                "SO_REUSEADDR v4: {}",
+                std::io::Error::last_os_error()
+            );
+            assert_eq!(
+                libc::setsockopt(
+                    fd,
+                    libc::SOL_IP,
+                    libc::IP_TRANSPARENT,
+                    std::ptr::addr_of!(one).cast(),
+                    std::mem::size_of_val(&one) as libc::socklen_t,
+                ),
+                0,
+                "IP_TRANSPARENT v4: {}",
+                std::io::Error::last_os_error()
+            );
+            let mut addr: libc::sockaddr_in = std::mem::zeroed();
+            addr.sin_family = libc::AF_INET as libc::sa_family_t;
+            addr.sin_port = port.to_be();
+            addr.sin_addr = libc::in_addr {
+                s_addr: u32::from_ne_bytes(ip.octets()),
+            };
+            assert_eq!(
+                libc::bind(
+                    fd,
+                    std::ptr::addr_of!(addr).cast(),
+                    std::mem::size_of_val(&addr) as libc::socklen_t,
+                ),
+                0,
+                "bind v4 {ip}:{port}: {}",
+                std::io::Error::last_os_error()
+            );
+            if listen {
+                assert_eq!(
+                    libc::listen(fd, 16),
+                    0,
+                    "listen v4: {}",
+                    std::io::Error::last_os_error()
+                );
+            }
+            OwnedFd::from_raw_fd(fd)
+        }
+    }
+
+    fn make_v6(sock_type: libc::c_int, ip: Ipv6Addr, port: u16, listen: bool) -> OwnedFd {
+        // SAFETY: standard socket/setsockopt/bind/listen sequence with valid structs.
+        unsafe {
+            let fd = libc::socket(libc::AF_INET6, sock_type | libc::SOCK_CLOEXEC, 0);
+            assert!(
+                fd >= 0,
+                "socket v6 failed: {}",
+                std::io::Error::last_os_error()
+            );
+            let one: libc::c_int = 1;
+            assert_eq!(
+                libc::setsockopt(
+                    fd,
+                    libc::SOL_SOCKET,
+                    libc::SO_REUSEADDR,
+                    std::ptr::addr_of!(one).cast(),
+                    std::mem::size_of_val(&one) as libc::socklen_t,
+                ),
+                0,
+                "SO_REUSEADDR v6: {}",
+                std::io::Error::last_os_error()
+            );
+            assert_eq!(
+                libc::setsockopt(
+                    fd,
+                    libc::SOL_IPV6,
+                    libc::IPV6_V6ONLY,
+                    std::ptr::addr_of!(one).cast(),
+                    std::mem::size_of_val(&one) as libc::socklen_t,
+                ),
+                0,
+                "IPV6_V6ONLY: {}",
+                std::io::Error::last_os_error()
+            );
+            assert_eq!(
+                libc::setsockopt(
+                    fd,
+                    libc::SOL_IPV6,
+                    libc::IPV6_TRANSPARENT,
+                    std::ptr::addr_of!(one).cast(),
+                    std::mem::size_of_val(&one) as libc::socklen_t,
+                ),
+                0,
+                "IPV6_TRANSPARENT: {}",
+                std::io::Error::last_os_error()
+            );
+            let mut addr: libc::sockaddr_in6 = std::mem::zeroed();
+            addr.sin6_family = libc::AF_INET6 as libc::sa_family_t;
+            addr.sin6_port = port.to_be();
+            addr.sin6_addr = libc::in6_addr {
+                s6_addr: ip.octets(),
+            };
+            assert_eq!(
+                libc::bind(
+                    fd,
+                    std::ptr::addr_of!(addr).cast(),
+                    std::mem::size_of_val(&addr) as libc::socklen_t,
+                ),
+                0,
+                "bind v6 [{ip}]:{port}: {}",
+                std::io::Error::last_os_error()
+            );
+            if listen {
+                assert_eq!(
+                    libc::listen(fd, 16),
+                    0,
+                    "listen v6: {}",
+                    std::io::Error::last_os_error()
+                );
+            }
+            OwnedFd::from_raw_fd(fd)
+        }
+    }
+
+    let tcp4 = TcpListener::from(make_v4(libc::SOCK_STREAM, ip4, port_v4, true));
+    let udp4 = UdpSocket::from(make_v4(libc::SOCK_DGRAM, ip4, port_v4, false));
+    let tcp6 = TcpListener::from(make_v6(libc::SOCK_STREAM, ip6, port_v6, true));
+    let udp6 = UdpSocket::from(make_v6(libc::SOCK_DGRAM, ip6, port_v6, false));
+    (tcp4, udp4, tcp6, udp6)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+fn bind_transparent(
+    _ip4: Ipv4Addr,
+    _port_v4: u16,
+    _ip6: Ipv6Addr,
+    _port_v6: u16,
+) -> (TcpListener, UdpSocket, TcpListener, UdpSocket) {
+    unreachable!("transparent fake engine is Linux/Android-only")
 }

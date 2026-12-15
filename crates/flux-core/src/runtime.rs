@@ -1,15 +1,17 @@
-//! Pure §26 lifecycle: phases, stimuli, commands, and the status projection.
+//! Pure §26 lifecycle: desired operating mode, observed phases, arming gate,
+//! and the shared status projection.
 //!
-//! The daemon's epoll loop is an adapter over [`step`]: it decodes events,
-//! asks this module what to do, and executes the returned [`Command`]s.
-//! Illegal combinations of switch / engine / capture flags are not
-//! representable as a [`Phase`]. The JSON `State` and the `module.prop` line
-//! are both projections of one [`CommittedView`] (blueprint §10.1, §26,
-//! §27.1.3).
+//! The daemon's epoll loop is a level-triggered reconciler over [`DesiredMode`]:
+//! every external change (disable switch, signal, config/package edit, Wi-Fi
+//! change, engine exit, or backoff expiry) re-evaluates what mode the daemon
+//! should be in and drives the data plane and engine toward it. Illegal
+//! combinations of switch / engine / capture flags are not representable as a
+//! [`Phase`]. The JSON `State` and the `module.prop` line are both projections
+//! of one [`CommittedView`] (blueprint §10.1, §26, §27.1.3).
 //!
-//! The network is not in this table. A route, an address or a link changing
-//! never changes the phase: the data plane reconciles itself against the
-//! kernel on every such event (§8.7), and this module is not asked.
+//! The network is not in this lifecycle. A route, an address or a link changing
+//! never changes the desired mode: the data plane reconciles itself against the
+//! kernel on every such event (§8.7).
 //!
 //! Neither is the engine's health a reason to let a policy go. From the
 //! first valid configuration until the switch, `stop` or `[ssid]` says
@@ -18,153 +20,79 @@
 
 use crate::control_wire::State;
 
+/// Level-triggered desired operating mode derived solely from the three
+/// authoritative deactivation/activation inputs (§26):
+/// `shutdown > disable_present > ssid_paused > Run`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DesiredMode {
+    /// Graceful daemon shutdown (`SIGTERM`, `SIGINT`, or control `stop`).
+    Shutdown,
+    /// Manager `disable` file is present or unreadable (fail-closed off).
+    Disabled,
+    /// Enabled, but `[ssid]` keeps Flux out of the kernel (§29.5).
+    SsidPaused,
+    /// Enabled and eligible to hold policy and supervise an engine.
+    Run,
+}
+
+impl DesiredMode {
+    /// Computes the desired operating mode with strict precedence:
+    /// `shutdown` overrides `disable_present`, which overrides `ssid_paused`.
+    pub const fn of(shutdown: bool, disable_present: bool, ssid_paused: bool) -> Self {
+        if shutdown {
+            Self::Shutdown
+        } else if disable_present {
+            Self::Disabled
+        } else if ssid_paused {
+            Self::SsidPaused
+        } else {
+            Self::Run
+        }
+    }
+
+    /// Whether this mode requires withdrawing kernel policy and stopping any
+    /// supervised engine (§26 invariant 1: only `disable`, `stop`, and `[ssid]`
+    /// ever withdraw policy).
+    pub const fn withdraws_policy(self) -> bool {
+        !matches!(self, Self::Run)
+    }
+}
+
 /// Internal lifecycle phase. Distinct from the three-value wire [`State`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Phase {
-    /// The manager switch is off and no engine work remains.
+    /// The manager switch is off and no engine work or pending teardown remains.
     Disabled,
-    /// Disable or shutdown has been requested; the engine has not yet exited.
+    /// Disable, shutdown, or `[ssid]` pause is withdrawing policy or stopping
+    /// the engine (or a cancellation stop has not yet reaped the old child).
     Stopping,
-    /// Enabled, but `[ssid]` keeps Flux out of the kernel (§29.5).
+    /// Enabled, `[ssid]` keeps Flux out of the kernel cleanly (§29.5).
     Paused,
     /// Enabled, no committed generation, no in-flight activation. A policy
     /// that is in force holds what it would have proxied.
     Inactive,
-    /// An engine candidate is in flight (check / spawn / sock_diag).
+    /// An engine candidate or hot switch is in flight.
     Activating,
     /// A verified engine generation is receiving the selected flows.
     Active,
 }
 
-/// A §26 table row.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Stimulus {
-    /// Process start finished constructing the reactor.
-    Bootstrap,
-    /// The disable file disappeared.
-    Enable,
-    /// The disable file appeared.
-    Disable,
-    /// Control `reload`, or `SIGHUP`.
-    Reload,
-    /// Control `stop`, `SIGTERM` or `SIGINT`.
-    Stop,
-    /// A burst of authority-file changes has settled.
-    Settled,
-    /// `[ssid]` now pauses.
-    SsidPause,
-    /// `[ssid]` no longer pauses.
-    SsidResume,
-    /// pidfd: the engine child exited.
-    EngineExited,
-    /// The crash backoff elapsed.
-    BackoffExpired,
-}
-
-/// A userspace action [`step`] asks the adapter to perform. No syscalls here.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Command {
-    /// Bring both domains to what the authority files say (§8.7, §10.5).
-    Converge,
-    /// Take the policy out of force: nothing of Flux stays in the kernel.
-    /// Always first, and asked for only by the switch, `stop` and `[ssid]`
-    /// (§26 invariant 1).
-    Withdraw,
-    /// Terminate the engine generation (pidfd-driven).
-    StopEngine,
-    /// Start the engine again after the crash backoff.
-    RestartEngine,
-    /// Exit 0 once nothing is left running.
-    Exit,
-}
-
-/// Result of one [`step`] call.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Step {
-    /// Phase after the stimulus.
-    pub phase: Phase,
-    /// Adapter actions, in order. Empty means "no userspace work".
-    pub commands: &'static [Command],
-}
-
-impl Step {
-    /// Whether the adapter is asked for `command`.
-    pub fn asks(&self, command: Command) -> bool {
-        self.commands.contains(&command)
-    }
-}
-
-const fn stay(phase: Phase) -> Option<Step> {
-    to(phase, &[])
-}
-
-const fn to(phase: Phase, commands: &'static [Command]) -> Option<Step> {
-    Some(Step { phase, commands })
-}
-
-/// Advance the lifecycle. `None` is a combination absent from §26: one that
-/// should not occur. The adapter logs it and MUST NOT invent handling.
-pub fn step(phase: Phase, stimulus: Stimulus) -> Option<Step> {
-    use Command::{Converge, Exit, RestartEngine, StopEngine, Withdraw};
-    use Phase::{Activating, Active, Disabled, Inactive, Paused, Stopping};
-
-    match (phase, stimulus) {
-        (Disabled | Stopping, Stimulus::Bootstrap) => stay(phase),
-        (Inactive | Paused, Stimulus::Bootstrap) => to(phase, &[Converge]),
-        (Activating | Active, Stimulus::Bootstrap) => None,
-
-        (Disabled, Stimulus::Enable) => to(Inactive, &[Converge]),
-        (_, Stimulus::Enable) => stay(phase),
-
-        (Disabled | Stopping, Stimulus::Disable) => stay(phase),
-        (Paused, Stimulus::Disable) => to(Stopping, &[StopEngine]),
-        (Inactive | Activating | Active, Stimulus::Disable) => {
-            to(Stopping, &[Withdraw, StopEngine])
-        }
-
-        // Nothing to reload while off; an in-flight candidate is not
-        // interrupted, the request stays queued behind it.
-        (Disabled | Stopping | Activating, Stimulus::Reload) => stay(phase),
-        (Inactive | Paused | Active, Stimulus::Reload) => to(phase, &[Converge]),
-
-        (Disabled | Stopping, Stimulus::Stop) => to(phase, &[Exit]),
-        (Paused, Stimulus::Stop) => to(Stopping, &[StopEngine, Exit]),
-        (Inactive | Activating | Active, Stimulus::Stop) => {
-            to(Stopping, &[Withdraw, StopEngine, Exit])
-        }
-
-        (Disabled | Stopping, Stimulus::Settled | Stimulus::BackoffExpired) => stay(phase),
-        (_, Stimulus::Settled | Stimulus::BackoffExpired) => to(phase, &[Converge]),
-
-        (Disabled | Stopping | Paused, Stimulus::SsidPause) => stay(phase),
-        (Inactive | Activating | Active, Stimulus::SsidPause) => {
-            to(Paused, &[Withdraw, StopEngine])
-        }
-
-        (Paused, Stimulus::SsidResume) => to(Inactive, &[Converge]),
-        (_, Stimulus::SsidResume) => stay(phase),
-
-        (Disabled, Stimulus::EngineExited) => None,
-        (Stopping, Stimulus::EngineExited) => stay(Disabled),
-        (Paused, Stimulus::EngineExited) => stay(Paused),
-        (Inactive, Stimulus::EngineExited) => to(Inactive, &[RestartEngine]),
-        // The policy stays where it is. Until an engine is back, what it
-        // sends to the proxy is held.
-        (Activating | Active, Stimulus::EngineExited) => to(Inactive, &[RestartEngine]),
-    }
-}
-
-/// Observable facts used only to reconstruct [`Phase`] after I/O completes.
+/// Observable runtime facts used to compute [`Phase`] from committed state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Observation {
     /// Manager `disable` file is present **or unreadable**. Unreadable is
     /// not enabled: capture must not start from this observation.
     pub disable_present: bool,
-    /// SIGTERM/stop has been accepted.
+    /// SIGTERM/SIGINT/stop has been accepted.
     pub shutdown: bool,
     /// `[ssid]` is keeping Flux out of the kernel.
     pub ssid_paused: bool,
-    /// A supervised engine child exists.
+    /// A cancellation stop (`SIGTERM`/`SIGKILL` toward idle) is in flight.
+    /// Distinct from a hot-reload switch stop while in [`DesiredMode::Run`].
+    pub stopping: bool,
+    /// A kernel policy withdrawal did not yet verify clean and is retrying.
+    pub withdraw_pending: bool,
+    /// A supervised engine child is alive (outside a stopping/starting state).
     pub engine_present: bool,
     /// The capture routes are in place and that child's listeners are
     /// registered: selected flows reach it.
@@ -176,25 +104,42 @@ pub struct Observation {
 }
 
 impl Phase {
-    /// Rebuild the phase from committed runtime facts. Used after I/O, not as
-    /// a second writer of policy: [`step`] remains the event table.
+    /// Compute the honest current phase directly from committed runtime facts.
+    ///
+    /// Never reports `Disabled` or `Paused` while an engine child is still
+    /// leaving or a policy withdrawal is still pending (`withdraw_pending`),
+    /// and never drops out of `Stopping` while a cancellation stop is mid-exit
+    /// (even if re-enabled before the child exits).
     pub fn observe(o: Observation) -> Self {
-        if o.disable_present || o.shutdown {
-            if o.engine_present || o.convergence_busy {
-                return Phase::Stopping;
+        let mode = DesiredMode::of(o.shutdown, o.disable_present, o.ssid_paused);
+        match mode {
+            DesiredMode::Shutdown | DesiredMode::Disabled => {
+                if o.engine_present || o.convergence_busy || o.stopping || o.withdraw_pending {
+                    Phase::Stopping
+                } else {
+                    Phase::Disabled
+                }
             }
-            return Phase::Disabled;
+            DesiredMode::SsidPaused => {
+                if o.engine_present || o.convergence_busy || o.stopping || o.withdraw_pending {
+                    Phase::Stopping
+                } else {
+                    Phase::Paused
+                }
+            }
+            DesiredMode::Run => {
+                if o.stopping {
+                    return Phase::Stopping;
+                }
+                if o.steering && o.engine_present && !o.awaiting_commit {
+                    return Phase::Active;
+                }
+                if o.engine_present || o.awaiting_commit || o.convergence_busy {
+                    return Phase::Activating;
+                }
+                Phase::Inactive
+            }
         }
-        if o.ssid_paused {
-            return Phase::Paused;
-        }
-        if o.steering && o.engine_present && !o.awaiting_commit {
-            return Phase::Active;
-        }
-        if o.engine_present || o.awaiting_commit || o.convergence_busy {
-            return Phase::Activating;
-        }
-        Phase::Inactive
     }
 }
 
@@ -211,7 +156,7 @@ pub enum DisplayKind {
     Paused,
     /// Disable complete.
     Stopped,
-    /// Disable requested, engine still leaving.
+    /// Disable / stop / pause requested, engine or teardown still leaving.
     Stopping,
 }
 
@@ -372,278 +317,44 @@ impl ArmGate {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use Command::{Converge, Exit, RestartEngine, StopEngine, Withdraw};
 
-    const ALL_PHASES: [Phase; 6] = [
-        Phase::Disabled,
-        Phase::Stopping,
-        Phase::Paused,
-        Phase::Inactive,
-        Phase::Activating,
-        Phase::Active,
-    ];
-
-    const ALL_STIMULI: [Stimulus; 10] = [
-        Stimulus::Bootstrap,
-        Stimulus::Enable,
-        Stimulus::Disable,
-        Stimulus::Reload,
-        Stimulus::Stop,
-        Stimulus::Settled,
-        Stimulus::SsidPause,
-        Stimulus::SsidResume,
-        Stimulus::EngineExited,
-        Stimulus::BackoffExpired,
-    ];
-
-    fn taken(phase: Phase, stimulus: Stimulus) -> Step {
-        step(phase, stimulus).unwrap_or_else(|| panic!("{phase:?} + {stimulus:?} is absent"))
-    }
-
-    fn commands_of(phase: Phase, stimulus: Stimulus) -> &'static [Command] {
-        taken(phase, stimulus).commands
-    }
-
-    fn phase_of(phase: Phase, stimulus: Stimulus) -> Phase {
-        taken(phase, stimulus).phase
-    }
-
-    #[test]
-    fn bootstrap() {
-        assert_eq!(
-            phase_of(Phase::Disabled, Stimulus::Bootstrap),
-            Phase::Disabled
-        );
-        assert!(commands_of(Phase::Disabled, Stimulus::Bootstrap).is_empty());
-        assert_eq!(
-            commands_of(Phase::Inactive, Stimulus::Bootstrap),
-            [Converge]
-        );
-    }
-
-    #[test]
-    fn exactly_three_combinations_are_absent() {
-        let absent: Vec<(Phase, Stimulus)> = ALL_PHASES
-            .into_iter()
-            .flat_map(|phase| ALL_STIMULI.map(|stimulus| (phase, stimulus)))
-            .filter(|(phase, stimulus)| step(*phase, *stimulus).is_none())
-            .collect();
-        assert_eq!(
-            absent,
-            [
-                (Phase::Disabled, Stimulus::EngineExited),
-                (Phase::Activating, Stimulus::Bootstrap),
-                (Phase::Active, Stimulus::Bootstrap),
-            ]
-        );
-    }
-
-    #[test]
-    fn enable_disable_stop() {
-        assert_eq!(
-            taken(Phase::Disabled, Stimulus::Enable),
-            Step {
-                phase: Phase::Inactive,
-                commands: &[Converge]
-            }
-        );
-        for phase in [
-            Phase::Stopping,
-            Phase::Paused,
-            Phase::Inactive,
-            Phase::Activating,
-            Phase::Active,
-        ] {
-            assert!(commands_of(phase, Stimulus::Enable).is_empty(), "{phase:?}");
-            assert_eq!(phase_of(phase, Stimulus::Enable), phase);
-        }
-        assert!(commands_of(Phase::Disabled, Stimulus::Disable).is_empty());
-        for phase in [Phase::Inactive, Phase::Activating, Phase::Active] {
-            assert_eq!(
-                taken(phase, Stimulus::Disable),
-                Step {
-                    phase: Phase::Stopping,
-                    commands: &[Withdraw, StopEngine]
-                },
-                "{phase:?}"
-            );
-            assert_eq!(
-                taken(phase, Stimulus::Stop),
-                Step {
-                    phase: Phase::Stopping,
-                    commands: &[Withdraw, StopEngine, Exit]
-                },
-                "{phase:?}"
-            );
-        }
-        // `[ssid]` already took the policy out.
-        assert_eq!(commands_of(Phase::Paused, Stimulus::Disable), [StopEngine]);
-        assert_eq!(
-            commands_of(Phase::Paused, Stimulus::Stop),
-            [StopEngine, Exit]
-        );
-        assert_eq!(commands_of(Phase::Disabled, Stimulus::Stop), [Exit]);
-    }
-
-    #[test]
-    fn reload() {
-        assert!(commands_of(Phase::Disabled, Stimulus::Reload).is_empty());
-        assert_eq!(commands_of(Phase::Inactive, Stimulus::Reload), [Converge]);
-        assert_eq!(commands_of(Phase::Active, Stimulus::Reload), [Converge]);
-        assert_eq!(phase_of(Phase::Active, Stimulus::Reload), Phase::Active);
-        // Queued behind the candidate that is in flight.
-        assert!(commands_of(Phase::Activating, Stimulus::Reload).is_empty());
-    }
-
-    /// The phases in which a policy can be in force.
-    const IN_FORCE: [Phase; 3] = [Phase::Inactive, Phase::Activating, Phase::Active];
-
-    #[test]
-    fn the_policy_is_withdrawn_first_and_only_on_a_way_out_of_being_in_force() {
-        for phase in ALL_PHASES {
-            for stimulus in ALL_STIMULI {
-                let Some(stepped) = step(phase, stimulus) else {
-                    continue;
-                };
-                let leaves = IN_FORCE.contains(&phase) && !IN_FORCE.contains(&stepped.phase);
-                if leaves {
-                    assert_eq!(
-                        stepped.commands.first(),
-                        Some(&Withdraw),
-                        "{phase:?} + {stimulus:?}"
-                    );
-                } else {
-                    assert!(!stepped.asks(Withdraw), "{phase:?} + {stimulus:?}");
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn only_the_switch_stop_and_ssid_withdraw_the_policy() {
-        for phase in ALL_PHASES {
-            for stimulus in ALL_STIMULI {
-                let asked = step(phase, stimulus).is_some_and(|stepped| stepped.asks(Withdraw));
-                let may = matches!(
-                    stimulus,
-                    Stimulus::Disable | Stimulus::Stop | Stimulus::SsidPause
-                );
-                assert!(
-                    !asked || may,
-                    "{phase:?} + {stimulus:?} withdraws the policy"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn nothing_but_the_table_enters_active() {
-        // `Active` is reached by arming capture, which the adapter reports
-        // through `Phase::observe`; no stimulus jumps there.
-        for phase in ALL_PHASES {
-            if phase == Phase::Active {
-                continue;
-            }
-            for stimulus in ALL_STIMULI {
-                if let Some(stepped) = step(phase, stimulus) {
-                    assert_ne!(stepped.phase, Phase::Active, "{phase:?} + {stimulus:?}");
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn a_policy_edit_leaves_active_where_it_is() {
-        let stepped = taken(Phase::Active, Stimulus::Settled);
-        assert_eq!(stepped.phase, Phase::Active);
-        assert_eq!(stepped.commands, [Converge]);
-    }
-
-    #[test]
-    fn ssid_pause_and_resume() {
-        for phase in IN_FORCE {
-            assert_eq!(
-                taken(phase, Stimulus::SsidPause),
-                Step {
-                    phase: Phase::Paused,
-                    commands: &[Withdraw, StopEngine]
-                },
-                "{phase:?}"
-            );
-        }
-        assert!(commands_of(Phase::Paused, Stimulus::SsidPause).is_empty());
-        assert_eq!(
-            taken(Phase::Paused, Stimulus::SsidResume),
-            Step {
-                phase: Phase::Inactive,
-                commands: &[Converge]
-            }
-        );
-        assert!(commands_of(Phase::Active, Stimulus::SsidResume).is_empty());
-    }
-
-    #[test]
-    fn engine_exit() {
-        assert_eq!(
-            phase_of(Phase::Stopping, Stimulus::EngineExited),
-            Phase::Disabled
-        );
-        // An engine stopped by `[ssid]` pause must not be restarted on exit.
-        assert_eq!(
-            taken(Phase::Paused, Stimulus::EngineExited),
-            Step {
-                phase: Phase::Paused,
-                commands: &[],
-            }
-        );
-        assert_eq!(
-            commands_of(Phase::Inactive, Stimulus::EngineExited),
-            [RestartEngine]
-        );
-        // An engine that dies takes nothing out of the kernel with it.
-        for phase in [Phase::Activating, Phase::Active] {
-            assert_eq!(
-                taken(phase, Stimulus::EngineExited),
-                Step {
-                    phase: Phase::Inactive,
-                    commands: &[RestartEngine]
-                },
-                "{phase:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn timers() {
-        assert!(commands_of(Phase::Disabled, Stimulus::Settled).is_empty());
-        assert_eq!(commands_of(Phase::Active, Stimulus::Settled), [Converge]);
-        assert_eq!(
-            commands_of(Phase::Activating, Stimulus::Settled),
-            [Converge]
-        );
-        assert_eq!(
-            commands_of(Phase::Inactive, Stimulus::BackoffExpired),
-            [Converge]
-        );
-        assert!(commands_of(Phase::Stopping, Stimulus::BackoffExpired).is_empty());
-    }
-
-    #[test]
-    fn observe_matches_committed_flags() {
-        let inactive = Observation {
+    fn inactive() -> Observation {
+        Observation {
             disable_present: false,
             shutdown: false,
             ssid_paused: false,
+            stopping: false,
+            withdraw_pending: false,
             engine_present: false,
             steering: false,
             awaiting_commit: false,
             convergence_busy: false,
-        };
-        assert_eq!(Phase::observe(inactive), Phase::Inactive);
+        }
+    }
+
+    #[test]
+    fn desired_mode_precedence_and_withdrawal_invariant() {
+        assert_eq!(DesiredMode::of(true, true, true), DesiredMode::Shutdown);
+        assert_eq!(DesiredMode::of(true, false, false), DesiredMode::Shutdown);
+        assert_eq!(DesiredMode::of(false, true, true), DesiredMode::Disabled);
+        assert_eq!(DesiredMode::of(false, true, false), DesiredMode::Disabled);
+        assert_eq!(DesiredMode::of(false, false, true), DesiredMode::SsidPaused);
+        assert_eq!(DesiredMode::of(false, false, false), DesiredMode::Run);
+
+        assert!(DesiredMode::Shutdown.withdraws_policy());
+        assert!(DesiredMode::Disabled.withdraws_policy());
+        assert!(DesiredMode::SsidPaused.withdraws_policy());
+        assert!(!DesiredMode::Run.withdraws_policy());
+    }
+
+    #[test]
+    fn observe_matches_committed_facts() {
+        let base = inactive();
+        assert_eq!(Phase::observe(base), Phase::Inactive);
         assert_eq!(
             Phase::observe(Observation {
                 disable_present: true,
-                ..inactive
+                ..base
             }),
             Phase::Disabled
         );
@@ -651,22 +362,66 @@ mod tests {
             Phase::observe(Observation {
                 disable_present: true,
                 engine_present: true,
-                ..inactive
+                ..base
             }),
             Phase::Stopping
         );
         assert_eq!(
             Phase::observe(Observation {
+                disable_present: true,
+                withdraw_pending: true,
+                ..base
+            }),
+            Phase::Stopping,
+            "Disabled must never claim Stopped while kernel floors remain held"
+        );
+        assert_eq!(
+            Phase::observe(Observation {
                 ssid_paused: true,
-                ..inactive
+                ..base
             }),
             Phase::Paused
         );
         assert_eq!(
             Phase::observe(Observation {
+                ssid_paused: true,
+                withdraw_pending: true,
+                ..base
+            }),
+            Phase::Stopping,
+            "SsidPaused must never claim Paused while kernel floors remain held"
+        );
+        assert_eq!(
+            Phase::observe(Observation {
+                ssid_paused: true,
+                stopping: true,
+                ..base
+            }),
+            Phase::Stopping,
+            "SsidPaused reports Stopping while the engine is still exiting"
+        );
+        assert_eq!(
+            Phase::observe(Observation {
+                stopping: true,
+                convergence_busy: true,
+                ..base
+            }),
+            Phase::Stopping,
+            "Re-enabling mid-cancel stays Stopping until the old child exits"
+        );
+        assert_eq!(
+            Phase::observe(Observation {
+                convergence_busy: true,
+                ..base
+            }),
+            Phase::Activating,
+            "Hot-reload switch in Run reports Activating, not Stopping"
+        );
+        assert_eq!(
+            Phase::observe(Observation {
                 engine_present: true,
                 awaiting_commit: true,
-                ..inactive
+                ..base
             }),
             Phase::Activating
         );
@@ -674,16 +429,24 @@ mod tests {
             Phase::observe(Observation {
                 engine_present: true,
                 steering: true,
-                ..inactive
+                ..base
             }),
             Phase::Active
         );
-        // An engine that is there but not yet receiving anything is not
-        // Active, whatever is in force underneath it.
         assert_eq!(
             Phase::observe(Observation {
                 engine_present: true,
-                ..inactive
+                steering: true,
+                convergence_busy: true,
+                ..base
+            }),
+            Phase::Active,
+            "Checking a candidate while the old engine is still steering stays Active"
+        );
+        assert_eq!(
+            Phase::observe(Observation {
+                engine_present: true,
+                ..base
             }),
             Phase::Activating
         );
@@ -739,7 +502,6 @@ mod tests {
         assert_eq!(ready.decide(), ArmDecision::EnforcePolicy);
         assert!(ready.should_enforce());
 
-        // Every bootstrap prerequisite blocks initial arming -> Direct.
         for blocked in [
             ArmGate {
                 in_init_netns: false,
@@ -766,8 +528,6 @@ mod tests {
             assert!(!blocked.should_enforce());
         }
 
-        // Once armed, engine/capability regressions keep enforcing valid
-        // policy updates (C15), while an invalid policy holds the existing one.
         let armed = ArmGate {
             ever_armed: true,
             engine_binary_ready: false,

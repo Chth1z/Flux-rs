@@ -19,7 +19,7 @@ use flux_core::config::{ConfigError, FluxConfig, ListMode};
 use flux_core::engine_config::{self, EngineParams, MAX_ENGINE_CONFIG_BYTES};
 use flux_core::selector::PackageIndex;
 
-use crate::engine::{self, EngineSpec};
+use crate::engine_process::{self as engine, EngineSpec};
 use crate::layout::{read_capped, Layout};
 use crate::subscription::{source_snapshots, subscription_error_status};
 

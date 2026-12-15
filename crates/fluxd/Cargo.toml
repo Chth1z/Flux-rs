@@ -14,7 +14,7 @@ path = "src/main.rs"
 # with sing-box argv (`run -c …`), which a libtest harness would misparse as
 # filter options. Their own main() runs the scenarios sequentially.
 [[test]]
-name = "engine_lifecycle"
+name = "daemon_netns"
 harness = false
 
 [[test]]

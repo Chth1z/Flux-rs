@@ -158,20 +158,14 @@ pub struct FetchError {
     pub detail: String,
 }
 
-/// Accepted remote bytes waiting for the engine transaction that used them.
-#[derive(Debug)]
-pub struct Pending {
-    pub raw: BTreeMap<RemoteSource, Vec<u8>>,
-    /// Engine generation that began validating this batch, if any.
-    pub generation: Option<u64>,
-}
-
-/// Schedule, pending batch and route-recovery epochs. The reactor does not
-/// keep a second copy of these fields.
+/// Schedule, staged remote bytes and route-recovery epochs. The reactor does
+/// not keep a second copy of these fields; once a candidate generation opens,
+/// `pending_raw` moves **by ownership** into `EngineSupervisor` so orphaned
+/// generation locks are unrepresentable.
 #[derive(Debug, Default)]
 pub struct Coordinator {
     pub schedule: Option<(Vec<RemoteSource>, u64)>,
-    pub pending: Option<Pending>,
+    pub pending_raw: Option<BTreeMap<RemoteSource, Vec<u8>>>,
     pub fetch_queued: bool,
     pub reconfigure_queued: bool,
     pub retry_on_route: bool,
@@ -186,31 +180,9 @@ impl Coordinator {
         self.schedule = None;
         self.retry_on_route = false;
         self.default_route_was_ready = false;
-        self.pending = None;
+        self.pending_raw = None;
         self.fetch_queued = false;
         self.reconfigure_queued = false;
-    }
-
-    pub fn discard_generation(&mut self, generation: u64) {
-        if self
-            .pending
-            .as_ref()
-            .is_some_and(|pending| pending.generation == Some(generation))
-        {
-            self.pending = None;
-        }
-    }
-
-    pub fn take_pending_if_generation(&mut self, generation: Option<u64>) -> Option<Pending> {
-        if self
-            .pending
-            .as_ref()
-            .is_some_and(|pending| pending.generation == generation)
-        {
-            self.pending.take()
-        } else {
-            None
-        }
     }
 }
 
@@ -342,7 +314,7 @@ impl SubscriptionManager {
     }
 
     pub fn has_pending(&self) -> bool {
-        self.state.pending.is_some()
+        self.state.pending_raw.is_some()
     }
 
     pub fn has_schedule(&self) -> bool {
@@ -350,7 +322,22 @@ impl SubscriptionManager {
     }
 
     pub fn pending_raw(&self) -> Option<&BTreeMap<RemoteSource, Vec<u8>>> {
-        self.state.pending.as_ref().map(|pending| &pending.raw)
+        self.state.pending_raw.as_ref()
+    }
+
+    /// Takes ownership of staged remote bytes, filtering to `nodes.remote_sources()`.
+    pub fn take_pending_for(
+        &mut self,
+        nodes: &NodeConfig,
+    ) -> Option<BTreeMap<RemoteSource, Vec<u8>>> {
+        let mut raw = self.state.pending_raw.take()?;
+        raw.retain(|source, _| nodes.remote_sources().any(|current| current == source));
+        (!raw.is_empty()).then_some(raw)
+    }
+
+    /// Takes ownership of all currently staged remote bytes.
+    pub fn take_pending(&mut self) -> Option<BTreeMap<RemoteSource, Vec<u8>>> {
+        self.state.pending_raw.take()
     }
 
     pub fn drain_timer(&self) {
@@ -366,43 +353,8 @@ impl SubscriptionManager {
         self.state.reset_on_disable();
     }
 
-    pub fn discard_generation(&mut self, generation: u64) {
-        self.state.discard_generation(generation);
-    }
-
-    pub fn bind_pending_to_generation(&mut self, nodes: &NodeConfig, generation: u64) {
-        if let Some(pending) = self.state.pending.as_mut() {
-            pending
-                .raw
-                .retain(|source, _| nodes.remote_sources().any(|current| current == source));
-            pending.generation = Some(generation);
-        }
-    }
-
-    pub fn drop_unbound_pending(&mut self) {
-        if self
-            .state
-            .pending
-            .as_ref()
-            .is_some_and(|pending| pending.generation.is_none())
-        {
-            self.state.pending = None;
-        }
-    }
-
-    pub fn drop_bound_pending(&mut self) {
-        if self
-            .state
-            .pending
-            .as_ref()
-            .is_some_and(|pending| pending.generation.is_some())
-        {
-            self.state.pending = None;
-        }
-    }
-
     pub fn clear_pending(&mut self) {
-        self.state.pending = None;
+        self.state.pending_raw = None;
     }
 
     pub fn rearm_timer(&self, active: bool) {
@@ -442,6 +394,7 @@ impl SubscriptionManager {
         &mut self,
         config: &NodeConfig,
         disabled: bool,
+        engine_busy: bool,
         reason: &str,
         dataplane: &mut crate::dataplane::Manager,
         logger: &mut Logger,
@@ -458,19 +411,14 @@ impl SubscriptionManager {
                 Some("nodes.sources has no remote subscription".to_string()),
             ));
         }
-        if self
-            .state
-            .pending
-            .as_ref()
-            .is_some_and(|pending| pending.generation.is_some())
-        {
+        if engine_busy {
             self.state.fetch_queued = true;
             return Ok(());
         }
         if self.worker.is_busy() {
             return Ok(());
         }
-        self.state.pending = None;
+        self.state.pending_raw = None;
         self.refresh_default_route(dataplane, "subscription fetch start", logger);
         self.state.fetch_route_epoch = self.state.route_recovery_epoch;
         self.state.fetch_epoch = self.state.fetch_epoch.saturating_add(1);
@@ -499,6 +447,7 @@ impl SubscriptionManager {
         layout: &Layout,
         config: &NodeConfig,
         active: bool,
+        engine_busy: bool,
         dataplane: &mut crate::dataplane::Manager,
         logger: &mut Logger,
     ) -> Result<(), (String, Option<String>)> {
@@ -525,6 +474,7 @@ impl SubscriptionManager {
                 self.start_fetch(
                     config,
                     !active,
+                    engine_busy,
                     "new source configuration",
                     dataplane,
                     logger,
@@ -535,22 +485,18 @@ impl SubscriptionManager {
     }
 
     /// Updates schedule and prunes obsolete cache files after a policy adoption.
+    #[allow(clippy::too_many_arguments)]
     pub fn configure(
         &mut self,
         layout: &Layout,
         config: &NodeConfig,
         sources_changed: bool,
         active: bool,
+        engine_busy: bool,
         dataplane: &mut crate::dataplane::Manager,
         logger: &mut Logger,
     ) -> ConfigureOutcome {
-        if sources_changed
-            && self
-                .state
-                .pending
-                .as_ref()
-                .is_some_and(|pending| pending.generation.is_some())
-        {
+        if sources_changed && engine_busy {
             self.state.reconfigure_queued = true;
             return ConfigureOutcome {
                 error: None,
@@ -558,14 +504,14 @@ impl SubscriptionManager {
             };
         }
         let error = self
-            .ensure_schedule(layout, config, active, dataplane, logger)
+            .ensure_schedule(layout, config, active, engine_busy, dataplane, logger)
             .err();
         if let Err(err) = prune_cache(layout, config) {
             logger.log(&format!("source cache cleanup: {err}"));
         }
         if config.remote_sources().next().is_none() {
             self.state.retry_on_route = false;
-            self.state.pending = None;
+            self.state.pending_raw = None;
             self.state.fetch_queued = false;
             self.state.reconfigure_queued = false;
             return ConfigureOutcome {
@@ -585,6 +531,7 @@ impl SubscriptionManager {
         layout: &Layout,
         authority: Result<FluxConfig, (String, Option<String>)>,
         active: bool,
+        engine_busy: bool,
         dataplane: &mut crate::dataplane::Manager,
         logger: &mut Logger,
     ) -> FetchCompletion {
@@ -604,20 +551,10 @@ impl SubscriptionManager {
             }
         };
         let config = &flux.nodes;
-        let _ = self.ensure_schedule(layout, config, active, dataplane, logger);
+        let _ = self.ensure_schedule(layout, config, active, engine_busy, dataplane, logger);
         if !active || config.remote_sources().next().is_none() {
-            self.state.pending = None;
+            self.state.pending_raw = None;
             return FetchCompletion::DiscardedDisabled;
-        }
-        if self
-            .state
-            .pending
-            .as_ref()
-            .is_some_and(|pending| pending.generation.is_some())
-        {
-            self.state.fetch_queued = true;
-            self.rearm_timer(active);
-            return FetchCompletion::Ignored;
         }
 
         let mut raw = BTreeMap::new();
@@ -679,16 +616,13 @@ impl SubscriptionManager {
             )
         });
         if raw.is_empty() {
-            self.state.pending = None;
+            self.state.pending_raw = None;
             return FetchCompletion::Processed {
                 error,
                 needs_converge: false,
             };
         }
-        self.state.pending = Some(Pending {
-            raw,
-            generation: None,
-        });
+        self.state.pending_raw = Some(raw);
         FetchCompletion::Processed {
             error,
             needs_converge: true,
@@ -711,20 +645,16 @@ impl SubscriptionManager {
         true
     }
 
-    /// Atomically persists accepted remote bytes for `generation` to the source
-    /// cache. Returns `Ok(true)` if bytes were written or already up-to-date.
-    pub fn commit_pending(
+    /// Atomically persists validated remote bytes to the source cache.
+    pub fn commit_raw(
         &mut self,
         layout: &Layout,
         nodes: &NodeConfig,
-        generation: Option<u64>,
+        raw_map: BTreeMap<RemoteSource, Vec<u8>>,
         logger: &mut Logger,
     ) -> Result<bool, (String, String)> {
-        let Some(pending) = self.state.take_pending_if_generation(generation) else {
-            return Ok(true);
-        };
         let mut failures = Vec::new();
-        for (source, raw) in pending.raw {
+        for (source, raw) in raw_map {
             if !nodes.remote_sources().any(|current| current == &source) {
                 continue;
             }
