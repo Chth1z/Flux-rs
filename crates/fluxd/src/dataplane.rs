@@ -953,8 +953,10 @@ mod platform {
                 self.counters.lookup(&index.to_ne_bytes(), &mut cells)?;
                 sums.push(
                     cells
-                        .chunks_exact(8)
-                        .map(|cell| u64::from_ne_bytes(cell.try_into().expect("eight bytes")))
+                        .as_chunks::<8>()
+                        .0
+                        .iter()
+                        .map(|&cell| u64::from_ne_bytes(cell))
                         .fold(0u64, u64::wrapping_add),
                 );
             }

@@ -14,8 +14,8 @@ unused-ignored-advisory = "deny"
 #
 # ISC and BSD-3-Clause arrived with the subscription transport (owner-approved
 # ureq + rustls, 2026-08-30): ring is `Apache-2.0 AND ISC`, rustls-webpki and
-# untrusted are ISC, subtle is BSD-3-Clause. None of them is avoidable inside
-# that stack.
+# untrusted are ISC, subtle is BSD-3-Clause. Zlib arrived with foldhash 0.2.0
+# via serde_json 1.0.157. None of them is avoidable inside that stack.
 [licenses]
 allow = [
   "Apache-2.0",
@@ -24,6 +24,7 @@ allow = [
   "ISC",
   "MIT",
   "Unicode-3.0",
+  "Zlib",
 ]
 confidence-threshold = 0.8
 include-dev = true

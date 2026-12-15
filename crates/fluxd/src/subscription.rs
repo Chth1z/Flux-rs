@@ -759,6 +759,9 @@ impl SubscriptionManager {
 fn ensure_crypto_provider() {
     static INSTALL: std::sync::Once = std::sync::Once::new();
     INSTALL.call_once(|| {
+        // `rustls` 0.23.49 deprecated `ring` in favour of `aws-lc-rs`, which
+        // would drag CMake/NASM into NDK cross-compilation; keep `ring`.
+        #[allow(deprecated)]
         let _already_installed = rustls::crypto::ring::default_provider().install_default();
     });
 }
