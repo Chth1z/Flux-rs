@@ -1,265 +1,251 @@
-# Design Philosophy
+# Flux-rs 设计哲学
 
-This document governs **how technical decisions are made**. Process rules — who decides, evidence discipline, release gates — are in `governance.md`. Document form is in `authoring.md`. The product contract is the blueprint.
+本文是 Flux-rs 的**最高指引**，规定这个项目为什么存在、守护什么价值、以及当目标彼此冲突时如何裁决。过程纪律与决策权限在 [`governance.md`](governance.md)，文档体制在 [`authoring.md`](authoring.md)，技术合同在 [`spec/blueprint.md`](spec/blueprint.md)。
 
-Philosophy does not track releases, so nothing here carries a version number. It sits upstream of the blueprint: **when a blueprint clause and this document disagree, the blueprint is what changes.**
+哲学不随版本号漂移，也不为任何一代具体实现背书。它位于规范性蓝图的上游：**当蓝图条款或代码实现与本文冲突时，修改的是蓝图与代码。**
 
-This file is the source of truth and is written in English, which is a deliberate exception to AUTH-6. The reason is in PHIL-4 below: a hand-maintained translation is a second copy of the same facts with no mechanism keeping them in sync, and it will drift.
-
----
-
-## PHIL-0 What Flux-rs is
-
-A root module that sends **the traffic of apps you picked** through an unmodified official sing-box, by classifying packets in the kernel on socket UID. It does not create a VPN, does not rewrite addresses or ports, and does not touch traffic from apps you did not pick.
-
-Three things follow from that sentence, and they are the reason most of the principles below exist:
-
-- **It shares the device with Android.** netd, the vendor's own BPF programs, and the user's other modules were there first. Flux owns a small set of objects with exact identities and nothing else.
-- **Failure is visible to the user as "my phone has no internet."** That raises the cost of a wrong guess far above the cost of refusing to start.
-- **The user has root.** They can do anything to their own device. Flux is not in a position to protect them from themselves, and should not pretend to be.
-
-### What it refuses to be
-
-Not a proxy implementation, not a router, not a rule engine. sing-box does all of that and does it better. Flux answers exactly one question — *does this packet belong to a selected app* — and hands the packet over with its original destination intact. Every proposal that widens that question should be read as a proposal to become a different product.
+本文以中文为唯一权威正文，专有术语与系统标识符保留英文原文（AUTH-6），不维护译本（PHIL-4）。
 
 ---
 
-## PHIL-1 Mechanism is not policy
+## PHIL-0 流量主权与 Flux-rs 的本质
 
-**Rule:** things the mechanism requires in order to work belong to Flux; things the user is trading off belong to the user. They do not share a data structure and they are not governed by the same switches.
+一部随身手机上装着上百个应用。一个人理应能够精确决定**哪些应用的流量交给代理、哪些应用留在原地**——而不需要把整台手机塞进一条虚拟网卡，不需要霸占 Android 唯一的 VPN 槽位，不需要为没选中的应用多绕半圈，更不需要在代理失效的那一瞬间，眼睁睁看着原本要求走代理的流量被悄悄送回直连。
 
-### Test
+我们把这种对本机网络路径的清晰掌控权称为**流量主权**。
 
-For every knob the user can see, ask: **what happens if they get it wrong?**
+**Flux-rs 只做一件事**：在内核策略路由处回答唯一一个问题——*这条流是否属于你选中的应用*——然后把命中的流连同原始目的地址原样交给官方未修改的 `sing-box`。它不建立 VPN，不改写包头或端口，不向内核加载模块，不触碰未选中的应用，也不替你修改 Android 的系统全局设置。
 
-| Answer | Verdict |
+这句话直接推导出四条根基：
+
+1. **与系统共存，而非独占系统。** `netd`、厂商自带的 BPF 程序以及用户的其他模块本来就在那里。Flux 只拥有一组带精确身份标记的最小内核对象，此外一概不碰。
+2. **故障在用户眼里表现为“手机断网”。** 一次错误的猜测，代价比诚实地拒绝激活高出一个数量级。
+3. **宁可诚实停住，绝不假装在工作。** 没选节点、设备不兼容、规则集拉不下来、出站全被阻断、撤出没清干净——系统必须把真实处境原样告诉用户，绝不能挂着 `Active` / `RUNNING` 让流量黑洞，也不能挂着 `Disabled` 却留着孤儿路由断网。
+4. **用户握有 root 权。** 他们拥有对这台设备的最终决定权。Flux 的职责是如实呈现后果与边界，而不是替用户做安全取舍，更不是以“保护你”的名义暗中越权操作。
+
+### 它明确拒绝成为什么
+
+不是代理协议实现，不是域名规则引擎，不是魔改内核发行版，也不是全功能控制面板。`sing-box` 已经把代理与分流做得更好。任何试图把「这条流属不属于选中的应用」扩写成「这条流该怎么分流/怎么拨号/怎么展示复杂面板」的提议，本质上都是在提议变成另一个产品。
+
+---
+
+## PHIL-1 机制不是策略
+
+**规则：** 机制为维持自身正确运转所必需的一切归 Flux 内部持有；用户在行为之间所做的权衡归用户配置。两者不共用数据结构，也不受同一个开关支配。
+
+### 检验
+
+面对任何一个暴露给用户的旋钮，追问：**用户填错了会发生什么？**
+
+| 回答 | 裁决 |
 |---|---|
-| "They get a different behaviour, which is what they asked for" | Policy. Expose it. |
-| "The mechanism breaks" — self-loop, port collision, nothing is captured | Mechanism. Do not expose it. |
+| “得到另一种他们确实要求的行为” | 策略。暴露给用户。 |
+| “机制本身崩坏”——自环、端口冲突、静默漏抓、破坏本机服务 | 机制。收回内部，绝不暴露。 |
 
-### Corollary: the number of guards is a negative quality metric
+### 推论：校验守卫的数量是负向质量指标
 
-When two designs reach the same goal, count the validations each needs. The one needing six is usually the one that put an internal invariant in a user-editable file. **Six guards are not rigour; they are design debt handed to the validator.**
+两个达成同一目标的设计，数一数各自需要多少层防御性校验。需要六层守卫的那一个，通常是因为把一条内部不变量放进了外部可编辑文件。**六层守卫不是严谨，而是把设计债转嫁给了校验器。** 把不变量收回内部，六层守卫会同时消失，而不是变成六层更复杂的守卫。
 
-Pulling the value back inside removes all six at once. It does not turn them into six better guards.
+### 这排除的做法
 
-### Evidence
-
-`AndroidTProxyShell/tproxy.sh:980-1012` orders its chains with numbered comments: conntrack REPLY bypass first (to preserve netd's marks and survive strict RPF), then the core's own bypass, and only then reserved ranges and user policy. Mechanism precedes policy, and the failure log for the mechanism half is `"Core traffic bypass not configured, may cause traffic loop"`.
-
-`box4magisk/box/scripts/net.inotify:15-22` inserts the device's own addresses into `BYPASS_IP` as an *anti-loopback rule*, on a separate path from the user's `cn.zone` list. Same distinction, made by a different project, independently.
-
-This project has already made the split once without naming it: D20 moved local addresses out of the bypass LPM into a dedicated `self_addr_*` hash. The stated reason was that full-length prefixes waste a trie, but the real reason is that they are a different kind of thing. The split has outlived two data planes: today the reserved destinations and the user's list are separate inputs to the route plan, and the device's own addresses are a pair of maps only the mechanism writes (`crates/flux-core/src/admission.rs`, `steer.rs`).
-
-### This rules out
-
-- Letting the user configure the listener address, the rule priority, the table number, the anchor's name, or map names.
-- Mixing reserved ranges and user preferences in one set that a `mode` flag can invert.
-- Using "check that the user did not get it wrong" where "the user cannot express it wrong" was available.
+- 让用户配置监听地址/端口、规则优先级、路由表号、锚设备名、协议标记或 BPF map 名称。
+- 把机制保留前缀与用户直连名单混进同一个可被 `mode` 反转的集合。
+- 在“让用户根本无法表达错误”可行时，改用“事后检查用户有没有写错”。
 
 ---
 
-## PHIL-2 Prefer unrepresentable over checked
+## PHIL-2 不可构造优于事后校验
 
-**Rule:** before adding a validation, try to make the invalid state impossible to construct.
+**规则：** 在写下一条运行时检查之前，先尝试用类型、所有权或生成边界，让非法状态在结构上无法被构造出来。
 
-This is the constructive form of PHIL-1's corollary. Counting guards tells you a design is wrong; this tells you what to do instead.
+这是 PHIL-1 推论的建设性形式。校验守卫暴露问题，类型与所有权消灭问题。
 
-### Test
+**边界在于数据的归属：**
 
-For each error the code checks for, ask: **could a type, a generated value, or a different ownership boundary have made this error unwriteable?**
-
-Rust makes this cheap in ways that shell projects cannot reach, which is most of why the rewrite was worth doing. A parsed `Ipv4Cidr` that is canonical by construction needs no "is it canonical" check at every use. A port that Flux draws and never exposes needs no "is the port valid" check.
-
-### Evidence, including the counter-example
-
-Vector chose the opposite in one place and documented why: a malformed `module.prop` must not make an entire module invisible, so it parses defensively rather than refusing (`daemon/.../FileSystem.kt:255-257`). That is correct **there**, because the input is third-party data outside their control.
-
-The distinction is ownership. Data we generate should be unrepresentable-when-invalid. Data that arrives from outside — user configs, other modules' files, kernel dumps — must be parsed defensively, because we do not control its producer.
-
-### This rules out
-
-- Validating a value that Flux itself produced.
-- "Defensive" checks on internal invariants, which hide the fact that the invariant is not enforced structurally.
+- **内部数据**（Flux 自己生成的规划、状态机迁移、待激活事务、规范化后的前缀与端口）：用类型与代数状态机保证**非法组合不可表示**，不在内部层层写防御性断言掩盖结构漏洞。
+- **外部输入**（用户配置文件、订阅响应、内核 netlink dump、第三方系统文件）：我们无法控制生产者，必须做**有界、严格、失败即明示**的防御性解析。
 
 ---
 
-## PHIL-3 Subscribe, never poll
+## PHIL-3 订阅事件，永不轮询
 
-**Rule:** every periodic wakeup must be able to name the event it is waiting for. If it cannot, it is polling.
+**规则：** 每一次周期性唤醒都必须能说出它正在等待哪一类不可订阅的外部动作；说不出来，就是轮询。
 
-### Test
+### 检验
 
-Look at a timer and ask: **what state does it query when it fires?**
+审视每一个定时器，追问：**它醒来时是不是在“查询状态以决定要不要做事”？**
 
-| Behaviour | Verdict |
+| 行为 | 裁决 |
 |---|---|
-| Queries state to decide what to do | Polling. Forbidden. |
-| Performs an action the user explicitly configured, querying nothing | Not polling. A 24-hour subscription refresh is this. |
-| One-shot, deadline-bounded, cancelled on success | Not polling. Engine listener readiness is this, capped at 250 ms / 5 s. |
+| 定时查询状态来决定下一步动作 | 轮询。禁止。 |
+| 执行用户显式配置的周期动作（如每日订阅刷新），本身不查状态 | 非轮询。允许。 |
+| 单次、有明确截止时间、成功即撤销的收敛护栏（如启动就绪截止、退避重启） | 非轮询。允许。 |
 
-### Evidence
-
-`box4magisk/box4_service.sh:27` states the principle and its own compromise in one comment:
-
-> `#Use inotifyd to monitor write events in the /data/misc/net directory for network changes, perhaps we have a better choice of files to monitor (the /proc filesystem is unsupported) and cyclic polling is a bad solution`
-
-NeoZygisk describes its monitor as a *"single-threaded, event-driven application"* built on `epoll` plus `signalfd` (`loader/src/ptracer/monitor.hpp:21-22`), reserving `poll(…, 0)` for non-blocking liveness probes.
-
-Flux already has seven event sources on one epoll: signalfd, inotify, rtnetlink, nl80211, pidfd, control socket, and timerfd. The capability is present; what is usually missing is wiring an existing event to a behaviour the user can feel.
-
-### This rules out
-
-- Health probes, periodic `SOCK_DIAG` sweeps, network watchdogs.
-- Fixed-interval retry where "retry when the network comes back" was available.
-- Re-dumping topology on a timer "to be safe".
+空闲中的守护进程应当接近零唤醒、零 CPU 消耗。需要感知文件变更用 `inotify`，感知网络用 `rtnetlink` / `nl80211`，感知子进程用 `pidfd`，感知信号用 `signalfd`。
 
 ---
 
-## PHIL-4 One source of truth; everything else must be rebuildable
+## PHIL-4 唯一真相源；其余皆可重建
 
-**Rule:** a fact has exactly one writable home. Everything else is derived, and a derived artifact must be reconstructible from its sources.
+**规则：** 每一个事实有且只有一个可写的家。其余一切皆为派生视图，而任何派生产物都必须能被删除并从唯一真相源完整重建。
 
-### Test
+### 检验
 
-**How many places can change this fact?** More than one and it will diverge; only the timing is unknown.
+1. **有几个地方能修改这个事实？** 超过一个，分叉只是时间问题。
+2. **删掉这份产物，能不能从源头无损重建？** 不能，它就不是缓存或视图，而是偷偷长出来的第二份真相。
 
-**If I delete this artifact, can it be rebuilt?** If not, it is not derived — it is a second truth.
-
-### Evidence
-
-Vector recorded a real bug rather than a theory (`daemon/.../ModuleDatabase.kt:28-31`): `enabledModules()` read the cache, so the manager enabled a module, read back immediately, and was told the state from before its own write. Their fix was not a lock; it was writing the boundary down (`manager/README.md:54-55`):
-
-> *"The daemon owns the truth. When a write and a read disagree, the read is usually coming from the daemon's asynchronous cache."*
-
-In this project: the on/off switch is the root manager's own `disable` file and nothing else; the version lives only in the workspace manifest and `module.prop` is generated from it; the `description=` line is a projection of state, never a source of it.
-
-### This rules out
-
-- A second toggle (an `enabled` key in config, a bit remembered by a script).
-- Reading a cache where the truth was required.
-- Hand-maintained translations of a normative document.
+这同样约束工程与文档本身：单一 `flux.toml`、单一管理器 `disable` 开关、单一候选配置编译与校验管线、单一 ZIP 与脱敏实现、唯一规范性蓝图，以及禁止维护会静默漂移的手工双语译本。
 
 ---
 
-## PHIL-5 Ownership is proven, not remembered
+## PHIL-5 所有权靠此刻核验，不靠记账
 
-**Rule:** before deleting any kernel object, prove from the kernel — right now — that it is ours. Never from a file recording what we created.
+**规则：** 在删除或接管任何内核对象、进程或文件之前，必须从**此刻的真实系统状态**证明它属于 Flux，绝不凭一份“上次记得建过什么”的账本或名字猜测动手。
 
-### Test
+### 检验
 
-**If that record were lost, could cleanup still be safe?** If not, ownership rests on bookkeeping rather than identity.
+**如果所有本地状态记录在崩溃瞬间全部丢失，清理和恢复是否依然安全、精确且绝不误伤系统对象？** 如果不是，所有权就建立在脆弱记账上。
 
-### Evidence
-
-`AndroidTProxyShell/tproxy.sh:250-277` writes a `runtime_tproxy.conf` snapshot at start and reads it at stop (`:1627-1633`). When the snapshot is missing, stop falls back to the *current* config and may delete rules it does not own. `box4magisk` goes further: `uninstall.sh:3` removes only the `service.d` hook and leaves the iptables rules in place.
-
-The good counter-example is `bpfmatcher`, whose `--stop` unlinks exactly the four paths named in the policy and nothing else (`README.md:61`, `bpf-matcher.c:628-637`).
-
-Flux matches on the full identity — netns, rule priority, table id, `RTPROT_FLUX` (`proto 202`), TAP anchor `ifindex`/`ifname`, and fd-scoped `BPF_LINK_TYPE_NETNS` link id — and never flushes a table or deletes an object without proving ownership from the live kernel state.
-
-### This rules out
-
-- Flushing a qdisc or a chain.
-- Deciding what to delete from a PID file or a state file.
-- Deleting anything because it "looks like ours".
+内核规则与路由凭协议标记与精确表号核验；锚设备与 `sk_lookup` 程序凭持有描述符与命名空间身份绑定；监听套接字凭 `pidfd` 与实时套接字属性核验；进程生命周期凭内核文件锁（`flock`）核验。绝不整表 flush，绝不按“看起来像我们的”清理。
 
 ---
 
-## PHIL-6 Fail hard only when failure is silent
+## PHIL-6 仅对静默且不可诊断的故障硬拒绝
 
-**Rule:** refuse to start only when the failure would be both silent and undiagnosable. Everything else warns loudly and proceeds.
+**规则：** 只有当故障会导致**静默失效、静默泄漏、无声黑洞或不可追溯的死循环**时才硬拒绝；其余由 root 用户自主权衡的风险，响亮告警并继续。
 
-### Test
+### 检验
 
-**Can the user follow the symptom back to the cause?**
+**出问题后，用户能否顺着可观察症状直接追查到原因？**
 
-- Yes → warn and proceed. It is their device and they have root.
-- No → refuse, and say the cause in the error itself.
-
-### Evidence
-
-A positive case and a negative one, both measured.
-
-The positive case is a fakeip range overlapping the bypass set (D21). The symptom is "DNS resolves, the app connects, nothing loads," and no log line points at the cause. That must be refused.
-
-The negative case is `AndroidTProxyShell/tproxy.sh:1010-1011`, which logs one error when the core's own bypass could not be configured and continues. The consequence is a traffic loop — **also undiagnosable**. That one should have refused and did not.
-
-On the other side: an empty `clash_api` secret is diagnosable, because any app on the device can reach the control port and the user finds out by trying. That belongs in the warn column. Flux is a root module; deciding security trade-offs on the user's behalf is not part of the product.
-
-### This rules out
-
-- Refusing an operation "for safety" when the user is root and the outcome is visible.
-- Its mirror image: waving through an undiagnosable failure in the name of user freedom.
+- **能** → 响亮告警并放行（例如空 `clash_api` secret、私人 DNS 开启提示、选中包声明 `BIND_VPN_SERVICE`、黑名单中的未安装包）。
+- **不能** → 硬拒绝，并在错误信息本身直接点明根因（例如 FakeIP 与直连前缀重叠、所有可达出站均为空组 `block`、安全传输字段解析失败拒绝降级为明文）。
 
 ---
 
-## PHIL-7 Shell installs; the binary runs
+## PHIL-7 Shell 只装，二进制来跑
 
-**Rule:** module scripts verify the payload, set permissions, and start a process. Anything whose behaviour depends on runtime state lives in Rust.
+**规则：** 模块脚本（`customize.sh`、`service.sh`、`uninstall.sh`）只负责载荷完整性、权限与拉起进程。任何行为会随运行期系统状态或内核能力而改变的逻辑，一律收归 Rust 二进制。
 
-### Test
-
-**Does this script's behaviour change with the state of the running system?** If yes, it belongs in the binary.
-
-### Evidence
-
-Two independent high-star projects agree. Vector's `service.sh` is six lines — unshare, then start the daemon — and its `customize.sh` does SHA-256 verification, ABI extraction and permissions, with no runtime logic. NeoZygisk's `action.sh` is a single `cat` of a status file the monitor maintains.
-
-### This rules out
-
-- Convergence decisions in `service.sh`.
-- Shell parsing state to choose which command to run.
+脚本不做收敛判断、不做内核版本字符串算术门控、不维护运行期状态循环。
 
 ---
 
-## PHIL-8 Method: how to use reference implementations
+## PHIL-8 借鉴同类：取原则，弃权宜
 
-Not a design principle — a rule for reading the projects listed in `tools/clone-manifest.md`.
+参考其他项目时，**继承他们在真机上用代价换来的原则，不照抄受限于旧工具链的权宜实现。** 面对每一种成熟做法，先问一句：*如果他们当时手上有 Rust、netlink 和 `bpf(2)`，还会这样写吗？*
 
-**Take the principle, not the workaround.** For each practice worth copying, ask: *would they still do it this way if they had our tools?*
-
-`box4magisk` watches `/data/misc/net` to detect network changes and says in the comment that `/proc` cannot be inotified. They are approximating netlink with file watching because shell cannot reach netlink. What is worth inheriting is `cyclic polling is a bad solution`, not the directory path.
-
-Likewise `Flux-original/updater.sh:175-245` hand-writes a base64 decoder, a URL decoder and a JSON field extractor in awk. All three are library calls in Rust, and every hand-rolled version is a source of bugs. Inherit the pipeline shape — fetch, decode, refine, apply template, validate, replace atomically — not the implementation.
-
-The converse also holds: being a Rust project is not a reason to skip reading shell projects. Their design judgments were paid for with real devices.
+同样地，不因为自己是 Rust 项目就轻视 shell 项目的真机教训——许多平台坑位是在真实 OEM 固件上踩出来的。
 
 ---
 
-## PHIL-9 What this does not forbid
+## PHIL-9 原则的边界：什么不是违背
 
-Principles without boundaries become dogma. None of the following is a violation:
+没有边界的原则会沦为教条。以下做法**不**违背本文：
 
-| Looks like a violation | Why it is not |
+| 看似违背 | 为什么不违背 |
 |---|---|
-| A 24-hour subscription refresh timer | Queries no state; performs a configured action (PHIL-3) |
-| Bounded re-checks while an engine candidate starts | One-shot, deadline-bounded, cancelled on success |
-| Generated output containing things the user did not write | Derived artifacts are built from several inputs; what matters is that they can be rebuilt (PHIL-4) |
-| The user being able to **see** an internal value | PHIL-1 forbids editing, not seeing. `run/sing-box.<gen>.json` is on disk and complete |
-| Verification logic in an install script | PHIL-7 excludes runtime logic, not install-time I/O |
-| Keeping a cache | PHIL-4 requires caches to be rebuildable, not absent |
-| Defensive parsing of user configs or kernel dumps | PHIL-2 applies to data we produce, not data we receive |
+| 用户配置的 24 小时订阅刷新定时器 | 不查状态，只执行用户显式要求的动作（PHIL-3） |
+| 引擎启动期有界单次就绪检查与崩溃退避 | 单次、有截止、成功即撤（PHIL-3） |
+| 自动生成包含注入项的运行时配置 `run/sing-box.<gen>.json` | 派生制品，可随时从源头重建（PHIL-4） |
+| 向用户展示内部生成结果或只读状态 | PHIL-1 禁止编辑机制参数，不禁止透明观察 |
+| 安装脚本里的包完整性核对与权限设置 | 属于安装期 I/O，不依赖运行态（PHIL-7） |
+| 保留可丢弃缓存（如原始订阅响应缓存、stat 缓存） | PHIL-4 要求缓存可重建，不要求没有缓存 |
+| 对用户输入、外部订阅与内核报文做防御性解析 | PHIL-2 的“不可构造”约束内部数据，外部输入必须防御 |
 
 ---
 
-## PHIL-10 Review checklist
+## PHIL-10 评审清单：用原则追问未曾被报告的缺陷
 
-Before writing code, answer these. Not being able to answer one is the finding.
+动手改架构、写代码或合入改动之前，逐项回答。答不上来本身就是发现；更重要的是，**用这些原则主动构造还没有人报告过的反例**：
 
-1. Does this put an internal invariant somewhere external? (PHIL-1)
-2. How many guards does it need, and is there a zero-guard alternative? (PHIL-1, PHIL-2)
-3. Could a type or a generated value make the error unwriteable? (PHIL-2)
-4. Does it add a periodic wakeup, and what does that wakeup query? (PHIL-3)
-5. How many places can write this fact, and can the derived copies be rebuilt? (PHIL-4)
-6. Does deletion rest on identity or on bookkeeping? (PHIL-5)
-7. For each hard failure: is it genuinely undiagnosable? (PHIL-6)
-8. Is anything taken from a reference implementation a principle or a workaround?
-
-Consequences for the current codebase are tracked in `plan/implementation.md`, not here — a dated list of pending work does not belong in a document that is supposed to outlive it (PHIL-4).
+1. **流量主权（PHIL-0）：** 哪个故障路径会把本应代理的流静默放走直连、把加密配置降级为明文，或让系统显示 `Active` 却全量黑洞？
+2. **机制边界（PHIL-1）：** 是否把内部不变量暴露到了外部配置？能否删掉校验守卫而不是增加守卫？
+3. **类型与状态（PHIL-2）：** 这个错误检查能否通过代数枚举、所有权转移或构造期保证变为不可表示？
+4. **事件与能效（PHIL-3）：** 是否新增了定时唤醒？空闲态唤醒与内存分配是否受控？
+5. **唯一真相（PHIL-4）：** 同一个事实是否出现了第二个可写副本、第二套校验器或第二份实现？
+6. **此刻核验（PHIL-5、PHIL-12）：** 代码是在核验真实事实，还是在拿一个弱替代判断（内存标志、全局清单、静态检查、无锁假设）当真相？
+7. **失败诚实（PHIL-6）：** 硬拒绝是否真属静默/不可诊断？告警是否直指原因且无假阳性疲劳？
+8. **规则退场（PHIL-13）：** 每条新增或保留的防御规则，防什么、凭什么证据、何时退出？删掉它是否真的会让两段需求相反的经历混为一谈？
+9. **脚本边界（PHIL-7）：** 有没有把运行态或版本猜测逻辑写进 shell？
+10. **测试真实性（PHIL-12）：** 测试验证的是生产路径本身，还是一个与生产实现共享错误假设的仿真副本？
 
 ---
 
-## PHIL-11 Amending this document
+## PHIL-11 修订本文件
 
-It can be overturned, through the correction protocol in GOV-3: record the original claim, what was actually observed, and the disposition. State **which test failed**, not that the situation was special. "This case is different" is how a philosophy becomes decoration.
+本文可以被推翻，但必须走 [`governance.md`](governance.md) GOV-3 的更正协议：记录原主张、实际观测到的反证，以及**明确指出哪一条检验失效了**。禁止用“这次情况特殊”绕过原则——“这次例外”是哲学退化为装饰品的起点。
+
+---
+
+## PHIL-12 以真实事实为证，拒绝替代判断
+
+**规则：** 每个组件只对自己能够直接证明的事实负责；跨边界传递的必须是足以证明该事实的证据；**尚未核实的结果必须诚实地表达「未知」或「未完成」。**
+
+系统在简单时，替代判断往往碰巧成立；随着演进，前提悄然瓦解，替代判断便成为最隐蔽的故障源：
+
+| 真实事实 | 禁止使用的替代判断 |
+|---|---|
+| 策略已从内核撤出 | 内存字段 `policy.is_none()` |
+| 监督进程与守护进程均已终止 | 仅看到子进程锁未持有或 socket 拒连 |
+| 监听套接字是本子进程的透明代理监听 | 仅匹配端口或 inode 而未核验 `IP_TRANSPARENT` |
+| 某应用安装在指定 Android 用户下 | 仅出现在设备全局 `packages.list` |
+| 引擎能够完成启动并接管流量 | 仅通过无网络 I/O 的 `sing-box check -c` |
+| 生产状态机与数据面协同正确 | 仅分别通过跳过数据面的 E2E 与绕过状态机的单测 |
+
+**当真实事实与缓存/记忆冲突时，以现场核验的事实为准；当现场无法核验时，记录未知或保留待重试状态，绝不伪造成功。**
+
+---
+
+## PHIL-13 每条防御规则都必须知道何时退出；删减优于堆叠
+
+**规则：** 复杂性只应来自问题本身的困难，不应来自历代实现遗留的叠加。**真正的优雅，几乎总是通过删减与统一达到的，而不是通过再叠一层保护网达到的。**
+
+### 防御规则的四要素
+
+任何一条防御性限制（阻断、拒绝、缓存、降级、强制开关）都必须能答清四件事：
+
+1. **防什么具体后果**（而不是泛泛的“谨慎一点总没错”）；
+2. **凭什么可采信证据触发**；
+3. **影响哪些合法操作**；
+4. **前提消失时何时退出**。
+
+当更底层的机制已经从结构上消除风险时，旧防御必须连同它的特例开关一起退场；否则新旧规则互相打架，反而制造出新的故障。
+
+### 奥卡姆删减检验
+
+评估任何状态、分支、配置项、兼容层或文档章节时，先问：
+
+> **尝试删掉这项区别，看看有没有两段真实经历从此变得无法辨认，而它们要求的下一步却恰好相反。**
+
+- **有** → 这是问题固有的本质复杂性，保留并用清晰类型表达。
+- **没有** → 这是实现自造的偶然复杂性，删除它。
+
+### 复杂性守恒
+
+判断重构是否更优雅，还要追问：**减少的复杂性是被真正消除了，还是被转嫁给了用户？** 为了让代码少写二十行而要求用户多重启一次手机、手工清理残留、或记住隐晦特例，不是优雅；删掉重复状态与过期壁垒，让系统同时更短、更确定、对人更无感，才是优雅。
+
+---
+
+## PHIL-14 冲突裁决次序
+
+当正确性、安全性、可用性、性能与实现简洁发生冲突时，按以下**不可颠倒的次序**裁决：
+
+1. **流量主权与边界诚实。** 武装后绝不把选中流量静默放走直连；绝不把加密配置静默降级为明文；绝不越界碰未选应用或篡改系统全局设置；绝不假装在工作（如显示 `Active` 却全量 `block`、虚报 `Disabled` 却留孤儿地板）。
+2. **确定性可恢复与干净退场。** 关开关、停进程、卸载必须 100% 真实退场且无幽灵复活；冷启动不兼容或未配节点必须 fail-loud 直连、绝不锁死手机；不因外部单点网络不可达（如首启拉取远端规则集）把整机锁进无限重启黑洞。
+3. **以真实事实为证。** 宁可做一次直接、有界的现场核验，也不依赖脆弱的替代判断或会漂移的假测试。
+4. **本质简洁与删减优先。** 在同等满足前三项的前提下，永远选择概念更少、状态更少、校验守卫更少、删除历史包袱更多的方案。
+5. **零空闲开销与克制的产品范围。** 事件驱动无轮询；不做代理引擎、不给 `sing-box` 打补丁、不造控制面板后端，把「选流、交付、诚实观测」做到极致。
+
+**没有任何历史实现享有沉没成本豁免。** 只要新证据证明某项现行设计（包括数据面细节、状态机形态、出厂模板或打包清单）违背上述价值次序，就应按 GOV-3 与此处的次序重审并替换——真正长期保留的，是经过验证的事实、对用户的承诺，以及这套能持续发现未知问题的原则。
+
+---
+
+## 思想与方法参考
+
+本文在工程与系统方法论上借鉴了以下经典文献（仅作方法启发，具体产品取舍由本项目独立承担）：
+
+1. Brooks, F. P. (1987). *No Silver Bullet — Essence and Accidents of Software Engineering*. IEEE Computer.（区分问题固有复杂性与实现自造复杂性 → PHIL-13）
+2. Saltzer, J. H., Reed, D. P., & Clark, D. D. (1984). *End-to-End Arguments in System Design*. ACM TOCS.（端到端正确性只能由掌握真实事实的端点建立 → PHIL-5、PHIL-12）
+3. Leveson, N. (2004). *A New Accident Model for Engineering Safer Systems*. Safety Science.（许多系统事故并非单点坏掉，而是多条局部合理的控制规则在边界上互相打架 → PHIL-13）
+4. Baker, A. (2004, rev. 2022). *Simplicity*. Stanford Encyclopedia of Philosophy.（奥卡姆剃刀须在同等承诺下比较 → PHIL-13）

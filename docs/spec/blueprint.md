@@ -49,14 +49,13 @@ Kernel citations without a version are to the Android common kernel
 `android13-5.15` at 5.15.202, the baseline of §1.1. "SM-S9180" is the one
 measurement device: Android 16, kernel 5.15.211, KernelSU.
 
-The design overturned itself **8 times** — 5 before measurement, 3 during the
-measurement round, two of those three against conclusions written by the same
-author who then disproved them. Every one is recorded as
-*claimed / actual / disposition* in `../history/review-log.md` §0.6. **A
+Every time a claim in this specification was overturned by source inspection or
+device measurement — before measurement, during the Phase 0 measurement round,
+and across both subsequent changes of data plane — the correction is recorded
+as *claimed / actual / disposition* in `../history/review-log.md` §0.6. **A
 conclusion that is right for the wrong reason is more dangerous than one that
-is simply wrong**, because the next decision builds on the reason; that table
-is worth more than the conclusions it corrects. The same section has since
-recorded every later correction, the two changes of data plane among them.
+is simply wrong**, because the next decision builds on the reason; that log is
+worth more than the conclusions it corrects.
 
 C and Rust in code blocks are signatures and algorithm skeletons meant to remove
 ambiguity. Implementers supply bodies, error paths and tests.
@@ -660,7 +659,7 @@ address the kernel reports, and the rest of the block must not depend on that.
 | XDP | Not applicable. XDP is ingress-only and runs before the stack, so it has **no socket context** and cannot see a UID |
 | `BPF_PROG_TYPE_SOCK_OPS` | **Forbidden.** It is a cgroup attach type, and §1.3 forbids cgroup attach entirely |
 | GSO super-packets | **Already an acceleration, and free.** A captured flow crosses loopback as the superframe the app's stack built. **Measured** on SM-S9180, 2026-10-01: reads of 65 536 bytes at the listener, and bulk throughput not separable from plain `127.0.0.1` (§14.1) |
-| per-UID byte and packet counters | **Retired**, see §1.6.6 |
+| per-UID byte and packet counters | **Retired.** No Flux code runs on established packets (§2.1); per-app accounting belongs to sing-box (§1.3.5), while Flux counts steered/miss/error lookups (§6.1) |
 
 ### 1.6.6 Retired: per-UID counters
 
@@ -2081,7 +2080,7 @@ engine runs as:
 The destination is a documentation address so that only a default route can
 match it, and uid 0 is asked because that is who will actually dial. No
 routing table is read, no interface list is filtered, and no `operstate`,
-carrier flag or address scope is interpreted (§3.3.1).
+carrier flag or address scope is interpreted.
 
 **The class of an uplink** — what `[capture]` speaks about — comes from the
 interface the kernel named:
@@ -4263,7 +4262,7 @@ one `NL80211_CMD_NEW_INTERFACE` per wireless interface, carrying
 ad-hoc interface that has a current BSS — `NL80211_ATTR_SSID`, taken from that
 BSS's SSID element (Verified: `clone/kernel-src/v5.15/net/wireless/nl80211.c:3612-3633`,
 `nl80211_send_iface`). An interface without the attribute is not associated.
-Attribute parsing follows the allowlist discipline of §8.5: an unknown attribute
+Attribute parsing follows the allowlist discipline of §8.9: an unknown attribute
 is skipped, a malformed message fails the dump, and a failed dump is
 `ssid_unreadable`, never "no Wi-Fi".
 
@@ -4277,7 +4276,7 @@ already be stale.
 ## 29.3 A one-shot timer is not polling
 
 §10.1 forbids periodic polling. Subscription refresh (§28.7) arms a timerfd for
-`nodes.fetch.interval` seconds (from the optional advanced file) and re-arms it after a refresh attempt, which needs to be reconciled with
+`nodes.fetch.interval` seconds (under `[nodes.fetch]` in `flux.toml`) and re-arms it after a refresh attempt, which needs to be reconciled with
 that rule explicitly rather than left to the reader.
 
 The prohibition targets health probes: waking every N seconds to ask whether

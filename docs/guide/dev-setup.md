@@ -96,7 +96,7 @@ cargo xtask verify-package   # 两次干净交叉构建，字节一致才算过�
 
   ```sh
   # WSL：交叉构建 fluxd 与两个套件，产物在 scratch/device/
-  sh tools/phase0/build-android.sh
+  bash tools/phase0/build-android.sh
   ```
 
   ```

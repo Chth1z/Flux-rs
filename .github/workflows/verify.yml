@@ -61,9 +61,10 @@ jobs:
           sudo env FLUX_PLANE_TEST=netns RUST_BACKTRACE=1 "$bin" | tee plane.log
           grep -qx PLANE_OK plane.log
 
-      # The mechanical documentation checks of implementation.md 17.4: chapter
-      # map, relative links, identifiers, overturn numbering, task names. Each
-      # has caught a real defect before it was automated.
+      # The mechanical documentation checks of docs/authoring.md AUTH-7.3:
+      # chapter map, relative links, identifiers and active §N.M subsections,
+      # decision status registry, xtask commands, workflow pins, AGENTS budget,
+      # and zero retired R09x identifiers in source.
       - name: Doc check
         run: cargo xtask doc-check
 
@@ -72,8 +73,8 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: cargo xtask template-check
 
-  # The host-safe half of the R091-15 gate matrix. flux-core is contractually
-  # pure logic (implementation.md 17.4 exit criterion 1): no I/O, no unsafe,
+  # The host-safe half of the §15.1 gate matrix. flux-core is contractually
+  # pure logic (history/phase0-8-plan.md §17.4 exit criterion 1): no I/O, no unsafe,
   # no async, no platform dependencies. The fluxd BIN target is also host-safe
   # because its Linux-only modules are cfg-gated; its integration tests are
   # not, and deliberately are not run here. A Windows pass never substitutes
@@ -117,7 +118,7 @@ jobs:
           command -v aarch64-linux-android31-clang
           cargo build --workspace --target aarch64-linux-android
 
-      # Blueprint 13.4 / implementation.md 17.4 exit criteria 4 and 5: two
+      # Blueprint §13.4 / history/phase0-8-plan.md §17.4 exit criteria 4 and 5: two
       # clean packaging runs must produce byte-identical archives, with the
       # one resolved upstream release shared by both builds and their host check.
       - name: Reproducible package

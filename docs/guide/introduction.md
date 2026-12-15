@@ -146,7 +146,7 @@ last error: none
 
 上面这些是**长期不做**的，理由是结构性的，不随版本改变。
 
-**还没做、但计划要做**的是另一回事：Flux 自己的 WebUI 与开箱即用的代理控制面板。订阅转换**已经在做**（见 [`how-to.md`](how-to.md)）。当前状态以 [`../history/rejected-and-deferred.md`](../history/rejected-and-deferred.md) §21.0 的登记为准。在真正开工那一版之前**不为它们预建空接口**——延期不等于现在留脚手架。
+**还没做、但计划要做**的是另一回事：开箱即用的代理控制面板。节点订阅与配置生成已完整支持（见 [`how-to.md`](how-to.md)）。当前状态以 [`../history/rejected-and-deferred.md`](../history/rejected-and-deferred.md) §21.0 的登记为准。在真正开工那一版之前**不为它们预建空接口**——延期不等于现在留脚手架。
 
 ---
 

@@ -1467,3 +1467,21 @@ SM-S9180 / `5.15.211-Qkernel-g7a72da9438` / KernelSU 3.3.0。安装前生产为 
 - `fluxd check`（仅 CLI `full_check`，不进入 reactor `quick_check`）按 §11.3 执行单次有界（2s 超时、512 KiB 输出上限、非阻塞排空并在超时时 kill+reap）`cmd package query-services --user 0 -a android.net.VpnService`，结合 `/data/user_de` / `/data/user` 多用户目录存在性发出 `{user}:{pkg} declares BIND_VPN_SERVICE; its outer socket will be captured` 告警；任何失败静默降级，永不阻断任何门禁。
 
 **处置：** 更新 `blueprint.md` §5、`plan/implementation.md` §17.0.2 与 `plan/rc7.md` 第 2/3 节；至此 `1.0.0-rc.7` 全部纯软件合同差距已清零，剩余仅为外部硬件与管理器实测门（批 B、批 C）。
+
+
+### 0.6.91 2026-12-16 最高设计哲学重立、五视角只读深度体检与全仓文档治理
+
+**起因。** 批 E 收口后，所有者指示在启动下一阶段代码打磨前，先参照 NextIME 的思想对齐与文档治理方法论，从多角度深入体检现存隐性债务，并先重立 `docs/philosophy.md` 作为最高指引、完成全仓文档治理。
+
+**五视角只读深度体检（基于 `main @ b5a0d78`，含 Linux 6.18 实测复现）：**
+
+- 暴露 10 类「替代判断（proxy judgment）」、15 项 P0/P1 隐患（含 `netlink/wire.rs` 中途遇 `NLM_F_DUMP_INTR` 致 `Rtnl` 永久 `-EBUSY`、`dataplane.rs` `withdraw()` 失败遗留孤儿 `RTN_UNREACHABLE` 地板黑洞却虚报 `Disabled/Direct`、`sync_with_cold_guard()` 失源仍挂 `RTN_LOCAL`、QUIC/UDP 未重置、`ControlPool` 断连触发 100% CPU `EPOLLHUP` 死循环、孤儿 `pending.generation` 锁死订阅与 `SsidPause` 取消回跳、无锁幽灵 `supervisor` 复活、自建 VPS / 非五区节点 `Active` 下 100% `block` 黑洞、首启远端 `.srs` 撞 5s `READY_DEADLINE` 无限强杀、`security=TLS` 大小写明文降级与诊断自残等），并形成四阶段结构治理路线（记入 `plan/implementation.md` §17.13）。本轮严格不改任何 `crates/flux-core`、`crates/fluxd` 或 `module/` 生产代码，待所有者确认哲学与唯一产品边界后再启动 Stage A。
+
+**哲学重立与文档治理落地：**
+
+1. **重立 [`../philosophy.md`](../philosophy.md)（中文最高指引）：** 完整保留 `PHIL-0`–`PHIL-11` 编号兼容（全仓百余处引用零断链），清除 TC/veth/0.9.x 历史化石；将 `PHIL-0` 升格为「流量主权与 Flux-rs 的本质」；新增 **`PHIL-12` 以真实事实为证，拒绝替代判断**、**`PHIL-13` 每条防御规则都必须知道何时退出；删减优于堆叠** 与 **`PHIL-14` 冲突裁决次序**（五级不可颠倒次序：流量主权与边界诚实 → 确定性可恢复与干净退场 → 以真实事实为证 → 本质简洁与删减优先 → 零空闲开销与克制的产品范围）。
+2. **治理规范与指南同步：** `governance.md` 清理 TC/veth 与 `NFLOG cookie` 化石、更新 `flux_core::elf` 门禁并新增 **`GOV-4.5` 重大重构的双阶段独立只读复核**；`authoring.md` 同步哲学语言规则与 `AUTH-4.3` 禁止散文手写易腐总数、更新目录树；`index.md`、`docs/README.md`、`AGENTS.md`（≤ 80 行）与 `docs/guide/{introduction,architecture,network-policy,dev-setup}.md` 全线去化石并补齐 2026-12-16 真机事实。
+3. **历史计划归档与合同勘误：** 按 AUTH-0.3 / GOV-6.2 将 `plan/implementation.md` 原 `§17.0.4` 与 `§17.1–§17.12`（Phase 0–8 / rc.2）原文归档至 `docs/history/phase0-8-plan.md`；`blueprint.md` 移去过时的「8 次推翻」散文整数与退役小节误引（`§3.3.1`、`§8.5`、`advanced` 残留）；`.github/workflows/verify.yml` 清除退役 `R091-15` 注释。
+4. **机械校验升级与死工具退场（PHIL-13）：** 退役并删除仅用于 0.9.5 一次性全文重写的 `xtask/src/fidelity.rs`（迁入 `RETIRED_TASKS`）以及硬编码旧散文数字的 `check_overturns`；将 `cargo xtask doc-check` 升级为对活跃文档真实核验 `§N.M` 子节存在性与禁止活跃合同误引已退役小节，并把 `.github/workflows/` 纳入 `R09x` 源码禁引检查。
+
+**处置：** 以上哲学、治理规范与工具链升级经独立只读复核与全套门禁后本地提交，等待所有者确认 `docs/philosophy.md` 及唯一产品边界裁决（被墙订阅抓取策略）后启动 Stage A。

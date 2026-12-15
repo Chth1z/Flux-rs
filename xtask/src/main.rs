@@ -1,7 +1,7 @@
 //! Build, packaging and release automation.
 //!
 //! Implements blueprint §13.1/§13.4 and §15.1, plus the doc checks of
-//! `docs/plan/implementation.md` §17.4. Runs on the development host only and
+//! `docs/authoring.md` AUTH-7.3. Runs on the development host only and
 //! is never shipped.
 //!
 //! Packaging rules that must not be relaxed:
@@ -17,7 +17,6 @@
 mod doc_check;
 mod elf;
 mod engine_release;
-mod fidelity;
 mod freeze;
 mod package;
 mod sha256;
@@ -32,11 +31,10 @@ use std::process::{Command, ExitCode};
 /// document or a workflow that no longer resolves — blueprint §15.4 rule 3
 /// orders that check, after an audit found CI invoking a task that had been
 /// deleted and documents listing retired ones.
-pub const TASKS: [&str; 8] = [
+pub const TASKS: [&str; 7] = [
     "ci",
     "template-check",
     "doc-check",
-    "fidelity",
     "package",
     "verify-package",
     "freeze",
@@ -48,7 +46,7 @@ pub const TASKS: [&str; 8] = [
 /// A record of what was true — `docs/history/`, the changelog — may go on
 /// naming them. A living document or a workflow that does is describing a
 /// command nobody can run.
-pub const RETIRED_TASKS: [&str; 2] = ["abi-check", "btf-check"];
+pub const RETIRED_TASKS: [&str; 3] = ["abi-check", "btf-check", "fidelity"];
 
 fn usage() -> &'static str {
     "\
@@ -57,9 +55,7 @@ cargo xtask <TASK>
 TASKS:
     ci             fmt --check, clippy -D warnings, test, deny, doc-check
     template-check latest official sing-box validates the shipped default template
-    doc-check      the mechanical documentation checks (implementation.md \u{a7}17.4)
-    fidelity A B   what a re-issue of a document dropped: citations, cross-refs,
-                   identifiers, constants
+    doc-check      the mechanical documentation checks (authoring.md AUTH-7.3)
     package        build the module ZIP from the allowlist
     verify-package package twice from clean cross-build state, assert equal hashes
     freeze         record candidate identity under dist/freeze/
@@ -118,15 +114,6 @@ fn main() -> ExitCode {
         "ci" => ci(),
         "template-check" => package::template_check(),
         "doc-check" => doc_check::run(),
-        "fidelity" => {
-            let mut args = std::env::args().skip(2);
-            match (args.next(), args.next()) {
-                (Some(before), Some(after)) => fidelity::run(&before, &after),
-                _ => {
-                    Err("fidelity takes two document paths: the earlier, then the re-issue".into())
-                }
-            }
-        }
         "package" => package::run(),
         "verify-package" => package::verify(),
         "freeze" => freeze::run(),

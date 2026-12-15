@@ -1,24 +1,24 @@
 //! `cargo xtask doc-check` — the mechanical documentation checks of
-//! `docs/plan/implementation.md` §17.4 (exit criterion 6).
+//! `docs/authoring.md` AUTH-7.3.
 //!
 //! Each one has caught a real defect before it was automated, which is why it
-//! exists (that section, closing paragraph):
+//! exists:
 //!
 //! 1. The chapter map in `docs/index.md` points at files that exist and that
-//!    really carry the `# 第 N 部分` heading (the map once pointed at files
-//!    that had been moved out).
-//! 2. Every relative markdown link under `docs/` resolves.
-//! 3. Every identifier cited anywhere resolves, and no document outside the
-//!    blueprint claims a `§` number. Both halves were violated on the day the
-//!    rule was written: `ux.md` numbered itself §1–§8 against the blueprint's
-//!    §1–§8, `philosophy.md` did the same, and a citation to a philosophy §8
-//!    outlived the section it named.
-//! 4. The overturn numbering in `docs/history/review-log.md` is continuous
-//!    and consistent with the total the blueprint claims (the count once
-//!    existed in three contradictory versions: 5, 7 and 8).
+//!    really carry the `# 第 N 部分` / `# Part N:` heading (the map once
+//!    pointed at files that had been moved out).
+//! 2. Every relative markdown link resolves.
+//! 3. Every identifier cited anywhere resolves (`PHIL-N`, `GOV-N`, `AUTH-N`,
+//!    top-level `§N`), no document outside the blueprint claims a `§` number,
+//!    every `§N.M` subsection cited in active documents resolves to a real
+//!    heading, and active specification prose does not cite retired
+//!    subsections.
+//! 4. Decision registries (`DN`, `CN`), `cargo xtask` task citations,
+//!    workflow action pins, the `AGENTS.md` line budget, and the ban on
+//!    retired `R09x` identifiers across code and workflows all hold.
 
 use crate::util;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 pub fn run() -> Result<(), String> {
@@ -28,7 +28,6 @@ pub fn run() -> Result<(), String> {
     let map = check_chapter_map(&root, &mut failures)?;
     check_links(&root, &mut failures)?;
     check_identifiers(&root, &map, &mut failures)?;
-    check_overturns(&root, &mut failures)?;
     let commands = check_xtask_commands(&root, &mut failures)?;
     println!("doc-check: commands — {commands} `cargo xtask` citations resolved");
     match crate::freeze::collect_action_pins(&root) {
@@ -41,7 +40,9 @@ pub fn run() -> Result<(), String> {
     let agents = check_agents_budget(&root, &mut failures)?;
     println!("doc-check: routing — AGENTS.md is {agents} lines, budget 80");
     let cited = check_code_citations(&root, &mut failures)?;
-    println!("doc-check: citations — {cited} source lines carry no retired R09x identifier");
+    println!(
+        "doc-check: citations — {cited} source/workflow lines carry no retired R09x identifier"
+    );
 
     if failures.is_empty() {
         Ok(())
@@ -60,7 +61,10 @@ pub fn run() -> Result<(), String> {
 /// for that part number. The 内容 column is a description, not the heading
 /// text, so the mechanical anchor is the globally stable part number
 /// (AUTH-1.1), not a string comparison against prose.
-fn check_chapter_map(root: &Path, failures: &mut Vec<String>) -> Result<Vec<u32>, String> {
+fn check_chapter_map(
+    root: &Path,
+    failures: &mut Vec<String>,
+) -> Result<BTreeMap<u32, PathBuf>, String> {
     let readme_path = root.join("docs/index.md");
     let readme = util::read_text(&readme_path)?;
 
@@ -95,7 +99,7 @@ fn check_chapter_map(root: &Path, failures: &mut Vec<String>) -> Result<Vec<u32>
 
     if rows.is_empty() {
         failures.push("docs/index.md: chapter map table not found".into());
-        return Ok(Vec::new());
+        return Ok(BTreeMap::new());
     }
 
     // Numbering must be dense: every part number exactly once, no gaps.
@@ -110,6 +114,7 @@ fn check_chapter_map(root: &Path, failures: &mut Vec<String>) -> Result<Vec<u32>
     }
 
     let mut file_cache: BTreeMap<PathBuf, String> = BTreeMap::new();
+    let mut part_files: BTreeMap<u32, PathBuf> = BTreeMap::new();
     let mut checked = 0usize;
     for (number, file, line) in &rows {
         let path = root.join("docs").join(file);
@@ -119,6 +124,7 @@ fn check_chapter_map(root: &Path, failures: &mut Vec<String>) -> Result<Vec<u32>
             ));
             continue;
         }
+        part_files.insert(*number, path.clone());
         let text = match file_cache.entry(path.clone()) {
             std::collections::btree_map::Entry::Occupied(e) => e.into_mut(),
             std::collections::btree_map::Entry::Vacant(e) => e.insert(util::read_text(&path)?),
@@ -138,7 +144,7 @@ fn check_chapter_map(root: &Path, failures: &mut Vec<String>) -> Result<Vec<u32>
         rows.first().map(|r| r.0).unwrap_or(0),
         rows.last().map(|r| r.0).unwrap_or(0),
     );
-    Ok(rows.iter().map(|r| r.0).collect())
+    Ok(part_files)
 }
 
 // ---------------------------------------------------- 2. identifier registry
@@ -151,15 +157,17 @@ const NAMESPACES: [(&str, &str); 3] = [
     ("AUTH", "docs/authoring.md"),
 ];
 
-/// Two properties the identifier system promises and cannot enforce by hand:
+/// Properties the identifier system promises and cannot enforce by hand:
 ///
 /// 1. every `PREFIX-N` cited anywhere resolves to a heading that exists;
-/// 2. no document outside the blueprint namespace claims a `§` number.
-///
-/// Both were violated the day the rule was written: `philosophy.md` numbered
-/// its own sections §0–§7, colliding with the blueprint, and a citation to its
-/// §8 outlived the section itself.
-fn check_identifiers(root: &Path, parts: &[u32], failures: &mut Vec<String>) -> Result<(), String> {
+/// 2. no document outside the blueprint namespace claims a `§` number;
+/// 3. every `§N.M` subsection cited in active documents resolves to an actual
+///    heading, and active specification prose does not cite retired subsections.
+fn check_identifiers(
+    root: &Path,
+    parts: &BTreeMap<u32, PathBuf>,
+    failures: &mut Vec<String>,
+) -> Result<(), String> {
     // Which identifiers actually exist, per namespace.
     let mut defined: BTreeMap<&str, Vec<String>> = BTreeMap::new();
     for (prefix, file) in NAMESPACES {
@@ -189,6 +197,7 @@ fn check_identifiers(root: &Path, parts: &[u32], failures: &mut Vec<String>) -> 
         defined.insert(prefix, ids);
     }
 
+    let subsections = collect_subsections(root, parts, failures)?;
     let files = collect_checked_markdown(root)?;
 
     // A meta document must not use the section sign for its own sections.
@@ -211,14 +220,35 @@ fn check_identifiers(root: &Path, parts: &[u32], failures: &mut Vec<String>) -> 
 
     // Every cited identifier must resolve.
     let mut checked = 0usize;
+    let mut active_subsections_checked = 0usize;
     for file in &files {
         let text = util::read_text(file)?;
         let shown = file
             .strip_prefix(root)
             .unwrap_or(file)
             .display()
-            .to_string();
+            .to_string()
+            .replace('\\', "/");
+        let check_subs = is_active_doc(&shown);
+        let is_spec = shown.starts_with("docs/spec/");
+        let mut in_fence = false;
+        let mut in_r09x_table = false;
+        let mut retired_depth: Option<usize> = None;
+
         for (idx, line) in text.lines().enumerate() {
+            if line.trim_start().starts_with("```") {
+                in_fence = !in_fence;
+            }
+            if !in_fence && line.starts_with('#') {
+                let depth = line.chars().take_while(|c| *c == '#').count();
+                if depth <= 2 {
+                    in_r09x_table = line.trim() == "## Where the previous revision numbers went";
+                }
+                let is_retired_heading =
+                    heading_subsection(line).is_some_and(|(_, retired)| retired);
+                retired_depth = update_retired_depth(retired_depth, depth, is_retired_heading);
+            }
+
             for (prefix, ids) in &defined {
                 for cited in cited_ids(line, prefix) {
                     checked += 1;
@@ -230,14 +260,36 @@ fn check_identifiers(root: &Path, parts: &[u32], failures: &mut Vec<String>) -> 
                     }
                 }
             }
-            // Blueprint parts: only the top-level number is registered.
+            // Blueprint parts: top-level part number checked everywhere.
             for cited in cited_sections(line) {
                 checked += 1;
-                if !parts.contains(&cited) {
+                if !parts.contains_key(&cited) {
                     failures.push(format!(
                         "{shown}:{}: §{cited} is not a registered part (index.md §4)",
                         idx + 1
                     ));
+                }
+            }
+            // Active docs: every §N.M subsection must exist, and active spec
+            // prose (outside the retired-revision table and retired stubs)
+            // must not cite retired subsections.
+            if check_subs && !in_fence {
+                for sub in cited_subsections(line) {
+                    active_subsections_checked += 1;
+                    match subsections.get(&sub) {
+                        None => failures.push(format!(
+                            "{shown}:{}: §{sub} does not match any subsection heading",
+                            idx + 1
+                        )),
+                        Some(true) if is_spec && !in_r09x_table && retired_depth.is_none() => {
+                            failures.push(format!(
+                                "{shown}:{}: §{sub} is a retired subsection; cite the active \
+                                 section or remove the reference",
+                                idx + 1
+                            ));
+                        }
+                        Some(_) => {}
+                    }
                 }
             }
         }
@@ -245,10 +297,166 @@ fn check_identifiers(root: &Path, parts: &[u32], failures: &mut Vec<String>) -> 
     check_decision_status(root, failures)?;
 
     println!(
-        "doc-check: identifiers — {} namespaces registered, {checked} references resolved",
-        defined.len() + 1
+        "doc-check: identifiers — {} namespaces registered, {checked} references resolved, \
+         {active_subsections_checked} active §N.M subsections verified ({} indexed)",
+        defined.len() + 1,
+        subsections.len(),
     );
     Ok(())
+}
+
+/// Active documents where every `§N.M` citation must resolve to a real
+/// subsection heading. Append-only history records (`docs/history/`),
+/// `CHANGELOG.md`, `THIRD_PARTY_NOTICES.md`, and `tools/` notes are excluded
+/// because they preserve historical references from retired data planes.
+fn is_active_doc(repo_rel: &str) -> bool {
+    if matches!(repo_rel, "AGENTS.md" | "README.md") {
+        return true;
+    }
+    repo_rel.starts_with("docs/") && !repo_rel.starts_with("docs/history/")
+}
+
+/// Track whether we are inside a retired section without letting a nested
+/// retired child heading shrink the outer retired scope.
+fn update_retired_depth(
+    current: Option<usize>,
+    heading_depth: usize,
+    is_retired_heading: bool,
+) -> Option<usize> {
+    let exited = match current {
+        Some(d) if heading_depth <= d => None,
+        other => other,
+    };
+    if exited.is_none() && is_retired_heading {
+        Some(heading_depth)
+    } else {
+        exited
+    }
+}
+
+/// Index every `§N.M…` subsection heading across all mapped chapter files plus
+/// archived Phase 0–8 plan (`docs/history/phase0-8-plan.md`), recording whether
+/// the heading marks the subsection as retired and rejecting duplicate IDs
+/// (GOV-6.2).
+fn collect_subsections(
+    root: &Path,
+    parts: &BTreeMap<u32, PathBuf>,
+    failures: &mut Vec<String>,
+) -> Result<BTreeMap<String, bool>, String> {
+    let mut sources: BTreeSet<PathBuf> = parts.values().cloned().collect();
+    let archived_plan = root.join("docs/history/phase0-8-plan.md");
+    if archived_plan.is_file() {
+        sources.insert(archived_plan);
+    }
+
+    let mut index: BTreeMap<String, (bool, String)> = BTreeMap::new();
+    for path in sources {
+        let text = util::read_text(&path)?;
+        let shown = path
+            .strip_prefix(root)
+            .unwrap_or(&path)
+            .display()
+            .to_string()
+            .replace('\\', "/");
+        let mut in_fence = false;
+        for (idx, line) in text.lines().enumerate() {
+            if line.trim_start().starts_with("```") {
+                in_fence = !in_fence;
+                continue;
+            }
+            if in_fence {
+                continue;
+            }
+            if let Some((id, retired)) = heading_subsection(line) {
+                let loc = format!("{shown}:{}", idx + 1);
+                if let Some((_, first_loc)) = index.get(&id) {
+                    failures.push(format!(
+                        "{loc}: duplicate subsection §{id} (already defined at {first_loc}; \
+                         governance.md GOV-6.2)"
+                    ));
+                } else {
+                    index.insert(id, (retired, loc));
+                }
+            }
+        }
+    }
+    Ok(index
+        .into_iter()
+        .map(|(id, (retired, _))| (id, retired))
+        .collect())
+}
+
+/// Parse a markdown heading `## 8.5 Retired: ...` or `### 10.4.1 Rules` into
+/// `(subsection_id, is_retired)`.
+fn heading_subsection(line: &str) -> Option<(String, bool)> {
+    let rest = line
+        .strip_prefix("#### ")
+        .or_else(|| line.strip_prefix("### "))
+        .or_else(|| line.strip_prefix("## "))?;
+    let rest = rest.trim_start();
+    let mut parts = rest.splitn(2, char::is_whitespace);
+    let token = parts.next()?.trim_end_matches([':', '：', '.']);
+    if !is_subsection_id(token) {
+        return None;
+    }
+    let title = parts.next().unwrap_or("").trim_start();
+    let retired = title.starts_with("Retired")
+        || title.starts_with("retired")
+        || title.starts_with("已废弃")
+        || title.starts_with("已退役");
+    Some((token.to_string(), retired))
+}
+
+/// True for `N.M`, `N.M.K`, or `N.M.Ka` (such as `1.6.3a`).
+fn is_subsection_id(token: &str) -> bool {
+    let bytes = token.as_bytes();
+    if bytes.is_empty() || !bytes[0].is_ascii_digit() {
+        return false;
+    }
+    let core = if bytes.last().is_some_and(u8::is_ascii_lowercase) {
+        &token[..token.len() - 1]
+    } else {
+        token
+    };
+    let mut segments = core.split('.');
+    let mut count = 0usize;
+    for seg in &mut segments {
+        if seg.is_empty() || !seg.bytes().all(|b| b.is_ascii_digit()) {
+            return false;
+        }
+        count += 1;
+    }
+    count >= 2
+}
+
+/// Every `§N.M…` subsection citation in one line (skipping bare part citations
+/// like `§8` and placeholders like `§17.x`).
+fn cited_subsections(line: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut rest = line;
+    while let Some(at) = rest.find('§') {
+        let after = &rest[at + '§'.len_utf8()..];
+        let mut end = 0usize;
+        let bytes = after.as_bytes();
+        while end < bytes.len() && (bytes[end].is_ascii_digit() || bytes[end] == b'.') {
+            end += 1;
+        }
+        let mut token = after[..end].trim_end_matches('.');
+        if !token.is_empty()
+            && end < bytes.len()
+            && bytes[end].is_ascii_lowercase()
+            && after[..end].ends_with(|c: char| c.is_ascii_digit())
+            && !bytes.get(end + 1).is_some_and(u8::is_ascii_alphanumeric)
+        {
+            end += 1;
+            token = &after[..end];
+        }
+        if is_subsection_id(token) {
+            out.push(token.to_string());
+        }
+        rest = &after[end.min(after.len())..];
+    }
+    out
 }
 
 /// Each decision namespace: its prefix, the document that defines it, and the
@@ -413,26 +621,6 @@ fn defined_decisions(lines: &[&str], prefix: &str, skip_from: usize, skip_to: us
     defined
 }
 
-/// Every run of ASCII digits in `text`, in order.
-fn integers_in(text: &str) -> Vec<u64> {
-    let mut found = Vec::new();
-    let mut digits = String::new();
-    for c in text.chars() {
-        if c.is_ascii_digit() {
-            digits.push(c);
-        } else if !digits.is_empty() {
-            if let Ok(n) = digits.parse() {
-                found.push(n);
-            }
-            digits.clear();
-        }
-    }
-    if let Ok(n) = digits.parse() {
-        found.push(n);
-    }
-    found
-}
-
 /// `D7` or `D1–D6` (any dash) into the numbers it covers.
 fn parse_id_range(cell: &str, prefix: &str) -> Option<Vec<u32>> {
     let cell = cell.trim_matches('*').trim();
@@ -574,9 +762,9 @@ fn check_links(root: &Path, failures: &mut Vec<String>) -> Result<(), String> {
 
 /// Files permitted to mention a retired `R09x` identifier, because they define
 /// or exercise the identifier grammar itself.
-const R09X_GRAMMAR_FILES: [&str; 2] = ["xtask/src/fidelity.rs", "xtask/src/doc_check.rs"];
+const R09X_GRAMMAR_FILES: [&str; 1] = ["xtask/src/doc_check.rs"];
 
-/// Code cites `§N.N`, never a version-scoped `R09x-NN`.
+/// Code and workflows cite `§N.N`, never a version-scoped `R09x-NN`.
 ///
 /// `../governance.md` GOV-6.2 gives the reason: a section number travels with
 /// its content and survives a re-issue, while a revision number dies when its
@@ -585,7 +773,7 @@ const R09X_GRAMMAR_FILES: [&str; 2] = ["xtask/src/fidelity.rs", "xtask/src/doc_c
 /// indirection the fold removed.
 fn check_code_citations(root: &Path, failures: &mut Vec<String>) -> Result<usize, String> {
     let mut checked = 0usize;
-    for dir in ["crates", "module", "xtask", "tools"] {
+    for dir in ["crates", "module", "xtask", "tools", ".github/workflows"] {
         let mut files = Vec::new();
         collect_source(&root.join(dir), &mut files)?;
         for file in files {
@@ -601,15 +789,12 @@ fn check_code_citations(root: &Path, failures: &mut Vec<String>) -> Result<usize
             let text = util::read_text(&file)?;
             for (idx, line) in text.lines().enumerate() {
                 checked += 1;
-                if let Some(at) = line.find("R09") {
-                    let tail = &line[at..];
-                    if tail.len() > 4 && tail.as_bytes()[4] == b'-' {
-                        failures.push(format!(
-                            "{shown}:{}: cites a retired R09x identifier; cite the § that \
-                             carries it (governance.md GOV-6.2)",
-                            idx + 1
-                        ));
-                    }
+                if has_retired_r09x(line) {
+                    failures.push(format!(
+                        "{shown}:{}: cites a retired R09x identifier; cite the § that \
+                         carries it (governance.md GOV-6.2)",
+                        idx + 1
+                    ));
                 }
             }
         }
@@ -617,7 +802,21 @@ fn check_code_citations(root: &Path, failures: &mut Vec<String>) -> Result<usize
     Ok(checked)
 }
 
-/// Source and manifest files that may carry a citation.
+/// True if `line` contains any retired `R09x-` citation, even after an earlier
+/// non-matching `R09` token (such as `no R09x, see R091-05`).
+fn has_retired_r09x(line: &str) -> bool {
+    let mut rest = line;
+    while let Some(at) = rest.find("R09") {
+        let bytes = &rest.as_bytes()[at..];
+        if bytes.len() > 4 && bytes[4] == b'-' {
+            return true;
+        }
+        rest = &rest[at + 3..];
+    }
+    false
+}
+
+/// Source, workflow and manifest files that may carry a citation.
 fn collect_source(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return Ok(());
@@ -637,7 +836,7 @@ fn collect_source(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
         } else if path.extension().is_some_and(|e| {
             matches!(
                 e.to_str(),
-                Some("rs" | "c" | "h" | "sh" | "json" | "toml" | "md" | "prop")
+                Some("rs" | "c" | "h" | "sh" | "json" | "toml" | "md" | "prop" | "yml" | "yaml")
             )
         }) {
             out.push(path);
@@ -809,231 +1008,80 @@ fn link_targets(line: &str) -> Vec<&str> {
     targets
 }
 
-// ------------------------------------------------ 4. overturn numbering
-
-/// Cross-check every overturn count the documentation states:
-///
-/// * review-log §0.6 heading: how many overturns the measurement round added;
-/// * review-log §0.6 body: how many existed before measurement;
-/// * the §0.6 table: one row per measurement-round overturn, numbered
-///   continuously from (before + 1);
-/// * the blueprint's claim `共推翻自己**N次**——M次在实测前，K次在…`.
-///
-/// All of N == M + K, M == before, K == added, and the table numbering must
-/// hold simultaneously.
-fn check_overturns(root: &Path, failures: &mut Vec<String>) -> Result<(), String> {
-    let log_path = root.join("docs/history/review-log.md");
-    let log = util::read_text(&log_path)?;
-
-    // Locate §0.6 and its extent (up to the next heading of any level).
-    let mut heading: Option<(usize, &str)> = None;
-    let mut body_lines: Vec<(usize, &str)> = Vec::new();
-    for (idx, line) in log.lines().enumerate() {
-        if heading.is_none() {
-            if line.starts_with("## 0.6 ") {
-                heading = Some((idx + 1, line));
-            }
-            continue;
-        }
-        if line.starts_with("## ") || line.starts_with("### ") {
-            break;
-        }
-        body_lines.push((idx + 1, line));
-    }
-    let Some((heading_line, heading_text)) = heading else {
-        failures.push("review-log.md: §0.6 heading not found".into());
-        return Ok(());
-    };
-
-    let added = match count_after(heading_text, "推翻了", '条') {
-        Some(n) => n,
-        None => {
-            failures.push(format!(
-                "review-log.md:{heading_line}: cannot parse the overturn count from the §0.6 \
-                 heading"
-            ));
-            return Ok(());
-        }
-    };
-
-    let before = body_lines
-        .iter()
-        .find_map(|(_, line)| count_after(line, "实测前的", '条'));
-    let Some(before) = before else {
-        failures.push(
-            "review-log.md §0.6: cannot find the pre-measurement count (`实测前的N条`)".into(),
-        );
-        return Ok(());
-    };
-
-    let mut table_numbers: Vec<(usize, u64)> = Vec::new();
-    for (line_no, line) in &body_lines {
-        if !line.starts_with('|') {
-            continue;
-        }
-        let cells: Vec<&str> = line.split('|').map(str::trim).collect();
-        if cells.len() >= 3 {
-            if let Ok(n) = cells[1].parse::<u64>() {
-                table_numbers.push((*line_no, n));
-            }
-        }
-    }
-
-    if table_numbers.len() as u64 != added {
-        failures.push(format!(
-            "review-log.md §0.6: the heading says the measurement round overturned {added}, \
-             but the table has {} numbered rows",
-            table_numbers.len()
-        ));
-    }
-    let mut expected = before + 1;
-    for (line_no, n) in &table_numbers {
-        if *n != expected {
-            failures.push(format!(
-                "review-log.md:{line_no}: overturn #{n} breaks the numbering \
-                 (expected #{expected}, continuing from the {before} pre-measurement entries)"
-            ));
-        }
-        expected = n + 1;
-    }
-    let log_total = before + table_numbers.len() as u64;
-
-    // The blueprint's claim.
-    let blueprint_path = root.join("docs/spec/blueprint.md");
-    let blueprint = util::read_text(&blueprint_path)?;
-    const CLAIM: &str = "overturned itself";
-    let Some(claim_at) = blueprint.find(CLAIM) else {
-        failures.push(format!(
-            "blueprint.md: the overturn-total claim (`{CLAIM} N times — M before …`) is gone"
-        ));
-        return Ok(());
-    };
-    let claim_tail = &blueprint[claim_at + CLAIM.len()..];
-    let claim_line = blueprint[..claim_at].lines().count();
-
-    // `**8 times** — 5 before measurement, 3 during the …`: the first three
-    // integers of the sentence, in that order. Reading them positionally rather
-    // than by surrounding words keeps the check from breaking every time the
-    // sentence is reworded, which is how it broke when this document was
-    // re-issued in English.
-    let sentence = claim_tail.split(['.', '\u{3002}']).next().unwrap_or("");
-    let numbers = integers_in(sentence);
-    let [total, claimed_before, claimed_added] = numbers[..] else {
-        failures.push(format!(
-            "blueprint.md:{claim_line}: the overturn claim must contain exactly three \
-             numbers (total, before measurement, during measurement); found {}",
-            numbers.len()
-        ));
-        return Ok(());
-    };
-
-    if claimed_before + claimed_added != total {
-        failures.push(format!(
-            "blueprint.md:{claim_line}: claims {total} overturns total but \
-             {claimed_before} + {claimed_added} in the breakdown"
-        ));
-    }
-    if claimed_before != before {
-        failures.push(format!(
-            "blueprint.md:{claim_line}: claims {claimed_before} pre-measurement overturns, \
-             review-log.md §0.6 counts {before}"
-        ));
-    }
-    if claimed_added != added {
-        failures.push(format!(
-            "blueprint.md:{claim_line}: claims {claimed_added} measurement-round overturns, \
-             review-log.md §0.6 counts {added}"
-        ));
-    }
-    if total != log_total {
-        failures.push(format!(
-            "blueprint.md:{claim_line}: claims {total} overturns total, review-log.md §0.6 \
-             accounts for {log_total}"
-        ));
-    }
-    println!(
-        "doc-check: overturns — {before} before + {added} during measurement = {log_total}, \
-         numbering continuous, blueprint claims {total}"
-    );
-    Ok(())
-}
-
-// ------------------------------------------------------- numeral parsing
-
-/// Parse a small Chinese or ASCII numeral (`八`, `十二`, `42`). These counts
-/// are written in prose, so the checker must read prose; supporting 0–99
-/// covers any plausible overturn count.
-fn parse_count(s: &str) -> Option<u64> {
-    let s = s.trim();
-    if s.is_empty() {
-        return None;
-    }
-    if s.bytes().all(|b| b.is_ascii_digit()) {
-        return s.parse().ok();
-    }
-    let digit = |c: char| {
-        "零一二三四五六七八九"
-            .chars()
-            .position(|d| d == c)
-            .map(|p| p as u64)
-    };
-    let chars: Vec<char> = s.chars().collect();
-    match chars.as_slice() {
-        [c] if *c == '十' => Some(10),
-        [c] => digit(*c),
-        ['十', c] => Some(10 + digit(*c)?),
-        [c, '十'] => Some(digit(*c)? * 10),
-        [c, '十', d] => Some(digit(*c)? * 10 + digit(*d)?),
-        _ => None,
-    }
-}
-
-/// The numeral that appears immediately after `marker` and runs up to
-/// `terminator`. E.g. `count_after("实测又推翻了三条，…", "推翻了", '条')` is 3.
-fn count_after(text: &str, marker: &str, terminator: char) -> Option<u64> {
-    let after = &text[text.find(marker)? + marker.len()..];
-    parse_count(after.split(terminator).next()?)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn numerals_parse() {
-        assert_eq!(parse_count("八"), Some(8));
-        assert_eq!(parse_count("五"), Some(5));
-        assert_eq!(parse_count("十"), Some(10));
-        assert_eq!(parse_count("十二"), Some(12));
-        assert_eq!(parse_count("二十一"), Some(21));
-        assert_eq!(parse_count("42"), Some(42));
-        assert_eq!(parse_count("x"), None);
-        assert_eq!(parse_count(""), None);
+    fn subsection_headings_extract_and_detect_retired() {
+        assert_eq!(
+            heading_subsection("## 8.5 Retired: physical-interface filters"),
+            Some(("8.5".into(), true))
+        );
+        assert_eq!(
+            heading_subsection("### 1.6.3a Retired: the LPM-trie crash gate"),
+            Some(("1.6.3a".into(), true))
+        );
+        assert_eq!(
+            heading_subsection("### 10.4.1 Rules for rtnetlink"),
+            Some(("10.4.1".into(), false))
+        );
+        assert_eq!(
+            heading_subsection("## 17.13 深度体检后的结构治理路线"),
+            Some(("17.13".into(), false))
+        );
+        assert_eq!(heading_subsection("## 17.1–17.12 历史实施计划"), None);
+        assert_eq!(heading_subsection("## How strong is each claim"), None);
+        assert_eq!(heading_subsection("# Part 1: Identity"), None);
     }
 
     #[test]
-    fn counts_extract_from_prose() {
-        let heading = "## 0.6 2026-08-25 下半场：实测又推翻了三条，其中两条是我自己写的";
-        assert_eq!(count_after(heading, "推翻了", '条'), Some(3));
-        let body = "实测前的五条分布在：§0.2 一条…";
-        assert_eq!(count_after(body, "实测前的", '条'), Some(5));
+    fn subsection_citations_extract_cleanly() {
+        assert_eq!(
+            cited_subsections("§8.9.2 depends on §1.6.3a and §14.1, not §8 or §17.x."),
+            ["8.9.2", "1.6.3a", "14.1"]
+        );
+        assert_eq!(
+            cited_subsections("ranges like §0.6.88–§0.6.91 work"),
+            ["0.6.88", "0.6.91"]
+        );
+        assert!(cited_subsections("top-level §8 and §27 only").is_empty());
     }
 
     #[test]
-    fn the_overturn_claim_reads_positionally() {
-        // Read as the first three integers of the sentence, so that rewording
-        // it does not break the check — which is exactly what happened when the
-        // blueprint was re-issued in English.
-        let claim = " **8 times** — 5 before measurement, 3 during the measurement round";
-        assert_eq!(integers_in(claim), vec![8, 5, 3]);
+    fn active_doc_scope_excludes_history_records() {
+        assert!(is_active_doc("docs/spec/blueprint.md"));
+        assert!(is_active_doc("docs/plan/implementation.md"));
+        assert!(is_active_doc("docs/guide/how-to.md"));
+        assert!(is_active_doc("docs/philosophy.md"));
+        assert!(is_active_doc("AGENTS.md"));
+        assert!(is_active_doc("README.md"));
+        assert!(!is_active_doc("docs/history/review-log.md"));
+        assert!(!is_active_doc("docs/history/phase0-8-plan.md"));
+        assert!(!is_active_doc("CHANGELOG.md"));
+        assert!(!is_active_doc("tools/phase0/README.md"));
     }
 
     #[test]
-    fn a_stray_number_in_the_claim_is_visible() {
-        // `Phase 0` used to sit in this sentence and silently became a fourth
-        // number; the check must notice rather than mis-assign the positions.
-        let claim = " **8 times** — 5 before, 3 during the Phase 0 round";
-        assert_ne!(integers_in(claim).len(), 3);
+    fn nested_retired_child_preserves_outer_retired_depth() {
+        let depth = update_retired_depth(None, 2, true);
+        assert_eq!(depth, Some(2));
+        // A retired `###` inside a retired `##` must keep outer depth 2 so
+        // subsequent `###` siblings remain inside the retired section.
+        let depth = update_retired_depth(depth, 3, true);
+        assert_eq!(depth, Some(2));
+        let depth = update_retired_depth(depth, 3, false);
+        assert_eq!(depth, Some(2));
+        // Only a heading at depth <= 2 exits the retired `##` section.
+        assert_eq!(update_retired_depth(depth, 2, false), None);
+    }
+
+    #[test]
+    fn retired_r09x_scan_checks_every_occurrence_on_a_line() {
+        assert!(has_retired_r09x("// see R091-15"));
+        assert!(has_retired_r09x("// no R09x here, actually R091-05"));
+        assert!(!has_retired_r09x("// R09x is retired; cite §15.1"));
+        assert!(!has_retired_r09x("// nothing retired"));
     }
 
     #[test]

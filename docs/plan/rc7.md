@@ -1,8 +1,10 @@
 # 1.0.0-rc.7 交付路径
 
-> 计划层（AUTH-0）。这里只写还没发生的事；已发生的在 `history/review-log.md`，合同在 `spec/`。
+> 计划层（AUTH-0）。这里只写还没发生的事；已发生的在 `history/review-log.md`，合同在 `spec/`，最高指引在 [`../philosophy.md`](../philosophy.md)（PHIL-0–PHIL-14）。
 >
-> **2026-12-15 更新（C17，§0.6.88）：** 经多代理对抗评审与 WSL2 6.18 实测，冻结 **B1+（加固路由准入）** 为唯一技术主干，所有者已拍板 1A–6A 全部决定并完成软件落地（`[capture]` 收口为 `wifi`/`cellular` 两个角色布尔，永久移出热点；合并 `advanced.toml` 入 `flux.toml`；冷启动能力/引导门控直连 + 武装后严格 C15；多用户范围减法；默认排除认证门户包；空地区组修剪或回落 `block`；动态 ELF 页对齐校验；官方 SagerNet `.srs` 规则集）。本轮剩余事项已收敛为硬件与远端 CI 验收门。
+> **2026-12-15 更新（C17，§0.6.88）：** 经多代理对抗评审与 WSL2 6.18 实测，冻结 **B1+（加固路由准入）** 为唯一技术主干，所有者已拍板 1A–6A 全部决定并完成软件落地（`[capture]` 收口为 `wifi`/`cellular` 两个角色布尔，永久移出热点；合并 `advanced.toml` 入 `flux.toml`；冷启动能力/引导门控直连 + 武装后严格 C15；多用户范围减法；默认排除认证门户包；空地区组修剪或回落 `block`；动态 ELF 页对齐校验；官方 SagerNet `.srs` 规则集）。
+>
+> **2026-12-16 更新（哲学重立与深度治理路线，§0.6.91）：** 全部纯软件合同已闭合（含批 E）；在正式 1.0.0 硬件门之前，已完成全仓文档治理并规划了四阶段深度结构治理（见 [`implementation.md`](implementation.md) §17.13），待所有者确认哲学与产品边界后执行。
 
 ---
 
@@ -11,9 +13,10 @@
 | 项 | 值 |
 |---|---|
 | 工作区版本 | `1.0.0-rc.7`（`versionCode` 10000007） |
+| 最高指引 | [`../philosophy.md`](../philosophy.md)（PHIL-0–PHIL-14） |
 | 合同 | `spec/blueprint.md` 已按 B1+ / C15 / C16 / C17 就地改写 |
-| 立案与演进记录 | §0.6.69（立案）、§0.6.74–§0.6.87（C14–C16）、§0.6.88（B1+ 与 C17） |
-| 正式 1.0.0 门 | 仍在本 RC **之后**。签署动作另请 GOV-1.2（设备安装 + 对外发布） |
+| 立案与演进记录 | §0.6.69（立案）、§0.6.74–§0.6.87（C14–C16）、§0.6.88–§0.6.91（C17、真机、批 E、哲学重立） |
+| 正式 1.0.0 门 | 仍在本 RC 与 §17.13 结构治理 **之后**。签署动作另请 GOV-1.2（设备安装 + 对外发布） |
 
 仍禁止：内核模块、netfilter 钩子、TUN、cgroup attach、打补丁的引擎、用户可见 `backend=`、iptables/fwmark、物理口 TC/TCX、`[interfaces]`、`[capture] hotspot` 复活。
 
@@ -42,15 +45,17 @@
 | **C17（B1+ 终极方案与 1A–6A 全面落地）**：能力/引导门控（`ArmGate`）、多用户范围减法与 2A 认证门户默认、2 份配置统一与旧 `advanced.toml` 升级折叠、永久移除 `hotspot`、`flux_core::elf` 动态页校验、三步 `self_addr`、`unshare(CLONE_NEWNET)` + `fork()` 跨进程 `pidfd_getfd` 隔离探针、`reactor.rs` 拆出 `epoll.rs`/`ssid.rs`、空地区组修剪/`block`、官方 SagerNet `.srs` 规则集、15 项打包清单、`tools/ci/setup-ndk.sh` 与托管 CI 适配 | §0.6.88 |
 | **批 0 与批 D（SM-S9180 5.15.211 真机回归 + 托管 CI 5/5 全绿）**：`device-suites.sh`（`DEVICE_SUITES_OK`）、`fluxd install` 实机迁移（折叠 `advanced.toml`）、多用户 `0`+`95` 实机生效、`region_empty:SG` 自动修剪、`switch` / `hold` / `orphan` / `watches` / `idle 60` 与双栈路由器 DNS 边界实证；GitHub Actions `verify.yml` Run `49596562691`（`route-admission`）与 Run `49597735443`（`main`）均 5/5 全绿并上传可复现候选 ZIP | §0.6.89；`tools/phase0/results/2026-12-16-sm-s9180-b1plus-c17.txt` |
 | **批 E（剩余两项纯软件告警闭合）**：`flux-core::android` 纯 Rust 零依赖解析 `/data/system/users/0/settings_global.xml`（Android 12+ ABX `ABX\0` 与明文 XML）在 `status`/`check` 按需报 §1.3.3 ① Private DNS 告警（零 Binder、零轮询、零空闲唤醒）；`fluxd check` 执行单次有界（2s / 512 KiB）`cmd package query-services` best-effort 报选中包的 §24.3 `BIND_VPN_SERVICE` 告警 | §0.6.90 |
+| **哲学重立与全仓文档治理**：重立中文最高指引 `docs/philosophy.md`（PHIL-0–PHIL-14），增补 GOV-4.5 双阶段独立只读复核，归档 Phase 0–8 历史计划至 `docs/history/phase0-8-plan.md`，升级 `doc-check` 实查活跃 `§N.M` 子节并退役死工具 `fidelity` 与散文推翻计数校验 | §0.6.91 |
 
 ---
 
 ## 3 还没做的（剩余验收门）
 
-每一批结束宿主门禁绿；设备批次按 `tools/phase0/device-suites.sh` 的规矩跑（GOV-2.3）。此前列出的六项待所有者决定事项（3.2）与热点产品形状（3.1）已在 2026-12-15 由所有者全部拍板关闭（C17）。
+每一批结束宿主门禁绿；设备批次按 `tools/phase0/device-suites.sh` 的规矩跑（GOV-2.3）。代码层四阶段结构治理见 [`implementation.md`](implementation.md) §17.13；外部硬件与管理器验收门如下：
 
 | 顺序 | 做什么 | 退出条件 |
 |---|---|---|
+| **Stage A–D** | **深度结构治理（数据面正确性 → 控制面收口 → 化石删减 → 体验收口）** | 见 `implementation.md` §17.13；待所有者确认 `docs/philosophy.md` 后启动 |
 | **B** | **一台 stock GKI 内核的设备** | §20 第 15 条。目前全部实测来自 SM-S9180 上的第三方 5.15 构建。五代 stock GKI（5.15–6.18）defconfig 已核对全线满足，仍需真机证据 |
 | **C** | **三个管理器的 smoke** | §20 第 10 条。Magisk 与 APatch 下 `bpf(2)` 与跨进程 `pidfd_getfd` 的 SELinux 许可需真机实测（§12.8） |
 

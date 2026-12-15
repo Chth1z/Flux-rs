@@ -66,7 +66,7 @@
 
 | crate | 内容 | 约束 |
 |---|---|---|
-| `flux-core` | 统一配置解析、多用户范围减法 selector、CIDR 与保留集、**准入规划（`admission`）、导向程序与它的宿主解释器（`steer`、`bpf`）、动态 ELF 页校验（`elf`）**、出口分类、wire 类型、版本算术、节点解析与空组修剪/`block` 组装、订阅精修、SSID 判定、§26 生命周期表与冷启动门控（`runtime::step`、`ArmGate`） | 无 `libc`、无系统调用、`unsafe` 禁止。测试在任何主机上跑 |
+| `flux-core` | 统一配置解析、多用户范围减法 selector、CIDR 与保留集、**准入规划（`admission`）、导向程序与它的宿主解释器（`steer`、`bpf`）、动态 ELF 页校验（`elf`）、Android 诊断解析（`android`）**、出口分类、wire 类型、版本算术、节点解析与空组修剪/`block` 组装、订阅精修、SSID 判定、§26 生命周期表与冷启动门控（`runtime::step`、`ArmGate`） | 无 `libc`、无系统调用、`unsafe` 禁止。测试在任何主机上跑 |
 | `fluxd` | 精简 reactor + `epoll`/`ssid` 模块、netlink、`bpf(2)`、跨进程隔离探针与数据面唯一写入者（`dataplane::Manager`，含三步 `self_addr` 同步）、引擎监督、监督进程 | 唯一碰内核的 crate |
 | `xtask` | 构建、打包、冻结清单、发布、文档机检 | 只在开发主机上跑，不发布 |
 

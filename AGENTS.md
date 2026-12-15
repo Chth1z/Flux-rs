@@ -16,7 +16,7 @@ is wrong?**
 
 | Path | Authority | Language |
 |---|---|---|
-| `docs/philosophy.md` | the contract is wrong (upstream of the blueprint) | English |
+| `docs/philosophy.md` | the contract is wrong (supreme guide, upstream of blueprint) | Chinese |
 | `docs/governance.md`, `docs/authoring.md` | the process is wrong | Chinese |
 | `docs/spec/` | **the code is wrong** | English |
 | `docs/guide/` | the document is wrong | Chinese |
@@ -27,9 +27,9 @@ is wrong?**
 
 | Task | Read |
 |---|---|
-| Proposing or reviewing a design | `docs/philosophy.md` — run its review checklist |
+| Proposing or reviewing a design | `docs/philosophy.md` — PHIL-10 checklist & PHIL-14 arbitration |
 | Implementing anything | `docs/spec/blueprint.md` for the part you touch |
-| What is left of rc.7, and what awaits the owner | `docs/plan/rc7.md` |
+| Refactoring roadmap & remaining rc.7 gates | `docs/plan/implementation.md` (§17) and `docs/plan/rc7.md` |
 | Citing a section, allocating a number | `docs/index.md` |
 | Changing user-visible behaviour | `docs/spec/interaction.md` (§27) |
 | Deciding what needs the owner's approval | `docs/governance.md` GOV-1 |

@@ -173,7 +173,7 @@ traffic.
 
 A family with no row in `uplinks` has no route for the engine, so it has no capture route either and the floor answers for it; a row with `admitted: false` is a default network of a class `[capture]` turned off, where that family is direct. **The source address of an uplink is deliberately not reported**: it is the device's address on that network, and no diagnosis needs its value.
 
-There is no `abi_magic` and no `sysctl` object: there is no ABI (§6) and no sysctl bears on the path (§8.4).
+There is no `abi_magic` and no `sysctl` object: there is no ABI (§6) and no routing or forwarding sysctl bears on the path (Flux writes only §8.9.6 on its own anchor).
 
 The presence of `/data/adb/modules/Flux-rs/disable` means the desired state is disabled—that is the manager's own module switch, and `fluxd` watches it with inotify. While the engine is still terminating or convergence remains busy, the top-level state MAY briefly be `Inactive` with a pending warning; it becomes `Disabled` only after completion.
 
