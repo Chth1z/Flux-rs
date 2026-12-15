@@ -39,7 +39,8 @@
 | 数据面替换：策略路由准入 + TAP 锚 + `sk_lookup` 导向；删除 `kmod/`、`bpf/`、ioctl UAPI | §0.6.74–§0.6.83 |
 | C15（地板路由、武装与引擎脱钩、`traffic` 字段、无 daemon 清理）与 C16（私网配置化、`:53` 进引擎） | §0.6.84–§0.6.86 |
 | AOSP IPv6 tether offload 源码核对（`offload.c:64-247`）与热点边界定性 | §0.6.87 |
-| **C17（B1+ 终极方案与 1A–6A 全面落地）**：能力/引导门控（`ArmGate`）、多用户范围减法与 2A 认证门户默认、2 份配置统一与旧 `advanced.toml` 升级折叠、永久移除 `hotspot`、`flux_core::elf` 动态页校验、三步 `self_addr`、`unshare(CLONE_NEWNET)` + `fork()` 跨进程 `pidfd_getfd` 隔离探针、`reactor.rs` 拆出 `epoll.rs`/`ssid.rs`、空地区组修剪/`block`、官方 SagerNet `.srs` 规则集、15 项打包清单、`tools/ci/setup-ndk.sh` 修复 | §0.6.88 |
+| **C17（B1+ 终极方案与 1A–6A 全面落地）**：能力/引导门控（`ArmGate`）、多用户范围减法与 2A 认证门户默认、2 份配置统一与旧 `advanced.toml` 升级折叠、永久移除 `hotspot`、`flux_core::elf` 动态页校验、三步 `self_addr`、`unshare(CLONE_NEWNET)` + `fork()` 跨进程 `pidfd_getfd` 隔离探针、`reactor.rs` 拆出 `epoll.rs`/`ssid.rs`、空地区组修剪/`block`、官方 SagerNet `.srs` 规则集、15 项打包清单、`tools/ci/setup-ndk.sh` 与托管 CI 适配 | §0.6.88 |
+| **批 0 与批 D（SM-S9180 5.15.211 真机回归 + 托管 CI 5/5 全绿）**：`device-suites.sh`（`DEVICE_SUITES_OK`）、`fluxd install` 实机迁移（折叠 `advanced.toml`）、多用户 `0`+`95` 实机生效、`region_empty:SG` 自动修剪、`switch` / `hold` / `orphan` / `watches` / `idle 60` 与双栈路由器 DNS 边界实证；GitHub Actions `verify.yml` Run `49596562691`（commit `b32718f`）5/5 全绿并上传可复现候选 ZIP | §0.6.89；`tools/phase0/results/2026-12-16-sm-s9180-b1plus-c17.txt` |
 
 ---
 
@@ -49,10 +50,8 @@
 
 | 顺序 | 做什么 | 退出条件 |
 |---|---|---|
-| **0** | **B1+ / C15 / C16 / C17 上 5.15 设备重跑** | `device-suites.sh` 通过；`device-measure.sh hold`、`orphan`、`switch`、`dns` 结果入库；验证 `RTN_UNREACHABLE` 地板、`:53` 规则、冷启动门控与多用户（含双开用户 95）在 5.15 上与 netns 一致。在此之前 §20 第 7、12 条不签。需要手机在线 |
 | **B** | **一台 stock GKI 内核的设备** | §20 第 15 条。目前全部实测来自 SM-S9180 上的第三方 5.15 构建。五代 stock GKI（5.15–6.18）defconfig 已核对全线满足，仍需真机证据 |
 | **C** | **三个管理器的 smoke** | §20 第 10 条。Magisk 与 APatch 下 `bpf(2)` 与跨进程 `pidfd_getfd` 的 SELinux 许可需真机实测（§12.8） |
-| **D** | **托管 runner 上的 CI 变绿** | `tools/ci/setup-ndk.sh` 已修复并过 `shellcheck`；待所有者授权推送分支并触发 `verify.yml` 验证托管 runner 上的 netns、模板检查与可复现打包 |
 | **E** | **剩余两项低优告警差距（§17.0.2）** | 无 Binder 读取 `private_dns_mode` 的告警与 best-effort `BIND_VPN_SERVICE` 告警（或在 1.0.0 签署前由所有者确认范围） |
 
 ---

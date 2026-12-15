@@ -1,0 +1,208 @@
+########## 0. context
+what: B1+ hardened route-admission and C15/C16/C17 on-device regression on the
+  5.15 baseline, including live upgrade migration from bf9d32410f6e (folding
+  config/advanced.toml into config/flux.toml), multi-user coverage (users 0 and
+  95), C15 hold and orphan floor, C16 port-53 capture, isolated capability probe
+  under SELinux Enforcing, and idle/watch behavior.
+builds:
+  suites:  fluxd 1.0.0-rc.7 (commit 0aa6f3a91883), cross-built by build-android.sh
+  daemon:  fluxd 1.0.0-rc.7 (commit 41e3aff9f632; identical data plane, CI lint
+           fixes only), installed via `fluxd install`
+date: 2026-12-16, 00:43 to 00:52 local (UTC+8)
+device: SM-S9180
+kernel: 5.15.211-Qkernel-g7a72da9438 (third-party build)
+sdk: 36
+selinux: Enforcing; uid 0, context u:r:ksu:s0
+manager: KernelSU 3.3.2 (lkm)
+engine: sing-box version 1.14.1, official unmodified binary installed in module
+uplink: Wi-Fi (wlan0, IPv4 + IPv6); active Android users in /data/user_de: 0, 95
+redaction: zero device serials, zero real IP addresses, zero SSIDs, zero
+  credentials or URLs. Resolver addresses reduced to classes; resolved IPs
+  reduced to "fakeip" or "real-address".
+
+########## 1. tools/phase0/device-suites.sh (commit 0aa6f3a91883)
+product daemon stopped
+kernel: 5.15.211-Qkernel-g7a72da9438
+sdk: 36
+selinux: Enforcing
+fluxd: fluxd 1.0.0-rc.7 (commit 0aa6f3a91883)
+engine: sing-box version 1.14.1
+=== plane
+# isolated probe leaves host namespace clean
+# in force before any engine
+  uid 19990 tcp 203.0.113.9:443: held
+  uid 19990 tcp 203.0.113.200:443: direct
+  uid 19991 tcp 203.0.113.9:443: direct
+  uid 19990 tcp [2001:db8:ffff::9]:443: held
+  uid 19991 tcp [2001:db8:ffff::9]:443: direct
+# capture and its boundaries
+  uplink: v4 Some(("wlan0", Wifi)), v6 Some(("wlan0", Wifi))
+  uid 19990 tcp 203.0.113.9:443: captured
+  uid 19990 udp 203.0.113.9:443: captured x3
+  uid 19990 tcp 203.0.113.200:443: direct
+  uid 19991 tcp 203.0.113.9:443: direct
+  uid 0 tcp 203.0.113.9:443: direct
+  uid 19990 tcp [2001:db8:ffff::9]:443: captured
+  uid 19990 udp [2001:db8:ffff::9]:443: captured x3
+  uid 19991 tcp [2001:db8:ffff::9]:443: direct
+  uid 19990 udp 203.0.113.200:53: captured x2
+  uid 19990 tcp 203.0.113.200:53: captured
+  uid 19990 tcp 203.0.113.200:443: direct
+  uid 19991 tcp 203.0.113.200:53: direct
+  uid 19990 tcp <own address>:44901: local, not steered
+  counters: steered tcp4 2, udp4 5, tcp6 1, udp6 3; miss tcp4 1, tcp6 1; error 0
+# policy edits
+  uid 19990 tcp 203.0.113.9:443: captured
+  uid 19991 tcp 203.0.113.9:443: captured
+  uid 19990 tcp 203.0.113.9:443: direct
+  uid 19991 tcp 203.0.113.9:443: captured
+  uid 19990 tcp 203.0.113.200:443: captured
+  uid 19990 tcp 203.0.113.9:443: direct
+  uid 19991 tcp 203.0.113.200:443: direct
+  uid 19990 udp 203.0.113.9:53: captured x1
+  uid 19990 tcp 203.0.113.9:443: captured
+  uid 19990 tcp 203.0.113.200:443: direct
+# a large destination list
+  uid 19990 tcp 203.0.113.200:443: direct
+  uid 19990 tcp 203.0.113.9:443: captured
+  10000 prefixes: loaded in 452 ms, re-checked in 30 ms, dropped in 362 ms
+  uid 19990 tcp 203.0.113.9:443: captured
+  uid 19990 tcp 203.0.113.200:443: direct
+# the engine is replaced
+  uid 19990 tcp 203.0.113.9:443: held
+  uid 19990 v4, bystanders bound to the port: nothing delivered to them
+  uid 19990 tcp [2001:db8:ffff::9]:443: held
+  uid 19990 v6, bystanders bound to the port: nothing delivered to them
+  counters: steered tcp4 9, udp4 6, tcp6 1, udp6 3;
+            miss tcp4 3, udp4 1, tcp6 3, udp6 1; error 0
+  uid 19990 tcp 203.0.113.9:443: begun without an engine, carried by the next
+  uid 19990 tcp 203.0.113.9:443: captured
+  uid 19990 udp 203.0.113.9:443: captured x2
+  uid 19990 tcp [2001:db8:ffff::9]:443: captured
+# the policy is withdrawn
+  uid 19990 tcp 203.0.113.9:443: direct
+  uid 19990 tcp [2001:db8:ffff::9]:443: direct
+# the daemon is killed with a policy in force
+  uid 19990 tcp+udp 203.0.113.9:443: no route
+  uid 19990 tcp+udp [2001:db8:ffff::9]:443: no route
+  uid 19990 tcp+udp 203.0.113.200:53: no route
+  uid 19990 tcp 203.0.113.200:443: direct
+  uid 19991 tcp 203.0.113.9:443: direct
+  uid 19990 tcp 203.0.113.9:443: direct
+PLANE_OK
+=== daemon_device
+engine SIGKILL: selected flows held and counted, none released, generation recovered
+DAEMON_DEVICE_OK (origdst via package attribution, stale-flow reset on reload,
+  selected flows held across an engine SIGKILL, backoff recovery, clean teardown)
+DEVICE_SUITES_OK
+product daemon started again
+
+What this proves on real 5.15.211 (first on-device evidence):
+  - Isolated capability probe (thread unshare(CLONE_NEWNET) + /proc/thread-self/ns/net
+    + dual-stack FIB/rules + cross-process fork() pidfd_getfd) passes under
+    SELinux Enforcing u:r:ksu:s0 and leaves init_net clean.
+  - C15 RTN_UNREACHABLE floor holds both TCP and UDP (and dport 53) in both
+    families after SIGKILL while listed-direct CIDRs and unselected UIDs remain
+    direct; sweep removes all tagged leftovers cleanly.
+  - C15 pre-engine hold + SK_DROP bystander isolation + in-flight TCP connect
+    carried by next generation all pass on 5.15.211.
+  - C16 FRA_DPORT_RANGE=53 rule captures TCP and UDP port 53 to a bypassed
+    prefix while leaving port 443 to the same prefix direct and unselected UIDs'
+    port 53 direct.
+
+########## 2. live upgrade migration & production daemon (commit 41e3aff9f632)
+Previous installed daemon: fluxd 1.0.0-rc.7 (commit bf9d32410f6e), whitelist 18
+  selected UIDs (user 0 only), separate config/advanced.toml (78 bytes).
+Ran `fluxd install --root /data/adb/flux-rs --defaults <defaults>`:
+  install exit: 0
+  stopped old daemon cleanly: rules v4/v6 0/0, anchor absent
+  folded config/advanced.toml into config/flux.toml; backed up exact prior bytes
+    to run/migrations/advanced.toml.original (78 bytes); retired advanced.toml.
+Installed commit 41e3aff9f632 into /data/adb/modules/Flux-rs/bin/fluxd and
+  started with preserved FLUX_ROOT_MANAGER=kernelsu/3.3.2/lkm:
+  Active after 1s
+  state: Active, traffic: proxied, generation: 1, engine: 4/4 sockets verified
+  policy: apps whitelist (36 selected, 30 ranges); cidr blacklist (1 v4, 0 v6);
+          14 self addresses
+    -> active Android users discovered from /data/user_de: 0, 95 (Dual Messenger)
+    -> rules v4/v6: 120/120 (60 table 20261 + 60 table 20260; 64 rules for user 95)
+  capture: wifi on, cellular on
+  uplink: ipv4 wlan0 (wifi), ipv6 wlan0 (wifi)
+  warning: region_empty:SG: no nodes matched regional group `SG`; pruned from
+           parent selectors or bound to block
+    -> caught a real empty regional group in the production subscription that
+       previously fell back to DIRECT silently.
+  module.prop: [RUNNING] PID: <pid> · 白名单 · 选择清单 18 项
+  `fluxd check` as root: exit 0, "check: ok".
+
+########## 3. device-measure.sh switch
+before:   state Active, traffic proxied, gen 1, rules 120/120,
+          routes v4 (13 throw, 2 local, 2 unreachable),
+          routes v6 (10 throw, 2 local, 2 unreachable),
+          anchor present, sk_lookup links 1, engine running
+disable:  exit 0 -> state Disabled, traffic direct, rules 0/0, routes 0/0/0,
+          anchor absent, sk_lookup links 0, engine gone
+enable:   exit 0 -> Active after 0s, traffic proxied, gen 2, all objects back
+
+########## 4. device-measure.sh hold (C15 engine SIGKILL)
+engine killed (SIGKILL):
+  kernel objects unchanged: rules 120/120, routes v4 13/2/2, routes v6 10/2/2,
+    anchor present, sk_lookup links 1, engine gone
+  +0ms..+750ms: state Inactive, traffic held, last error engine_exited:signal=9
+  +1000ms:      state Active, traffic proxied, gen 3, last error none, engine running
+
+########## 5. device-measure.sh orphan (C15 reactor SIGKILL + floor)
+reactor killed (SIGKILL):
+  +200ms (before supervisor restart):
+    rules v4/v6: 120/120
+    routes v4: 13 throw, 0 local, 2 unreachable
+    routes v6: 10 throw, 0 local, 2 unreachable
+    anchor: absent, sk_lookup links: 0, engine: gone
+  +0ms..+250ms: daemon not answering (supervisor backoff)
+  +500ms:       new reactor starting (checking candidate before re-arming; old
+                kernel floor still present in tables 20260/20261)
+  +750ms:       state Inactive, traffic held (re-armed before sing-box run)
+  +1000ms:      state Active, traffic proxied, gen 1, all objects restored
+Note: Android's built-in `ip route get` rejects `ipproto`/`dport` arguments
+  (`Error: inet prefix is expected rather than "ipproto".`), so the per-tick
+  route query in device-measure.sh did not resolve; `plane` proved the actual
+  kernel EHOSTUNREACH floor directly via real sockets in section 1.
+
+########## 6. C16 DNS on wlan0 (real dual-stack router with link-local-v6 + private-v4)
+device-measure.sh dns:
+  rmnet_data0: public-v4 public-v4 public-v6 public-v6
+  wlan0:       undeliverable-v6 private-v4
+  private_dns_mode: opportunistic
+dumpsys dnsresolver (NetId 119 / wlan0):
+  link-local-v6 (64, 64, 0, 0, 0, 15ms, 16s)
+  private-v4    (10, 2, 8, 0, 0, 23ms, 688s) BROKEN
+Observed behavior:
+  - Selected uid 2000 (native adb shell) HTTPS to uncached domains succeeded
+    (http=204 / http=200) and incremented steered tcp4 (5 -> 7 -> 8) while
+    steered udp4/udp6 stayed 0 and resolved to real-address: Android's
+    DnsResolver queried wlan0's healthy link-local-v6 (fe80::) RDNSS server,
+    which is reserved (throw fe80::/10 in table 20261) — directly confirming
+    blueprint §1.3.3 boundary (4) on a real dual-stack home Wi-Fi router.
+  - Direct UDP:53 datagram from selected uid 2000 to a private-v4 address
+    (10.255.255.1:53) immediately incremented steered udp4 (0 -> 1), confirming
+    table 20261 routes private-v4 port-53 lookups into sing-box on 5.15.211
+    while table 20260 leaves non-53 private-v4 traffic direct.
+
+########## 7. device-measure.sh watches & idle 60
+inotify watches on reactor:
+  wd 1: module dir       (3528f, mask fc0)
+  wd 2: config dir       (66011, mask fc8)
+  wd 3: packages.list    (e350c, mask c0c)   [/data/system (9a) NOT watched]
+  wd 4: /data/user_de    (a6,    mask fc0)
+  wd 5: /data/user       (a5,    mask fc0)
+idle 60s (Wi-Fi active):
+  rtnetlink events: 4
+  reactor voluntary switches: +2, nonvoluntary: +1
+  reactor utime,stime ticks: 1 5 -> 1 5 (0 ticks accumulated)
+  daemon log lines written: 0
+  /data/system unrelated events ignored: 2 (locksettings.db, BSohServiceDb.db)
+
+########## 8. not covered
+  stock GKI kernel (this device runs a third-party 5.15.211 build); Magisk and
+  APatch SELinux domains; CLAT464 carrier network; 16 KiB base-page device;
+  system-resolver private-v4-only Wi-Fi without link-local-v6 RDNSS.

@@ -1384,12 +1384,13 @@ What it means for the selected apps follows from §8.7 — a failure above the
 rules and routes leaves them held, and a kernel that refuses the rules and
 routes leaves nothing in force.
 
-**Every one of these was exercised successfully on SM-S9180 (5.15.211) on
-2026-10-01 and 2026-10-02, and in a network namespace on 6.18** — as root in
-KernelSU's domain with SELinux enforcing, with no policy injected — except the
-two that are newer than those device runs: `FRA_DPORT_RANGE` and
-`RTN_UNREACHABLE` have been exercised in the network namespace only (§20).
-Magisk and APatch have not been measured (§20 item 10).
+**Every one of these — including `FRA_DPORT_RANGE`, `RTN_UNREACHABLE`, and the
+isolated `unshare(CLONE_NEWNET)` + cross-process `pidfd_getfd` capability probe
+— was exercised successfully on SM-S9180 (5.15.211) on 2026-10-01, 2026-10-02,
+and 2026-12-16, and in a network namespace on 6.18** — as root in KernelSU's
+domain with SELinux enforcing, with no policy injected
+(`tools/phase0/results/2026-12-16-sm-s9180-b1plus-c17.txt`). Magisk and APatch
+have not been measured (§20 item 10).
 
 **The context the program reads has no ingress interface on 5.15.**
 `struct bpf_sk_lookup` ends at `local_port` (`include/uapi/linux/bpf.h:6263-6278`);
@@ -3734,7 +3735,8 @@ to meet it rather than to argue it is minor.
    socket on the device. After the daemon itself is killed, such a flow has
    no route, and a listed-direct destination and an unselected UID are still
    direct (§2.2.2, §8.8). Both are **Measured** in a network namespace on
-   6.18; the 5.15 device has not yet run this revision.
+   6.18 and on SM-S9180 (5.15.211, 2026-12-16,
+   `tools/phase0/results/2026-12-16-sm-s9180-b1plus-c17.txt`).
 8. No VPN TUN is touched; netd's rules, fwmark and sysctls are unmodified; the
    objects Flux adds are exactly those of §8.
 9. `stop` and `disable` leave nothing of Flux in the kernel and flush nothing
@@ -3748,8 +3750,11 @@ to meet it rather than to argue it is minor.
 12. **DNS precision is measured**: a selected app's system-resolver DNS is
     captured and an unselected app's is not (§16, Q9 items 1 and 3), **on a
     network whose resolver is at a private address as well as on one whose
-    resolvers are public** (§1.3.3 ④). The first half is Measured on SM-S9180;
-    the private-resolver half is Measured in a network namespace only.
+    resolvers are public** (§1.3.3 ④). Public-resolver capture, bypassed-CIDR
+    `dport 53` TCP/UDP capture, direct private-v4 `:53` steering, and the
+    link-local-v6 (`fe80::`) §1.3.3 ④ boundary are **Measured** on SM-S9180
+    (5.15.211, 2026-12-16); a private-v4-only Wi-Fi without link-local-v6 RDNSS
+    remains to be observed through Android's system resolver.
 13. `../guide/` adopts the boundaries of §1.3, §2.2 and §3 verbatim, **stating
     the four residual DNS boundaries of §1.3.3 explicitly** — Private DNS does
     not pass through Flux, `enforce_dns_uid` devices degrade, mDNS is direct, a

@@ -25,7 +25,7 @@
 | 1.0.0-rc.4 | 批 0–6b 通过并在 SM-S9180 全日用安装；批 7 工作区命名未做 | `docs/history/rc4.md`；§0.6.32–0.6.49。S6 为本机 dst 投递。日用路径已切到唯一 LOCAL_OUT（§0.6.48） |
 | 1.0.0-rc.5 | 批 0–7 落地。工作区版本 `1.0.0-rc.5`（`versionCode` 10000005）。合同已折 LOCAL_OUT（§0.6.54）；`miss_*` 分计数（§0.6.55）；TX→RX 目录与 `[interfaces]` 非捕获门（§0.6.56）；设备套件在 SM-S9180 对准唯一数据面（§0.6.57）；产品不再嵌入 BPF 分类器（§0.6.58）；命名 §0.6.59 | `docs/history/rc5.md` |
 | 1.0.0-rc.6 | 批 0–6 落地。工作区版本 `1.0.0-rc.6`（`versionCode` 10000006）。GOV-1.2 已锁；观察收口（§0.6.62）；拆 attachment（§0.6.63）；删 `[interfaces]`（§0.6.64）；`bpf/` leftover（§0.6.65）；命名与 clippy（§0.6.66）；命名 §0.6.67。SM-S9180 `PHASE_SUITES_OK` 且日用 Active（§0.6.68） | `docs/history/rc6.md` |
-| 1.0.0-rc.7 | **B1+ 加固路由准入与 C15/C16/C17 全部代码与文档已落地，工作区版本 `1.0.0-rc.7`（`versionCode` 10000007）。** 2 份配置、多用户范围减法、冷启动能力/引导门控、三步 `self_addr`、跨进程隔离探针、动态 ELF 校验、空地区组修剪/`block`、官方 `.srs` 规则集与 15 项打包清单均已在 Windows 与 WSL2（6.18 netns）全门禁验证；**C15/C16/C17 设备重跑待手机在线执行** | `docs/plan/rc7.md`；§0.6.69–§0.6.88；`tools/phase0/results/` |
+| 1.0.0-rc.7 | **B1+ 加固路由准入与 C15/C16/C17 全部代码、文档、5.15 真机回归与托管 CI 已落地，工作区版本 `1.0.0-rc.7`（`versionCode` 10000007）。** Windows、WSL2（6.18 netns）与 SM-S9180（5.15.211 / SELinux Enforcing）`device-suites.sh`（`DEVICE_SUITES_OK`）+ `fluxd install` 实机升级 + `switch/hold/orphan/watches/idle 60` + 多用户（0, 95）全部通过 | `docs/plan/rc7.md`；§0.6.69–§0.6.89；`tools/phase0/results/2026-12-16-sm-s9180-b1plus-c17.txt` |
 | 发布剩余 | **尚未具备正式发布结论** | §20 验收见 §17.0.3；rc.7 剩余项见 `docs/plan/rc7.md` 第 3 节 |
 | rc.3 主题 | 批 0–7 已落地（合同、TrustedSnapshot、开关三态、WatchSet、ProbeReady、PolicyEpoch 双 bank、Planner Commands、EngineSpec cwd、CLI 退出码、订阅批次预算、typed map、l3_end 解析、fragment 计数名、freeze 清单、诊断 canary）；批 8 可选、未做 | `docs/history/rc3.md` |
 
@@ -41,11 +41,9 @@ rc.2 按 PHIL-1/2/4 与蓝图 §5：不为单一实现预建 trait；非法生�
 |---|---|---|---|
 | §1.3.3 ①、§24.3 | 系统 Private DNS 不是 `off` 时 `status` 警告 | 未实现：代码里没有读取 `private_dns_mode` | 实现者；注意不得走 binder（§29.2 同源） |
 | §24.3 `BIND_VPN_SERVICE` 警告 | 选中 VPN provider 时尽力警告 | 未实现（D8 之后一直如此） | 实现者，best-effort |
-| §2.2、§8.8、§20 第 7 条 | 策略武装后送往代理的流不直连；冷启动能力/引导门控直连；多用户范围减法覆盖次用户 | 已实现，netns（6.18）实测；**5.15 设备上未重跑** | 设备重跑，`plan/rc7.md` 批 0 |
-| §1.3.3、§8.3、§20 第 12 条 | 选中应用的名字查询不看名单，一律进引擎 | 已实现，netns 实测；**设备上经系统解析器的查询未重跑** | 同上 |
+| §1.3.3、§8.3、§20 第 12 条 | 选中应用的名字查询不看名单，一律进引擎 | 5.15 真机实测通过 `plane` 绕过前缀 `:53` 捕获与私网 UDP `:53` 导向（§0.6.89）；无 `fe80::` RDNSS 的纯私网 v4 Wi-Fi 经系统解析器复测待遇到对应路由器补齐 | 遇到纯私网 v4 解析器 Wi-Fi 时补测 |
 | §20 第 15 条 | stock GKI 内核上的实测 | 没有这样的设备；全部实测来自一台第三方 5.15 构建 | `plan/rc7.md` 批 B |
 | §12.8、§20 第 10 条 | Magisk 与 APatch 下的实测 | 只测过 KernelSU | `plan/rc7.md` 批 C |
-| §15.1 CI 的 netns 数据面步骤 | 托管 runner 上跑通 | `tools/ci/setup-ndk.sh` 已修复并在本地验证；待推送至远端触发托管 runner 复验 | `plan/rc7.md` 批 D |
 | §3.4 CLAT | IPv4 上行是 `v4-*` 时按基础接口归类 | 宿主测试覆盖；测试机运营商是原生双栈，未在 CLAT 网络上实测 | 遇到这样的网络时测 |
 
 校园网仍只有现象记录，没有现场根因，不写进本版合同。
@@ -61,12 +59,12 @@ rc.2 按 PHIL-1/2/4 与蓝图 §5：不为单一实现预建 trait；非法生�
 | 3：官方引擎来源 | 沿用上游最新稳定发布解析路径（2026-12 实测 `sing-box 1.14.9`） | 正式版本按同一路径重新解析并冻结 |
 | 4：页大小 | 运行期用 `flux_core::elf` 动态校验 `bin/sing-box` 的 `PT_LOAD` 对齐与同余；冷启动不兼容直连报错（C17） | 正式发布说明由所有者审核 |
 | 5：未选 UID 的代价 | 每条规则每次路由查找 5.4–7.4 ns，每包为零（SM-S9180 实测，§14.1）；黑名单范围减法典型仅 4–32 条规则/族 | 候选真机短时 sanity check |
-| 7：没有任何故障放走选中的流 | netns（6.18）：冷启动门控直连，武装后引擎不在时被留住、旁观者什么也收不到、期间发起的连接由下一代接住；daemon 被杀后无路由。SM-S9180 尚未重跑本版 | 两个设备套件加 `device-measure.sh hold` 与 `orphan` 在 5.15 上重跑 |
+| 7：没有任何故障放走选中的流 | **已实测（netns 6.18 + SM-S9180 5.15.211，§0.6.89）：** 武装后引擎不在时保持 `held`、`SK_DROP` 隔离旁观者、在途连接由下一代接住；daemon 被杀后 `RTN_UNREACHABLE` 地板在双栈生效，1000 ms 内监督恢复 | 对签署候选 ZIP 复验 |
 | 8：系统共存 | 不碰 netd 的规则、fwmark、sysctl；自己的对象只有带标记的规则与路由、锚、导向程序 | 候选设备前后枚举 diff |
-| 9：卸载与残留 | `stop` 与 `disable` 后内核里没有任何 Flux 对象；无 daemon 时 `stop` / `disable` 自己清掉地板（netns，§0.6.84） | 设备上重跑；候选卸载并重启后的残留检查 |
+| 9：卸载与残留 | `stop` 与 `disable` 后内核零对象（SM-S9180 `switch` 实测，§0.6.89）；无 daemon 时 `stop` / `disable` 自己清掉地板（5.15 `plane` 实测） | 候选卸载并重启后的残留检查 |
 | 10：三个管理器 | 只在 KernelSU 上跑过新数据面 | Magisk、APatch 各一次 smoke |
-| 11：可复现打包 | 15 项清单 `verify-package` 双构建验证 | 冻结清单后再跑两次干净打包 |
-| 12：DNS 精度 | 历史 Q9 可查；私网解析器上的名字查询进引擎只在 netns 里测过 | 候选在解析器为私网地址的 Wi-Fi 与蜂窝上各验证被选与未选 DNS |
+| 11：可复现打包 | 15 项清单 `verify-package` 在本机 WSL 与托管 CI 均双构建字节一致通过 | 冻结清单后再跑两次干净打包 |
+| 12：DNS 精度 | 5.15 真机实测公网解析器捕获、`plane` 绕过前缀 `:53` 捕获、私网 UDP `:53` 导向表 `20261` 及 `fe80::` 链路本地 RDNSS 边界（§0.6.89） | 纯私网 v4 解析器 Wi-Fi（无 `fe80::`）经系统解析器复验 |
 | 13：用户边界说明 | 已同步 C17 与诚实边界（`SO_BINDTODEVICE`、Android 18 `27Q2` 观察点） | 所有者审核对外表述 |
 | 14：实现差距 | §17.0.2 的表非空 | 逐行清掉或由所有者改合同 |
 | 15：stock 内核 | 未测 | 一台 stock GKI 设备上跑两个设备套件 |

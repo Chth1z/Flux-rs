@@ -1424,3 +1424,30 @@ SM-S9180 / `5.15.211-Qkernel-g7a72da9438` / KernelSU 3.3.0。安装前生产为 
 5. **工程加固发现：** ① `pidfd_getfd(self)` 在 `kernel/ptrace.c` 会对同线程组短路跳过 LSM，隔离探针必须使用 `fork()` 跨进程 `pidfd_getfd` + `unshare(CLONE_NEWNET)`；② `self_addr` 同步必须采用「先加新地址 → reconcile → 后删旧地址」三步避免换网窗口误放；③ 蓝图 §1.3.5 残留与 C16 矛盾的旧段落、reactor 存在 `Command::RestartEngine` 遗漏与 `(Paused, EngineExited)` 误重启。
 
 **处置（C17，所有者 2026-12-15 批准 1A–6A 全部决定并授权执行）：** 冻结 **B1+（加固路由准入）** 为唯一技术主干，全面落地六项产品决定（1A 能力/引导门控 + 严格启动/运行期 C15、2A 默认排除两个认证门户包 + 黑/白名单缺失包非对称语义、3A 保持出厂 `[cidr]` 四段私网直连、4A 合并 `advanced.toml` 入 `flux.toml` + 裸包名跨全部活跃用户范围减法、5A 永久移除 `[capture] hotspot`、6A `flux_core::elf` 动态 ELF 页对齐与同余校验 + 保持官方未修改引擎）及六项架构加固（三步 `self_addr`、跨进程隔离探针、`reactor.rs` 按职责拆出 `epoll.rs`/`ssid.rs`、空地区组修剪或回落内部 `block` 绝不 `DIRECT`、官方上游 SagerNet `.srs` 规则集）。记录见 `rejected-and-deferred.md` C17。
+
+
+### 0.6.89 2026-12-16 SM-S9180（5.15.211）B1+ / C15 / C16 / C17 真机回归与在线升级实证
+
+**范围与构建。** 在 SM-S9180（Android 16 / SDK 36 / `5.15.211-Qkernel` / SELinux Enforcing `u:r:ksu:s0` / KernelSU 3.3.2 lkm / 官方未修改 `sing-box 1.14.1`）上完成 `tools/phase0/device-suites.sh`（commit `0aa6f3a91883`）与真实生产升级 + `device-measure.sh`（commit `41e3aff9f632`）。脱敏原始记录：`tools/phase0/results/2026-12-16-sm-s9180-b1plus-c17.txt`。
+
+**实测结果：**
+
+1. **`device-suites.sh` 一次通过 `DEVICE_SUITES_OK`：**
+   - 隔离能力探针（线程 `unshare(CLONE_NEWNET)` + `/proc/thread-self/ns/net` + 双栈 FIB/规则 + 异步信号安全 `fork()` 跨进程 `pidfd_getfd`）在 5.15.211 + SELinux Enforcing 下通过且不污染 `init_net`。
+   - **C15 首次在 5.15 真机闭合：** 武装先于引擎阶段双栈 `held`；引擎被替换/强杀期间 `SK_DROP` 隔离旁观者且在途 TCP 连接由下一代接住；`fluxd` 被 `SIGKILL` 后 `RTN_UNREACHABLE` 地板在双栈 TCP/UDP 及 `:53` 全部返回 `no route`，直连 CIDR 与未选 UID 保持直连，`sweep` 清理干净。
+   - **C16 `FRA_DPORT_RANGE = 53` 首次在 5.15 真机闭合：** 发往直连前缀的 UDP/TCP `:53` 被表 `20261` 捕获，同前缀 `:443` 与未选 UID 的 `:53` 均直连。
+   - `10,000` 前缀加载 `452 ms`、复检 `30 ms`、卸载 `362 ms`；`daemon_device` 真实引擎按包名归属、热切换断流重置、`SIGKILL` 持闭与退避自愈全部通过。
+2. **生产机 `fluxd install` 无感升级与意外收获：**
+   - 从 `bf9d32410f6e` 升级至 `41e3aff9f632`：`install` 停旧 daemon（内核零残留）、将实机 `config/advanced.toml`（78 字节）折叠入 `config/flux.toml`、原字节备份至 `run/migrations/advanced.toml.original` 并退役 `advanced.toml`，重启 1 秒进入 `Active` / `traffic: proxied`，`fluxd check` 以 root 返回 `check: ok`。
+   - **多用户自动补漏：** 发现 `/data/user_de` 存在用户 `0` 与 `95`（三星应用分身），白名单覆盖从旧版 18 个 UID 自动扩展为 **36 个 UID（30 ranges，含 64 条用户 95 规则）**。
+   - **空地区组防漏实效：** 生产订阅恰巧不含 `SG` 节点，新逻辑当场发出 `region_empty:SG` 告警并从父选择器修剪，消除了此前静默回落 `DIRECT` 的隐患。
+3. **`device-measure.sh` 与真实路由器 DNS 观测：**
+   - `switch`：120/120 规则与 13/2/2（v4）、10/2/2（v6）路由在 `disable` 后全部清零，`enable` 后 0 秒恢复 `Active`。
+   - `hold`：强杀 `sing-box` 期间内核对象零变动，状态保持 `traffic: held`（`engine_exited:signal=9`），1000 ms 内自动恢复 `Active`（gen 3）。
+   - `orphan`：强杀 reactor 后实证保留 120/120 规则与每族 2 条 `unreachable` 地板（`0 local`、`anchor absent`、`sk_lookup 0`、`engine gone`），1000 ms 内监督进程拉起并恢复 `Active`。
+   - `watches` & `idle 60`：精确监听 5 处（含 `packages.list` 本身及 `/data/user_de`、`/data/user`，不监听 `/data/system`），60 秒内 4 次 rtnetlink 仅引起 2 次 voluntary 上下文切换、0 CPU ticks、0 日志写入，忽略 `/data/system` 无关文件写入。
+   - **双栈家用路由器 DNS 实证：** 该 `wlan0` 路由器同时通告 `link-local-v6`（`fe80::`，健康 64/64）与 `private-v4`（已被 Android 标为 `BROKEN`），系统解析器走 `fe80::` 直接证实了蓝图 §1.3.3 ④ 的链路本地解析器边界；同时从选中 UID 2000 直接向私网地址发 UDP `:53` 立刻命中表 `20261`（`steered udp4: 0 -> 1`）。
+
+4. **托管 GitHub Actions CI（5/5 全绿，Run `49596562691`，commit `b32718f`）：** 在 `ubuntu-26.04`（`rustc 1.100.0`、`promote_secondaries=0`）与 `windows-latest` 托管 runner 上，全部 5 个作业（`fmt / clippy / test` 含 `plane` netns、`doc-check` 与官方 `sing-box` 模板校验；`host-safe gate on Windows`；`aarch64-linux-android` 含 NDK 交叉编译、15 项清单双构建字节一致 `verify-package` 与产物上传；`cargo deny`；`shellcheck` 含 `module_lifecycle_test.sh`）一次通过。顺带暴露并修复了 5 项托管环境差异（`rustls 0.23.49` ring 弃用告警、`rustc 1.100` `as_chunks` clippy lint、`foldhash` Zlib 许可、ANSI 颜色下 `plane` 路径解析，以及 `promote_secondaries=0` 下 `self_addr` 三步切换测试子网）。
+
+**处置：** 更新 `blueprint.md` §4、§20 第 7/12 条、`plan/implementation.md` §17.0.2/§17.0.3 与 `plan/rc7.md` 第 2/3 节，关闭批 0（5.15 设备重跑）与批 D（托管 CI 全线验证）。
