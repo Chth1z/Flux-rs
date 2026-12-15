@@ -41,7 +41,7 @@ run_service apatch 'apatch|10800|n/a' \
 run_service magisk 'magisk|28.1|n/a' \
 	MAGISK_VER=28.1
 
-# Runtime supervision belongs to the Rust binary (PHIL-7), never this script.
+# Runtime supervision belongs to the Rust binary (ENG-9), never this script.
 service_body=$(sed '/^[[:space:]]*#/d' "$ROOT/module/service.sh")
 printf '%s\n' "$service_body" | grep -Eq '(^|[[:space:]])(while|sleep)([[:space:]]|$)' && \
 	fail 'service.sh contains a shell supervision loop'

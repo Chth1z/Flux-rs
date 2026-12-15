@@ -8,14 +8,16 @@
 //!    really carry the `# 第 N 部分` / `# Part N:` heading (the map once
 //!    pointed at files that had been moved out).
 //! 2. Every relative markdown link resolves.
-//! 3. Every identifier cited anywhere resolves (`PHIL-N`, `GOV-N`, `AUTH-N`,
-//!    top-level `§N`), no document outside the blueprint claims a `§` number,
-//!    every `§N.M` subsection cited in active documents resolves to a real
-//!    heading, and active specification prose does not cite retired
-//!    subsections.
+//! 3. Every identifier cited anywhere resolves (`ENG-N`, `GOV-N`, `AUTH-N`,
+//!    top-level `§N`), retired `PHIL-0`–`PHIL-14` citations stay confined to
+//!    frozen history and the `docs/index.md` mapping table, no meta document
+//!    outside the blueprint claims a `§` number, every `§N.M` subsection cited
+//!    in active documents resolves to a real heading, and active specification
+//!    prose does not cite retired subsections.
 //! 4. Decision registries (`DN`, `CN`), `cargo xtask` task citations,
 //!    workflow action pins, the `AGENTS.md` line budget, and the ban on
-//!    retired `R09x` identifiers across code and workflows all hold.
+//!    retired `R09x` and `PHIL-N` identifiers across code and workflows all
+//!    hold.
 
 use crate::util;
 use std::collections::{BTreeMap, BTreeSet};
@@ -41,7 +43,8 @@ pub fn run() -> Result<(), String> {
     println!("doc-check: routing — AGENTS.md is {agents} lines, budget 80");
     let cited = check_code_citations(&root, &mut failures)?;
     println!(
-        "doc-check: citations — {cited} source/workflow lines carry no retired R09x identifier"
+        "doc-check: citations — {cited} source/workflow lines carry no retired R09x or PHIL-N \
+         identifier"
     );
 
     if failures.is_empty() {
@@ -149,13 +152,25 @@ fn check_chapter_map(
 
 // ---------------------------------------------------- 2. identifier registry
 
-/// Every prefix registered in `docs/index.md` §1, and the heading pattern that
-/// defines one of its identifiers.
+/// Every live prefix registered in `docs/index.md`, and the document that
+/// defines its headings.
 const NAMESPACES: [(&str, &str); 3] = [
-    ("PHIL", "docs/philosophy.md"),
+    ("ENG", "docs/engineering.md"),
     ("GOV", "docs/governance.md"),
     ("AUTH", "docs/authoring.md"),
 ];
+
+/// Meta documents outside the blueprint that must never claim a `§` heading.
+const NO_SECTION_SIGN_DOCS: [&str; 4] = [
+    "docs/philosophy.md",
+    "docs/engineering.md",
+    "docs/governance.md",
+    "docs/authoring.md",
+];
+
+/// Highest frozen `PHIL-N` identifier retired when `docs/philosophy.md` and
+/// `docs/engineering.md` separated (`docs/index.md`).
+const RETIRED_PHIL_MAX: u32 = 14;
 
 /// Properties the identifier system promises and cannot enforce by hand:
 ///
@@ -201,7 +216,7 @@ fn check_identifiers(
     let files = collect_checked_markdown(root)?;
 
     // A meta document must not use the section sign for its own sections.
-    for (_, file) in NAMESPACES {
+    for file in NO_SECTION_SIGN_DOCS {
         let path = root.join(file);
         let text = util::read_text(&path)?;
         for (idx, line) in text.lines().enumerate() {
@@ -209,7 +224,7 @@ fn check_identifiers(
                 if let Some(rest) = line.trim_start_matches('#').trim_start().strip_prefix('§') {
                     failures.push(format!(
                         "{file}:{}: heading claims §{} — the section sign belongs to the \
-                         blueprint alone (index.md §1)",
+                         blueprint alone (index.md)",
                         idx + 1,
                         rest.split_whitespace().next().unwrap_or("?")
                     ));
@@ -260,12 +275,20 @@ fn check_identifiers(
                     }
                 }
             }
+            // Retired PHIL-0..14: valid only in history records and the
+            // docs/index.md retired mapping table; never outside 0..=14.
+            for cited in cited_ids(line, "PHIL") {
+                checked += 1;
+                if let Some(problem) = retired_phil_problem(&shown, &cited) {
+                    failures.push(format!("{shown}:{}: PHIL-{cited} {problem}", idx + 1));
+                }
+            }
             // Blueprint parts: top-level part number checked everywhere.
             for cited in cited_sections(line) {
                 checked += 1;
                 if !parts.contains_key(&cited) {
                     failures.push(format!(
-                        "{shown}:{}: §{cited} is not a registered part (index.md §4)",
+                        "{shown}:{}: §{cited} is not a registered part (index.md)",
                         idx + 1
                     ));
                 }
@@ -303,6 +326,18 @@ fn check_identifiers(
         subsections.len(),
     );
     Ok(())
+}
+
+/// Validate a citation to the retired `PHIL-0`–`PHIL-14` namespace.
+fn retired_phil_problem(repo_rel: &str, id: &str) -> Option<&'static str> {
+    let valid_frozen = id.parse::<u32>().is_ok_and(|n| n <= RETIRED_PHIL_MAX);
+    if !valid_frozen {
+        return Some("never existed (frozen PHIL range is 0..=14)");
+    }
+    if is_active_doc(repo_rel) && repo_rel != "docs/index.md" {
+        return Some("was retired; cite ENG-N or docs/philosophy.md (index.md)");
+    }
+    None
 }
 
 /// Active documents where every `§N.M` citation must resolve to a real
@@ -637,22 +672,30 @@ fn parse_id_range(cell: &str, prefix: &str) -> Option<Vec<u32>> {
 }
 
 /// `PREFIX-1.2` occurrences in one line, returned as `1.2`.
+///
+/// Requires a non-word boundary before `PREFIX` so substrings inside longer
+/// identifiers (such as `FOO_ENG-1` or `MY_PHIL-1`) do not false-match.
 fn cited_ids(line: &str, prefix: &str) -> Vec<String> {
     let mut out = Vec::new();
     let needle = format!("{prefix}-");
-    let mut rest = line;
-    while let Some(at) = rest.find(&needle) {
-        let after = &rest[at + needle.len()..];
+    let bytes = line.as_bytes();
+    let mut offset = 0usize;
+    while let Some(rel) = line[offset..].find(&needle) {
+        let at = offset + rel;
+        let preceded_by_word =
+            at > 0 && (bytes[at - 1].is_ascii_alphanumeric() || bytes[at - 1] == b'_');
+        let after_start = at + needle.len();
+        let after = &line[after_start..];
         let raw: String = after
             .chars()
             .take_while(|c| c.is_ascii_digit() || *c == '.')
             .collect();
         let consumed = raw.len();
         let id = raw.trim_end_matches('.').to_string();
-        if !id.is_empty() {
+        if !preceded_by_word && !id.is_empty() {
             out.push(id);
         }
-        rest = &after[consumed.min(after.len())..];
+        offset = after_start + consumed.min(after.len());
     }
     out
 }
@@ -793,6 +836,13 @@ fn check_code_citations(root: &Path, failures: &mut Vec<String>) -> Result<usize
                     failures.push(format!(
                         "{shown}:{}: cites a retired R09x identifier; cite the § that \
                          carries it (governance.md GOV-6.2)",
+                        idx + 1
+                    ));
+                }
+                for cited in cited_ids(line, "PHIL") {
+                    failures.push(format!(
+                        "{shown}:{}: cites retired PHIL-{cited}; cite ENG-N or \
+                         docs/philosophy.md (index.md)",
                         idx + 1
                     ));
                 }
@@ -1086,12 +1136,26 @@ mod tests {
 
     #[test]
     fn identifier_citations_extract() {
-        assert_eq!(cited_ids("see PHIL-1 and PHIL-10", "PHIL"), ["1", "10"]);
+        assert_eq!(cited_ids("see ENG-1 and ENG-11", "ENG"), ["1", "11"]);
         assert_eq!(cited_ids("(GOV-1.2) and GOV-6.2.", "GOV"), ["1.2", "6.2"]);
         // A trailing full stop is punctuation, not part of the identifier.
         assert_eq!(cited_ids("per AUTH-0.", "AUTH"), ["0"]);
-        assert!(cited_ids("PHILOSOPHY is not a citation", "PHIL").is_empty());
-        assert!(cited_ids("nothing here", "PHIL").is_empty());
+        assert!(cited_ids("ENGINEERING is not a citation", "ENG").is_empty());
+        assert!(cited_ids("FOO_ENG-1 and CHALLENG-2 are not citations", "ENG").is_empty());
+        assert!(cited_ids("MY_PHIL-1 is not a citation", "PHIL").is_empty());
+        assert!(cited_ids("nothing here", "ENG").is_empty());
+    }
+
+    #[test]
+    fn retired_phil_citations_are_confined_to_history_and_index() {
+        assert_eq!(
+            retired_phil_problem("docs/history/review-log.md", "14"),
+            None
+        );
+        assert_eq!(retired_phil_problem("docs/index.md", "0"), None);
+        assert!(retired_phil_problem("docs/spec/blueprint.md", "1").is_some());
+        assert!(retired_phil_problem("docs/philosophy.md", "0").is_some());
+        assert!(retired_phil_problem("docs/history/review-log.md", "15").is_some());
     }
 
     #[test]

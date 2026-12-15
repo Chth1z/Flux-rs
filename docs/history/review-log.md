@@ -1485,3 +1485,19 @@ SM-S9180 / `5.15.211-Qkernel-g7a72da9438` / KernelSU 3.3.0。安装前生产为 
 4. **机械校验升级与死工具退场（PHIL-13）：** 退役并删除仅用于 0.9.5 一次性全文重写的 `xtask/src/fidelity.rs`（迁入 `RETIRED_TASKS`）以及硬编码旧散文数字的 `check_overturns`；将 `cargo xtask doc-check` 升级为对活跃文档真实核验 `§N.M` 子节存在性与禁止活跃合同误引已退役小节，并把 `.github/workflows/` 纳入 `R09x` 源码禁引检查。
 
 **处置：** 以上哲学、治理规范与工具链升级经独立只读复核与全套门禁后本地提交，等待所有者确认 `docs/philosophy.md` 及唯一产品边界裁决（被墙订阅抓取策略）后启动 Stage A。
+
+
+### 0.6.92 2026-12-16 产品哲学与工程原则分立、语体分界与「透明 / 可检测性」实测核对
+
+**起因。** 所有者审阅 `§0.6.91` 产出的 `docs/philosophy.md` 后指出三点核心方向：① 产品哲学应与工程原则彻底分开，不同身份的文档必须有不同的语气与写法（对标 NextIME 的纯体验哲学）；② Flux 的核心价值是「诚实」与「透明」；③ 追问「透明能否做到让 App 无法发现」，要求与团队深入思考并先把哲学定稿。
+
+**「对 App 透明 / 可检测性」一手核对与 Linux 6.18 实测：**
+
+1. **B1+ 真正消除的检测面（Verified）：** `ConnectivityManager` 无 `TRANSPORT_VPN`、`ProxyInfo`/`http.proxyHost` 为空；应用 `getsockname()` 见真实上行地址、`getpeername()` 见原始目的地址；Android 11–16 SELinux 对 `untrusted_app` 封禁 `RTM_GETLINK`、`/proc/net/dev`、`/sys/class/net/` 与 `RTM_GETRULE`，Bionic `getifaddrs()` 仅走 `RTM_GETADDR`，而 `flux0` 禁用链路本地地址且零 IP，故 **`NetworkInterface.getNetworkInterfaces()` 中连 `flux0` 都不出现**；未选应用零触碰。
+2. **客观存在且绝不伪造隐身的物理与系统边界（Verified + Measured 6.18）：** ① AOSP `unpriv_sock_ioctls` 允许普通应用调 `SIOCGIFINDEX("flux0")` / `SIOCGIFNAME` 扫描接口名（拒绝随机改名，违背 `GOV-7.3` 且破坏排障审计）；② Linux 6.18 实测应用侧 `TCP_INFO`：`pmtu = 65535/65536`、`tcpi_rtt = 21 µs`（v4）/ `56 µs`（v6），对比远端 TLS 握手 `30–300 ms` 形成 `100×–10,000×` L4/L7 时延比，属所有本地终结透明代理的物理规律；③ 默认 `template.json` 对 `proxy` 规则集启用 `dns_fakeip`（`198.18.0.0/15` + `2001:db8:f::/48`）；④ 出口 IP/ASN/地域差异与 Root 环境本身独立存在。结论：**透明 = 对应用无侵入 + 对用户清澈可见，绝不承诺反检测隐身；当「隐身」要求说谎或越界时，诚实无条件优先。**
+
+**文档分立与编号治理落地：**
+
+- **重写 [`../philosophy.md`](../philosophy.md)**（纯中文零技术黑话、无编号前缀）：聚焦流量主权、诚实的契约（生效后宁断不漏、如实相告、干净退场）、透明的本分与边界、冲突裁决与 24 小时真实手机反例。
+- **新建 [`../engineering.md`](../engineering.md)**（注册命名空间 `ENG-1`–`ENG-11`，服从产品哲学、位于蓝图上游）：承接机制/策略、不可构造、事件驱动、唯一真相、此刻核验、拒绝替代判断、硬拒绝边界、规则退场与奥卡姆删减、Shell/二进制边界与设计评审清单。
+- **退役 `PHIL-0`–`PHIL-14`**（仿照 `R09x-NN` 先例在 `docs/index.md` 立对照表，全部既有 `docs/history/` 历史引用永久可解析；活跃文档与源码中的全部引用迁至 `ENG-N` / `philosophy.md`）；`docs/authoring.md` 新增 `AUTH-6.2` 八类文档语体与越界红线矩阵；`xtask/src/doc_check.rs` 切换 `ENG` 注册并机械拦截活跃文档与源码中任何残留 `PHIL-N`。

@@ -16,7 +16,8 @@ is wrong?**
 
 | Path | Authority | Language |
 |---|---|---|
-| `docs/philosophy.md` | the contract is wrong (supreme guide, upstream of blueprint) | Chinese |
+| `docs/philosophy.md` | engineering & contract are wrong (supreme UX north star) | Chinese |
+| `docs/engineering.md` | the contract is wrong (systems principles `ENG-1`–`ENG-11`) | Chinese |
 | `docs/governance.md`, `docs/authoring.md` | the process is wrong | Chinese |
 | `docs/spec/` | **the code is wrong** | English |
 | `docs/guide/` | the document is wrong | Chinese |
@@ -27,7 +28,7 @@ is wrong?**
 
 | Task | Read |
 |---|---|
-| Proposing or reviewing a design | `docs/philosophy.md` — PHIL-10 checklist & PHIL-14 arbitration |
+| Proposing or reviewing a design | `docs/philosophy.md` & `docs/engineering.md` (`ENG-11`) |
 | Implementing anything | `docs/spec/blueprint.md` for the part you touch |
 | Refactoring roadmap & remaining rc.7 gates | `docs/plan/implementation.md` (§17) and `docs/plan/rc7.md` |
 | Citing a section, allocating a number | `docs/index.md` |
@@ -46,10 +47,9 @@ is wrong?**
   but `doc-check` and the TOML parser do not. Check after scripted writes.
 - **`scratch/` holds real subscription credentials.** It is gitignored. Never
   stage it, never quote its contents into a document.
-- **`§` belongs to the blueprint alone.** Other documents use `PHIL-`, `GOV-`,
-  `AUTH-`. Section numbers are never reused or renumbered: hundreds of them
-  are cited from code under `crates module xtask` (`rg '§' crates module
-  xtask` counts the current number). A retired section keeps its number.
+- **`§` belongs to the blueprint alone.** Other docs use `ENG-`, `GOV-`,
+  `AUTH-` (`PHIL-` & `R09x-` are retired; see `docs/index.md`). Section numbers
+  are never reused or renumbered; a retired section keeps its number.
 - **`git commit -F <file>`**, because PowerShell has no heredoc.
 - **The data plane is proven in three places, and each proves something the
   others cannot**: host tests (the planner and the program, on any OS), a

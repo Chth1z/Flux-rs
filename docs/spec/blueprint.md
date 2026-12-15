@@ -3,8 +3,8 @@
 - Specifies: **1.0.0-rc.7**. This is the single normative blueprint and it is edited
   in place; there are no incremental layers (`../authoring.md` AUTH-7.2).
 - Nature: **the implementation contract.** Where this document and the code
-  disagree, the code is wrong. Where this document and `../philosophy.md`
-  disagree, this document is wrong.
+  disagree, the code is wrong. Where this document and `../philosophy.md` or
+  `../engineering.md` disagree, this document is wrong.
 - Audience: implementers, human or model. It assumes no knowledge of the
   previous repository and requires no earlier document.
 - The data plane in three sentences: **admission is a route** (§8.3), delivery
@@ -483,7 +483,7 @@ the capability exists, because it is the second half of precise routing.
   device reports no internet whenever the proxy cannot carry their traffic.
   Flux does not refuse it: the user is root on their own device, and a proxy
   that silently drops the app it was asked to proxy is the failure mode this
-  project exists to avoid (PHIL-6).
+  project exists to avoid (ENG-7).
 - **Blacklist mode uses per-user range subtraction over `[10000, 19999]`.** For
   each active user `u`, Flux starts from `[u * 100000 + 10000 ..= u * 100000 +
   19999]` and subtracts excluded UIDs. This never sweeps platform UIDs in,
@@ -1511,7 +1511,7 @@ its interface is much smaller than the knowledge it holds; `enforce` is deep
 because the caller needs to know nothing about rule ranges, transition order,
 floors, anchors or which flows must be reset first, and a `Capture` trait with
 one implementation is shallow because it adds a name without removing anything
-a caller must understand (PHIL-1).
+a caller must understand (ENG-1).
 
 ---
 
@@ -1590,7 +1590,7 @@ mode: the more specific `local` would otherwise out-match the reserved `throw`.
 One that contains a reserved prefix is fine; the longer `throw` wins. Where the
 same destination could be planned both ways, not proxying wins.
 
-This split is PHIL-1 applied to a table. The reference implementations reach
+This split is ENG-1 applied to a table. The reference implementations reach
 the same shape by other means: `AndroidTProxyShell/tproxy.sh:980-1012` orders
 mechanism before policy by chain position, and
 `box4magisk/box/scripts/net.inotify:15-22` inserts local addresses as a separate
@@ -2517,7 +2517,7 @@ living in two places — the template and the daemon — with no mechanism
 keeping them equal, so it needs a validator to confirm the template still says
 what the data plane believes. Injection makes the question unrepresentable
 instead: there is one writer, and the template that could disagree does not exist
-(PHIL-2, PHIL-4). Transparency is served by `run/sing-box.<gen>.json` being a
+(ENG-2, ENG-4). Transparency is served by `run/sing-box.<gen>.json` being a
 readable file the user can inspect at any time (§28.1).
 
 Only these keys may appear in the injected JSON: `type`, `tag`, `listen`,
@@ -2626,9 +2626,9 @@ MUST NOT join tokens across a comment: `1/* note */2` is invalid, never `12`.
 At most 8 MiB, and a complete official configuration satisfying:
 
 - `inbounds` absent or an empty array, since the two tproxy inbounds are injected by fluxd alone;
-- no tag equal to either injected inbound's tag, `flux-in-v4` or `flux-in-v6`. Only those two are reserved: the mechanism needs its inbounds to be unambiguous and nothing wider. An earlier draft reserved the whole `flux-` prefix, which let a provider naming a node `flux-hk` invalidate the entire generated configuration — external data deciding whether the user's proxy runs (PHIL-1);
+- no tag equal to either injected inbound's tag, `flux-in-v4` or `flux-in-v6`. Only those two are reserved: the mechanism needs its inbounds to be unambiguous and nothing wider. An earlier draft reserved the whole `flux-` prefix, which let a provider naming a node `flux-hk` invalidate the entire generated configuration — external data deciding whether the user's proxy runs (ENG-1);
 - Flux MUST NOT overwrite the user's `dns`, `outbounds`, `route`, `log` or `experimental`. Node filling/appending is specified in §28.2. If `experimental.cache_file.enabled` is true and its `path` is absent or empty, the generated runtime configuration supplies an absolute path under `run/cache/`; this is the only additional completion of an engine output path. An explicit non-empty path retains its native meaning. The source template is never rewritten;
-- the Android consequences of a user's own outbound `routing_mark` or `bind_interface` are the user's to own. Flux warns in `status` and does not build a large, brittle policy validator (PHIL-6).
+- the Android consequences of a user's own outbound `routing_mark` or `bind_interface` are the user's to own. Flux warns in `status` and does not build a large, brittle policy validator (ENG-7).
 
 The shipped default template carries the official direct outbound and a `final`,
 no inbound, **and MUST carry the `sniff` and `hijack-dns` route rules of
@@ -2713,7 +2713,7 @@ An invalid hot candidate **keeps the current `Active` generation** and attaches 
 
 The interface is the operation and its guarantees, not a second copy of Rust
 struct fields. Exact signatures live in the source files named below; changing
-a field there must not leave a contradictory pseudo-definition here (PHIL-4).
+a field there must not leave a contradictory pseudo-definition here (ENG-4).
 
 | Module | Input and ownership | Guarantee visible to its caller |
 |---|---|---|
@@ -2754,7 +2754,7 @@ loop.
 **The response schema is specified once, in §24.1**, and is not repeated here.
 An earlier draft carried an abbreviated copy in this section; it drifted, naming
 a `counts` object where the implementation has `policy`, and omitting fields
-added later. A schema with two homes acquires two meanings (PHIL-4), and the one
+added later. A schema with two homes acquires two meanings (ENG-4), and the one
 in a section about the *transport* is the copy nobody updates.
 
 What belongs here is the transport property that §24.1 cannot state: the
@@ -3085,7 +3085,7 @@ once, and the next write rotates it. Existing bounded diagnostic records remain
 bounded. Logger failure is reported through stderr and never changes packet
 admission. New settings take effect with the accepted configuration candidate.
 
-These are user trade-offs, not mechanism parameters (PHIL-1). Listener
+These are user trade-offs, not mechanism parameters (ENG-1). Listener
 addresses/ports, capacities, the rule priority and table, self-capture
 exclusions, activation ordering and failure guarantees remain internal. DNS, route, TLS, outbound and
 engine-log settings use native `template.json` fields without Flux aliases.
@@ -3367,7 +3367,7 @@ exec "$MODDIR/bin/fluxd" daemon
 
 The script starts one process and is gone. It does not loop, does not sleep and
 does not read an exit code: every one of those depends on the state of the
-running system, which is PHIL-7's test for what belongs in the binary.
+running system, which is ENG-9's test for what belongs in the binary.
 
 ### 13.2.2 The daemon supervises itself
 
@@ -3420,7 +3420,7 @@ opposite reason — the engine owns nothing and an orphan of it only contends fo
 ports; the reactor owns everything and *is* the instance.
 
 Why not the shell loop this section used to show. Its behaviour depended on the
-exit code and on time, so PHIL-7 already placed it in the binary; and it had a
+exit code and on time, so ENG-9 already placed it in the binary; and it had a
 defect the move fixes: it restarted on **every** non-zero exit, including "another
 instance is already running", so a second `service.sh` invocation looped
 forever at eight-second intervals against the instance that was working.
@@ -3530,7 +3530,7 @@ silently produce the same named package. A release uses the versioned artifact
 name and a clean source tree. Only a signed `v*` tag triggers the release
 workflow, which verifies that the tag with its `v` removed equals the workspace
 version. Released tags and artifact identities are immutable; a correction
-receives a new version. **No second version file is maintained** (PHIL-4).
+receives a new version. **No second version file is maintained** (ENG-4).
 
 `cargo xtask package` is the only packaging entry point, locally and in CI:
 
@@ -4309,7 +4309,7 @@ when an external service or authentication session has recovered.
   decision. It is not treated as an empty SSID.
 - When the SSID cannot be read, Flux MUST treat it as matching no list entry,
   MUST warn, and MUST NOT block activation. An unreadable SSID is a diagnosable
-  failure, not a reason to refuse to run (§23, PHIL-6).
+  failure, not a reason to refuse to run (§23, ENG-7).
 
 **What "does not activate" is.** A paused Flux does exactly what the module
 switch does when it is turned off (§26, `disable` row): take Flux out of the
