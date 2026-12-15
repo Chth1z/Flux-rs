@@ -3,10 +3,30 @@
 # follow the current stable SDK channel (development service, blueprint §13.5).
 set -eu
 
+sdk=${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}
+[ -n "$sdk" ] || { echo "ANDROID_HOME is not set: there is no Android SDK to resolve an NDK in" >&2; exit 1; }
+
+# A hosted runner carries the SDK's command-line tools without putting them on
+# PATH. Calling `sdkmanager` by its bare name is how every run of this script
+# ended, from the day it replaced a pinned action, with "sdkmanager: not found".
+sdkmanager=$(command -v sdkmanager || true)
+if [ -z "$sdkmanager" ]; then
+  for candidate in "$sdk"/cmdline-tools/latest/bin/sdkmanager "$sdk"/cmdline-tools/*/bin/sdkmanager; do
+    if [ -x "$candidate" ]; then
+      sdkmanager=$candidate
+      break
+    fi
+  done
+fi
+need_sdkmanager() {
+  [ -n "$sdkmanager" ] || { echo "sdkmanager is neither on PATH nor under $sdk/cmdline-tools" >&2; exit 1; }
+}
+
 if [ -n "${FLUX_NDK_REVISION:-}" ]; then
   package="ndk;$FLUX_NDK_REVISION"
 else
-  packages=$(sdkmanager --list --channel=0)
+  need_sdkmanager
+  packages=$("$sdkmanager" --list --channel=0)
   package=$(printf '%s\n' "$packages" | awk '
     /^Available Packages:/ { available = 1; next }
     /^[^[:space:]].*:/ { available = 0 }
@@ -14,9 +34,16 @@ else
     ' | sort -Vu | tail -n 1)
 fi
 [ -n "$package" ] || { echo "No stable NDK package in the official SDK channel" >&2; exit 1; }
-yes | sdkmanager --channel=0 "$package"
 revision=${package#ndk;}
-ndk_path="$ANDROID_HOME/ndk/$revision"
-test -x "$ndk_path/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android31-clang"
+ndk_path="$sdk/ndk/$revision"
+clang="$ndk_path/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android31-clang"
+
+# A revision the image already carries needs no download, and a frozen one
+# then needs no sdkmanager at all.
+if [ ! -x "$clang" ]; then
+  need_sdkmanager
+  yes | "$sdkmanager" --channel=0 "$package"
+fi
+test -x "$clang"
 printf 'ndk-path=%s\n' "$ndk_path" >> "$GITHUB_OUTPUT"
 printf 'NDK: %s\n' "$revision"
