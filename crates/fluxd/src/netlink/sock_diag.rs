@@ -700,10 +700,18 @@ mod tests {
         let mut socket =
             RequestSocket::open_nonblocking(libc::NETLINK_SOCK_DIAG).expect("diag socket");
         let seq = socket.next_seq();
+        // SAFETY: geteuid has no preconditions.
+        let is_root = unsafe { libc::geteuid() } == 0;
         match socket.ack(destroy_request(diag.family, &diag.sockid, seq), seq) {
             Ok(()) => {}
             Err(error) if error.raw_os_error() == Some(libc::EOPNOTSUPP) => {
                 // inet_diag dump works; this kernel omitted SOCK_DESTROY (WSL).
+                return;
+            }
+            Err(error) if error.raw_os_error() == Some(libc::EPERM) && !is_root => {
+                // Kernels with CONFIG_INET_DIAG_DESTROY=y require CAP_NET_ADMIN;
+                // unprivileged CI cannot run SOCK_DESTROY, whereas EPERM as root
+                // remains fatal.
                 return;
             }
             Err(error) => panic!("SOCK_DESTROY: {error}"),

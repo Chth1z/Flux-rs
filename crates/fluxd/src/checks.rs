@@ -9,13 +9,15 @@
 //! effective config for the engine check, which lands in a fresh temp path
 //! and is removed before returning.
 
-use std::io;
+use std::io::{self, Read};
+use std::path::Path;
 
-use crate::configuration::{describe_flux_error, describe_selector_error};
+use crate::configuration::describe_flux_error;
+use flux_core::admission::UidRange;
 use flux_core::cidr::{Ipv4Cidr, Ipv6Cidr, PRIVATE_PREFIXES};
-use flux_core::config::{FluxConfig, ListMode};
+use flux_core::config::{ConfigError, FluxConfig, ListMode};
 use flux_core::engine_config::{self, EngineParams, MAX_ENGINE_CONFIG_BYTES};
-use flux_core::selector::{PackageIndex, SelectorError};
+use flux_core::selector::PackageIndex;
 
 use crate::engine::{self, EngineSpec};
 use crate::layout::{read_capped, Layout};
@@ -67,14 +69,108 @@ fn quick_check_inner(
             .warnings
             .extend(private_space_warning(flux, generated));
     }
-    if !spec.binary.exists() {
-        report.errors.push(format!(
-            "engine_binary_missing: {} does not exist",
-            spec.binary.display()
-        ));
+    if let Err((token, detail)) = check_engine_binary(&spec.binary) {
+        report.errors.push(format!("{token}: {detail}"));
     }
     check_kernel(&mut report);
     (report, generated)
+}
+
+/// Verifies the engine binary exists and, when it is an ELF image, that every
+/// `PT_LOAD` segment satisfies both `p_align >= page_size` and
+/// `(p_offset % page_size) == (p_vaddr % page_size)` for the running kernel's
+/// `sysconf(_SC_PAGESIZE)` (Decision 6A, blueprint §3.8).
+pub fn check_engine_binary(binary: &Path) -> Result<(), (String, String)> {
+    const INITIAL_READ: usize = 64 * 1024;
+    const MAX_HEADER_READ: usize = 4 * 1024 * 1024;
+
+    let mut file = match std::fs::File::open(binary) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return Err((
+                format!("engine_binary_missing:{}", binary.display()),
+                format!("{} does not exist", binary.display()),
+            ));
+        }
+        Err(error) => {
+            return Err((
+                "engine_binary_unreadable".to_string(),
+                format!("{}: {error}", binary.display()),
+            ));
+        }
+    };
+
+    let mut header = Vec::new();
+    if let Err(error) = file
+        .by_ref()
+        .take(INITIAL_READ as u64)
+        .read_to_end(&mut header)
+    {
+        return Err((
+            "engine_binary_unreadable".to_string(),
+            format!("{}: {error}", binary.display()),
+        ));
+    }
+    if header.starts_with(b"#!") {
+        return Ok(());
+    }
+    if !header.starts_with(b"\x7fELF") {
+        return Err((
+            "engine_binary_invalid".to_string(),
+            format!("{} is not an ELF64 executable", binary.display()),
+        ));
+    }
+
+    // If an unusual ELF places its program header table past 64 KiB, read up
+    // to its exact end (capped at 4 MiB) so `flux_core::elf` sees every PHDR.
+    if header.len() >= 64 && header[4] == 2 && header[5] == 1 {
+        let phoff = u64::from_le_bytes(header[0x20..0x28].try_into().expect("8 bytes"));
+        let phentsize = u64::from(u16::from_le_bytes([header[0x36], header[0x37]]));
+        let phnum = u64::from(u16::from_le_bytes([header[0x38], header[0x39]]));
+        if let Some(end) = phnum
+            .checked_mul(phentsize)
+            .and_then(|n| phoff.checked_add(n))
+        {
+            let needed = usize::try_from(end)
+                .unwrap_or(MAX_HEADER_READ)
+                .min(MAX_HEADER_READ);
+            if needed > header.len() {
+                let extra = (needed - header.len()) as u64;
+                if let Err(error) = file.take(extra).read_to_end(&mut header) {
+                    return Err((
+                        "engine_binary_unreadable".to_string(),
+                        format!("{}: {error}", binary.display()),
+                    ));
+                }
+            }
+        }
+    }
+
+    // SAFETY: sysconf has no preconditions.
+    let raw_page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+    let page_size = u64::try_from(raw_page_size).unwrap_or(0);
+    check_elf_for_page_size(&header, page_size, binary)
+}
+
+fn check_elf_for_page_size(
+    header: &[u8],
+    page_size: u64,
+    binary: &Path,
+) -> Result<(), (String, String)> {
+    match flux_core::elf::supports_page_size(header, page_size) {
+        Ok(true) => Ok(()),
+        Ok(false) => Err((
+            format!("unsupported_page_size:{page_size}"),
+            format!(
+                "{} ELF PT_LOAD alignment/congruence does not support {page_size}-byte pages",
+                binary.display()
+            ),
+        )),
+        Err(detail) => Err((
+            "engine_binary_invalid".to_string(),
+            format!("{}: {detail}", binary.display()),
+        )),
+    }
 }
 
 fn check_flux_toml(layout: &Layout, report: &mut CheckReport) -> Option<FluxConfig> {
@@ -87,17 +183,21 @@ fn check_flux_toml(layout: &Layout, report: &mut CheckReport) -> Option<FluxConf
             return None;
         }
     };
-    if config.apps_mode == flux_core::config::ListMode::Whitelist && config.apps.is_empty() {
-        report
-            .warnings
-            .push("flux.toml selects no apps: nothing will be proxied".to_string());
+    if !config.capture.wifi && !config.capture.cellular {
+        report.warnings.push(
+            "capture_all_off: [capture] wifi and cellular are both false; selected apps are never proxied"
+                .to_string(),
+        );
     }
-    check_selectors(&config, report);
+    match resolve_app_policy(&config) {
+        Ok((_ranges, warnings)) => report.warnings.extend(warnings),
+        Err((token, Some(detail))) => report.errors.push(format!("{token}: {detail}")),
+        Err((token, None)) => report.errors.push(token),
+    }
     Some(config)
 }
 
-/// Proves this kernel accepts the data plane, without leaving anything
-/// behind: the steering program is verified and dropped, never attached.
+/// Proves this kernel accepts the full data plane without mutating `init_net`.
 ///
 /// Without root nothing can be proven either way, so that is a warning — a
 /// development host must still be able to check a configuration.
@@ -109,110 +209,66 @@ fn check_kernel(report: &mut CheckReport) {
             .push("kernel_unchecked: the data plane can only be probed as root".to_string());
         return;
     }
-    if let Err(error) = crate::dataplane::Manager::probe() {
-        report
-            .errors
-            .push(format!("{}: {}", error.code, error.detail));
-    }
-}
-
-/// Resolves the selected apps against `packages.list`. An unknown package makes
-/// the candidate invalid (§11.3); shared UIDs remain a warning because the
-/// resulting UID is still deterministic.
-pub(crate) fn check_selectors(config: &FluxConfig, report: &mut CheckReport) {
-    if config.apps_mode == flux_core::config::ListMode::Whitelist && config.apps.is_empty() {
-        return;
-    }
-    let text = match crate::packages::read() {
-        Ok(text) => text,
-        Err(e) => {
-            report.errors.push(format!("packages_list_unreadable: {e}"));
-            return;
-        }
-    };
-    let index = PackageIndex::parse(&text);
-    // Every entry is diagnosed before the set is resolved: set resolution stops
-    // at the first bad selector without being able to say which one it was, and
-    // a list of twenty apps needs every offending line named at once.
-    let mut named_a_failure = false;
-    for selector in &config.apps {
-        match index.resolve(selector) {
-            Ok(selection) => {
-                if let Some(warning) = system_uid_warning(selector, selection.uid) {
-                    report.warnings.push(warning);
-                }
-                let shared = index.shared_with(selection.uid % 100_000);
-                if shared.len() > 1 {
-                    let effect = match config.apps_mode {
-                        flux_core::config::ListMode::Whitelist => "proxied together",
-                        flux_core::config::ListMode::Blacklist => "excluded together",
-                    };
-                    report.warnings.push(format!(
-                        "{} shares its UID with {}: they are {effect}",
-                        selector.canonical(),
-                        shared
-                            .iter()
-                            .copied()
-                            .filter(|&p| p != selector.package())
-                            .collect::<Vec<_>>()
-                            .join(", ")
-                    ));
-                }
-            }
-            Err(error) => {
-                named_a_failure = true;
-                report
-                    .errors
-                    .push(describe_selector_failure(selector, &error));
-            }
-        }
-    }
-    // Set-level resolution can still fail for a reason no single entry explains,
-    // the hard cap among them.
-    if let Err(error) = config.resolve_selected_uids(&index) {
-        if !named_a_failure {
+    match crate::dataplane::Manager::probe() {
+        Ok(probe) => report.warnings.extend(probe.warnings),
+        Err(error) => {
             report
                 .errors
-                .push(format!("flux.toml: {}", describe_flux_error(&error)));
+                .push(format!("{}: {}", error.code, error.detail));
         }
     }
 }
 
-/// One offending app entry, named, so the user knows which line to edit.
-pub(crate) fn describe_selector_failure(
-    selector: &flux_core::selector::AppSelector,
-    error: &SelectorError,
-) -> String {
-    format!(
-        "{}: {}",
-        selector.canonical(),
-        describe_selector_error(error)
-    )
+/// Resolved UID ranges plus non-fatal warnings, or a `(token, detail)` error.
+pub type AppPolicyResolution = Result<(Vec<UidRange>, Vec<String>), (String, Option<String>)>;
+
+/// Resolves `[apps]` into canonical kernel UID ranges and non-fatal warnings
+/// using `/data/system/packages.list` and active Android user IDs (Decisions
+/// 2A & 4A). Shared by `fluxd check` and the daemon reactor so both enforce
+/// identical multi-user and missing-package semantics.
+pub fn resolve_app_policy(flux: &FluxConfig) -> AppPolicyResolution {
+    if flux.apps_mode == ListMode::Whitelist && flux.apps.is_empty() {
+        return Ok((
+            Vec::new(),
+            vec!["flux.toml selects no apps: nothing will be proxied".to_string()],
+        ));
+    }
+    let text = crate::packages::read()
+        .map_err(|e| ("packages_list_unreadable".to_string(), Some(e.to_string())))?;
+    let active_users = crate::packages::active_users();
+    resolve_app_policy_from(flux, &text, &active_users)
 }
 
-/// What selecting a platform uid means, for the entries that are one.
-///
-/// Selecting one is the user's call — it is their device (§1.4) — but it is not
-/// the same act as selecting an app, so it is never silent.
-pub(crate) fn system_uid_warning(
-    selector: &flux_core::selector::AppSelector,
-    uid: u32,
-) -> Option<String> {
-    let app_id = uid % flux_core::selector::USER_ID_STRIDE;
-    if !flux_core::selector::is_system_app_id(app_id) {
-        return None;
+fn resolve_app_policy_from(
+    flux: &FluxConfig,
+    packages_text: &str,
+    active_users: &[u32],
+) -> AppPolicyResolution {
+    if flux.apps_mode == ListMode::Whitelist && flux.apps.is_empty() {
+        return Ok((
+            Vec::new(),
+            vec!["flux.toml selects no apps: nothing will be proxied".to_string()],
+        ));
     }
-    let consequence = if app_id == 1000 {
-        "Android's connectivity validation, DHCP and time sync run there, so the device \
-         reports no internet whenever the proxy cannot carry their traffic"
-    } else {
-        "platform services are not written to expect a proxy, and none of them has a UI to \
-         tell you when one is failing"
+    let index = PackageIndex::parse(packages_text);
+    let resolved = flux.resolve_apps(&index, active_users).map_err(|error| {
+        let token = match error {
+            ConfigError::NoSelectableApps => "selector_empty_after_resolve",
+            ConfigError::Selector(_) => "selector_invalid",
+            _ => "flux_config_invalid",
+        };
+        (token.to_string(), Some(describe_flux_error(&error)))
+    })?;
+    let effect = match flux.apps_mode {
+        ListMode::Whitelist => "proxied together",
+        ListMode::Blacklist => "excluded together",
     };
-    Some(format!(
-        "{} is uid {uid}, a platform uid rather than an app: {consequence}",
-        selector.canonical()
-    ))
+    let warnings = resolved
+        .warnings
+        .iter()
+        .map(|warning| warning.render(effect))
+        .collect();
+    Ok((resolved.ranges, warnings))
 }
 
 fn check_template_json(
@@ -281,7 +337,7 @@ fn check_template_json(
         }
         None => Vec::new(),
     };
-    let mut generated = match engine_config::generate_from_template(&user, &nodes) {
+    let generated = match engine_config::generate_from_template(&user, &nodes) {
         Ok(generated) => generated,
         Err(error) => {
             let token = match error {
@@ -295,6 +351,12 @@ fn check_template_json(
             return None;
         }
     };
+    for tag in &generated.empty_groups {
+        report.warnings.push(format!(
+            "region_empty:{tag}: no nodes matched regional group `{tag}`; pruned from parent selectors or bound to block"
+        ));
+    }
+    let mut generated = generated.value;
     engine_config::complete_cache_path(&mut generated, &layout.engine_cache().to_string_lossy());
 
     // The §9.1/§9.6 structural constraints, via the same builder the daemon
@@ -930,25 +992,147 @@ mod tests {
             .any(|warning| warning.contains("bind_interface")));
     }
 
-    /// Selecting a platform uid is allowed and never silent; uid 1000 gets the
-    /// consequence that actually bites, and an app uid gets nothing (§1.4).
+    fn minimal_elf64_load(offset: u64, vaddr: u64, align: u64) -> Vec<u8> {
+        let mut elf = vec![0u8; 64 + 56];
+        elf[0..4].copy_from_slice(b"\x7fELF");
+        elf[4] = 2; // ELFCLASS64
+        elf[5] = 1; // ELFDATA2LSB
+        elf[0x20..0x28].copy_from_slice(&64u64.to_le_bytes()); // e_phoff
+        elf[0x36..0x38].copy_from_slice(&56u16.to_le_bytes()); // e_phentsize
+        elf[0x38..0x3a].copy_from_slice(&1u16.to_le_bytes()); // e_phnum
+        let ph = &mut elf[64..120];
+        ph[0x00..0x04].copy_from_slice(&1u32.to_le_bytes()); // PT_LOAD
+        ph[0x08..0x10].copy_from_slice(&offset.to_le_bytes());
+        ph[0x10..0x18].copy_from_slice(&vaddr.to_le_bytes());
+        ph[0x30..0x38].copy_from_slice(&align.to_le_bytes());
+        elf
+    }
+
     #[test]
-    fn platform_uids_warn_and_app_uids_do_not() {
-        let selector = flux_core::selector::AppSelector::parse("0:android").unwrap();
-        let warning = system_uid_warning(&selector, 1000).expect("uid 1000 warns");
-        assert!(warning.contains("0:android"));
-        assert!(warning.contains("no internet"));
+    fn elf_page_size_check_enforces_alignment_and_congruence() {
+        let bin = Path::new("bin/sing-box");
+        let ok_16k = minimal_elf64_load(0x4000, 0x10000, 0x4000);
+        assert!(check_elf_for_page_size(&ok_16k, 4096, bin).is_ok());
+        assert!(check_elf_for_page_size(&ok_16k, 16384, bin).is_ok());
 
-        let shell = flux_core::selector::AppSelector::parse("0:com.android.shell").unwrap();
-        let warning = system_uid_warning(&shell, 2000).expect("uid 2000 warns");
-        assert!(warning.contains("platform uid"));
-        assert!(!warning.contains("no internet"));
+        let only_4k = minimal_elf64_load(0x1000, 0x1000, 0x1000);
+        assert!(check_elf_for_page_size(&only_4k, 4096, bin).is_ok());
+        let (tok, _) = check_elf_for_page_size(&only_4k, 16384, bin).unwrap_err();
+        assert_eq!(tok, "unsupported_page_size:16384");
 
-        // Another user's copy of a platform uid is still a platform uid.
-        assert!(system_uid_warning(&shell, 1_002_000).is_some());
+        // p_align == 16 KiB, but (p_offset % 16 KiB) != (p_vaddr % 16 KiB).
+        let bad_congruence = minimal_elf64_load(0x1000, 0x2000, 0x4000);
+        let (tok, _) = check_elf_for_page_size(&bad_congruence, 16384, bin).unwrap_err();
+        assert_eq!(tok, "unsupported_page_size:16384");
+    }
 
-        let app = flux_core::selector::AppSelector::parse("0:com.example.app").unwrap();
-        assert!(system_uid_warning(&app, 10_372).is_none());
-        assert!(system_uid_warning(&app, 1_010_372).is_none());
+    #[test]
+    fn resolve_app_policy_handles_2a_missing_packages_multi_user_and_platform_warnings() {
+        let pkgs = "\
+android 1000 0 /system/framework\n\
+com.android.shell 2000 0 /data/data/com.android.shell\n\
+com.google.android.captiveportallogin 10178 0 /data/user/0/com.google.android.captiveportallogin\n\
+com.example.alpha 10200 0 /data/user/0/com.example.alpha\n\
+com.example.beta 10200 0 /data/user/0/com.example.beta\n";
+
+        // Decision 2A blacklist: missing package emits non-fatal warning,
+        // range subtraction covers both user 0 and user 95 minus UID 10178 / 9510178.
+        let bl = FluxConfig::parse(
+            b"[apps]\nmode = \"blacklist\"\nlist = [\"com.google.android.captiveportallogin\", \"com.android.captiveportallogin\"]\n",
+        )
+        .unwrap();
+        let (ranges, warnings) = resolve_app_policy_from(&bl, pkgs, &[0, 95]).unwrap();
+        assert_eq!(
+            ranges,
+            vec![
+                UidRange {
+                    first: 10_000,
+                    last: 10_177
+                },
+                UidRange {
+                    first: 10_179,
+                    last: 19_999
+                },
+                UidRange {
+                    first: 9_510_000,
+                    last: 9_510_177
+                },
+                UidRange {
+                    first: 9_510_179,
+                    last: 9_519_999
+                },
+            ]
+        );
+        assert!(warnings
+            .iter()
+            .any(|w| w.starts_with("app_not_installed:com.android.captiveportallogin")));
+
+        // Decision 2A whitelist: all missing fails with selector_empty_after_resolve.
+        let wl_empty =
+            FluxConfig::parse(b"[apps]\nmode = \"whitelist\"\nlist = [\"com.does.not.exist\"]\n")
+                .unwrap();
+        let (tok, _) = resolve_app_policy_from(&wl_empty, pkgs, &[0]).unwrap_err();
+        assert_eq!(tok, "selector_empty_after_resolve");
+
+        // Whitelist with platform UID + shared UID + one missing package warns
+        // without rejecting the valid entries.
+        let wl_mixed = FluxConfig::parse(
+            b"[apps]\nmode = \"whitelist\"\nlist = [\"0:android\", \"0:com.android.shell\", \"0:com.example.alpha\", \"com.missing\"]\n",
+        )
+        .unwrap();
+        let (ranges, warnings) = resolve_app_policy_from(&wl_mixed, pkgs, &[0]).unwrap();
+        assert_eq!(
+            ranges,
+            vec![
+                UidRange::single(1000),
+                UidRange::single(2000),
+                UidRange::single(10_200),
+            ]
+        );
+        assert!(warnings.iter().any(|w| w.contains("no internet")));
+        assert!(warnings
+            .iter()
+            .any(|w| w.contains("platform uid") && w.contains("2000")));
+        assert!(warnings.iter().any(|w| w.contains("proxied together")));
+        assert!(warnings
+            .iter()
+            .any(|w| w.starts_with("app_not_installed:com.missing")));
+    }
+
+    #[test]
+    fn empty_regional_groups_emit_region_empty_warnings_without_direct_fallback() {
+        let layout = tmp_layout("region-empty");
+        std::fs::write(
+            layout.template_json(),
+            r#"{
+                "outbounds": [
+                    { "type": "direct", "tag": "DIRECT" },
+                    { "type": "selector", "tag": "PROXY", "outbounds": ["JP", "US"] },
+                    { "type": "urltest", "tag": "JP", "outbounds": [] },
+                    { "type": "urltest", "tag": "US", "outbounds": [] }
+                ]
+            }"#,
+        )
+        .unwrap();
+        let flux = FluxConfig::parse(
+            b"[nodes]\nsources = ['trojan://placeholder@example.invalid:443#JP-01']\n",
+        )
+        .unwrap();
+        let mut report = CheckReport::default();
+        let generated = check_template_json(&layout, Some(&flux), &mut report).unwrap();
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        assert!(
+            report
+                .warnings
+                .iter()
+                .any(|w| w.starts_with("region_empty:US:")),
+            "{:?}",
+            report.warnings
+        );
+        assert_eq!(
+            generated["outbounds"][1]["outbounds"],
+            serde_json::json!(["JP"])
+        );
+        std::fs::remove_dir_all(layout.root()).unwrap();
     }
 }

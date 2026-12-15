@@ -49,6 +49,7 @@ printf '%s\n' "$service_body" | grep -Eq '(^|[[:space:]])(while|sleep)([[:space:
 # There is no action.sh: the manager's own module toggle is the switch, and
 # fluxd reacts to it through inotify (C9).
 [ ! -e "$ROOT/module/action.sh" ] || fail 'action.sh is forbidden; the switch is the manager toggle'
+[ ! -e "$ROOT/module/advanced.toml" ] || fail 'module/advanced.toml was retired into single-file flux.toml'
 
 # Exercise selective extraction and the real Rust install operation.
 # Installation never arms capture and never starts an engine.
@@ -65,36 +66,45 @@ fi
 [ -x "$HOST_FLUXD" ] || fail "host fluxd is not executable: $HOST_FLUXD"
 
 ZIPFILE="$WORK/Flux-rs-host-test.zip"
+REPACKED_ZIP="$WORK/Flux-rs-repacked-test.zip"
 MODULES_ROOT="$WORK/installed-modules"
 mkdir -p "$MODULES_ROOT"
-python3 - "$ROOT" "$HOST_FLUXD" "$ZIPFILE" <<'PY'
+python3 - "$ROOT" "$HOST_FLUXD" "$ZIPFILE" "$REPACKED_ZIP" <<'PY'
 import pathlib
+import shutil
 import sys
 import zipfile
 
-root, binary, target = map(pathlib.Path, sys.argv[1:])
+root, binary, target, repacked = map(pathlib.Path, sys.argv[1:])
 with zipfile.ZipFile(target, "w") as archive:
+    archive.writestr("module.prop", "id=Flux-rs\nname=Flux-rs\nversion=host-test\n")
+    archive.writestr("skip_mount", "")
     for path in ("customize.sh", "service.sh", "uninstall.sh", "webroot/index.html"):
         archive.write(root / "module" / path, path)
     archive.write(binary, "bin/fluxd")
+    # An attempted engine invocation fails; install must not use it.
+    archive.writestr("bin/sing-box", "#!/bin/sh\nexit 97\n")
     for source, destination in (
         ("flux.toml", "default-flux.toml"),
-        ("advanced.toml", "default-advanced.toml"),
         ("template.json", "default-template.json"),
     ):
         archive.write(root / "module" / source, "etc/" + destination)
-    archive.writestr("module.prop", "id=Flux-rs\nname=Flux-rs\nversion=host-test\n")
     archive.writestr("build-info.toml", 'kind = "host lifecycle fixture"\n')
-    # An attempted engine invocation fails; install must not use it.
-    archive.writestr("bin/sing-box", "#!/bin/sh\nexit 97\n")
-    archive.writestr("skip_mount", "")
     # These belong to the ZIP only and must not become runtime prerequisites.
     archive.writestr("LICENSE", "host fixture licence\n")
     archive.writestr("THIRD_PARTY_NOTICES.md", "host fixture notices\n")
+    archive.writestr("licenses/sing-box-LICENSE", "host fixture engine licence\n")
     archive.writestr("licenses/DEPENDENCIES.md", "host fixture inventory\n")
-    # A repacked archive may carry anything. Only what the installer names is
-    # extracted; a kernel object in particular must never land on the device.
+    names = archive.namelist()
+    assert len(names) == 15, f"expected 15 allowlisted ZIP items, got {len(names)}: {names}"
+    assert "etc/default-advanced.toml" not in names
+
+# A repacked archive may carry anything. Only what the installer names is
+# extracted; a kernel object or retired default must never land on the device.
+shutil.copyfile(target, repacked)
+with zipfile.ZipFile(repacked, "a") as archive:
     archive.writestr("kmod/fluxrs-android13-5.15.ko", b"foreign payload\n")
+    archive.writestr("etc/default-advanced.toml", b"[log]\nretain = 9\n")
 PY
 
 # Stub only root-manager helpers. No unzip, installer, or filesystem writes
@@ -102,13 +112,15 @@ PY
 install_module() {
 	dest=$1
 	runtime=$2
+	mode=${3:-enabled}
+	archive=${4:-$ZIPFILE}
 	mkdir -p "$dest"
-	if [ "${3:-enabled}" = disabled ]; then
+	if [ "$mode" = disabled ]; then
 		: >"$dest/disable"
 	fi
 	cp "$ROOT/module/customize.sh" "$dest/customize.sh"
 
-	env FLUX_RUNTIME_ROOT="$runtime" FLUX_MODULES_ROOT="$MODULES_ROOT" MODPATH="$dest" ZIPFILE="$ZIPFILE" ARCH=arm64 MAGISK_VER=28.1 \
+	env FLUX_RUNTIME_ROOT="$runtime" FLUX_MODULES_ROOT="$MODULES_ROOT" MODPATH="$dest" ZIPFILE="$archive" ARCH=arm64 MAGISK_VER=28.1 \
 		sh -c '
 			ui_print() { :; }
 			abort() { echo "abort: $*" >&2; exit 1; }
@@ -135,35 +147,85 @@ install_module "$FRESH" "$FRESH_RUNTIME"
 [ ! -e "$FRESH_RUNTIME/disable" ] || fail 'the runtime root must not hold a second switch'
 [ -f "$FRESH_RUNTIME/config/flux.toml" ] || fail 'fresh install did not seed flux.toml'
 [ -f "$FRESH_RUNTIME/config/template.json" ] || fail 'fresh install did not seed template.json'
-[ -f "$FRESH_RUNTIME/config/advanced.toml" ] || fail 'fresh install did not seed advanced.toml'
+[ ! -e "$FRESH_RUNTIME/config/advanced.toml" ] || fail 'fresh install created retired advanced.toml'
+cmp "$ROOT/module/flux.toml" "$FRESH_RUNTIME/config/flux.toml" || fail 'flux.toml bootstrap bytes changed'
 cmp "$ROOT/module/template.json" "$FRESH_RUNTIME/config/template.json" || fail 'template bootstrap bytes changed'
 
+# Selective extraction ignores foreign repacked entries (kmod, retired defaults).
+install_module "$WORK/repacked" "$WORK/repacked-runtime" enabled "$REPACKED_ZIP"
+[ ! -e "$WORK/repacked-runtime/config/advanced.toml" ] || fail 'repacked default-advanced.toml landed in runtime'
+
 # An upgrade must never re-disable a module the user turned on, and must never
-# replace either authority file.
-printf '# user formatting\n[apps]\nmode="whitelist"\nlist=[]\n[nodes]\nsources=[]\n' >"$FRESH_RUNTIME/config/flux.toml"
+# replace either user-owned configuration file.
+printf '# user formatting\n[apps]\nmode="whitelist"\nlist=[]\n[nodes]\nsources=[]\n[log]\nretain=2\n' >"$FRESH_RUNTIME/config/flux.toml"
 echo '{ "user": "template" }' >"$FRESH_RUNTIME/config/template.json"
 cp "$FRESH_RUNTIME/config/flux.toml" "$WORK/expected-flux.toml"
-cp "$FRESH_RUNTIME/config/advanced.toml" "$WORK/expected-advanced.toml"
 UPGRADE="$WORK/upgrade"
 install_module "$UPGRADE" "$FRESH_RUNTIME"
 [ ! -e "$UPGRADE/disable" ] || fail 'upgrade must preserve the user switch, not force disable'
 cmp "$WORK/expected-flux.toml" "$FRESH_RUNTIME/config/flux.toml" || fail 'upgrade overwrote flux.toml'
-cmp "$WORK/expected-advanced.toml" "$FRESH_RUNTIME/config/advanced.toml" || fail 'upgrade overwrote advanced.toml'
+[ ! -e "$FRESH_RUNTIME/config/advanced.toml" ] || fail 'upgrade created retired advanced.toml'
+[ ! -e "$FRESH_RUNTIME/run/migrations" ] || fail 'already-unified config triggered a migration backup'
 [ "$(cat "$FRESH_RUNTIME/config/template.json")" = '{ "user": "template" }' ] || \
 	fail 'upgrade overwrote template.json'
+
+# Upgrading from a legacy dual-file flux.toml + advanced.toml installation folds
+# advanced tables into flux.toml, backs up both originals, and retires advanced.toml.
+DUAL_RUNTIME="$WORK/dual-runtime"
+mkdir -p "$DUAL_RUNTIME/config"
+cat >"$DUAL_RUNTIME/config/flux.toml" <<'EOF'
+[apps]
+mode = "blacklist"
+list = ["0:com.example.app"]
+
+[nodes]
+sources = []
+EOF
+cat >"$DUAL_RUNTIME/config/advanced.toml" <<'EOF'
+[nodes.fetch]
+interval = 3600
+timeout = 15
+
+[log]
+retain = 3
+EOF
+echo '{ "user": "dual-template" }' >"$DUAL_RUNTIME/config/template.json"
+cp "$DUAL_RUNTIME/config/flux.toml" "$WORK/seeded-dual-flux.toml"
+cp "$DUAL_RUNTIME/config/advanced.toml" "$WORK/seeded-advanced.toml"
+install_module "$WORK/dual-upgrade" "$DUAL_RUNTIME"
+[ ! -e "$WORK/dual-upgrade/disable" ] || fail 'dual-file upgrade forced disable'
+[ ! -e "$DUAL_RUNTIME/config/advanced.toml" ] || fail 'legacy advanced.toml was not retired from config/'
+[ -f "$DUAL_RUNTIME/run/migrations/flux.toml.original" ] || fail 'pre-merge flux.toml was not backed up'
+[ -f "$DUAL_RUNTIME/run/migrations/advanced.toml.original" ] || fail 'retired advanced.toml was not backed up'
+cmp "$WORK/seeded-dual-flux.toml" "$DUAL_RUNTIME/run/migrations/flux.toml.original" || \
+	fail 'flux.toml.original backup bytes mismatch'
+cmp "$WORK/seeded-advanced.toml" "$DUAL_RUNTIME/run/migrations/advanced.toml.original" || \
+	fail 'advanced.toml.original backup bytes mismatch'
+grep -q '0:com.example.app' "$DUAL_RUNTIME/config/flux.toml" || fail 'folded flux.toml lost app list'
+grep -q 'interval = 3600' "$DUAL_RUNTIME/config/flux.toml" || fail 'folded flux.toml missing nodes.fetch.interval'
+grep -q 'timeout = 15' "$DUAL_RUNTIME/config/flux.toml" || fail 'folded flux.toml missing nodes.fetch.timeout'
+grep -q 'retain = 3' "$DUAL_RUNTIME/config/flux.toml" || fail 'folded flux.toml missing log.retain'
+[ "$(cat "$DUAL_RUNTIME/config/template.json")" = '{ "user": "dual-template" }' ] || \
+	fail 'dual-file upgrade overwrote template.json'
+cp "$DUAL_RUNTIME/config/flux.toml" "$WORK/dual-folded-flux.toml"
+install_module "$WORK/dual-upgrade-retry" "$DUAL_RUNTIME"
+cmp "$WORK/dual-folded-flux.toml" "$DUAL_RUNTIME/config/flux.toml" || fail 'dual-file upgrade retry rewrote flux.toml'
+cmp "$WORK/seeded-advanced.toml" "$DUAL_RUNTIME/run/migrations/advanced.toml.original" || \
+	fail 'dual-file upgrade retry overwrote advanced.toml.original'
 
 # A marker already carried by the manager must survive its staging install.
 install_module "$WORK/disabled-upgrade" "$FRESH_RUNTIME" disabled
 [ -f "$WORK/disabled-upgrade/disable" ] || fail 'upgrade removed the manager disable marker'
 
-# A current config-only installation stays enabled; it receives its missing
-# template but no unsolicited optional advanced file.
+# A current config-only installation stays enabled and receives its missing
+# template without creating retired advanced.toml.
 CONFIG_ONLY="$WORK/config-only-runtime"
 mkdir -p "$CONFIG_ONLY/config"
 cp "$WORK/expected-flux.toml" "$CONFIG_ONLY/config/flux.toml"
 install_module "$WORK/config-only-module" "$CONFIG_ONLY"
 [ ! -e "$WORK/config-only-module/disable" ] || fail 'config-only upgrade was treated as fresh'
-[ ! -e "$CONFIG_ONLY/config/advanced.toml" ] || fail 'upgrade inserted optional advanced defaults'
+[ -f "$CONFIG_ONLY/config/template.json" ] || fail 'config-only upgrade did not seed missing template.json'
+[ ! -e "$CONFIG_ONLY/config/advanced.toml" ] || fail 'config-only upgrade created retired advanced.toml'
 cmp "$WORK/expected-flux.toml" "$CONFIG_ONLY/config/flux.toml" || fail 'config-only upgrade rewrote main'
 
 # A leftover runtime directory is not an installed configuration. Bootstrap it
@@ -174,7 +236,8 @@ echo retain >"$RESIDUE/run/unrelated"
 install_module "$WORK/residue-module" "$RESIDUE"
 [ -f "$WORK/residue-module/disable" ] || fail 'configuration-free residue was treated as an upgrade'
 [ "$(cat "$RESIDUE/run/unrelated")" = retain ] || fail 'installation cleared unrelated run data'
-[ -f "$RESIDUE/config/advanced.toml" ] || fail 'residue bootstrap omitted advanced defaults'
+[ -f "$RESIDUE/config/flux.toml" ] || fail 'residue bootstrap omitted flux.toml'
+[ ! -e "$RESIDUE/config/advanced.toml" ] || fail 'residue bootstrap created retired advanced.toml'
 
 # Invalid user input aborts without replacing it or seeding sibling files.
 INVALID="$WORK/invalid-runtime"
@@ -207,6 +270,7 @@ for switch in enabled disabled; do
 	install_module "$WORK/legacy-$switch-new" "$legacy_runtime"
 	grep -q 'whitelist' "$legacy_runtime/config/flux.toml" || fail 'old implicit whitelist was lost'
 	grep -q 'sources' "$legacy_runtime/config/flux.toml" || fail 'migration completion marker missing'
+	[ ! -e "$legacy_runtime/config/advanced.toml" ] || fail 'legacy migration created retired advanced.toml'
 	[ -f "$MODULES_ROOT/flux_rs/remove" ] || fail 'old Rust module not marked for retirement'
 	[ ! -e "$MODULES_ROOT/flux_rs/service.sh" ] || fail 'old Rust boot entry survives'
 	[ ! -e "$MODULES_ROOT/flux_rs/uninstall.sh" ] || fail 'old Rust shared-root deletion survives'

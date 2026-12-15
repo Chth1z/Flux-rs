@@ -41,8 +41,9 @@ mod platform {
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 
     use flux_core::admission::{
-        self, admits, Network, Observed, Op, Plan, Policy, Route, Uplink, Verdict, ANCHOR,
-        PUBLIC_V4, PUBLIC_V6, TCP,
+        self, admits, Family, Network, Observed, Op, Plan, Policy, PortRange, Prefix, Route, Rule,
+        UidRange, Uplink, Verdict, ANCHOR, ANSWER_METRIC, DNS_PORT, FLOOR_METRIC,
+        LOOKUP_RULE_PRIORITY, LOOKUP_TABLE, PUBLIC_V4, PUBLIC_V6, TABLE, TCP, UDP,
     };
     use flux_core::config::{CaptureConfig, ListMode};
     use flux_core::control_wire::{Counters, UplinkStatus};
@@ -85,6 +86,12 @@ mod platform {
         }
     }
 
+    /// Non-fatal diagnostics returned by [`Manager::probe`].
+    #[derive(Debug, Clone, Default, PartialEq, Eq)]
+    pub struct ProbeReport {
+        pub warnings: Vec<String>,
+    }
+
     /// What `status` reports about the data plane: a projection of the last
     /// reconciliation, never a second source of truth.
     #[derive(Debug, Clone)]
@@ -95,8 +102,10 @@ mod platform {
         /// The steering program is attached and the anchor exists, so
         /// capture routes hang on it.
         pub armed: bool,
-        /// Selected UIDs in the policy in force.
+        /// Selected UIDs covered by the active ranges in force.
         pub selected: u32,
+        /// Canonical kernel UID ranges in force.
+        pub uid_ranges: u32,
         /// Direction of the destination list in force.
         pub cidr_mode: ListMode,
         /// The user's IPv4 prefixes.
@@ -118,6 +127,7 @@ mod platform {
                 in_force: false,
                 armed: false,
                 selected: 0,
+                uid_ranges: 0,
                 cidr_mode: ListMode::Blacklist,
                 cidrs_v4: 0,
                 cidrs_v6: 0,
@@ -143,6 +153,7 @@ mod platform {
         /// What the last flow reset reported, if it reported anything.
         reset_note: Option<String>,
         status: DataplaneStatus,
+        capability_ok: bool,
         test_bypass: bool,
     }
 
@@ -162,6 +173,7 @@ mod platform {
                 classes: BTreeMap::new(),
                 reset_note: None,
                 status: DataplaneStatus::default(),
+                capability_ok: false,
                 // The daemon E2E exercises engine transactions without root.
                 // Release builds cannot enable this seam; the real lifecycle
                 // has its own root-only suite.
@@ -171,21 +183,40 @@ mod platform {
             })
         }
 
-        /// Proves this kernel accepts the data plane and changes nothing: the
-        /// maps are created and the steering program verified, then all of it
-        /// is dropped without ever being attached.
-        pub fn probe() -> Result<(), DataplaneError> {
-            Steer::load().map(drop)?;
-            if !["/dev/tun", "/dev/net/tun"]
-                .iter()
-                .any(|path| std::path::Path::new(path).exists())
-            {
-                return Err(DataplaneError::new(
-                    "anchor_unavailable",
-                    "neither /dev/tun nor /dev/net/tun exists; the kernel has no TUN/TAP driver",
-                ));
+        /// Proves this kernel accepts the full data plane without mutating the
+        /// host network namespace (Decisions 1A & B1+, blueprint §12 / §15):
+        ///
+        /// 1. Spawns a dedicated thread and calls `unshare(CLONE_NEWNET)` so
+        ///    BPF map creation, `BPF_PROG_TYPE_SK_LOOKUP` load and
+        ///    `BPF_LINK_CREATE(BPF_SK_LOOKUP)` attach, `/dev/tun` TAP anchor
+        ///    creation (`IFF_TAP | IFF_NO_PI` + `IFF_UP`, default MTU 1500),
+        ///    and rtnetlink `RTN_UNREACHABLE`/`RTN_LOCAL`/`FRA_UID_RANGE`+
+        ///    `FRA_IP_PROTO`+`FRA_DPORT_RANGE` writes all run in a disposable
+        ///    network namespace. If `unshare` is refused, falls back cleanly
+        ///    to unattached `Steer::load()` + `/dev/tun` openability with a
+        ///    non-fatal warning.
+        /// 2. Forks a minimal async-signal-safe child that opens a socket so
+        ///    the parent exercises cross-process `pidfd_open(2)` +
+        ///    `pidfd_getfd(2)` across distinct thread groups (actually hitting
+        ///    `security_ptrace_access_check()` / SELinux / KNOX LSM).
+        pub fn probe() -> Result<ProbeReport, DataplaneError> {
+            let mut report = probe_in_isolated_netns()?;
+            probe_pidfd_getfd_cross_process()?;
+            report.warnings.sort();
+            report.warnings.dedup();
+            Ok(report)
+        }
+
+        /// Runs [`Self::probe`] once per capability verification and caches
+        /// success (Decision 1A). Returns immediately in debug E2E test-bypass
+        /// mode. Failed probes are never cached so subsequent reloads retry.
+        pub fn ensure_capable(&mut self) -> Result<Vec<String>, DataplaneError> {
+            if self.test_bypass || self.capability_ok {
+                return Ok(Vec::new());
             }
-            Ok(())
+            let report = Self::probe()?;
+            self.capability_ok = true;
+            Ok(report.warnings)
         }
 
         pub fn event_fd(&self) -> RawFd {
@@ -198,17 +229,24 @@ mod platform {
 
         /// Puts `policy` in force and holds the kernel to it.
         ///
-        /// From this call until [`Self::withdraw`], a flow the policy sends
-        /// to the proxy is delivered to this device or has no route. An error
-        /// says what could not be done; it never means the policy was let
-        /// go. Every later network event reconciles against it again.
+        /// **Decision 1A cold-start guard:** If no policy was previously in
+        /// force (`!in_force`) and arming the steering program or TAP anchor
+        /// fails (hard incapability such as `bpf_denied` or
+        /// `anchor_unavailable`), no floor or policy rules are written and the
+        /// manager stays Direct (`in_force == false`).
+        ///
+        /// Once a policy is in force, every subsequent call until
+        /// [`Self::withdraw`] upholds C15 strictly: a flow the policy sends to
+        /// the proxy is delivered to this device or has no route, even across
+        /// transient anchor/network errors.
         pub fn enforce(&mut self, policy: &Policy) -> Result<(), DataplaneError> {
+            let cold_start = self.policy.is_none();
             self.policy = Some(policy.clone());
             if self.test_bypass {
                 self.project();
                 return Ok(());
             }
-            self.sync()
+            self.sync_with_cold_guard(cold_start)
         }
 
         /// Takes Flux out of the kernel: no rule, no route, no anchor and no
@@ -273,7 +311,7 @@ mod platform {
                 Err(error) => return Err(DataplaneError::io("rtnetlink_events", error)),
             };
             if changed && !self.test_bypass && self.policy.is_some() {
-                self.sync()?;
+                self.sync_with_cold_guard(false)?;
             }
             Ok(changed)
         }
@@ -305,22 +343,78 @@ mod platform {
             }
         }
 
-        /// Arms, reads the facts, then reconciles.
+        /// Arms, updates self-addresses in 3 atomic steps around FIB
+        /// reconciliation, and projects committed status:
         ///
-        /// Each step is attempted whatever became of the one before it, and
-        /// the first failure is what is reported. A steering program that
-        /// will not load, an anchor that will not open and a dump that cannot
-        /// be read each cost the capture routes they would have allowed. None
-        /// of them costs the floor: the plan is written with whatever anchor
-        /// there is and the facts last read, which before the first read are
-        /// "no network".
-        fn sync(&mut self) -> Result<(), DataplaneError> {
+        /// 1. **Add** any newly observed local addresses to `self_v4`/`self_v6`
+        ///    *before* `reconcile` writes routes naming them as `src`.
+        /// 2. **Reconcile** FIB routes and policy rules.
+        /// 3. **Prune** vanished addresses from `self_v4`/`self_v6` *after*
+        ///    `reconcile` succeeds, eliminating the SLAAC/handoff race where an
+        ///    old address could disappear from `self_addr` while an old route
+        ///    still references it.
+        ///
+        /// On `cold_start` (no policy previously in force), an `arm()` failure
+        /// aborts before writing any floor or rules (Decision 1A). Once in
+        /// force, runtime errors never weaken the C15 floor.
+        fn sync_with_cold_guard(&mut self, cold_start: bool) -> Result<(), DataplaneError> {
             let armed = self.arm();
-            let facts = self.refresh_facts();
+            if cold_start && armed.is_err() {
+                self.anchor = None;
+                self.steer = None;
+                self.policy = None;
+                self.network = Network::default();
+                self.project();
+                return armed;
+            }
+            if armed.is_ok() {
+                self.capability_ok = true;
+            }
+
+            let mut addr_res: Result<(), DataplaneError> = Ok(());
+            let mut observed_addresses: Option<Vec<IpAddr>> = None;
+            if self.steer.is_some() {
+                match self
+                    .rtnl
+                    .addresses()
+                    .map_err(|error| DataplaneError::io("address_dump", error))
+                {
+                    Ok(addresses) => {
+                        if let Some(steer) = self.steer.as_mut() {
+                            addr_res = steer
+                                .add_addresses(&addresses)
+                                .map_err(|error| DataplaneError::io("self_addresses", error));
+                        }
+                        observed_addresses = Some(addresses);
+                    }
+                    Err(error) => addr_res = Err(error),
+                }
+            }
+
+            let net_res = match self.read_network() {
+                Ok(network) => {
+                    self.network = network;
+                    Ok(())
+                }
+                Err(error) => Err(error),
+            };
+
             let anchor = self.anchor.as_ref().map(|anchor| anchor.ifindex);
             let written = self.reconcile(anchor);
+
+            let mut prune_res: Result<(), DataplaneError> = Ok(());
+            if written.is_ok() {
+                if let (Some(steer), Some(addresses)) =
+                    (self.steer.as_mut(), observed_addresses.as_deref())
+                {
+                    prune_res = steer
+                        .prune_addresses(addresses)
+                        .map_err(|error| DataplaneError::io("self_addresses", error));
+                }
+            }
+
             self.project();
-            armed.and(facts).and(written)
+            armed.and(addr_res).and(net_res).and(written).and(prune_res)
         }
 
         /// What must exist before a capture route may: the steering program,
@@ -341,22 +435,6 @@ mod platform {
                 self.anchor =
                     Some(Anchor::open().map_err(|error| DataplaneError::io("anchor", error))?);
             }
-            Ok(())
-        }
-
-        fn refresh_facts(&mut self) -> Result<(), DataplaneError> {
-            // Addresses first: the steering program must know an address
-            // before a route may name it as a source.
-            if let Some(steer) = self.steer.as_mut() {
-                let addresses = self
-                    .rtnl
-                    .addresses()
-                    .map_err(|error| DataplaneError::io("address_dump", error))?;
-                steer
-                    .set_addresses(&addresses)
-                    .map_err(|error| DataplaneError::io("self_addresses", error))?;
-            }
-            self.network = self.read_network()?;
             Ok(())
         }
 
@@ -535,7 +613,8 @@ mod platform {
                 } else {
                     self.steer.is_some() && self.anchor.is_some()
                 },
-                selected: policy.map_or(0, |policy| policy.uids.len() as u32),
+                selected: policy.map_or(0, Policy::selected_uid_count),
+                uid_ranges: policy.map_or(0, Policy::uid_range_count),
                 cidr_mode: policy.map_or(ListMode::Blacklist, |policy| policy.cidr_mode),
                 cidrs_v4: policy.map_or(0, |policy| policy.cidrs_v4.len() as u32),
                 cidrs_v6: policy.map_or(0, |policy| policy.cidrs_v6.len() as u32),
@@ -585,6 +664,13 @@ mod platform {
 
         pub fn network_for_test(&self) -> &Network {
             &self.network
+        }
+
+        pub fn self_addresses_for_test(&self) -> BTreeSet<IpAddr> {
+            self.steer
+                .as_ref()
+                .map(|steer| steer.known.clone())
+                .unwrap_or_default()
         }
 
         /// Registers sockets this process owns, for suites that stand in for
@@ -820,23 +906,35 @@ mod platform {
             })
         }
 
-        /// Makes the address maps hold exactly `addresses`. Additions come
-        /// first: an address missing from the map is the unsafe direction.
-        fn set_addresses(&mut self, addresses: &[IpAddr]) -> io::Result<()> {
+        /// Inserts any address in `addresses` that is not yet in `self_v4`/`self_v6`.
+        /// Must run *before* FIB reconciliation writes routes naming those addresses.
+        fn add_addresses(&mut self, addresses: &[IpAddr]) -> io::Result<()> {
+            for &address in addresses {
+                if self.known.contains(&address) {
+                    continue;
+                }
+                match address {
+                    IpAddr::V4(v4) => self.self4.update(&v4.octets(), &[1])?,
+                    IpAddr::V6(v6) => self.self6.update(&v6.octets(), &[1])?,
+                }
+                self.known.insert(address);
+            }
+            Ok(())
+        }
+
+        /// Removes addresses no longer in `addresses` from `self_v4`/`self_v6`.
+        /// Runs *after* FIB reconciliation succeeds so no live capture route
+        /// can ever point at an address absent from the map.
+        fn prune_addresses(&mut self, addresses: &[IpAddr]) -> io::Result<()> {
             let wanted: BTreeSet<IpAddr> = addresses.iter().copied().collect();
-            for address in wanted.difference(&self.known) {
+            let stale: Vec<IpAddr> = self.known.difference(&wanted).copied().collect();
+            for address in stale {
                 match address {
-                    IpAddr::V4(address) => self.self4.update(&address.octets(), &[1])?,
-                    IpAddr::V6(address) => self.self6.update(&address.octets(), &[1])?,
+                    IpAddr::V4(v4) => self.self4.delete(&v4.octets())?,
+                    IpAddr::V6(v6) => self.self6.delete(&v6.octets())?,
                 }
+                self.known.remove(&address);
             }
-            for address in self.known.difference(&wanted) {
-                match address {
-                    IpAddr::V4(address) => self.self4.delete(&address.octets())?,
-                    IpAddr::V6(address) => self.self6.delete(&address.octets())?,
-                }
-            }
-            self.known = wanted;
             Ok(())
         }
 
@@ -862,6 +960,331 @@ mod platform {
             }
             Ok(Counters::from_sums(&sums))
         }
+    }
+
+    /// Runs the BPF + TAP anchor + rtnetlink capability probe inside a private
+    /// thread network namespace (`unshare(CLONE_NEWNET)`), falling back cleanly
+    /// without mutating `init_net` when `unshare` is refused.
+    fn probe_in_isolated_netns() -> Result<ProbeReport, DataplaneError> {
+        let handle = std::thread::Builder::new()
+            .name("flux-probe".to_string())
+            .spawn(|| -> Result<ProbeReport, DataplaneError> {
+                // SAFETY: `unshare(CLONE_NEWNET)` detaches only this spawned
+                // thread's network namespace; the thread exits immediately on
+                // return, letting the kernel destroy the private netns.
+                if unsafe { libc::unshare(libc::CLONE_NEWNET) } == 0 {
+                    let _steer = Steer::start()?;
+                    let anchor = Anchor::open()
+                        .map_err(|error| DataplaneError::io("anchor_unavailable", error))?;
+                    let mut rtnl =
+                        Rtnl::open().map_err(|error| DataplaneError::io("rtnetlink", error))?;
+                    let floor = Route {
+                        table: TABLE,
+                        dst: Prefix::default_of(Family::V4),
+                        metric: FLOOR_METRIC,
+                        verdict: Verdict::Unreachable,
+                    };
+                    let capture = Route {
+                        table: TABLE,
+                        dst: Prefix::default_of(Family::V4),
+                        metric: ANSWER_METRIC,
+                        verdict: Verdict::Local {
+                            dev: anchor.ifindex,
+                            source: None,
+                        },
+                    };
+                    let rule = Rule {
+                        family: Family::V4,
+                        priority: LOOKUP_RULE_PRIORITY,
+                        table: LOOKUP_TABLE,
+                        uids: Some(UidRange::single(19_990)),
+                        transport: Some(UDP),
+                        dport: Some(PortRange::only(DNS_PORT)),
+                    };
+                    for op in [
+                        Op::PutRoute(floor),
+                        Op::PutRoute(capture),
+                        Op::AddRule(rule),
+                    ] {
+                        rtnl.apply(op)
+                            .map_err(|error| DataplaneError::io(op_name(&op), error))?;
+                    }
+                    // Best-effort dual-stack IPv6 FIB + fib6_rules probe; ignore
+                    // EAFNOSUPPORT on kernels built without IPv6.
+                    let floor_v6 = Route {
+                        table: TABLE,
+                        dst: Prefix::default_of(Family::V6),
+                        metric: FLOOR_METRIC,
+                        verdict: Verdict::Unreachable,
+                    };
+                    let capture_v6 = Route {
+                        table: TABLE,
+                        dst: Prefix::default_of(Family::V6),
+                        metric: ANSWER_METRIC,
+                        verdict: Verdict::Local {
+                            dev: anchor.ifindex,
+                            source: None,
+                        },
+                    };
+                    let rule_v6 = Rule {
+                        family: Family::V6,
+                        priority: LOOKUP_RULE_PRIORITY,
+                        table: LOOKUP_TABLE,
+                        uids: Some(UidRange::single(19_990)),
+                        transport: Some(UDP),
+                        dport: Some(PortRange::only(DNS_PORT)),
+                    };
+                    for op in [
+                        Op::PutRoute(floor_v6),
+                        Op::PutRoute(capture_v6),
+                        Op::AddRule(rule_v6),
+                    ] {
+                        match rtnl.apply(op) {
+                            Ok(()) => {}
+                            Err(error) if error.raw_os_error() == Some(libc::EAFNOSUPPORT) => {
+                                break;
+                            }
+                            Err(error) => {
+                                return Err(DataplaneError::io(op_name(&op), error));
+                            }
+                        }
+                    }
+                    return Ok(ProbeReport::default());
+                }
+
+                let unshare_err = io::Error::last_os_error();
+                let errno = unshare_err
+                    .raw_os_error()
+                    .map(errno_name)
+                    .unwrap_or_else(|| format!("{:?}", unshare_err.kind()));
+                Steer::load().map(drop)?;
+                probe_tun_device_openable()?;
+                Ok(ProbeReport {
+                    warnings: vec![format!(
+                        "probe_unshare_denied: unshare(CLONE_NEWNET) refused ({errno}); \
+                         skipped isolated attach, anchor ioctl, and policy-rule checks"
+                    )],
+                })
+            })
+            .map_err(|error| DataplaneError::io("probe_thread", error))?;
+
+        handle.join().unwrap_or_else(|_| {
+            Err(DataplaneError::new(
+                "probe_panic",
+                "isolated dataplane probe thread panicked",
+            ))
+        })
+    }
+
+    fn probe_tun_device_openable() -> Result<(), DataplaneError> {
+        let mut last_error: Option<io::Error> = None;
+        for path in ["/dev/tun", "/dev/net/tun"] {
+            match fs::OpenOptions::new().read(true).write(true).open(path) {
+                Ok(_) => return Ok(()),
+                Err(error) => last_error = Some(error),
+            }
+        }
+        match last_error {
+            Some(error) if error.kind() != io::ErrorKind::NotFound => {
+                Err(DataplaneError::io("anchor_unavailable", error))
+            }
+            _ => Err(DataplaneError::new(
+                "anchor_unavailable",
+                "neither /dev/tun nor /dev/net/tun exists; the kernel has no TUN/TAP driver",
+            )),
+        }
+    }
+
+    fn pipe_cloexec() -> io::Result<(OwnedFd, OwnedFd)> {
+        let mut fds = [0i32; 2];
+        // SAFETY: `fds` is a valid 2-element array for `pipe2`.
+        if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: both descriptors were just created by the kernel.
+        unsafe { Ok((OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1]))) }
+    }
+
+    struct ChildReaper {
+        pid: libc::pid_t,
+        reaped: bool,
+    }
+
+    impl ChildReaper {
+        fn wait(&mut self) {
+            if self.reaped {
+                return;
+            }
+            let mut status: libc::c_int = 0;
+            loop {
+                // SAFETY: `self.pid` is a child created by this process.
+                let rc = unsafe { libc::waitpid(self.pid, &mut status, 0) };
+                if rc >= 0 {
+                    self.reaped = true;
+                    return;
+                }
+                if io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
+                    self.reaped = true;
+                    return;
+                }
+            }
+        }
+    }
+
+    impl Drop for ChildReaper {
+        fn drop(&mut self) {
+            if !self.reaped {
+                // SAFETY: `self.pid` is still an unreaped child of this process.
+                unsafe {
+                    libc::kill(self.pid, libc::SIGKILL);
+                }
+                self.wait();
+            }
+        }
+    }
+
+    /// Exercises `pidfd_open(2)` + `pidfd_getfd(2)` across two distinct
+    /// processes so `same_thread_group()` is false and the kernel's
+    /// `security_ptrace_access_check()` / SELinux / OEM LSM hooks actually run.
+    ///
+    /// The forked child uses only async-signal-safe raw syscalls and `_exit`
+    /// (zero heap allocations or locks), so this is safe even in a
+    /// multi-threaded daemon.
+    fn probe_pidfd_getfd_cross_process() -> Result<(), DataplaneError> {
+        let (ready_read, ready_write) =
+            pipe_cloexec().map_err(|error| DataplaneError::io("pidfd_probe_pipe", error))?;
+        let (hold_read, hold_write) =
+            pipe_cloexec().map_err(|error| DataplaneError::io("pidfd_probe_pipe", error))?;
+
+        let rr = ready_read.as_raw_fd();
+        let rw = ready_write.as_raw_fd();
+        let hr = hold_read.as_raw_fd();
+        let hw = hold_write.as_raw_fd();
+
+        // SAFETY: the child branch performs only async-signal-safe syscalls
+        // (`close`, `socket`, `write`, `read`, `_exit`) and never returns into
+        // Rust destructors or the allocator.
+        let pid = unsafe { libc::fork() };
+        if pid < 0 {
+            return Err(DataplaneError::io(
+                "pidfd_probe_fork",
+                io::Error::last_os_error(),
+            ));
+        }
+        if pid == 0 {
+            // SAFETY: inside the freshly forked child; every call below is an
+            // async-signal-safe raw syscall ending in `_exit(0)`.
+            unsafe {
+                libc::close(rr);
+                libc::close(hw);
+                let sock = libc::socket(libc::AF_INET, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0);
+                let msg: i32 = if sock >= 0 {
+                    sock
+                } else {
+                    -io::Error::last_os_error()
+                        .raw_os_error()
+                        .unwrap_or(libc::EIO)
+                };
+                let bytes = msg.to_ne_bytes();
+                let mut written = 0usize;
+                while written < bytes.len() {
+                    let n =
+                        libc::write(rw, bytes[written..].as_ptr().cast(), bytes.len() - written);
+                    if n > 0 {
+                        written += n as usize;
+                    } else if n < 0
+                        && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted
+                    {
+                        continue;
+                    } else {
+                        break;
+                    }
+                }
+                let mut byte = 0u8;
+                loop {
+                    let n = libc::read(hr, (&mut byte as *mut u8).cast(), 1);
+                    if n < 0 && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    break;
+                }
+                if sock >= 0 {
+                    libc::close(sock);
+                }
+                libc::close(rw);
+                libc::close(hr);
+                libc::_exit(0);
+            }
+        }
+
+        // Parent: drop child-only pipe ends right away.
+        drop(ready_write);
+        drop(hold_read);
+        let mut reaper = ChildReaper { pid, reaped: false };
+
+        let mut buf = [0u8; 4];
+        let mut read_len = 0usize;
+        while read_len < buf.len() {
+            // SAFETY: valid fd and writable slice.
+            let n = unsafe {
+                libc::read(
+                    ready_read.as_raw_fd(),
+                    buf[read_len..].as_mut_ptr().cast(),
+                    buf.len() - read_len,
+                )
+            };
+            if n > 0 {
+                read_len += n as usize;
+            } else if n == 0 {
+                break;
+            } else {
+                let err = io::Error::last_os_error();
+                if err.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(DataplaneError::io("pidfd_probe_read", err));
+            }
+        }
+        if read_len != buf.len() {
+            return Err(DataplaneError::new(
+                "pidfd_probe_eof",
+                "cross-process pidfd_getfd probe child exited before reporting its socket fd",
+            ));
+        }
+        let child_fd = i32::from_ne_bytes(buf);
+        if child_fd < 0 {
+            return Err(DataplaneError::io(
+                "pidfd_probe_socket",
+                io::Error::from_raw_os_error(-child_fd),
+            ));
+        }
+
+        // SAFETY: `pid` is a live child held open by `hold_write`.
+        let raw_pidfd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0u32) };
+        if raw_pidfd < 0 {
+            return Err(DataplaneError::io("pidfd_open", io::Error::last_os_error()));
+        }
+        // SAFETY: kernel just returned a new owned pidfd.
+        let pidfd = unsafe { OwnedFd::from_raw_fd(raw_pidfd as RawFd) };
+
+        // SAFETY: `pidfd` refers to a distinct child process; exercises
+        // `security_ptrace_access_check()` / SELinux / OEM LSM.
+        let raw_dup = unsafe { libc::syscall(SYS_PIDFD_GETFD, pidfd.as_raw_fd(), child_fd, 0u32) };
+        if raw_dup < 0 {
+            return Err(DataplaneError::io(
+                "pidfd_getfd",
+                io::Error::last_os_error(),
+            ));
+        }
+        // SAFETY: kernel just returned a duplicated fd owned by this process.
+        let dup = unsafe { OwnedFd::from_raw_fd(raw_dup as RawFd) };
+        socket_inode(&dup).map_err(|error| DataplaneError::io("pidfd_getfd_stat", error))?;
+
+        drop(dup);
+        drop(pidfd);
+        drop(hold_write);
+        reaper.wait();
+        Ok(())
     }
 
     /// `pidfd_getfd(2)`. The number is the same on every architecture Flux
@@ -955,9 +1378,7 @@ mod platform {
     #[cfg(test)]
     mod tests {
         use super::*;
-        use flux_core::admission::{
-            Family, Prefix, Rule, UidRange, ANSWER_METRIC, FLOOR_METRIC, RULE_PRIORITY, TABLE,
-        };
+        use flux_core::admission::RULE_PRIORITY;
 
         #[test]
         fn only_writes_that_can_strand_a_flow_ask_for_a_reset() {

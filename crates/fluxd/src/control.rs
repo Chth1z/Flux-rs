@@ -13,6 +13,7 @@
 //! daemon calls [`ControlServer::bind`] strictly after taking the instance
 //! lock, and a rejected second instance exits without touching the path.
 
+use std::collections::BTreeMap;
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
@@ -20,6 +21,21 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use flux_core::control_wire::{self, Request, Response, MAX_REQUEST_BYTES};
+
+use crate::epoll::{Poller, Timer};
+use crate::logger::Logger;
+
+/// Per-connection idle/write deadline on the control socket.
+pub const CONTROL_TIMEOUT: Duration = Duration::from_secs(2);
+/// Bound a mutating request below the CLI's 30-second socket timeout. An
+/// engine transaction can exceed any small fixed budget; at this deadline the
+/// daemon returns an honest intermediate status instead of letting the client
+/// mistake a live daemon for a missing one.
+pub const CONTROL_CONVERGE_TIMEOUT: Duration = Duration::from_secs(20);
+/// Bound a `subscribe` request while a fetch + engine switch runs.
+pub const CONTROL_SUBSCRIBE_TIMEOUT: Duration = Duration::from_secs(120);
+/// Cap on simultaneous pending control clients.
+pub const MAX_CONTROL_CONNECTIONS: usize = 32;
 
 /// Upper bound for one response frame. Responses carry per-interface tables
 /// and counters and may legitimately exceed the request cap.
@@ -225,6 +241,386 @@ impl PendingControl {
             | Self::Writing { deadline, .. }
             | Self::Converging { deadline, .. }
             | Self::Subscribing { deadline, .. } => *deadline,
+        }
+    }
+}
+
+/// How the reactor answered a decoded control [`Request`].
+pub(crate) enum DispatchOutcome {
+    /// Reply immediately (or transition to `EPOLLOUT` on backpressure).
+    Reply {
+        response: Box<Response>,
+        stop_after: bool,
+    },
+    /// Hold the connection until the current engine/policy convergence closes.
+    WaitConverge,
+    /// Hold the connection until the subscription fetch + convergence closes.
+    WaitSubscribe,
+}
+
+/// Event yielded by [`ControlPool::on_event`].
+pub(crate) enum ControlEvent {
+    /// Connection stayed pending or closed cleanly.
+    None,
+    /// One valid request frame was decoded and awaits [`ControlPool::reply`].
+    Request { token: u64, request: Request },
+    /// A `stop` reply finished writing; the daemon should shut down.
+    StopCompleted,
+}
+
+struct PendingWrite {
+    conn: ControlConn,
+    response: Box<Response>,
+    deadline: Instant,
+    stop_after: bool,
+}
+
+/// Non-blocking epoll owner for the listening control socket, accepted peers
+/// and their shared expiry timer.
+pub(crate) struct ControlPool {
+    server: ControlServer,
+    timer: Timer,
+    conns: BTreeMap<u64, PendingControl>,
+    base_token: u64,
+    next_token: u64,
+}
+
+impl ControlPool {
+    /// Binds the control socket and creates its expiry timer.
+    pub fn bind(path: &Path, base_token: u64) -> io::Result<Self> {
+        let server = ControlServer::bind(path)?;
+        let timer = Timer::new()?;
+        Ok(Self {
+            server,
+            timer,
+            conns: BTreeMap::new(),
+            base_token,
+            next_token: base_token,
+        })
+    }
+
+    pub fn server_fd(&self) -> RawFd {
+        self.server.as_raw_fd()
+    }
+
+    pub fn timer_fd(&self) -> RawFd {
+        self.timer.as_raw_fd()
+    }
+
+    pub fn has_pending_writes(&self) -> bool {
+        self.conns
+            .values()
+            .any(|pending| matches!(pending, PendingControl::Writing { .. }))
+    }
+
+    /// Accepts all queued peers, enforcing `SO_PEERCRED` and the connection cap,
+    /// and attempts one immediate non-blocking read on each. Returns every
+    /// request that arrived immediately.
+    pub fn accept_ready(&mut self, poller: &Poller, logger: &mut Logger) -> Vec<(u64, Request)> {
+        let mut ready = Vec::new();
+        loop {
+            let conn = match self.server.accept() {
+                Ok(Some(conn)) => conn,
+                Ok(None) => break,
+                Err(e) => {
+                    logger.log(&format!("accept failed: {e}"));
+                    break;
+                }
+            };
+            if !conn.peer_allowed() {
+                // Closing without a reply IS the protocol answer to an
+                // unauthorised peer (§10.3).
+                continue;
+            }
+            if self.conns.len() >= MAX_CONTROL_CONNECTIONS {
+                logger.log("control connection cap reached; closing peer");
+                continue;
+            }
+            let token = self.next_token;
+            self.next_token = self
+                .next_token
+                .checked_add(1)
+                .filter(|next| *next >= self.base_token)
+                .unwrap_or(self.base_token);
+            if let Err(e) = poller.add(conn.as_raw_fd(), token) {
+                logger.log(&format!("cannot watch control connection: {e}"));
+                continue;
+            }
+            self.conns.insert(
+                token,
+                PendingControl::Reading {
+                    conn,
+                    deadline: Instant::now() + CONTROL_TIMEOUT,
+                },
+            );
+            // The client normally sends immediately after connect. Try once
+            // now; EAGAIN simply leaves the connection registered in epoll.
+            if let ControlEvent::Request { token, request } = self.on_event(token) {
+                ready.push((token, request));
+            }
+        }
+        self.rearm_timer();
+        ready
+    }
+
+    /// Advances one connection when epoll signals readiness on `token`.
+    pub fn on_event(&mut self, token: u64) -> ControlEvent {
+        let Some(pending) = self.conns.remove(&token) else {
+            return ControlEvent::None;
+        };
+        let event = match pending {
+            PendingControl::Reading { conn, deadline } => match conn.recv_request() {
+                Ok(request) => {
+                    // Keep the socket parked in `Reading` until `reply()` takes it.
+                    self.conns
+                        .insert(token, PendingControl::Reading { conn, deadline });
+                    ControlEvent::Request { token, request }
+                }
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    self.conns
+                        .insert(token, PendingControl::Reading { conn, deadline });
+                    ControlEvent::None
+                }
+                // Malformed or oversized request: close without a reply.
+                Err(_) => ControlEvent::None,
+            },
+            PendingControl::Writing {
+                conn,
+                response,
+                deadline,
+                stop_after,
+            } => match conn.send_response(&response) {
+                Ok(()) => {
+                    if stop_after {
+                        ControlEvent::StopCompleted
+                    } else {
+                        ControlEvent::None
+                    }
+                }
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    self.conns.insert(
+                        token,
+                        PendingControl::Writing {
+                            conn,
+                            response,
+                            deadline,
+                            stop_after,
+                        },
+                    );
+                    ControlEvent::None
+                }
+                Err(_) => {
+                    if stop_after {
+                        ControlEvent::StopCompleted
+                    } else {
+                        ControlEvent::None
+                    }
+                }
+            },
+            PendingControl::Converging { conn, deadline } => {
+                self.conns
+                    .insert(token, PendingControl::Converging { conn, deadline });
+                ControlEvent::None
+            }
+            PendingControl::Subscribing { conn, deadline } => {
+                self.conns
+                    .insert(token, PendingControl::Subscribing { conn, deadline });
+                ControlEvent::None
+            }
+        };
+        self.rearm_timer();
+        event
+    }
+
+    /// Completes a decoded request with a reply or parks it waiting on
+    /// convergence/subscription. Returns `true` when a `stop` reply finished.
+    pub fn reply(
+        &mut self,
+        token: u64,
+        outcome: DispatchOutcome,
+        poller: &Poller,
+        logger: &mut Logger,
+    ) -> bool {
+        let Some(PendingControl::Reading { conn, deadline }) = self.conns.remove(&token) else {
+            return false;
+        };
+        let stop_after = match outcome {
+            DispatchOutcome::WaitConverge => {
+                self.conns.insert(
+                    token,
+                    PendingControl::Converging {
+                        conn,
+                        deadline: Instant::now() + CONTROL_CONVERGE_TIMEOUT,
+                    },
+                );
+                false
+            }
+            DispatchOutcome::WaitSubscribe => {
+                self.conns.insert(
+                    token,
+                    PendingControl::Subscribing {
+                        conn,
+                        deadline: Instant::now() + CONTROL_SUBSCRIBE_TIMEOUT,
+                    },
+                );
+                false
+            }
+            DispatchOutcome::Reply {
+                response,
+                stop_after,
+            } => self.send_or_queue(
+                token,
+                PendingWrite {
+                    conn,
+                    response,
+                    deadline,
+                    stop_after,
+                },
+                poller,
+                logger,
+            ),
+        };
+        self.rearm_timer();
+        stop_after
+    }
+
+    /// Expires connections whose deadline elapsed, replying with an honest
+    /// intermediate status for converging/subscribing clients.
+    pub fn expire_timeouts<F>(
+        &mut self,
+        poller: &Poller,
+        logger: &mut Logger,
+        mut build_timeout_status: F,
+    ) where
+        F: FnMut(bool) -> Response,
+    {
+        self.timer.drain();
+        let now = Instant::now();
+        let expired: Vec<u64> = self
+            .conns
+            .iter()
+            .filter_map(|(token, pending)| (pending.deadline() <= now).then_some(*token))
+            .collect();
+        for token in expired {
+            let Some(pending) = self.conns.remove(&token) else {
+                continue;
+            };
+            let (conn, subscribing) = match pending {
+                PendingControl::Converging { conn, .. } => (conn, false),
+                PendingControl::Subscribing { conn, .. } => (conn, true),
+                _ => continue,
+            };
+            logger.log("control convergence response budget elapsed; returning current status");
+            let response = Box::new(build_timeout_status(subscribing));
+            let _ = self.send_or_queue(
+                token,
+                PendingWrite {
+                    conn,
+                    response,
+                    deadline: Instant::now() + CONTROL_TIMEOUT,
+                    stop_after: false,
+                },
+                poller,
+                logger,
+            );
+        }
+        self.rearm_timer();
+    }
+
+    /// Completes waiting `Converging` (`subscription == false`) or `Subscribing`
+    /// (`subscription == true`) peers with a freshly built response.
+    pub fn complete_waiting<F>(&mut self, subscription: bool, poller: &Poller, mut build: F)
+    where
+        F: FnMut() -> Response,
+    {
+        let tokens: Vec<u64> = self
+            .conns
+            .iter()
+            .filter_map(|(token, pending)| {
+                let matches = if subscription {
+                    matches!(pending, PendingControl::Subscribing { .. })
+                } else {
+                    matches!(pending, PendingControl::Converging { .. })
+                };
+                matches.then_some(*token)
+            })
+            .collect();
+        for token in tokens {
+            let Some(pending) = self.conns.remove(&token) else {
+                continue;
+            };
+            let (conn, deadline) = match pending {
+                PendingControl::Converging { conn, deadline }
+                | PendingControl::Subscribing { conn, deadline } => (conn, deadline),
+                _ => continue,
+            };
+            let response = Box::new(build());
+            if let Err(e) = conn.send_response(&response) {
+                if e.kind() == io::ErrorKind::WouldBlock
+                    && poller
+                        .mod_events(conn.as_raw_fd(), token, libc::EPOLLOUT as u32)
+                        .is_ok()
+                {
+                    self.conns.insert(
+                        token,
+                        PendingControl::Writing {
+                            conn,
+                            response,
+                            deadline,
+                            stop_after: false,
+                        },
+                    );
+                }
+            }
+        }
+        self.rearm_timer();
+    }
+
+    fn send_or_queue(
+        &mut self,
+        token: u64,
+        pending: PendingWrite,
+        poller: &Poller,
+        logger: &mut Logger,
+    ) -> bool {
+        let PendingWrite {
+            conn,
+            response,
+            deadline,
+            stop_after,
+        } = pending;
+        match conn.send_response(&response) {
+            Ok(()) => stop_after,
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                if let Err(watch_err) =
+                    poller.mod_events(conn.as_raw_fd(), token, libc::EPOLLOUT as u32)
+                {
+                    logger.log(&format!(
+                        "cannot watch writable control connection: {watch_err}"
+                    ));
+                    return stop_after;
+                }
+                self.conns.insert(
+                    token,
+                    PendingControl::Writing {
+                        conn,
+                        response,
+                        deadline,
+                        stop_after,
+                    },
+                );
+                false
+            }
+            Err(_) => stop_after,
+        }
+    }
+
+    fn rearm_timer(&self) {
+        match self.conns.values().map(PendingControl::deadline).min() {
+            Some(deadline) => self
+                .timer
+                .arm(deadline.saturating_duration_since(Instant::now())),
+            None => self.timer.disarm(),
         }
     }
 }

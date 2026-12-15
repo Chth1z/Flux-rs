@@ -43,6 +43,8 @@ mod control;
 #[cfg(any(target_os = "linux", target_os = "android"))]
 mod engine;
 #[cfg(any(target_os = "linux", target_os = "android"))]
+mod epoll;
+#[cfg(any(target_os = "linux", target_os = "android"))]
 mod install;
 #[cfg(any(target_os = "linux", target_os = "android"))]
 mod layout;
@@ -52,6 +54,8 @@ mod logger;
 mod netlink;
 #[cfg(any(target_os = "linux", target_os = "android"))]
 mod reactor;
+#[cfg(any(target_os = "linux", target_os = "android"))]
+mod ssid;
 #[cfg(any(target_os = "linux", target_os = "android"))]
 mod subscription;
 #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -203,9 +207,10 @@ fn dispatch(command: &str, rest: &[String]) -> ExitCode {
             _ => println!("engine:     not running"),
         }
         println!(
-            "policy:     apps {} ({} selected); cidr {} ({} v4, {} v6); {} self addresses",
+            "policy:     apps {} ({} selected, {} ranges); cidr {} ({} v4, {} v6); {} self addresses",
             response.policy.apps_mode.as_str(),
             response.policy.selected,
+            response.policy.uid_ranges,
             response.policy.cidr_mode.as_str(),
             response.policy.cidrs_v4,
             response.policy.cidrs_v6,
@@ -227,10 +232,9 @@ fn dispatch(command: &str, rest: &[String]) -> ExitCode {
         }
         let capture = response.capture;
         println!(
-            "capture:    wifi {}, cellular {}, hotspot {}",
+            "capture:    wifi {}, cellular {}",
             if capture.wifi { "on" } else { "off" },
-            if capture.cellular { "on" } else { "off" },
-            if capture.hotspot { "on" } else { "off" }
+            if capture.cellular { "on" } else { "off" }
         );
         for uplink in &response.uplinks {
             println!(

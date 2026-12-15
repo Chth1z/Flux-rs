@@ -99,11 +99,6 @@ fn install_locked(
     let old_main = optional(&layout.flux_toml(), MAX_CONFIG_BYTES)?;
     let old_advanced = optional(&layout.advanced_toml(), MAX_CONFIG_BYTES)?;
     let old_template = optional(&layout.template_json(), MAX_ENGINE_CONFIG_BYTES)?;
-    let input_advanced = if old_main.is_none() && old_template.is_none() && old_advanced.is_none() {
-        Some(required_default(defaults, "default-advanced.toml")?)
-    } else {
-        old_advanced.clone()
-    };
     let main = match &old_main {
         Some(bytes) => bytes.clone(),
         None => required_default(defaults, "default-flux.toml")?,
@@ -114,47 +109,47 @@ fn install_locked(
     };
     let prepared = flux_core::migration::prepare(
         &main,
-        input_advanced.as_deref(),
+        old_advanced.as_deref(),
         legacy_app_default && old_main.is_some(),
     )
     .map_err(|error| error.to_string())?;
-    let (main, advanced) = prepared
-        .map(|prepared| (prepared.main, prepared.advanced))
-        .unwrap_or((main, input_advanced));
-    let config =
-        crate::configuration::parse(layout, &main, advanced.as_deref()).map_err(|error| {
-            format!(
-                "installation candidate: {}",
-                crate::configuration::describe_flux_error(&error)
-            )
-        })?;
+    let (main, retire_advanced) = match prepared {
+        Some(prepared) => (prepared.main, prepared.retire_advanced),
+        None => (main, false),
+    };
+    let config = crate::configuration::parse(layout, &main).map_err(|error| {
+        format!(
+            "installation candidate: {}",
+            crate::configuration::describe_flux_error(&error)
+        )
+    })?;
 
-    // The complete TOML candidate is valid before any user-owned file changes.
-    // Back up every changed input before publishing either document. Existing
-    // original backups survive an interrupted advanced-first publication.
-    for (name, before, after) in [
-        ("flux.toml", old_main.as_deref(), Some(main.as_slice())),
-        (
-            "advanced.toml",
-            old_advanced.as_deref(),
-            advanced.as_deref(),
-        ),
-    ] {
-        if before != after {
-            if let Some(bytes) = before {
-                backup_once(layout, name, bytes)?;
-            }
+    // The complete single-file TOML candidate is valid before any user-owned
+    // file changes. Back up every modified or retired input first; existing
+    // original backups survive an interrupted upgrade retry.
+    if old_main.as_deref() != Some(main.as_slice()) {
+        if let Some(bytes) = old_main.as_deref() {
+            backup_once(layout, "flux.toml", bytes)?;
         }
     }
-    if advanced != old_advanced {
-        if let Some(bytes) = &advanced {
-            write_private_replace(&layout.advanced_toml(), bytes)
-                .map_err(|error| format!("publish advanced.toml: {error}"))?;
+    if retire_advanced {
+        if let Some(bytes) = old_advanced.as_deref() {
+            backup_once(layout, "advanced.toml", bytes)?;
         }
     }
     if old_main.as_deref() != Some(main.as_slice()) {
         write_private_replace(&layout.flux_toml(), &main)
             .map_err(|error| format!("publish flux.toml: {error}"))?;
+    }
+    if retire_advanced {
+        match fs::remove_file(layout.advanced_toml()) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(format!("retire advanced.toml: {error}")),
+        }
+        fs::File::open(layout.config_dir())
+            .and_then(|file| file.sync_all())
+            .map_err(|error| format!("sync config dir after retiring advanced.toml: {error}"))?;
     }
     if old_template.is_none() {
         write_private_replace(&layout.template_json(), &template)
@@ -325,11 +320,6 @@ mod tests {
             )
             .unwrap();
             fs::write(
-                defaults.join("default-advanced.toml"),
-                b"# advanced defaults\n",
-            )
-            .unwrap();
-            fs::write(
                 defaults.join("default-template.json"),
                 b"{ /* bootstrap */ }\n",
             )
@@ -353,13 +343,14 @@ mod tests {
     }
 
     #[test]
-    fn fresh_installs_reference_advanced_and_exact_template() {
+    fn fresh_installs_two_config_files_without_advanced_toml() {
         let f = Fixture::new();
         f.install().unwrap();
         assert_eq!(
-            fs::read(f.layout.advanced_toml()).unwrap(),
-            b"# advanced defaults\n"
+            fs::read(f.layout.flux_toml()).unwrap(),
+            b"[apps]\nmode = 'blacklist'\n[nodes]\nsources = []\n"
         );
+        assert!(!f.layout.advanced_toml().exists());
         assert_eq!(
             fs::read(f.layout.template_json()).unwrap(),
             b"{ /* bootstrap */ }\n"
@@ -382,7 +373,7 @@ mod tests {
     }
 
     #[test]
-    fn migration_preserves_old_mode_template_and_original_backups_on_retry() {
+    fn migration_folds_and_retires_advanced_and_is_idempotent_on_retry() {
         let f = Fixture::new();
         let main = b"# old config\n[nodes]\nlist=[]\n[subscription]\ninterval=0\n";
         let advanced = b"# user's log policy\n[log]\nretain=3\n";
@@ -391,9 +382,11 @@ mod tests {
         fs::write(f.layout.advanced_toml(), advanced).unwrap();
         fs::write(f.layout.template_json(), template).unwrap();
         f.install().unwrap();
+        assert!(!f.layout.advanced_toml().exists());
         let parsed = crate::configuration::load(&f.layout).unwrap();
         assert_eq!(parsed.apps_mode, flux_core::config::ListMode::Whitelist);
         assert_eq!(parsed.nodes.fetch.interval, 0);
+        assert_eq!(parsed.log.retain, 3);
         let backup = f.layout.run_dir().join("migrations");
         assert_eq!(fs::read(backup.join("flux.toml.original")).unwrap(), main);
         assert_eq!(
@@ -401,9 +394,11 @@ mod tests {
             advanced
         );
         let complete = fs::read(f.layout.flux_toml()).unwrap();
-        // Simulate advanced publication succeeding before main publication.
-        fs::write(f.layout.flux_toml(), main).unwrap();
+        // Simulate an interrupted upgrade where flux.toml was published before
+        // advanced.toml could be deleted.
+        fs::write(f.layout.advanced_toml(), advanced).unwrap();
         f.install().unwrap();
+        assert!(!f.layout.advanced_toml().exists());
         assert_eq!(fs::read(f.layout.flux_toml()).unwrap(), complete);
         assert_eq!(
             fs::read(backup.join("advanced.toml.original")).unwrap(),

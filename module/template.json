@@ -1,7 +1,7 @@
 // Flux-rs bootstrap configuration (blueprint §9.6, §27.2.3).
 //
 // This is the original Flux module's conf/template.json, unchanged except for
-// four forced differences, so both projects present users the same shape: five
+// five forced differences, so both projects present users the same shape: five
 // regional groups that the subscription fills, with PROXY as the menu over
 // them.
 //
@@ -19,15 +19,18 @@
 //     The shipped flux.toml lists fc00::/7 as direct, because ULA is private
 //     space, so a fakeip inside it would be sent direct and every IPv6 fakeip
 //     connection would fail silently. `fluxd check` rejects that overlap
-//     outright (blueprint D21, §9.0.1).
+//     outright (blueprint D21, §9.0.1);
+//   * "route.rule_set" points directly to official upstream SagerNet rule-set
+//     repositories rather than third-party proxy mirrors.
 //
 // The five regional groups ship empty, exactly as the original's do. Flux
 // fills each from the subscription by the same region keys (blueprint §28.2),
 // so a subscription update needs no manual merge. A group the provider has no
-// node for — say US on an Asia-only plan — becomes DIRECT, and is therefore
-// still selectable. Until there is at least one node, this file is a template
-// rather than a configuration: Flux refuses to start the engine and says so,
-// instead of handing sing-box a config it rejects outright.
+// node for — say US on an Asia-only plan — is pruned from parent menus such as
+// PROXY (and blocked if referenced directly), never silently turned into
+// DIRECT. Until there is at least one node, this file is a template rather
+// than a configuration: Flux refuses to start the engine and says so, instead
+// of handing sing-box a config it rejects outright.
 //
 // This file is yours. Replace it with any complete supported sing-box
 // configuration, then run `fluxd check`. Flux never rewrites it.
@@ -167,21 +170,21 @@
         "type": "remote",
         "tag": "proxy",
         "format": "binary",
-        "url": "https://ghfast.top/https://github.com/DustinWin/ruleset_geodata/releases/download/sing-box-ruleset/proxy.srs",
+        "url": "https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set/geosite-geolocation-!cn.srs",
         "update_interval": "1d"
       },
       {
         "type": "remote",
         "tag": "cn",
         "format": "binary",
-        "url": "https://ghfast.top/https://github.com/DustinWin/ruleset_geodata/releases/download/sing-box-ruleset/cn.srs",
+        "url": "https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set/geosite-cn.srs",
         "update_interval": "1d"
       },
       {
         "type": "remote",
         "tag": "cnip",
         "format": "binary",
-        "url": "https://ghfast.top/https://github.com/DustinWin/ruleset_geodata/releases/download/sing-box-ruleset/cnip.srs",
+        "url": "https://raw.githubusercontent.com/SagerNet/sing-geoip/rule-set/geoip-cn.srs",
         "update_interval": "1d"
       }
     ],

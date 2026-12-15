@@ -54,6 +54,9 @@ pub const MAX_ENGINE_CONFIG_BYTES: usize = 8 * 1024 * 1024;
 pub const INBOUND_TAG_V4: &str = "flux-in-v4";
 /// Tag of the injected IPv6 tproxy inbound.
 pub const INBOUND_TAG_V6: &str = "flux-in-v6";
+/// Tag of the internal fail-closed `block` outbound synthesized when an empty
+/// regional group must remain referenced in `outbounds` (C15).
+pub const EMPTY_GROUP_TAG: &str = "flux-empty-group";
 /// The only tags a user config may not use: the two the injected inbounds
 /// carry. An earlier draft reserved the whole `flux-` prefix, which let a
 /// provider naming a node `flux-hk` invalidate the entire generated config.
@@ -105,23 +108,41 @@ pub enum EngineConfigError {
     UnfilledGroups(Vec<String>),
 }
 
+/// Output of [`generate_from_template`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GeneratedConfig {
+    /// Complete sing-box JSON document ready for [`build_effective`].
+    pub value: Value,
+    /// Template regional groups that started empty and matched zero nodes.
+    /// Callers surface each as a `region_empty:<tag>` warning.
+    pub empty_groups: Vec<String>,
+}
+
 /// Generates the engine-owned configuration from a user-owned template.
 ///
-/// Exactly two mutations are permitted (§28.2): fill an empty selector/urltest
-/// group from the refined node tags, then append the refined outbound objects.
-/// `PROXY`, `GLOBAL` and `AUTO` receive every node; other groups receive nodes
-/// carrying that exact group name. Every other value is cloned unchanged.
+/// Only `outbounds` is modified (§28.2): empty selector/urltest groups are
+/// filled from refined node tags, refined outbound objects are appended, and
+/// empty regional groups that match zero nodes are handled fail-closed (C15):
 ///
-/// An empty group is fatal to the engine, so a group the subscription cannot
-/// fill becomes `DIRECT` — selectable, and visibly not a proxy. With no nodes
-/// at all there is nothing to build from and the whole candidate is refused as
-/// [`EngineConfigError::UnfilledGroups`]: a template is not a runnable
-/// configuration, and handing one to sing-box would only produce a crash loop
-/// (§28.2).
+/// * If a parent `selector`/`urltest` still keeps at least one non-direct
+///   member after removing the empty regional tags, those empty tags are
+///   pruned from the parent (and from its `"default"` if set).
+/// * Any empty regional group no longer referenced anywhere in the document
+///   or refined nodes is dropped from `outbounds`.
+/// * Any empty regional group still referenced (for example by a custom route
+///   rule or a parent selector that has no other proxy member) is filled with
+///   [`EMPTY_GROUP_TAG`], and a single `{"type": "block", "tag":
+///   "flux-empty-group"}` outbound is appended. An empty group NEVER falls
+///   back to `DIRECT`.
+///
+/// `PROXY`, `GLOBAL` and `AUTO` receive every node; other groups receive nodes
+/// carrying that exact group name. Every field outside `outbounds` is cloned
+/// unchanged. With no nodes at all and any empty group in the template, the
+/// candidate is refused as [`EngineConfigError::UnfilledGroups`].
 pub fn generate_from_template(
     template: &Value,
     nodes: &[RefinedNode],
-) -> Result<Value, EngineConfigError> {
+) -> Result<GeneratedConfig, EngineConfigError> {
     let template_object = template.as_object().ok_or(EngineConfigError::NotAnObject)?;
     template_object
         .get("outbounds")
@@ -144,55 +165,219 @@ pub fn generate_from_template(
         })
         .collect::<Result<Vec<_>, _>>()?;
 
+    if contains_exact_tag(template, EMPTY_GROUP_TAG)
+        || node_tags.iter().any(|tag| tag == EMPTY_GROUP_TAG)
+    {
+        return Err(EngineConfigError::ReservedTag(EMPTY_GROUP_TAG.to_string()));
+    }
+
     let mut generated = template.clone();
     let mut unfilled = Vec::new();
+    let mut empty_entries: Vec<(usize, String)> = Vec::new();
+    let direct_tags: Vec<String> = generated["outbounds"]
+        .as_array()
+        .expect("template outbounds was checked")
+        .iter()
+        .filter_map(|outbound| {
+            let object = outbound.as_object()?;
+            if object.get("type").and_then(Value::as_str) == Some("direct") {
+                object
+                    .get("tag")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+            } else {
+                None
+            }
+        })
+        .collect();
+
+    {
+        let outbounds = generated
+            .get_mut("outbounds")
+            .and_then(Value::as_array_mut)
+            .expect("template outbounds was checked");
+        for (idx, group) in outbounds.iter_mut().enumerate() {
+            let Some(object) = group.as_object_mut() else {
+                continue;
+            };
+            let kind = object.get("type").and_then(Value::as_str);
+            if !matches!(kind, Some("selector") | Some("urltest")) {
+                continue;
+            }
+            let Some(members) = object.get("outbounds").and_then(Value::as_array) else {
+                continue;
+            };
+            if !members.is_empty() {
+                continue;
+            }
+            let Some(group_tag) = object.get("tag").and_then(Value::as_str) else {
+                continue;
+            };
+            if nodes.is_empty() {
+                unfilled.push(group_tag.to_string());
+                continue;
+            }
+            let all_nodes = matches!(group_tag, "PROXY" | "GLOBAL" | "AUTO");
+            let filled: Vec<Value> = nodes
+                .iter()
+                .zip(node_tags.iter())
+                .filter(|(node, _)| all_nodes || node.groups.iter().any(|group| group == group_tag))
+                .map(|(_, node_tag)| Value::String(node_tag.clone()))
+                .collect();
+            if filled.is_empty() {
+                empty_entries.push((idx, group_tag.to_string()));
+            } else {
+                object.insert("outbounds".to_string(), Value::Array(filled));
+            }
+        }
+    }
+
+    if !unfilled.is_empty() {
+        return Err(EngineConfigError::UnfilledGroups(unfilled));
+    }
+
+    let empty_groups: Vec<String> = empty_entries.iter().map(|(_, tag)| tag.clone()).collect();
+
+    if !empty_entries.is_empty() {
+        let empty_indices: Vec<usize> = empty_entries.iter().map(|(idx, _)| *idx).collect();
+
+        // Pass 2: prune empty regional tags from parent selector/urltest
+        // outbounds whenever at least one non-direct member remains.
+        if let Some(outbounds) = generated.get_mut("outbounds").and_then(Value::as_array_mut) {
+            for (idx, group) in outbounds.iter_mut().enumerate() {
+                if empty_indices.contains(&idx) {
+                    continue;
+                }
+                let Some(object) = group.as_object_mut() else {
+                    continue;
+                };
+                let kind = object.get("type").and_then(Value::as_str);
+                if !matches!(kind, Some("selector") | Some("urltest")) {
+                    continue;
+                }
+                let Some(members) = object.get("outbounds").and_then(Value::as_array) else {
+                    continue;
+                };
+                let remaining: Vec<Value> = members
+                    .iter()
+                    .filter(|member| {
+                        member
+                            .as_str()
+                            .is_none_or(|tag| !empty_groups.iter().any(|e| e == tag))
+                    })
+                    .cloned()
+                    .collect();
+                let keeps_proxy_member = remaining.iter().any(|member| {
+                    member
+                        .as_str()
+                        .is_none_or(|tag| !direct_tags.iter().any(|d| d == tag))
+                });
+                if remaining.len() < members.len() && keeps_proxy_member {
+                    object.insert("outbounds".to_string(), Value::Array(remaining));
+                    if object
+                        .get("default")
+                        .and_then(Value::as_str)
+                        .is_some_and(|default| empty_groups.iter().any(|e| e == default))
+                    {
+                        object.remove("default");
+                    }
+                }
+            }
+        }
+
+        // Pass 3: keep empty groups that are still referenced anywhere outside
+        // the empty group entries themselves, filling them with an internal
+        // `block` outbound instead of `DIRECT`; drop unreferenced ones cleanly.
+        let mut retained = vec![false; empty_entries.len()];
+        for (pos, (_, tag)) in empty_entries.iter().enumerate() {
+            let referenced_elsewhere = generated
+                .as_object()
+                .expect("generated is object")
+                .iter()
+                .any(|(key, value)| {
+                    if key == "outbounds" {
+                        value.as_array().is_some_and(|items| {
+                            items.iter().enumerate().any(|(idx, item)| {
+                                !empty_indices.contains(&idx) && contains_string(item, tag)
+                            })
+                        })
+                    } else {
+                        contains_string(value, tag)
+                    }
+                })
+                || nodes
+                    .iter()
+                    .any(|node| contains_string(&node.outbound, tag));
+            retained[pos] = referenced_elsewhere;
+        }
+
+        let mut needs_block = false;
+        let mut drop_indices = Vec::new();
+        let outbounds = generated
+            .get_mut("outbounds")
+            .and_then(Value::as_array_mut)
+            .expect("template outbounds was checked");
+        for (pos, (idx, _)) in empty_entries.iter().enumerate() {
+            if retained[pos] {
+                if let Some(object) = outbounds[*idx].as_object_mut() {
+                    object.insert(
+                        "outbounds".to_string(),
+                        Value::Array(vec![Value::String(EMPTY_GROUP_TAG.to_string())]),
+                    );
+                    needs_block = true;
+                }
+            } else {
+                drop_indices.push(*idx);
+            }
+        }
+        if !drop_indices.is_empty() {
+            let mut idx = 0usize;
+            outbounds.retain(|_| {
+                let keep = !drop_indices.contains(&idx);
+                idx += 1;
+                keep
+            });
+        }
+        if needs_block {
+            outbounds.push(json!({
+                "type": "block",
+                "tag": EMPTY_GROUP_TAG,
+            }));
+        }
+    }
+
     let outbounds = generated
         .get_mut("outbounds")
         .and_then(Value::as_array_mut)
         .expect("template outbounds was checked");
-    for group in outbounds.iter_mut() {
-        let Some(object) = group.as_object_mut() else {
-            continue;
-        };
-        let kind = object.get("type").and_then(Value::as_str);
-        if !matches!(kind, Some("selector") | Some("urltest")) {
-            continue;
-        }
-        let Some(members) = object.get("outbounds").and_then(Value::as_array) else {
-            continue;
-        };
-        if !members.is_empty() {
-            continue;
-        }
-        let Some(group_tag) = object.get("tag").and_then(Value::as_str) else {
-            continue;
-        };
-        if nodes.is_empty() {
-            unfilled.push(group_tag.to_string());
-            continue;
-        }
-        let all_nodes = matches!(group_tag, "PROXY" | "GLOBAL" | "AUTO");
-        let mut filled: Vec<Value> = nodes
-            .iter()
-            .zip(node_tags.iter())
-            .filter(|(node, _)| all_nodes || node.groups.iter().any(|group| group == group_tag))
-            .map(|(_, node_tag)| Value::String(node_tag.clone()))
-            .collect();
-        if filled.is_empty() {
-            filled.push(Value::String(DIRECT_TAG.to_string()));
-        }
-        object.insert("outbounds".to_string(), Value::Array(filled));
-    }
-    if !unfilled.is_empty() {
-        return Err(EngineConfigError::UnfilledGroups(unfilled));
-    }
     outbounds.extend(nodes.iter().map(|node| node.outbound.clone()));
-    Ok(generated)
+    Ok(GeneratedConfig {
+        value: generated,
+        empty_groups,
+    })
 }
 
-/// The official direct outbound every supported template carries; what a group
-/// with no matching node falls back to.
-const DIRECT_TAG: &str = "DIRECT";
+fn contains_exact_tag(value: &Value, expected: &str) -> bool {
+    match value {
+        Value::Object(map) => {
+            if map.get("tag").and_then(Value::as_str) == Some(expected) {
+                return true;
+            }
+            map.values().any(|v| contains_exact_tag(v, expected))
+        }
+        Value::Array(items) => items.iter().any(|v| contains_exact_tag(v, expected)),
+        _ => false,
+    }
+}
+
+fn contains_string(value: &Value, expected: &str) -> bool {
+    match value {
+        Value::String(text) => text == expected,
+        Value::Object(map) => map.values().any(|v| contains_string(v, expected)),
+        Value::Array(items) => items.iter().any(|v| contains_string(v, expected)),
+        _ => false,
+    }
+}
 
 /// Node tags a generated configuration carries that no group selects.
 ///
@@ -522,6 +707,8 @@ mod tests {
         ];
 
         let generated = generate_from_template(&template, &nodes).expect("generation");
+        assert!(generated.empty_groups.is_empty());
+        let generated = generated.value;
         assert_eq!(
             generated["outbounds"][1]["outbounds"],
             json!(["Paris", "Tokyo"])
@@ -546,14 +733,15 @@ mod tests {
     }
 
     /// The shipped shape: `PROXY` as a written menu over empty regional
-    /// groups. A region the provider has no node for becomes `DIRECT`, because
-    /// the engine rejects an empty group outright.
+    /// groups. An unreferenced empty region is pruned from `PROXY` and dropped
+    /// from `outbounds` instead of falling back to `DIRECT` (C15).
     #[test]
-    fn a_region_without_nodes_becomes_direct() {
+    fn unreferenced_empty_region_is_pruned_and_reported_without_direct_fallback() {
         let template = json!({
             "outbounds": [
                 { "type": "direct", "tag": "DIRECT" },
-                { "type": "selector", "tag": "PROXY", "outbounds": ["JP", "US"] },
+                { "type": "selector", "tag": "PROXY", "outbounds": ["HK", "JP", "US"], "default": "HK" },
+                { "type": "selector", "tag": "HK", "outbounds": [] },
                 { "type": "selector", "tag": "JP", "outbounds": [] },
                 { "type": "selector", "tag": "US", "outbounds": [] }
             ]
@@ -564,14 +752,88 @@ mod tests {
         }];
 
         let generated = generate_from_template(&template, &nodes).expect("generation");
-        assert_eq!(generated["outbounds"][1], template["outbounds"][1]);
-        assert_eq!(generated["outbounds"][2]["outbounds"], json!(["Tokyo"]));
-        assert_eq!(generated["outbounds"][3]["outbounds"], json!(["DIRECT"]));
-        assert_eq!(generated["outbounds"].as_array().unwrap().len(), 5);
+        assert_eq!(generated.empty_groups, ["HK", "US"]);
+        let outbounds = generated.value["outbounds"].as_array().unwrap();
+        assert_eq!(outbounds.len(), 4);
+        assert_eq!(outbounds[1]["outbounds"], json!(["JP"]));
+        assert!(outbounds[1].get("default").is_none());
+        assert_eq!(outbounds[2]["tag"], "JP");
+        assert_eq!(outbounds[2]["outbounds"], json!(["Tokyo"]));
+        assert_eq!(outbounds[3]["tag"], "Tokyo");
+        assert!(build_effective(&generated.value, &params()).is_ok());
 
-        let mut restored = generated;
+        let mut restored = generated.value;
         restored["outbounds"] = template["outbounds"].clone();
         assert_eq!(restored, template);
+    }
+
+    /// When a custom route rule references an empty region, or when every
+    /// regional group in `PROXY` is empty, retained empty groups fail closed
+    /// through an internal `block` outbound — never `DIRECT`.
+    #[test]
+    fn retained_empty_regions_fail_closed_through_internal_block_outbound() {
+        // Case 1: custom route rule references empty `US`.
+        let routed_template = json!({
+            "outbounds": [
+                { "type": "direct", "tag": "DIRECT" },
+                { "type": "selector", "tag": "PROXY", "outbounds": ["JP", "US"] },
+                { "type": "selector", "tag": "JP", "outbounds": [] },
+                { "type": "selector", "tag": "US", "outbounds": [] }
+            ],
+            "route": {
+                "rules": [{ "domain_suffix": ["example.com"], "outbound": "US" }],
+                "final": "PROXY"
+            }
+        });
+        let jp_node = vec![RefinedNode {
+            outbound: json!({ "type": "trojan", "tag": "Tokyo", "server": "example" }),
+            groups: vec!["JP".to_string()],
+        }];
+        let generated = generate_from_template(&routed_template, &jp_node).expect("generation");
+        assert_eq!(generated.empty_groups, ["US"]);
+        let outbounds = generated.value["outbounds"].as_array().unwrap();
+        assert_eq!(outbounds[1]["outbounds"], json!(["JP"]));
+        assert_eq!(outbounds[3]["tag"], "US");
+        assert_eq!(outbounds[3]["outbounds"], json!([EMPTY_GROUP_TAG]));
+        assert!(outbounds
+            .iter()
+            .any(|o| o["type"] == "block" && o["tag"] == EMPTY_GROUP_TAG));
+        assert!(unreferenced_node_tags(&generated.value).is_empty());
+        assert!(build_effective(&generated.value, &params()).is_ok());
+
+        // Case 2: subscription has only Europe nodes, so every shipped region
+        // group is empty; `PROXY` must not silently become `["DIRECT"]`.
+        let eu_template = json!({
+            "outbounds": [
+                { "type": "direct", "tag": "DIRECT" },
+                { "type": "selector", "tag": "PROXY", "outbounds": ["HK", "US", "DIRECT"] },
+                { "type": "selector", "tag": "HK", "outbounds": [] },
+                { "type": "selector", "tag": "US", "outbounds": [] }
+            ]
+        });
+        let eu_node = vec![RefinedNode {
+            outbound: json!({ "type": "trojan", "tag": "Paris", "server": "example" }),
+            groups: vec!["EU".to_string()],
+        }];
+        let generated = generate_from_template(&eu_template, &eu_node).expect("generation");
+        assert_eq!(generated.empty_groups, ["HK", "US"]);
+        let outbounds = generated.value["outbounds"].as_array().unwrap();
+        assert_eq!(outbounds[1]["outbounds"], json!(["HK", "US", "DIRECT"]));
+        assert_eq!(outbounds[2]["outbounds"], json!([EMPTY_GROUP_TAG]));
+        assert_eq!(outbounds[3]["outbounds"], json!([EMPTY_GROUP_TAG]));
+        assert_eq!(unreferenced_node_tags(&generated.value), ["Paris"]);
+        assert!(build_effective(&generated.value, &params()).is_ok());
+    }
+
+    #[test]
+    fn empty_group_tag_is_reserved_in_templates_and_nodes() {
+        let template = json!({
+            "outbounds": [{ "type": "block", "tag": EMPTY_GROUP_TAG }]
+        });
+        assert_eq!(
+            generate_from_template(&template, &[]),
+            Err(EngineConfigError::ReservedTag(EMPTY_GROUP_TAG.to_string()))
+        );
     }
 
     /// A template is not a configuration: with no node to fill its groups the
@@ -602,7 +864,9 @@ mod tests {
                 { "type": "selector", "tag": "PROXY", "outbounds": ["mine"] }
             ]
         });
-        assert_eq!(generate_from_template(&template, &[]).unwrap(), template);
+        let generated = generate_from_template(&template, &[]).unwrap();
+        assert_eq!(generated.value, template);
+        assert!(generated.empty_groups.is_empty());
     }
 
     #[test]
@@ -637,7 +901,9 @@ mod tests {
             ],
             "route": { "final": "PROXY" }
         });
-        assert_eq!(generate_from_template(&template, &[]).unwrap(), template);
+        let generated = generate_from_template(&template, &[]).unwrap();
+        assert_eq!(generated.value, template);
+        assert!(generated.empty_groups.is_empty());
     }
 
     // Blueprint §15.2 test 3: user JSON forbids its own inbound; effective JSON

@@ -1,24 +1,23 @@
-//! App selector resolution: `"userId:packageName"` -> Android UID.
+//! App selector resolution: `"packageName"` / `"userId:packageName"` -> kernel UID ranges.
 //!
-//! Implements blueprint §1.1, §11.3 and D8/D9. Reads nothing itself; the caller
-//! hands in the contents of `/data/system/packages.list`.
+//! Implements blueprint §1.1, §11.3, D8/D9, and Decisions 2A/4A:
 //!
-//! Two rules that are structural, not stylistic:
-//!
-//! * `appId` 0 is never accepted. The engine runs as root, so refusing uid 0 is
-//!   what guarantees it can never appear in `uid_policy`, and therefore that no
-//!   self-exclusion logic is needed anywhere (blueprint §2.3, D9). Every other
-//!   uid `packages.list` names is the user's to select, including a system one;
-//!   blacklist mode still expands only `[APP_ID_MIN, APP_ID_MAX]`, so a system
-//!   uid can only ever enter by being written down (§1.4).
-//! * Resolution never goes through binder. `cmd package` would introduce a
-//!   `system_server` readiness dependency at boot; a plain file read plus
-//!   inotify does not (blueprint D8).
-//!
-//! Blueprint §15.2 test 1 lives at the bottom: `userId:package` canonical
-//! parse, uid 0 rejection, shared-UID listing, and the hard cap.
+//! * **Multi-user semantics (Decision 4A):** A bare `"packageName"` carries
+//!   [`UserScope::AllActive`] and applies to every active Android user (`0`,
+//!   Work Profile `10`, Private Space `11+`, Dual Apps `95`/`999`). An explicit
+//!   `"userId:packageName"` carries [`UserScope::One`] and applies only to that
+//!   user.
+//! * **Range-subtraction blacklist:** Blacklist mode starts from
+//!   `[u * 100000 + 10000 ..= u * 100000 + 19999]` for each active user `u` and
+//!   subtracts the excluded UIDs, yielding canonical [`UidRange`] intervals
+//!   directly instead of enumerating installed UIDs. That keeps kernel policy
+//!   rules minimal (`~4-32` per family), covers newly installed apps with zero
+//!   rule churn, and never sweeps system UIDs in.
+//! * **Root is unrepresentable (§2.3, D9):** `appId` 0 is always rejected.
+//! * **No Binder dependency (D8):** The caller hands in `/data/system/packages.list`
+//!   text and the active user IDs read from `/data/user_de/`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Lowest Android application UID (`FIRST_APPLICATION_UID`).
 pub const APP_ID_MIN: u32 = 10_000;
@@ -28,6 +27,113 @@ pub const APP_ID_MAX: u32 = 19_999;
 pub const USER_ID_STRIDE: u32 = 100_000;
 /// Highest accepted Android user id.
 pub const USER_ID_MAX: u32 = 999;
+
+/// An inclusive range of kernel UIDs (`first <= last`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct UidRange {
+    /// First UID in the range.
+    pub first: u32,
+    /// Last UID in the range.
+    pub last: u32,
+}
+
+impl UidRange {
+    /// A range covering exactly one UID.
+    pub const fn single(uid: u32) -> Self {
+        Self {
+            first: uid,
+            last: uid,
+        }
+    }
+
+    /// The third-party Android application range for `user_id`
+    /// (`[user_id * 100000 + 10000 ..= user_id * 100000 + 19999]`).
+    pub fn user_app_range(user_id: u32) -> Result<Self, SelectorError> {
+        if user_id > USER_ID_MAX {
+            return Err(SelectorError::UserIdOutOfRange(user_id));
+        }
+        let base = user_id * USER_ID_STRIDE;
+        Ok(Self {
+            first: base + APP_ID_MIN,
+            last: base + APP_ID_MAX,
+        })
+    }
+
+    /// Whether `uid` lies inside this inclusive range.
+    pub const fn contains(self, uid: u32) -> bool {
+        self.first <= uid && uid <= self.last
+    }
+
+    /// Number of UIDs covered by this range.
+    pub const fn len(self) -> u64 {
+        (self.last as u64) - (self.first as u64) + 1
+    }
+
+    /// Always `false` for valid inclusive ranges (`first <= last`).
+    pub const fn is_empty(self) -> bool {
+        self.first > self.last
+    }
+
+    /// Sorts and merges overlapping or adjacent valid ranges into a canonical
+    /// disjoint, non-adjacent ascending list.
+    pub fn normalize(ranges: impl IntoIterator<Item = UidRange>) -> Vec<UidRange> {
+        let mut sorted: Vec<UidRange> = ranges
+            .into_iter()
+            .filter(|range| range.first <= range.last)
+            .collect();
+        sorted.sort();
+        let mut merged: Vec<UidRange> = Vec::new();
+        for range in sorted {
+            match merged.last_mut() {
+                Some(last) if range.first <= last.last.saturating_add(1) => {
+                    last.last = last.last.max(range.last);
+                }
+                _ => merged.push(range),
+            }
+        }
+        merged
+    }
+
+    /// Subtracts every UID in `excluded` from `base`, returning canonical
+    /// disjoint, non-adjacent ascending ranges.
+    pub fn subtract(base: &[UidRange], excluded: &BTreeSet<u32>) -> Vec<UidRange> {
+        let normalized = Self::normalize(base.iter().copied());
+        if excluded.is_empty() {
+            return normalized;
+        }
+        let mut out = Vec::with_capacity(normalized.len());
+        for mut current in normalized {
+            let mut exhausted = false;
+            for &uid in excluded.range(current.first..=current.last) {
+                if uid > current.first {
+                    out.push(UidRange {
+                        first: current.first,
+                        last: uid - 1,
+                    });
+                }
+                if uid == current.last {
+                    exhausted = true;
+                    break;
+                }
+                current.first = uid + 1;
+            }
+            if !exhausted && current.first <= current.last {
+                out.push(current);
+            }
+        }
+        out
+    }
+}
+
+/// Which Android user(s) an [`AppSelector`] applies to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum UserScope {
+    /// Bare `packageName`: applies to every active Android user (`0`, Work
+    /// Profile, Private Space, Dual Apps).
+    AllActive,
+    /// Explicit `userId:packageName`: applies only to that specific user.
+    One(u32),
+}
 
 /// Why a selector could not be resolved.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -42,6 +148,7 @@ pub enum SelectorError {
     /// The package was absent from `packages.list`.
     UnknownPackage(String),
 }
+
 /// A resolved selection: one Android UID plus the inputs that produced it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Selection {
@@ -53,68 +160,158 @@ pub struct Selection {
     pub uid: u32,
 }
 
+/// A non-fatal diagnostic emitted while resolving `[apps]` against
+/// `packages.list` (Decision 2A).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SelectionWarning {
+    /// A listed package is not currently installed.
+    NotInstalled {
+        /// Canonical selector string (`pkg` or `u:pkg`).
+        selector: String,
+        /// Bare package name.
+        package: String,
+    },
+    /// A listed selector resolved to a platform UID outside `[10000, 19999]`.
+    SystemUid {
+        /// Canonical selector string.
+        selector: String,
+        /// Representative composed UID.
+        uid: u32,
+        /// Base Android app id (`uid % 100000`).
+        app_id: u32,
+    },
+    /// A listed selector shares its `appId` with other installed packages.
+    SharedUid {
+        /// Canonical selector string.
+        selector: String,
+        /// Other packages sharing the same `appId`, sorted.
+        others: Vec<String>,
+    },
+}
+
+impl SelectionWarning {
+    /// Renders a stable human-readable warning line shared by `check` and
+    /// `status` (`mode_effect` is `"proxied together"` or `"excluded together"`).
+    pub fn render(&self, mode_effect: &str) -> String {
+        match self {
+            Self::NotInstalled { selector, package } => {
+                format!("app_not_installed:{package} ({selector} is not installed)")
+            }
+            Self::SystemUid {
+                selector,
+                uid,
+                app_id,
+            } => {
+                let consequence = if *app_id == 1000 {
+                    "Android's connectivity validation, DHCP and time sync run there, so the device \
+                     reports no internet whenever the proxy cannot carry their traffic"
+                } else {
+                    "platform services are not written to expect a proxy, and none of them has a UI to \
+                     tell you when one is failing"
+                };
+                format!("{selector} is uid {uid}, a platform uid rather than an app: {consequence}")
+            }
+            Self::SharedUid { selector, others } => format!(
+                "{selector} shares its UID with {}: they are {mode_effect}",
+                others.join(", ")
+            ),
+        }
+    }
+}
+
+/// The resolved kernel UID selection and diagnostics for one `[apps]` policy.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ResolvedApps {
+    /// Canonical, disjoint, non-adjacent kernel UID ranges. Guaranteed never
+    /// to contain UID 0.
+    pub ranges: Vec<UidRange>,
+    /// Active Android user IDs covered (sorted, always includes user 0).
+    pub users: Vec<u32>,
+    /// Non-fatal warnings (missing packages, platform UIDs, shared UIDs).
+    pub warnings: Vec<SelectionWarning>,
+}
+
+impl ResolvedApps {
+    /// Total number of kernel UIDs covered across [`Self::ranges`], saturating
+    /// at `u32::MAX`. Zero if and only if [`Self::ranges`] is empty.
+    pub fn selected_uid_count(&self) -> u32 {
+        let total: u64 = self.ranges.iter().map(|range| range.len()).sum();
+        u32::try_from(total).unwrap_or(u32::MAX)
+    }
+}
+
 /// A parsed selector before it is resolved against `packages.list`.
 ///
-/// Canonical form is `userId:packageName`; a bare `packageName` means user 0.
+/// Bare `packageName` targets [`UserScope::AllActive`]; explicit
+/// `userId:packageName` targets [`UserScope::One`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AppSelector {
-    user_id: u32,
+    scope: UserScope,
     package: String,
 }
 
 impl AppSelector {
-    /// Android user id, 0 for the primary user.
-    pub fn user_id(&self) -> u32 {
-        self.user_id
+    /// Which user(s) this selector targets.
+    pub fn scope(&self) -> UserScope {
+        self.scope
+    }
+
+    /// Explicit Android user id, or `None` when the selector targets all active
+    /// users.
+    pub fn user_id(&self) -> Option<u32> {
+        match self.scope {
+            UserScope::AllActive => None,
+            UserScope::One(user_id) => Some(user_id),
+        }
     }
 
     /// Package name, exactly as written.
     pub fn package(&self) -> &str {
         &self.package
     }
-    /// Parses `"userId:packageName"` or a bare `"packageName"` (user 0).
-    ///
-    /// The user id is validated here because it needs no package database; the
-    /// app id cannot be, since it comes from `packages.list`.
+
+    /// Parses `"userId:packageName"` (`UserScope::One`) or a bare
+    /// `"packageName"` (`UserScope::AllActive`).
     pub fn parse(text: &str) -> Result<Self, SelectorError> {
         let trimmed = text.trim();
         if trimmed.is_empty() {
             return Err(SelectorError::Malformed(text.to_string()));
         }
-        let (user_id, package) = match trimmed.split_once(':') {
+        let (scope, package) = match trimmed.split_once(':') {
             Some((user, package)) => {
                 let user_id: u32 = user
                     .parse()
                     .map_err(|_| SelectorError::Malformed(text.to_string()))?;
-                (user_id, package)
+                if user_id > USER_ID_MAX {
+                    return Err(SelectorError::UserIdOutOfRange(user_id));
+                }
+                (UserScope::One(user_id), package)
             }
-            None => (0, trimmed),
+            None => (UserScope::AllActive, trimmed),
         };
         if package.is_empty() || package.contains(':') {
             return Err(SelectorError::Malformed(text.to_string()));
         }
-        if user_id > USER_ID_MAX {
-            return Err(SelectorError::UserIdOutOfRange(user_id));
-        }
         Ok(Self {
-            user_id,
+            scope,
             package: package.to_string(),
         })
     }
 
-    /// The canonical `userId:packageName` rendering, used for de-duplication.
+    /// Canonical rendering (`packageName` for all active users, or
+    /// `userId:packageName` for an explicit user), used for de-duplication.
     pub fn canonical(&self) -> String {
-        format!("{}:{}", self.user_id, self.package)
+        match self.scope {
+            UserScope::AllActive => self.package.clone(),
+            UserScope::One(user_id) => format!("{user_id}:{}", self.package),
+        }
     }
 }
 
 /// Composes an Android UID from a user id and an app id.
 ///
-/// Refuses exactly two things: `appId` 0, because that is the engine's own uid
-/// and admitting it is what would open the capture loop (§2.3); and an `appId`
-/// at or beyond one user's stride, because the composed UID would then land in
-/// a different user. A system uid such as 1000 or 2000 composes normally — the
-/// caller warns about what selecting it means (§1.4).
+/// Refuses `appId` 0 (the engine's own uid, §2.3) and any `appId` at or beyond
+/// one user's stride.
 pub fn compose_uid(user_id: u32, app_id: u32) -> Result<u32, SelectorError> {
     if user_id > USER_ID_MAX {
         return Err(SelectorError::UserIdOutOfRange(user_id));
@@ -137,11 +334,6 @@ pub fn decompose_uid(uid: u32) -> (u32, u32) {
 }
 
 /// A parsed view of `/data/system/packages.list` (blueprint §11.3).
-///
-/// Maps package name to app id and app id to the set of packages that share it.
-/// Shared UIDs are common (a vendor's apps often share one), and selecting any
-/// package in a shared UID captures all of them, so the sharing set must be
-/// reported to the user.
 #[derive(Debug, Clone, Default)]
 pub struct PackageIndex {
     by_package: BTreeMap<String, u32>,
@@ -149,13 +341,7 @@ pub struct PackageIndex {
 }
 
 impl PackageIndex {
-    /// Parses the package database.
-    ///
-    /// Infallible by design (blueprint §10.2): a line without a package name and
-    /// a numeric uid in the first two whitespace-separated columns is skipped
-    /// rather than failing the whole parse, so one stray line cannot lock the
-    /// user out of every selection. The daemon decides what an empty index
-    /// means; this function only reports what it could read.
+    /// Parses the package database infallibly (blueprint §10.2).
     pub fn parse(text: &str) -> Self {
         let mut by_package = BTreeMap::new();
         let mut by_app_id: BTreeMap<u32, Vec<String>> = BTreeMap::new();
@@ -197,11 +383,6 @@ impl PackageIndex {
     }
 
     /// Every installed third-party application id, sorted and de-duplicated.
-    ///
-    /// Blacklist app mode expands this iterator into concrete UIDs, so it stays
-    /// inside `[APP_ID_MIN, APP_ID_MAX]`: "proxy everything except these apps"
-    /// must never sweep the platform's own uids in. A system uid enters the
-    /// policy only by being written down in whitelist mode (§1.4, §11.2.1).
     pub fn application_ids(&self) -> impl Iterator<Item = u32> + '_ {
         self.by_app_id
             .keys()
@@ -209,23 +390,52 @@ impl PackageIndex {
             .filter(|app_id| (APP_ID_MIN..=APP_ID_MAX).contains(app_id))
     }
 
-    /// Resolves a parsed selector to a concrete [`Selection`].
+    /// Resolves a parsed selector against `active_users` (sorted, non-empty
+    /// user IDs for [`UserScope::AllActive`]).
     ///
     /// Fails if the package is unknown or its app id is refused by
-    /// [`compose_uid`]; a shared UID is not an error, it is surfaced by
-    /// [`shared_with`].
-    ///
-    /// [`shared_with`]: PackageIndex::shared_with
-    pub fn resolve(&self, selector: &AppSelector) -> Result<Selection, SelectorError> {
+    /// [`compose_uid`].
+    pub fn resolve_for_users(
+        &self,
+        selector: &AppSelector,
+        active_users: &[u32],
+    ) -> Result<Vec<Selection>, SelectorError> {
         let app_id = self
             .app_id(&selector.package)
             .ok_or_else(|| SelectorError::UnknownPackage(selector.package.clone()))?;
-        let uid = compose_uid(selector.user_id, app_id)?;
-        Ok(Selection {
-            user_id: selector.user_id,
-            package: selector.package.clone(),
-            uid,
-        })
+        let target_users: Vec<u32> = match selector.scope {
+            UserScope::One(user_id) => vec![user_id],
+            UserScope::AllActive => {
+                let mut users: BTreeSet<u32> = active_users
+                    .iter()
+                    .copied()
+                    .filter(|&user_id| user_id <= USER_ID_MAX)
+                    .collect();
+                users.insert(0);
+                users.into_iter().collect()
+            }
+        };
+        target_users
+            .into_iter()
+            .map(|user_id| {
+                let uid = compose_uid(user_id, app_id)?;
+                Ok(Selection {
+                    user_id,
+                    package: selector.package.clone(),
+                    uid,
+                })
+            })
+            .collect()
+    }
+
+    /// Resolves a single-user selector (or primary-user view for a bare
+    /// selector) to one concrete [`Selection`].
+    pub fn resolve(&self, selector: &AppSelector) -> Result<Selection, SelectorError> {
+        let selections = self.resolve_for_users(selector, &[0])?;
+        Ok(selections
+            .into_iter()
+            .next()
+            .expect("resolve_for_users always produces at least one user"))
     }
 }
 
@@ -238,10 +448,9 @@ mod tests {
         assert_eq!(compose_uid(0, 10_000), Ok(10_000));
         assert_eq!(compose_uid(0, 19_999), Ok(19_999));
         assert_eq!(compose_uid(10, 10_123), Ok(1_010_123));
+        assert_eq!(compose_uid(95, 10_178), Ok(9_510_178));
     }
 
-    /// A system uid is the user's to select once they write it down; only uid 0
-    /// and an app id that would cross into another user are refused (§1.4).
     #[test]
     fn compose_accepts_system_uids_but_never_root_or_a_foreign_user() {
         assert_eq!(compose_uid(0, 1000), Ok(1000));
@@ -283,30 +492,23 @@ mod tests {
 
     #[test]
     fn root_can_never_be_composed() {
-        // The engine runs as uid 0. Blueprint §2.3 relies on this being
-        // unrepresentable rather than filtered.
         for user in [0u32, 1, 999] {
             assert!(compose_uid(user, 0).is_err());
         }
     }
 
-    // Blueprint §15.2 test 1: userId:package canonical parse, appId range
-    // rejection, shared UID listing, hard limits.
-
     #[test]
-    fn selector_parse_is_canonical() {
-        assert_eq!(
-            AppSelector::parse("0:com.example.browser").unwrap(),
-            AppSelector {
-                user_id: 0,
-                package: "com.example.browser".to_string()
-            }
-        );
-        // A bare package name means user 0.
+    fn selector_parse_distinguishes_all_active_from_explicit_user() {
+        let explicit = AppSelector::parse("0:com.example.browser").unwrap();
+        assert_eq!(explicit.scope(), UserScope::One(0));
+        assert_eq!(explicit.user_id(), Some(0));
+        assert_eq!(explicit.canonical(), "0:com.example.browser");
+
         let bare = AppSelector::parse("com.example.app").unwrap();
-        assert_eq!(bare.user_id, 0);
-        assert_eq!(bare.canonical(), "0:com.example.app");
-        // Whitespace is trimmed, so the canonical form is stable.
+        assert_eq!(bare.scope(), UserScope::AllActive);
+        assert_eq!(bare.user_id(), None);
+        assert_eq!(bare.canonical(), "com.example.app");
+
         assert_eq!(
             AppSelector::parse(" 10:com.x ").unwrap().canonical(),
             "10:com.x"
@@ -315,21 +517,71 @@ mod tests {
 
     #[test]
     fn selector_parse_rejects_garbage() {
-        assert!(matches!(
-            AppSelector::parse(""),
-            Err(SelectorError::Malformed(_))
-        ));
-        assert!(matches!(
-            AppSelector::parse("x:com.foo"),
-            Err(SelectorError::Malformed(_))
-        ));
-        assert!(matches!(
-            AppSelector::parse("0:"),
-            Err(SelectorError::Malformed(_))
-        ));
+        for bad in ["", "x:com.foo", "*:com.foo", "0:", "0:a:b"] {
+            assert!(
+                matches!(AppSelector::parse(bad), Err(SelectorError::Malformed(_))),
+                "{bad}"
+            );
+        }
         assert_eq!(
             AppSelector::parse("1000:com.foo"),
             Err(SelectorError::UserIdOutOfRange(1000))
+        );
+    }
+
+    #[test]
+    fn uid_range_subtract_splits_multi_user_intervals_cleanly() {
+        let base = vec![
+            UidRange::user_app_range(0).unwrap(),
+            UidRange::user_app_range(95).unwrap(),
+        ];
+        // Subtracting boundary UIDs, an interior UID, and UIDs outside base.
+        let excluded = BTreeSet::from([0, 1000, 10_000, 10_178, 19_999, 9_510_178, u32::MAX]);
+        assert_eq!(
+            UidRange::subtract(&base, &excluded),
+            vec![
+                UidRange {
+                    first: 10_001,
+                    last: 10_177
+                },
+                UidRange {
+                    first: 10_179,
+                    last: 19_998
+                },
+                UidRange {
+                    first: 9_510_000,
+                    last: 9_510_177
+                },
+                UidRange {
+                    first: 9_510_179,
+                    last: 9_519_999
+                },
+            ]
+        );
+        // Subtracting an entire singleton range removes it.
+        assert!(
+            UidRange::subtract(&[UidRange::single(10_500)], &BTreeSet::from([10_500])).is_empty()
+        );
+        // Adjacent and overlapping input ranges normalize first.
+        assert_eq!(
+            UidRange::normalize([
+                UidRange {
+                    first: 20,
+                    last: 30
+                },
+                UidRange {
+                    first: 10,
+                    last: 19
+                },
+                UidRange {
+                    first: 25,
+                    last: 35
+                },
+            ]),
+            vec![UidRange {
+                first: 10,
+                last: 35
+            }]
         );
     }
 
@@ -343,42 +595,37 @@ com.example.rootowned 0 0 /data/system default none 0
 ";
 
     #[test]
-    fn package_index_resolves_and_lists_shared_uids() {
+    fn package_index_resolves_bare_selectors_across_all_active_users() {
         let index = PackageIndex::parse(SAMPLE_PACKAGES);
-        assert_eq!(index.app_id("com.example.browser"), Some(10_231));
+        let bare = AppSelector::parse("com.example.browser").unwrap();
+        let all = index.resolve_for_users(&bare, &[0, 10, 95]).unwrap();
         assert_eq!(
-            index.application_ids().collect::<Vec<_>>(),
-            vec![10_231, 10_232, 10_500]
+            all.iter().map(|s| s.uid).collect::<Vec<_>>(),
+            vec![10_231, 1_010_231, 9_510_231]
         );
 
-        let selection = index
-            .resolve(&AppSelector::parse("0:com.example.browser").unwrap())
-            .unwrap();
-        assert_eq!(selection.uid, 10_231);
+        let one = AppSelector::parse("95:com.example.browser").unwrap();
+        let only_95 = index.resolve_for_users(&one, &[0, 10, 95]).unwrap();
+        assert_eq!(
+            only_95.iter().map(|s| s.uid).collect::<Vec<_>>(),
+            vec![9_510_231]
+        );
 
-        // Both vendor packages share app id 10500.
         assert_eq!(
             index.shared_with(10_500),
             vec!["com.vendor.first", "com.vendor.second"]
         );
-        // A non-shared id lists just itself.
-        assert_eq!(index.shared_with(10_231), vec!["com.example.browser"]);
-        // An unknown id lists nothing.
-        assert!(index.shared_with(12_345).is_empty());
     }
 
     #[test]
     fn package_index_resolves_a_system_package_and_refuses_root_and_unknown() {
         let index = PackageIndex::parse(SAMPLE_PACKAGES);
-        // `android` is uid 1000: selectable once written down, and flagged as a
-        // system uid so the caller can warn (§1.4).
         let selection = index
             .resolve(&AppSelector::parse("0:android").unwrap())
             .expect("a system package resolves");
         assert_eq!(selection.uid, 1000);
         assert!(is_system_app_id(selection.uid));
 
-        // Nothing running as root can be selected: that is the loop invariant.
         assert_eq!(
             index.resolve(&AppSelector::parse("0:com.example.rootowned").unwrap()),
             Err(SelectorError::AppIdOutOfRange(0))
@@ -386,17 +633,6 @@ com.example.rootowned 0 0 /data/system default none 0
         assert_eq!(
             index.resolve(&AppSelector::parse("0:com.absent").unwrap()),
             Err(SelectorError::UnknownPackage("com.absent".to_string()))
-        );
-    }
-
-    /// Blacklist mode must never sweep the platform in: `application_ids` stays
-    /// inside the app range even though a system package is in the file.
-    #[test]
-    fn blacklist_expansion_excludes_system_uids() {
-        let index = PackageIndex::parse(SAMPLE_PACKAGES);
-        assert_eq!(
-            index.application_ids().collect::<Vec<_>>(),
-            vec![10_231, 10_232, 10_500]
         );
     }
 }

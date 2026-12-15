@@ -9,9 +9,10 @@
 //! * The module ZIP is built from an explicit **allowlist**, never by excluding
 //!   paths from the working tree.
 //! * Two consecutive packaging runs must produce byte-identical archives.
-//! * Every `LOAD` segment of `fluxd` must have `p_align >= 0x4000` so the
-//!   module works on 16 KiB base-page devices; official sing-box alignment is
-//!   measured from the resolved official asset, which is never rebuilt.
+//! * Every `LOAD` segment of `fluxd` must satisfy 16 KiB base-page alignment
+//!   and `p_offset ≡ p_vaddr (mod 0x4000)` congruence; official sing-box
+//!   alignment and maximum supported page size are measured honestly from the
+//!   resolved official asset, which is never rebuilt.
 
 mod doc_check;
 mod elf;

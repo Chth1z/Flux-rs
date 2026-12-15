@@ -146,7 +146,8 @@ pub fn step(phase: Phase, stimulus: Stimulus) -> Option<Step> {
 
         (Disabled, Stimulus::EngineExited) => None,
         (Stopping, Stimulus::EngineExited) => stay(Disabled),
-        (Inactive | Paused, Stimulus::EngineExited) => to(phase, &[RestartEngine]),
+        (Paused, Stimulus::EngineExited) => stay(Paused),
+        (Inactive, Stimulus::EngineExited) => to(Inactive, &[RestartEngine]),
         // The policy stays where it is. Until an engine is back, what it
         // sends to the proxy is held.
         (Activating | Active, Stimulus::EngineExited) => to(Inactive, &[RestartEngine]),
@@ -302,6 +303,69 @@ impl Generations {
     /// The last committed generation, or 0.
     pub fn committed(self) -> u64 {
         self.committed
+    }
+}
+
+/// Decision 1A arming boundary: distinguishes bootstrap / capability-gate
+/// failures (fail-loud Direct) from armed runtime failures (C15 fail-closed).
+///
+/// Before the data plane has entered force for the current enabled session
+/// (`ever_armed == false`), every prerequisite must pass before writing any
+/// policy rule into the kernel. Once armed (`ever_armed == true`), C15 holds
+/// across engine crashes and bad reloads until `disable`, `stop` or `[ssid]`
+/// pause withdraws the policy and resets `ever_armed`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ArmGate {
+    /// Whether the data plane has already entered force in this enabled session.
+    pub ever_armed: bool,
+    /// `fluxd` is running in the root network namespace (PID 1 netns).
+    pub in_init_netns: bool,
+    /// `flux.toml` and app selection resolved cleanly into a policy.
+    pub policy_valid: bool,
+    /// The `sing-box` binary exists and passes the host page-size ELF check.
+    pub engine_binary_ready: bool,
+    /// A complete, non-empty engine configuration candidate was generated.
+    pub engine_candidate_ready: bool,
+    /// The kernel data-plane capability probe succeeded.
+    pub dataplane_capable: bool,
+}
+
+/// Decision returned by [`ArmGate::decide`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ArmDecision {
+    /// Enforce (or update) the resolved policy in the kernel data plane.
+    EnforcePolicy,
+    /// Hold the already-enforced C15 policy unchanged; do not withdraw.
+    HoldExistingPolicy,
+    /// Leave the kernel untouched (Direct) until all bootstrap prerequisites pass.
+    StayDirect,
+}
+
+impl ArmGate {
+    /// Evaluates whether the daemon should enforce a new policy, hold the
+    /// already-armed C15 floor, or stay Direct.
+    pub const fn decide(self) -> ArmDecision {
+        if self.ever_armed {
+            if self.in_init_netns && self.policy_valid {
+                ArmDecision::EnforcePolicy
+            } else {
+                ArmDecision::HoldExistingPolicy
+            }
+        } else if self.in_init_netns
+            && self.policy_valid
+            && self.engine_binary_ready
+            && self.engine_candidate_ready
+            && self.dataplane_capable
+        {
+            ArmDecision::EnforcePolicy
+        } else {
+            ArmDecision::StayDirect
+        }
+    }
+
+    /// Whether [`Self::decide`] permits enforcing the policy in the kernel.
+    pub const fn should_enforce(self) -> bool {
+        matches!(self.decide(), ArmDecision::EnforcePolicy)
     }
 }
 
@@ -524,6 +588,14 @@ mod tests {
             phase_of(Phase::Stopping, Stimulus::EngineExited),
             Phase::Disabled
         );
+        // An engine stopped by `[ssid]` pause must not be restarted on exit.
+        assert_eq!(
+            taken(Phase::Paused, Stimulus::EngineExited),
+            Step {
+                phase: Phase::Paused,
+                commands: &[],
+            }
+        );
         assert_eq!(
             commands_of(Phase::Inactive, Stimulus::EngineExited),
             [RestartEngine]
@@ -652,5 +724,73 @@ mod tests {
         assert_eq!(gens.allocate(), 2);
         gens.commit(2);
         assert_eq!(gens.committed(), 2);
+    }
+
+    #[test]
+    fn arm_gate_separates_bootstrap_direct_from_armed_c15() {
+        let ready = ArmGate {
+            ever_armed: false,
+            in_init_netns: true,
+            policy_valid: true,
+            engine_binary_ready: true,
+            engine_candidate_ready: true,
+            dataplane_capable: true,
+        };
+        assert_eq!(ready.decide(), ArmDecision::EnforcePolicy);
+        assert!(ready.should_enforce());
+
+        // Every bootstrap prerequisite blocks initial arming -> Direct.
+        for blocked in [
+            ArmGate {
+                in_init_netns: false,
+                ..ready
+            },
+            ArmGate {
+                policy_valid: false,
+                ..ready
+            },
+            ArmGate {
+                engine_binary_ready: false,
+                ..ready
+            },
+            ArmGate {
+                engine_candidate_ready: false,
+                ..ready
+            },
+            ArmGate {
+                dataplane_capable: false,
+                ..ready
+            },
+        ] {
+            assert_eq!(blocked.decide(), ArmDecision::StayDirect);
+            assert!(!blocked.should_enforce());
+        }
+
+        // Once armed, engine/capability regressions keep enforcing valid
+        // policy updates (C15), while an invalid policy holds the existing one.
+        let armed = ArmGate {
+            ever_armed: true,
+            engine_binary_ready: false,
+            engine_candidate_ready: false,
+            dataplane_capable: false,
+            ..ready
+        };
+        assert_eq!(armed.decide(), ArmDecision::EnforcePolicy);
+        assert_eq!(
+            ArmGate {
+                policy_valid: false,
+                ..armed
+            }
+            .decide(),
+            ArmDecision::HoldExistingPolicy
+        );
+        assert_eq!(
+            ArmGate {
+                in_init_netns: false,
+                ..armed
+            }
+            .decide(),
+            ArmDecision::HoldExistingPolicy
+        );
     }
 }

@@ -1,18 +1,23 @@
-//! Pure, install-only configuration migration (blueprint §13.2.3).
+//! Pure, install-only configuration migration (blueprint §13.2.3, Decision 4A).
 //!
-//! Preparation never performs I/O. The caller validates the complete candidate,
-//! backs up original bytes, then publishes advanced first and main last.
+//! Preparation never performs I/O. It migrates BOTH:
+//! * legacy pre-0.9.5 `[subscription]` / `[nodes] list` / `legacy_app_default`
+//!   files directly into the single unified `flux.toml`, and
+//! * rc.7/0.9.5 dual-file setups (`flux.toml` + `advanced.toml`) by folding
+//!   `advanced.toml`'s `[nodes.fetch]`, `[nodes.refine]`, `[nodes.groups]`, and
+//!   `[log]` tables cleanly into `flux.toml` and marking `advanced.toml` for
+//!   backup-and-retirement.
 
 use toml_edit::{DocumentMut, Item, Table};
 
-/// Documents prepared for publication. An absent advanced file stays absent
-/// when migration has no advanced settings to move.
+/// Document prepared for atomic publication into `config/flux.toml`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PreparedMigration {
-    /// New main configuration bytes, the completion marker.
+    /// New unified `flux.toml` bytes.
     pub main: Vec<u8>,
-    /// New advanced configuration bytes, or no advanced file.
-    pub advanced: Option<Vec<u8>>,
+    /// Whether a legacy `advanced.toml` was present and should be backed up
+    /// and removed once `flux.toml` is published.
+    pub retire_advanced: bool,
 }
 
 /// A field-specific preparation error. Values are deliberately not included:
@@ -75,26 +80,29 @@ fn merge(dest: &mut Table, key: &str, value: Item, path: &str) -> Result<(), Mig
     Ok(())
 }
 
-/// Prepare a structural migration, returning `None` for already-current files.
+fn merge_table_entries(
+    dest: &mut Table,
+    src: &dyn toml_edit::TableLike,
+    prefix: &str,
+) -> Result<(), MigrationError> {
+    for (key, value) in src.iter() {
+        merge(dest, key, value.clone(), &format!("{prefix}.{key}"))?;
+    }
+    Ok(())
+}
+
+/// Prepare a structural migration into the single unified `flux.toml`,
+/// returning `None` for already-current single-file configs.
 ///
 /// Explicit destination values are reused only when equal, permitting retries
-/// after the advanced file was published but before the main file was replaced.
-/// This checks TOML structure; callers must validate the final candidate against
-/// the current schema and referenced files before writing either output.
-/// `legacy_app_default` must come from positively identified prior Rust-module
-/// installation metadata. It preserves the old whitelist default for old files
-/// without structural legacy keys. An existing `nodes.sources` completion
-/// marker takes precedence over this provenance on an interrupted-install retry.
+/// after an interrupted upgrade. Callers must validate the resulting `main`
+/// bytes against `FluxConfig::parse_with_list_files` before publishing.
 pub fn prepare(
     main: &[u8],
     advanced: Option<&[u8]>,
     legacy_app_default: bool,
 ) -> Result<Option<PreparedMigration>, MigrationError> {
     let mut main_doc = parse(main, "flux.toml")?;
-    let mut advanced_doc = advanced
-        .map(|b| parse(b, "advanced.toml"))
-        .transpose()?
-        .unwrap_or_default();
     let has_completion_marker = main_doc
         .get("nodes")
         .and_then(Item::as_table_like)
@@ -105,84 +113,119 @@ pub fn prepare(
             .get("nodes")
             .and_then(Item::as_table_like)
             .is_some_and(|t| t.contains_key("list"));
-    if !legacy {
+
+    let retire_advanced = advanced.is_some();
+    if !legacy && !retire_advanced {
         return Ok(None);
     }
-    let old_subscription = main_doc.remove("subscription");
-    let mut subscription = match old_subscription {
-        None => Table::new(),
-        Some(Item::Table(t)) => t,
-        Some(Item::Value(toml_edit::Value::InlineTable(t))) => t.into_table(),
-        Some(_) => return Err(MigrationError("subscription: expected a table".into())),
-    };
-    let nodes = table(main_doc.as_table_mut(), "nodes", "nodes")?;
-    let mut sources = match nodes.remove("list") {
-        None => toml_edit::Array::new(),
-        Some(Item::Value(toml_edit::Value::Array(a))) => a,
-        Some(_) => return Err(MigrationError("nodes.list: expected an array".into())),
-    };
-    if sources.iter().any(|v| v.as_str().is_none()) {
-        return Err(MigrationError("nodes.list: expected strings".into()));
-    }
-    if let Some(url) = subscription.remove("url") {
-        let url = url
-            .as_str()
-            .ok_or_else(|| MigrationError("subscription.url: expected a string".into()))?;
-        if !url.is_empty() && !sources.iter().any(|v| v.as_str() == Some(url)) {
-            sources.push(url);
+
+    if legacy {
+        let old_subscription = main_doc.remove("subscription");
+        let mut subscription = match old_subscription {
+            None => Table::new(),
+            Some(Item::Table(t)) => t,
+            Some(Item::Value(toml_edit::Value::InlineTable(t))) => t.into_table(),
+            Some(_) => return Err(MigrationError("subscription: expected a table".into())),
+        };
+        let nodes = table(main_doc.as_table_mut(), "nodes", "nodes")?;
+        let mut sources = match nodes.remove("list") {
+            None => toml_edit::Array::new(),
+            Some(Item::Value(toml_edit::Value::Array(a))) => a,
+            Some(_) => return Err(MigrationError("nodes.list: expected an array".into())),
+        };
+        if sources.iter().any(|v| v.as_str().is_none()) {
+            return Err(MigrationError("nodes.list: expected strings".into()));
+        }
+        if let Some(url) = subscription.remove("url") {
+            let url = url
+                .as_str()
+                .ok_or_else(|| MigrationError("subscription.url: expected a string".into()))?;
+            if !url.is_empty() && !sources.iter().any(|v| v.as_str() == Some(url)) {
+                sources.push(url);
+            }
+        }
+        merge(
+            nodes,
+            "sources",
+            Item::Value(sources.into()),
+            "nodes.sources",
+        )?;
+
+        for (section, keys) in [
+            ("fetch", &["interval", "timeout", "retries"][..]),
+            (
+                "refine",
+                &["exclude_pattern", "rename", "strip_emoji", "max_tag_length"][..],
+            ),
+        ] {
+            for key in keys {
+                if let Some(value) = subscription.remove(key) {
+                    let nodes = table(main_doc.as_table_mut(), "nodes", "nodes")?;
+                    let dest = table(nodes, section, &format!("nodes.{section}"))?;
+                    merge(dest, key, value, &format!("nodes.{section}.{key}"))?;
+                }
+            }
+        }
+        if let Some(refine) = subscription.remove("refine") {
+            let refine = refine
+                .as_table_like()
+                .ok_or_else(|| MigrationError("subscription.refine: expected a table".into()))?;
+            let nodes = table(main_doc.as_table_mut(), "nodes", "nodes")?;
+            let dest = table(nodes, "refine", "nodes.refine")?;
+            merge_table_entries(dest, refine, "nodes.refine")?;
+        }
+        if let Some((key, _)) = subscription.iter().next() {
+            return Err(MigrationError(format!(
+                "subscription.{key}: unsupported legacy field"
+            )));
+        }
+        let apps = table(main_doc.as_table_mut(), "apps", "apps")?;
+        if !apps.contains_key("mode") {
+            apps.insert("mode", toml_edit::value("whitelist"));
         }
     }
-    merge(
-        nodes,
-        "sources",
-        Item::Value(sources.into()),
-        "nodes.sources",
-    )?;
 
-    let mut moved_advanced = false;
-    for (section, keys) in [
-        ("fetch", &["interval", "timeout", "retries"][..]),
-        (
-            "refine",
-            &["exclude_pattern", "rename", "strip_emoji", "max_tag_length"][..],
-        ),
-    ] {
-        for key in keys {
-            if let Some(value) = subscription.remove(key) {
-                let nodes = table(advanced_doc.as_table_mut(), "nodes", "nodes")?;
-                let dest = table(nodes, section, &format!("nodes.{section}"))?;
-                merge(dest, key, value, &format!("nodes.{section}.{key}"))?;
-                moved_advanced = true;
+    if let Some(adv_bytes) = advanced {
+        let adv_doc = parse(adv_bytes, "advanced.toml")?;
+        for (top_key, top_item) in adv_doc.iter() {
+            match top_key {
+                "nodes" => {
+                    let src_nodes = top_item
+                        .as_table_like()
+                        .ok_or_else(|| MigrationError("advanced.nodes: expected a table".into()))?;
+                    for (sub_key, sub_item) in src_nodes.iter() {
+                        if !matches!(sub_key, "fetch" | "refine" | "groups") {
+                            return Err(MigrationError(format!(
+                                "advanced.nodes.{sub_key}: unsupported field"
+                            )));
+                        }
+                        let src_sub = sub_item.as_table_like().ok_or_else(|| {
+                            MigrationError(format!("advanced.nodes.{sub_key}: expected a table"))
+                        })?;
+                        let dest_nodes = table(main_doc.as_table_mut(), "nodes", "nodes")?;
+                        let dest_sub = table(dest_nodes, sub_key, &format!("nodes.{sub_key}"))?;
+                        merge_table_entries(dest_sub, src_sub, &format!("nodes.{sub_key}"))?;
+                    }
+                }
+                "log" => {
+                    let src_log = top_item
+                        .as_table_like()
+                        .ok_or_else(|| MigrationError("advanced.log: expected a table".into()))?;
+                    let dest_log = table(main_doc.as_table_mut(), "log", "log")?;
+                    merge_table_entries(dest_log, src_log, "log")?;
+                }
+                other => {
+                    return Err(MigrationError(format!(
+                        "advanced.{other}: unsupported field"
+                    )));
+                }
             }
         }
     }
-    if let Some(refine) = subscription.remove("refine") {
-        let refine = refine
-            .as_table_like()
-            .ok_or_else(|| MigrationError("subscription.refine: expected a table".into()))?;
-        for (key, value) in refine.iter() {
-            let nodes = table(advanced_doc.as_table_mut(), "nodes", "nodes")?;
-            let dest = table(nodes, "refine", "nodes.refine")?;
-            merge(dest, key, value.clone(), &format!("nodes.refine.{key}"))?;
-            moved_advanced = true;
-        }
-    }
-    if let Some((key, _)) = subscription.iter().next() {
-        return Err(MigrationError(format!(
-            "subscription.{key}: unsupported legacy field"
-        )));
-    }
-    let apps = table(main_doc.as_table_mut(), "apps", "apps")?;
-    if !apps.contains_key("mode") {
-        apps.insert("mode", toml_edit::value("whitelist"));
-    }
+
     Ok(Some(PreparedMigration {
         main: main_doc.to_string().into_bytes(),
-        advanced: if moved_advanced {
-            Some(advanced_doc.to_string().into_bytes())
-        } else {
-            advanced.map(<[u8]>::to_vec)
-        },
+        retire_advanced,
     }))
 }
 
@@ -202,39 +245,52 @@ mod tests {
     }
 
     #[test]
-    fn current_configuration_is_byte_exact_noop() {
+    fn current_single_file_configuration_is_byte_exact_noop() {
         for main in [
             b"# current\n[nodes]\nsources = []\n".as_slice(),
             b"# explicitly empty\n",
         ] {
-            assert_eq!(prepare(main, Some(b"# advanced\n")).unwrap(), None);
+            assert_eq!(prepare(main, None).unwrap(), None);
         }
     }
 
     #[test]
-    fn moves_both_refinement_forms_and_preserves_selection_and_comments() {
+    fn folds_legacy_advanced_toml_into_flux_toml_and_marks_retire() {
+        let main = b"# current\n[apps]\nmode = 'blacklist'\n[nodes]\nsources = []\n";
+        let advanced = b"# rc.7 advanced\n[nodes.fetch]\ninterval = 3600\n[nodes.groups]\nEU = 'DE|NL'\n[log]\nretain = 3\n";
+        let output = prepare(main, Some(advanced)).unwrap().unwrap();
+        assert!(output.retire_advanced);
+        let merged = value(&output.main);
+        assert_eq!(
+            merged["nodes"]["fetch"]["interval"].as_integer(),
+            Some(3600)
+        );
+        assert_eq!(merged["nodes"]["groups"]["EU"].as_str(), Some("DE|NL"));
+        assert_eq!(merged["log"]["retain"].as_integer(), Some(3));
+        // Retrying after partial publish is idempotent.
+        let retry = prepare(&output.main, Some(advanced)).unwrap().unwrap();
+        assert_eq!(retry, output);
+        // Once advanced.toml is retired, no further migration occurs.
+        assert_eq!(prepare(&output.main, None).unwrap(), None);
+    }
+
+    #[test]
+    fn moves_legacy_subscription_directly_into_single_flux_toml() {
         let main = b"# user heading\n[apps]\nlist = ['org.example'] # retain\n[nodes]\nlist = ['@nodes.txt']\n[subscription]\nurl = 'https://example.invalid/sub'\ninterval = 0 # manual\nstrip_emoji = false\n[subscription.refine]\nmax_tag_length = 64\n";
         let output = prepare(main, None).unwrap().unwrap();
+        assert!(!output.retire_advanced);
         let m = value(&output.main);
         assert_eq!(m["apps"]["mode"].as_str(), Some("whitelist"));
         assert_eq!(m["nodes"]["sources"].as_array().unwrap().len(), 2);
-        assert!(String::from_utf8_lossy(&output.main).contains("# retain"));
-        assert!(String::from_utf8_lossy(&output.main).contains("# user heading"));
-        let a = value(output.advanced.as_ref().unwrap());
-        assert_eq!(a["nodes"]["fetch"]["interval"].as_integer(), Some(0));
-        assert_eq!(a["nodes"]["refine"]["strip_emoji"].as_bool(), Some(false));
+        assert_eq!(m["nodes"]["fetch"]["interval"].as_integer(), Some(0));
+        assert_eq!(m["nodes"]["refine"]["strip_emoji"].as_bool(), Some(false));
         assert_eq!(
-            a["nodes"]["refine"]["max_tag_length"].as_integer(),
+            m["nodes"]["refine"]["max_tag_length"].as_integer(),
             Some(64)
         );
-        assert_eq!(
-            prepare(&output.main, output.advanced.as_deref()).unwrap(),
-            None
-        );
-        assert_eq!(
-            prepare(main, output.advanced.as_deref()).unwrap().unwrap(),
-            output
-        );
+        assert!(String::from_utf8_lossy(&output.main).contains("# retain"));
+        assert!(String::from_utf8_lossy(&output.main).contains("# user heading"));
+        assert_eq!(prepare(&output.main, None).unwrap(), None);
     }
 
     #[test]
@@ -256,23 +312,11 @@ mod tests {
         .unwrap_err()
         .0
         .contains("nodes.refine.strip_emoji"));
-    }
-
-    #[test]
-    fn explicit_mode_and_unrelated_advanced_bytes_survive() {
-        let output = prepare(
-            b"[apps]\nmode = 'blacklist'\n[nodes]\nlist = []\n",
-            Some(b"# untouched\n[log]\nretain=3\n"),
-        )
-        .unwrap()
-        .unwrap();
-        assert_eq!(
-            value(&output.main)["apps"]["mode"].as_str(),
-            Some("blacklist")
-        );
-        assert_eq!(
-            output.advanced.as_deref(),
-            Some(b"# untouched\n[log]\nretain=3\n".as_slice())
+        assert!(
+            prepare(b"[log]\nretain = 1\n", Some(b"[log]\nretain = 3\n"))
+                .unwrap_err()
+                .0
+                .contains("log.retain")
         );
     }
 
@@ -280,14 +324,11 @@ mod tests {
     fn inline_tables_and_ordered_rename_rules_migrate() {
         let main = b"apps = { list = [] }\nnodes = { list = ['@nodes.txt'] }\nsubscription = { refine = { rename = [{ match = 'first', replace = 'second' }, { match = 'second', replace = 'third' }] } }\n";
         let output = prepare(main, None).unwrap().unwrap();
-        let advanced = value(output.advanced.as_ref().unwrap());
-        let rules = advanced["nodes"]["refine"]["rename"].as_array().unwrap();
+        let merged = value(&output.main);
+        let rules = merged["nodes"]["refine"]["rename"].as_array().unwrap();
         assert_eq!(rules[0]["match"].as_str(), Some("first"));
         assert_eq!(rules[1]["match"].as_str(), Some("second"));
-        assert_eq!(
-            prepare(main, output.advanced.as_deref()).unwrap().unwrap(),
-            output
-        );
+        assert_eq!(prepare(&output.main, None).unwrap(), None);
     }
 
     #[test]
@@ -300,6 +341,7 @@ mod tests {
         ] {
             assert!(prepare(main, None).is_err());
         }
+        assert!(prepare(b"", Some(b"[unknown]\nx = 1\n")).is_err());
     }
 
     #[test]
@@ -310,10 +352,7 @@ mod tests {
             let parsed = value(&output.main);
             assert_eq!(parsed["apps"]["mode"].as_str(), Some("whitelist"));
             assert!(parsed["nodes"]["sources"].as_array().unwrap().is_empty());
-            assert_eq!(
-                super::prepare(&output.main, output.advanced.as_deref(), true).unwrap(),
-                None
-            );
+            assert_eq!(super::prepare(&output.main, None, true).unwrap(), None);
         }
         let current = b"# completed schema\n[nodes]\nsources=[]\n";
         assert_eq!(super::prepare(current, None, true).unwrap(), None);

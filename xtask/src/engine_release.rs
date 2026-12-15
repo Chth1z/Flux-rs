@@ -209,6 +209,7 @@ impl Asset {
         let binary = extract.0.join(&binary_member);
         let binary_bytes = util::read_bytes(&binary)?;
         let aligns = elf::load_aligns(&binary_bytes)?;
+        let max_page_size = elf::max_supported_page_size(&binary_bytes)?;
         let evidence = toml::Value::Table(toml::Table::from_iter([
             ("asset".into(), self.name.clone().into()),
             ("archive_url".into(), self.url.clone().into()),
@@ -228,9 +229,10 @@ impl Asset {
                         .collect(),
                 ),
             ),
+            ("max_page_size".into(), (max_page_size as i64).into()),
         ]));
         println!(
-            "engine: {} verified, ELF LOAD alignments {aligns:x?}",
+            "engine: {} verified, ELF LOAD alignments {aligns:x?}, max supported page size {max_page_size:#x}",
             self.name
         );
         Ok(Artifact {

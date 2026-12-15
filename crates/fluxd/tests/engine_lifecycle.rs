@@ -26,6 +26,10 @@
 #![allow(dead_code, unused_imports)]
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
+#[path = "../src/epoll.rs"]
+mod epoll;
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
 #[path = "../src/layout.rs"]
 mod layout;
 

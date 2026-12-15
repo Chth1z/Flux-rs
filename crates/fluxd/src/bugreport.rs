@@ -3,8 +3,7 @@
 //! Rules from `docs/spec/interaction.md` §27.4:
 //!
 //! * Default output is REDACTED: IPv4 addresses keep only their first octet;
-//!   IPv6-looking strings, MAC addresses and NFLOG cookies are masked. These
-//!   are the same implementation used by the manual `observe.sh` probe.
+//!   IPv6-looking strings, MAC addresses and quoted cookie tokens are masked.
 //!   `--raw` disables them.
 //! * `logcat` is NEVER captured by default — it contains other apps' output.
 //!   `--with-logcat` opts in, filtered to Flux-related lines only.
@@ -361,7 +360,7 @@ fn readme_text(options: &BugreportOptions) -> String {
         "Redaction: OFF (--raw). This report may contain IP and MAC addresses.\n"
     } else {
         "Redaction: ON. IPv4 keeps its first octet; IPv6-like, MAC-like and\n\
-         NFLOG-cookie values are masked.\n"
+         quoted cookie values are masked.\n"
     });
     text.push_str(if options.with_logcat {
         "logcat: included on explicit request, filtered to flux-related lines.\n"

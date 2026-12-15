@@ -9,8 +9,9 @@
 //!    Everyday `package` / `verify-package` resolve `/releases/latest`.
 //!    `release` consumes `dist/freeze/` instead (§13.5).
 //! 3. Cross-build `fluxd` (`aarch64-linux-android`, 16 KiB max-page-size
-//!    link flags) and require `p_align >= 0x4000`. The daemon is the whole
-//!    data plane: there is no kernel object and no BPF object to ship.
+//!    link flags) and require 16 KiB `PT_LOAD` alignment and `p_offset ≡
+//!    p_vaddr (mod 0x4000)` congruence. The daemon is the whole data plane:
+//!    there is no kernel object and no BPF object to ship.
 //! 4. Stage the §13.1 allowlist — never "everything except" — with LF line
 //!    endings and fixed modes.
 //! 5. Write a deterministic STORE ZIP in allowlist order plus `SHA256SUMS`.
@@ -24,7 +25,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 /// §13.1: every file of the ZIP, in archive order.
-const ALLOWLIST: [&str; 16] = [
+const ALLOWLIST: [&str; 15] = [
     "module.prop",
     "skip_mount",
     "customize.sh",
@@ -34,7 +35,6 @@ const ALLOWLIST: [&str; 16] = [
     "bin/fluxd",
     "bin/sing-box",
     "etc/default-flux.toml",
-    "etc/default-advanced.toml",
     "etc/default-template.json",
     "build-info.toml",
     "LICENSE",
@@ -250,11 +250,11 @@ fn prepare_inputs_from(root: &Path, release: engine_release::Release) -> Result<
     if bytes.get(18..20) != Some(&183u16.to_le_bytes()) {
         return Err("official Android engine is not an AArch64 ELF".into());
     }
-    if elf::load_aligns(&bytes)?
-        .iter()
-        .any(|align| *align < 0x1000)
-    {
-        return Err("official Android engine does not support 4 KiB load alignment".into());
+    if !elf::supports_page_size(&bytes, 0x1000)? {
+        return Err(
+            "official Android engine does not support 4 KiB page-size alignment and congruence"
+                .into(),
+        );
     }
     let tools = build_tools()?;
     let info = toml::Value::Table(toml::Table::from_iter([
@@ -317,7 +317,8 @@ fn build_tools() -> Result<toml::Value, String> {
 // ------------------------------------------------------------------- fluxd
 
 /// Cross-build `fluxd` with the 16 KiB page-size link flags, then enforce
-/// `p_align >= 0x4000` on every LOAD segment.
+/// 16 KiB `p_align` and `p_offset ≡ p_vaddr (mod 0x4000)` congruence on every
+/// LOAD segment.
 fn build_fluxd(root: &Path, target: &Path) -> Result<PathBuf, String> {
     let provenance = git_provenance(root)?;
     let mut cmd = Command::new(util::cargo());
@@ -367,18 +368,20 @@ fn build_fluxd(root: &Path, target: &Path) -> Result<PathBuf, String> {
 
     let fluxd = target.join("aarch64-linux-android/release/fluxd");
     let bytes = util::read_bytes(&fluxd)?;
-    let aligns = elf::load_aligns(&bytes)?;
-    for align in &aligns {
-        if *align < 0x4000 {
+    let segments = elf::load_segments(&bytes)?;
+    for (index, segment) in segments.iter().enumerate() {
+        if !segment.supports_page_size(0x4000) {
             return Err(format!(
-                "fluxd PT_LOAD p_align {align:#x} < 0x4000: the module would break on 16 KiB \
-                 base-page devices (blueprint §13.4 step 2)"
+                "fluxd PT_LOAD[{index}] (offset={:#x}, vaddr={:#x}, align={:#x}) fails 16 KiB \
+                 page-size alignment/congruence: the module would break on 16 KiB base-page \
+                 devices (blueprint §13.4 step 2)",
+                segment.offset, segment.vaddr, segment.align
             ));
         }
     }
     println!(
-        "package: fluxd built — {} LOAD segments all p_align >= 0x4000",
-        aligns.len()
+        "package: fluxd built — {} LOAD segments all 16 KiB aligned and congruent",
+        segments.len()
     );
     Ok(fluxd)
 }
@@ -538,11 +541,6 @@ fn collect_entries(
     push("bin/sing-box", 0o755, util::read_bytes(&engine.binary)?);
     push("etc/default-flux.toml", 0o644, text("module/flux.toml")?);
     push(
-        "etc/default-advanced.toml",
-        0o644,
-        text("module/advanced.toml")?,
-    );
-    push(
         "etc/default-template.json",
         0o644,
         text("module/template.json")?,
@@ -699,6 +697,22 @@ fn validate_default_template_shape(template: &str) -> Result<(), String> {
     if !flux_core::engine_config::has_dns_hijack_rule(&user) {
         return Err("module/template.json has no hijack-dns route rule".into());
     }
+    let rule_sets = user
+        .pointer("/route/rule_set")
+        .and_then(|value| value.as_array())
+        .ok_or_else(|| "module/template.json route.rule_set must be an array".to_string())?;
+    for entry in rule_sets {
+        let Some(url) = entry.get("url").and_then(|value| value.as_str()) else {
+            continue;
+        };
+        if !url.starts_with("https://raw.githubusercontent.com/SagerNet/") || !url.ends_with(".srs")
+        {
+            return Err(format!(
+                "module/template.json remote rule_set URL `{url}` must come directly from official \
+                 upstream SagerNet .srs repositories (no third-party mirrors or personal forks)"
+            ));
+        }
+    }
     validate_fakeip_outside_reserved(&user)?;
 
     Ok(())
@@ -816,9 +830,16 @@ fn check_template_with_binary(root: &Path, binary: &Path, version: &str) -> Resu
         }
     }
 
-    let generated = flux_core::engine_config::generate_from_template(&user, &synthetic_nodes()?)
+    let nodes = synthetic_nodes()?;
+    let generated = flux_core::engine_config::generate_from_template(&user, &nodes)
         .map_err(|e| format!("generate filled template: {e:?}"))?;
-    let unreferenced = flux_core::engine_config::unreferenced_node_tags(&generated);
+    if !generated.empty_groups.is_empty() {
+        return Err(format!(
+            "module/template.json left shipped regional groups empty when all regions were supplied: {:?}",
+            generated.empty_groups
+        ));
+    }
+    let unreferenced = flux_core::engine_config::unreferenced_node_tags(&generated.value);
     if !unreferenced.is_empty() {
         return Err(format!(
             "module/template.json leaves filled nodes unselected: {unreferenced:?}; \
@@ -830,9 +851,52 @@ fn check_template_with_binary(root: &Path, binary: &Path, version: &str) -> Resu
         port_v4: flux_core::engine_config::LISTEN_PORT_MIN,
         port_v6: flux_core::engine_config::LISTEN_PORT_MIN + 1,
     };
-    let effective = flux_core::engine_config::build_effective(&generated, &params)
-        .map_err(|e| format!("build default effective config: {e:?}"))?;
-    let config = cache.join("effective-default.json");
+    run_binary_check(
+        binary,
+        version,
+        &cache,
+        "effective-default.json",
+        &generated.value,
+        &params,
+    )?;
+
+    // Also verify a single-region subscription so C15 empty-region pruning is
+    // proven against the real official sing-box binary.
+    let partial = flux_core::engine_config::generate_from_template(&user, &nodes[..1])
+        .map_err(|e| format!("generate single-region template: {e:?}"))?;
+    if partial.empty_groups != ["TW", "JP", "SG", "US"] {
+        return Err(format!(
+            "single-region fill reported unexpected empty groups: {:?}",
+            partial.empty_groups
+        ));
+    }
+    run_binary_check(
+        binary,
+        version,
+        &cache,
+        "effective-single-region.json",
+        &partial.value,
+        &params,
+    )?;
+
+    println!(
+        "template-check: OK — official sing-box {version} accepted full and single-region \
+         fills of the shipped template, and refused it unfilled"
+    );
+    Ok(())
+}
+
+fn run_binary_check(
+    binary: &Path,
+    version: &str,
+    cache: &Path,
+    filename: &str,
+    generated: &flux_core::engine_config::Value,
+    params: &flux_core::engine_config::EngineParams,
+) -> Result<(), String> {
+    let effective = flux_core::engine_config::build_effective(generated, params)
+        .map_err(|e| format!("build effective config ({filename}): {e:?}"))?;
+    let config = cache.join(filename);
     util::write_bytes(&config, effective.to_string().as_bytes())?;
     let output = Command::new(binary)
         .arg("check")
@@ -843,14 +907,10 @@ fn check_template_with_binary(root: &Path, binary: &Path, version: &str) -> Resu
     let _ = std::fs::remove_file(&config);
     if !output.status.success() {
         return Err(format!(
-            "official sing-box {version} rejected the filled module/template.json: {}",
+            "official sing-box {version} rejected {filename} from module/template.json: {}",
             String::from_utf8_lossy(&output.stderr).trim()
         ));
     }
-    println!(
-        "template-check: OK — official sing-box {version} accepted the shipped template once \
-         filled, and refused to be handed it unfilled"
-    );
     Ok(())
 }
 
@@ -884,6 +944,8 @@ mod tests {
 
     #[test]
     fn the_archive_is_exactly_the_allowlist() {
+        assert_eq!(ALLOWLIST.len(), 15);
+        assert!(!ALLOWLIST.contains(&"etc/default-advanced.toml"));
         let mut entries: Vec<zip::Entry> = ALLOWLIST
             .iter()
             .map(|name| zip::Entry {
@@ -893,7 +955,7 @@ mod tests {
             })
             .collect();
         assert!(names_follow_allowlist(&entries));
-        // Nothing may ride along, least of all a kernel object.
+        // Nothing may ride along, least of all a kernel object or retired file.
         entries.push(zip::Entry {
             name: "kmod/fluxrs-android13-5.15.ko".into(),
             mode: 0o644,
@@ -903,6 +965,33 @@ mod tests {
         entries.pop();
         entries.swap(0, 1);
         assert!(!names_follow_allowlist(&entries));
+    }
+
+    #[test]
+    fn shipped_flux_toml_and_template_agree() {
+        let root = util::repo_root();
+        assert!(
+            !root.join("module/advanced.toml").exists(),
+            "advanced.toml was retired into single-file flux.toml (Decision 4A)"
+        );
+        let flux_bytes = util::read_bytes(&root.join("module/flux.toml")).unwrap();
+        let flux = flux_core::config::FluxConfig::parse(&flux_bytes).unwrap();
+        assert_eq!(flux.apps_mode, flux_core::config::ListMode::Blacklist);
+        assert_eq!(
+            flux.apps
+                .iter()
+                .map(|app| app.canonical())
+                .collect::<Vec<_>>(),
+            flux_core::config::DEFAULT_CAPTIVE_PORTAL_PACKAGES
+        );
+
+        let template = util::read_text(&root.join("module/template.json")).unwrap();
+        validate_default_template_shape(&template).unwrap();
+        let mirror = template.replace(
+            "https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set/geosite-cn.srs",
+            "https://ghfast.top/https://github.com/example/cn.srs",
+        );
+        assert!(validate_default_template_shape(&mirror).is_err());
     }
 
     #[test]

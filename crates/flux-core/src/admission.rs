@@ -56,6 +56,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use crate::cidr::{reserved_v4, reserved_v6, Ipv4Cidr, Ipv6Cidr};
 use crate::config::{CaptureConfig, ListMode};
 use crate::egress::EgressClass;
+pub use crate::selector::UidRange;
 
 /// Priority of the rules that select a selected app's traffic: after the
 /// kernel's own `local` rule at 0 and anything a more specific tool
@@ -91,14 +92,13 @@ pub const ANSWER_METRIC: u32 = 1;
 /// Metric of `unreachable` routes: what answers when the answer is gone.
 pub const FLOOR_METRIC: u32 = 2;
 
-/// Hard cap on simultaneously selected UIDs.
+/// Hard cap on simultaneously installed kernel UID ranges (and config app entries).
 ///
-/// Sized from measurement: SM-S9180 carries 429 packages inside the
-/// `[10000, 19999]` application range, so "every third-party app" must fit
-/// (blueprint §1.6.3). The worst case — no two selected UIDs adjacent — is
-/// four rules per UID in each family's rule list, which every route lookup on
-/// the device walks.
-pub const MAX_UIDS: u32 = 1024;
+/// Blacklist mode uses range-subtraction over `[10000..=19999]` per active
+/// Android user, so an empty or small blacklist uses only `~4-32` rules per
+/// family rather than enumerating individual installed apps. The worst case of
+/// `1024` disjoint ranges is `4096` rules per family (`4` per range).
+pub const MAX_UID_RANGES: u32 = 1024;
 
 /// Hard cap on the user's destination prefixes, per family. Each is one or
 /// two routes in [`TABLE`]; the kernel's own limit is memory.
@@ -187,15 +187,6 @@ impl fmt::Display for Prefix {
             Self::V6(cidr) => cidr.fmt(f),
         }
     }
-}
-
-/// An inclusive range of kernel UIDs.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct UidRange {
-    /// First UID in the range.
-    pub first: u32,
-    /// Last UID in the range.
-    pub last: u32,
 }
 
 /// An inclusive range of ports.
@@ -383,8 +374,9 @@ impl Observed {
 /// The user's policy, resolved to what the kernel can match.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Policy {
-    /// Selected kernel UIDs.
-    pub uids: BTreeSet<u32>,
+    /// Selected kernel UID ranges. Normalized and stripped of UID 0 before
+    /// rules are emitted (§2.3).
+    pub uid_ranges: Vec<UidRange>,
     /// Direction of the destination list.
     pub cidr_mode: ListMode,
     /// The user's IPv4 prefixes.
@@ -398,12 +390,37 @@ pub struct Policy {
 impl Default for Policy {
     fn default() -> Self {
         Self {
-            uids: BTreeSet::new(),
+            uid_ranges: Vec::new(),
             cidr_mode: ListMode::Blacklist,
             cidrs_v4: Vec::new(),
             cidrs_v6: Vec::new(),
             capture: CaptureConfig::default(),
         }
+    }
+}
+
+impl Policy {
+    /// Canonical, non-overlapping ranges actually emitted by [`plan`],
+    /// guaranteed never to include UID 0.
+    pub fn effective_uid_ranges(&self) -> Vec<UidRange> {
+        let root = BTreeSet::from([0u32]);
+        UidRange::subtract(&self.uid_ranges, &root)
+    }
+
+    /// Total kernel UIDs covered by [`Self::effective_uid_ranges`], saturating
+    /// at `u32::MAX`. Zero if and only if no UID is selected.
+    pub fn selected_uid_count(&self) -> u32 {
+        let total: u64 = self
+            .effective_uid_ranges()
+            .into_iter()
+            .map(UidRange::len)
+            .sum();
+        u32::try_from(total).unwrap_or(u32::MAX)
+    }
+
+    /// Number of canonical kernel UID ranges emitted per transport/question.
+    pub fn uid_range_count(&self) -> u32 {
+        self.effective_uid_ranges().len() as u32
     }
 }
 
@@ -653,7 +670,7 @@ fn send_to_proxy(
 pub fn plan(policy: &Policy, network: &Network, anchor: Option<u32>) -> Plan {
     let mut plan = Plan::default();
 
-    for range in uid_ranges(&policy.uids) {
+    for range in policy.effective_uid_ranges() {
         for (family, transport, question) in SELECTIONS {
             plan.rules
                 .insert(selection_rule(family, transport, question, range));
@@ -869,8 +886,9 @@ mod tests {
     }
 
     fn policy(uids: &[u32]) -> Policy {
+        let set: BTreeSet<u32> = uids.iter().copied().collect();
         Policy {
-            uids: uids.iter().copied().collect(),
+            uid_ranges: uid_ranges(&set),
             ..Policy::default()
         }
     }
@@ -1247,7 +1265,6 @@ mod tests {
         policy.capture = CaptureConfig {
             wifi: false,
             cellular: true,
-            hotspot: false,
         };
         // Off by configuration is direct: no capture route and no floor, in
         // either table.
@@ -1671,11 +1688,13 @@ mod tests {
     /// and an anchor that is held or not.
     fn random_state(rng: &mut Rng) -> (Policy, Network, Option<u32>) {
         let mut policy = Policy::default();
+        let mut uids = BTreeSet::new();
         for uid in 10_000..10_006 {
             if rng.below(2) == 0 {
-                policy.uids.insert(uid);
+                uids.insert(uid);
             }
         }
+        policy.uid_ranges = uid_ranges(&uids);
         if rng.below(2) == 0 {
             policy.cidr_mode = ListMode::Whitelist;
         }
@@ -1836,5 +1855,53 @@ mod tests {
             }
         }
         assert!(exercised > 10_000, "{exercised}");
+    }
+
+    #[test]
+    fn multi_user_range_subtraction_and_root_exclusion_hold_in_plan() {
+        let base = vec![
+            UidRange::user_app_range(0).unwrap(),
+            UidRange::user_app_range(95).unwrap(),
+            // Even if a caller injects UID 0 directly, plan() strips it.
+            UidRange { first: 0, last: 0 },
+        ];
+        let excluded = BTreeSet::from([10_178u32, 9_510_178]);
+        let policy = Policy {
+            uid_ranges: UidRange::subtract(&base, &excluded),
+            ..Policy::default()
+        };
+        assert_eq!(policy.uid_range_count(), 4);
+        assert_eq!(policy.selected_uid_count(), 19_998);
+
+        let planned = plan(&policy, &dual_stack(), Some(ANCHOR_IF));
+        // 4 ranges * 8 rules/range = 32 rules total (16/family).
+        assert_eq!(planned.rules.len(), 32);
+        let kernel = planned.observed();
+        let public: IpAddr = "198.51.100.9".parse().unwrap();
+
+        // Root and system UIDs are never captured.
+        assert_eq!(kernel.outcome(0, TCP, HTTPS, public), Outcome::Direct);
+        assert_eq!(kernel.outcome(1000, TCP, HTTPS, public), Outcome::Direct);
+        // Excluded captive-portal UIDs in both users are Direct.
+        assert_eq!(kernel.outcome(10_178, TCP, HTTPS, public), Outcome::Direct);
+        assert_eq!(
+            kernel.outcome(9_510_178, TCP, HTTPS, public),
+            Outcome::Direct
+        );
+        // Adjacent UIDs in both user 0 and user 95 (Samsung Dual) are Captured.
+        for uid in [
+            10_000, 10_177, 10_179, 19_999, 9_510_000, 9_510_177, 9_510_179, 9_519_999,
+        ] {
+            assert_eq!(
+                kernel.outcome(uid, TCP, HTTPS, public),
+                Outcome::Captured,
+                "uid {uid}"
+            );
+            assert_eq!(
+                kernel.outcome(uid, UDP, DNS_PORT, "192.168.1.1".parse().unwrap()),
+                Outcome::Captured,
+                "dns uid {uid}"
+            );
+        }
     }
 }

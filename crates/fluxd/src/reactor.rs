@@ -1,71 +1,52 @@
-//! Single-threaded epoll adapter over `flux_core::runtime::step`.
+//! Single-threaded epoll coordinator over `flux_core::runtime::step`.
 //!
-//! Implements blueprint §10.1, §10.4 and §26: event
-//! sources are signalfd, inotify, the control socket, child pidfds, child
-//! output pipes and one-shot timerfds (config debounce, crash backoff,
-//! and engine-transaction deadlines). rtnetlink is included. **There is no
-//! periodic polling anywhere** — that is a hard product constraint, not a
-//! preference; both timers here are one-shot and armed only by an event.
-//! Domain FSMs live in `engine`, `control` and `subscription`. This file turns
-//! epoll into Stimulus, asks the §26 table for Commands, and executes them.
-//! The network is not a Stimulus: the data plane reconciles itself on every
-//! rtnetlink event, in any phase.
+//! Implements blueprint §10.1, §10.4 and §26: raw fd/timer/signal plumbing
+//! lives in [`crate::epoll`], control peers in [`crate::control::ControlPool`],
+//! engine supervision in [`crate::engine::EngineSupervisor`], Wi-Fi monitoring
+//! in [`crate::ssid::SsidMonitor`], and subscription fetches in
+//! [`crate::subscription::SubscriptionManager`]. This module turns epoll events
+//! into [`Stimulus`], asks [`flux_core::runtime::step`] for [`Command`]s,
+//! enforces the Decision 1A [`ArmGate`] boundary, and projects committed state
+//! into `status` and `module.prop`.
 //!
-//! A policy is put in force as soon as one has been read: before the engine
-//! is started, and whatever becomes of the engine afterwards. An engine
-//! generation is committed when its four verified listeners are registered
-//! with the steering program; until then, and whenever no generation is
-//! committed, what the policy sends to the proxy is held, not released.
-//!
-//! Convergence is non-reentrant by construction: the loop is single-threaded,
-//! while each engine transaction advances one fd/timer event at a time. Later
-//! requests remain serviceable and merely queue another convergence.
-//!
-//! Crash backoff: 1/2/4/8/30 s, reset after 60 s of engine stability. The
-//! backoff timer is armed only for retryable failures (crash, readiness
-//! timeout, I/O); a config problem waits for the config to change — retrying
-//! a deterministic failure on a timer would just be polling with extra steps.
+//! **There is no periodic polling anywhere**: every timer is one-shot and armed
+//! only by an event (debounce, crash backoff, transaction deadline, or the
+//! configured subscription refresh interval). The network is not a [`Stimulus`]:
+//! the data plane reconciles itself on every rtnetlink event in any phase.
 
-use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{self, Write};
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::fd::AsRawFd;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use crate::checks;
-use crate::control::{ControlServer, PendingControl};
-use crate::engine::{
-    self, CheckDisposition, EngineChild, EngineError, EngineSpec, EngineTransaction, OldGeneration,
-    StopNext, SwitchPlan, WaitRole,
+use flux_core::config::{FluxConfig, ListMode};
+use flux_core::control_wire::{
+    counter_hints, Counters, EngineStatus, PolicyCounts, Request, Response, RootManagerStatus,
+    State, Traffic,
 };
+use flux_core::engine_config::{self, GeneratedConfig, MAX_ENGINE_CONFIG_BYTES};
+use flux_core::runtime::{
+    project, step, ArmDecision, ArmGate, Command, CommittedView, DisplayKind, Observation, Phase,
+    Step, Stimulus,
+};
+use flux_core::snapshot::Presence;
+
+use crate::checks;
+use crate::control::{ControlEvent, ControlPool, DispatchOutcome};
+use crate::engine::{self, EngineError, EngineEvent, EngineSpec, EngineSupervisor, EngineTokens};
+use crate::epoll::{Poller, SignalFd, Timer, MAX_EVENTS};
 use crate::layout::{InstanceLock, Layout, LockError};
 use crate::logger::Logger;
-use crate::netlink::sock_diag::{dump_retryable, ProbeReady, ProbeStep};
+use crate::ssid::{SsidMonitor, SsidPolicy};
+use crate::subscription::{FetchCompletion, SubscriptionManager};
 use crate::supervisor::{BACKOFF_RESET_AFTER, BACKOFF_STEPS, LOCK_HELD_EXIT_CODE};
 use crate::watch::{WatchAction, WatchSet};
-use flux_core::config::{FluxConfig, ListMode, NodeConfig};
-use flux_core::control_wire::PolicyCounts;
-use flux_core::control_wire::{
-    counter_hints, Counters, EngineStatus, Request, Response, RootManagerStatus, SsidStatus, State,
-    Traffic,
-};
-use flux_core::engine_config::{self, MAX_ENGINE_CONFIG_BYTES};
-use flux_core::runtime::{
-    project, step, Command, DisplayKind, Generations, Observation, Phase, Step, Stimulus,
-};
-use flux_core::selector::PackageIndex;
-use flux_core::snapshot::Presence;
-use flux_core::ssid::ssid_verdict;
 
-/// Trailing debounce for config-directory churn: editors and `mv`-based
-/// updates produce event bursts; one convergence per burst is enough.
+/// Trailing debounce for config-directory, package-database and Wi-Fi churn.
 const DEBOUNCE: Duration = Duration::from_millis(1_500);
 
-/// Cap on the buffered partial engine-output line.
-const ENGINE_LINE_CAP: usize = 8 * 1024;
-
-// epoll tokens: stable identities, never raw fd numbers.
+// Stable epoll tokens, never raw fd numbers.
 const TOK_SIGNAL: u64 = 1;
 const TOK_CONTROL: u64 = 2;
 const TOK_INOTIFY: u64 = 3;
@@ -86,15 +67,6 @@ const TOK_NL80211: u64 = 19;
 const TOK_SOCK_DIAG: u64 = 20;
 const TOK_CONTROL_CONN_BASE: u64 = 1_024;
 
-const CONTROL_TIMEOUT: Duration = Duration::from_secs(2);
-/// Bound a mutating request below the CLI's 30-second socket timeout. An
-/// engine transaction can exceed any small fixed budget; at this deadline the
-/// daemon returns an honest intermediate status instead of letting the client
-/// mistake a live daemon for a missing one.
-const CONTROL_CONVERGE_TIMEOUT: Duration = Duration::from_secs(20);
-const CONTROL_SUBSCRIBE_TIMEOUT: Duration = Duration::from_secs(120);
-const MAX_CONTROL_CONNECTIONS: usize = 32;
-
 #[derive(Debug, Clone)]
 struct PolicyCandidate {
     flux: FluxConfig,
@@ -102,100 +74,93 @@ struct PolicyCandidate {
     warnings: Vec<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct SsidPolicy {
-    mode: ListMode,
-    entries: Vec<String>,
+/// Unified per-domain diagnostics replacing scattered error/warning fields.
+#[derive(Debug, Default)]
+struct DomainDiagnostics {
+    capability_error: Option<(String, Option<String>)>,
+    policy_error: Option<(String, Option<String>)>,
+    dataplane_error: Option<(String, Option<String>)>,
+    subscription_error: Option<(String, Option<String>)>,
+    engine_error: Option<(String, Option<String>)>,
+    probe_warnings: Vec<String>,
+    config_warnings: Vec<String>,
+    source_warnings: Vec<String>,
 }
 
-struct SsidTransport {
-    socket: crate::netlink::GenlSocket,
-    family: crate::netlink::Nl80211Family,
+impl DomainDiagnostics {
+    fn status_error(&self) -> Option<&str> {
+        [
+            &self.capability_error,
+            &self.policy_error,
+            &self.dataplane_error,
+            &self.subscription_error,
+            &self.engine_error,
+        ]
+        .into_iter()
+        .find_map(|slot| slot.as_ref().map(|(token, _)| token.as_str()))
+    }
+
+    fn overall_ok(&self) -> bool {
+        self.status_error().is_none()
+    }
+
+    fn clear_on_disable(&mut self) {
+        self.capability_error = None;
+        self.dataplane_error = None;
+        self.engine_error = None;
+    }
+
+    fn push_error_details(&self, out: &mut Vec<String>) {
+        for slot in [
+            &self.capability_error,
+            &self.policy_error,
+            &self.dataplane_error,
+            &self.subscription_error,
+            &self.engine_error,
+        ] {
+            if let Some((_, Some(detail))) = slot {
+                if !out.iter().any(|existing| existing == detail) {
+                    out.push(detail.clone());
+                }
+            }
+        }
+    }
 }
 
 struct Reactor {
     layout: Layout,
     spec: EngineSpec,
     logger: Logger,
-    epoll: OwnedFd,
-    signal_fd: OwnedFd,
+    poller: Poller,
+    signals: SignalFd,
     watches: WatchSet,
-    debounce_timer: OwnedFd,
-    backoff_timer: OwnedFd,
-    control_timer: OwnedFd,
-    engine_timer: OwnedFd,
-    subscription_timer: OwnedFd,
-    subscription_worker: crate::subscription::Worker,
-    server: ControlServer,
+    debounce_timer: Timer,
+    backoff_timer: Timer,
+    controls: ControlPool,
+    engine: EngineSupervisor,
+    subscription: SubscriptionManager,
+    ssid: SsidMonitor,
     dataplane: crate::dataplane::Manager,
-    control_conns: BTreeMap<u64, PendingControl>,
-    next_control_token: u64,
-    engine: Option<EngineChild>,
-    engine_transaction: Option<EngineTransaction>,
-    /// A socket-ready child whose listeners are being registered. Set and
-    /// cleared within one event; it marks which transaction a failure in
-    /// between belongs to.
-    activation_role: Option<WaitRole>,
-    /// SOCK_DIAG ProbeReady while Waiting. Dropped on promote, fail, or cancel.
-    diag_probe: Option<ProbeReady>,
-    engine_cancel_requested: bool,
+    diag: DomainDiagnostics,
+    current_policy: Option<PolicyCandidate>,
+    ever_armed: bool,
     shutdown_requested: bool,
-    /// The switch position the §26 table was last told about. The `disable`
-    /// file is the authority; this is how far it has been acted on, so a
-    /// position that changed but has not been handled yet is still an edge
-    /// to raise and cannot be mistaken for a settled phase.
+    /// Switch position the §26 table was last told about.
     switch_disabled: bool,
-    /// Buffered partial line of engine output between reads.
-    engine_line: Vec<u8>,
-    /// Sole owner of next + committed (§6.5).
-    generations: Generations,
-    last_error: Option<String>,
-    last_error_detail: Option<String>,
-    policy_error: Option<(String, Option<String>)>,
-    subscription_error: Option<(String, Option<String>)>,
-    subscription: crate::subscription::Coordinator,
     crash_count: u32,
-    /// Deadline of the one-shot crash retry, exposed as `backoff_seconds`.
-    /// `None` means no crash retry is armed; this is never a health poll.
     backoff_until: Option<Instant>,
     reload_requested: bool,
     policy_changed: bool,
     engine_config_changed: bool,
-    /// A route event arrived since the last debounce expiry. Consumed only by
-    /// subscription retry; the data plane has already reacted.
     route_changed: bool,
-    wifi_changed: bool,
-    dataplane_error_active: bool,
-    config_warnings: Vec<String>,
-    source_warnings: Vec<String>,
-    current_policy: Option<PolicyCandidate>,
-    current_engine_user: Option<serde_json::Value>,
-    ssid_transport: Option<SsidTransport>,
-    ssid_setup_failure: Option<SsidPolicy>,
-    ssid_status: Option<SsidStatus>,
-    ssid_paused: bool,
     policy_retry_available: bool,
-    /// `None` when the page size is the required 4096; otherwise the actual
-    /// size. The pinned engine build assumes 4 KiB pages (§25).
-    bad_page_size: Option<i64>,
-    /// This process is not in the network namespace Android's apps run in
-    /// (§3.9). Rules, the floor, the anchor and the listeners would be
-    /// somewhere no app can reach.
     foreign_netns: bool,
-    /// Root manager identity supplied by the sole boot entry, `service.sh`.
     root_manager: RootManagerStatus,
-    /// Last status line written to `module.prop`, so an unchanged state does
-    /// not rewrite the manager's file on every event.
     module_prop_status: Option<String>,
-    /// The last settled phase: what the next stimulus is planned from. It
-    /// is rebuilt from [`Observation`] after I/O.
     settled: Phase,
 }
 
-/// Whether this process and init are in different network namespaces.
-///
-/// Reading init's namespace link needs privilege. A process that cannot read
-/// it is not the product daemon, which runs as root, and is not judged.
+/// Whether this process and init are in different network namespaces (§3.9).
 fn in_foreign_netns() -> bool {
     use std::os::unix::fs::MetadataExt;
     match (
@@ -218,8 +183,7 @@ pub fn run_daemon() -> u8 {
         }
     };
 
-    // Single instance BEFORE anything else is touched. A rejected second
-    // instance exits without unlinking sockets or cleaning files (§10.3).
+    // Single instance BEFORE anything else is touched (§10.3).
     let lock = match InstanceLock::acquire(&layout) {
         Ok(lock) => lock,
         Err(e @ LockError::Held(_)) => {
@@ -257,34 +221,36 @@ pub fn run_daemon() -> u8 {
 }
 
 impl Reactor {
-    fn new(layout: Layout, logger: Logger) -> io::Result<Self> {
+    fn new(layout: Layout, mut logger: Logger) -> io::Result<Self> {
         // SAFETY: signal(2) with SIG_IGN; no handler code runs.
         unsafe { libc::signal(libc::SIGPIPE, libc::SIG_IGN) };
 
         let spec = EngineSpec::product(&layout);
-        let epoll = epoll_create()?;
-        let signal_fd = make_signalfd()?;
+        let poller = Poller::new()?;
+        let signals = SignalFd::new(&[libc::SIGTERM, libc::SIGINT, libc::SIGHUP])?;
         let watches = WatchSet::open(&layout)?;
-        let debounce_timer = make_timerfd()?;
-        let backoff_timer = make_timerfd()?;
-        let control_timer = make_timerfd()?;
-        let engine_timer = make_timerfd()?;
-        let subscription_timer = make_timerfd()?;
-        let subscription_worker = crate::subscription::Worker::new()?;
-        let server = ControlServer::bind(&layout.control_socket())?;
+        let debounce_timer = Timer::new()?;
+        let backoff_timer = Timer::new()?;
+        let controls = ControlPool::bind(&layout.control_socket(), TOK_CONTROL_CONN_BASE)?;
+        let engine = EngineSupervisor::new(EngineTokens {
+            pidfd: TOK_ENGINE_PIDFD,
+            out: TOK_ENGINE_OUT,
+            tx_pidfd: TOK_TX_PIDFD,
+            tx_out: TOK_TX_OUT,
+            check_pidfd: TOK_CHECK_PIDFD,
+            check_out: TOK_CHECK_OUT,
+            sock_diag: TOK_SOCK_DIAG,
+        })?;
+        let subscription = SubscriptionManager::new()?;
         let dataplane = crate::dataplane::Manager::open()?;
         let root_manager = root_manager_from_env();
 
-        // Cold start: any effective file is a leftover of a previous instance
-        // — we hold the lock and have no child yet (§11.1).
-        let mut logger = logger;
+        // Cold start: any effective file is a leftover of a previous instance (§11.1).
         match layout.clean_stale_effective() {
-            Ok(removed) if !removed.is_empty() => {
-                logger.log(&format!(
-                    "removed {} stale effective config(s)",
-                    removed.len()
-                ));
-            }
+            Ok(removed) if !removed.is_empty() => logger.log(&format!(
+                "removed {} stale effective config(s)",
+                removed.len()
+            )),
             Ok(_) => {}
             Err(e) => logger.log(&format!("stale-file cleanup failed: {e}")),
         }
@@ -299,80 +265,45 @@ impl Reactor {
             )),
         }
 
-        // SAFETY: sysconf has no preconditions.
-        let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
-        let bad_page_size = (page_size != 4096).then_some(page_size);
         let foreign_netns = in_foreign_netns();
-
-        epoll_add(&epoll, signal_fd.as_raw_fd(), TOK_SIGNAL)?;
-        epoll_add(&epoll, server.as_raw_fd(), TOK_CONTROL)?;
-        epoll_add(&epoll, watches.as_raw_fd(), TOK_INOTIFY)?;
-        epoll_add(&epoll, debounce_timer.as_raw_fd(), TOK_DEBOUNCE)?;
-        epoll_add(&epoll, backoff_timer.as_raw_fd(), TOK_BACKOFF)?;
-        epoll_add(&epoll, control_timer.as_raw_fd(), TOK_CONTROL_TIMEOUT)?;
-        epoll_add(&epoll, engine_timer.as_raw_fd(), TOK_ENGINE_TIMER)?;
-        epoll_add(&epoll, dataplane.event_fd(), TOK_RTNETLINK)?;
-        epoll_add(
-            &epoll,
-            subscription_worker.event_fd(),
-            TOK_SUBSCRIPTION_RESULT,
-        )?;
-        epoll_add(
-            &epoll,
-            subscription_timer.as_raw_fd(),
-            TOK_SUBSCRIPTION_TIMER,
-        )?;
+        poller.add(signals.as_raw_fd(), TOK_SIGNAL)?;
+        poller.add(controls.server_fd(), TOK_CONTROL)?;
+        poller.add(controls.timer_fd(), TOK_CONTROL_TIMEOUT)?;
+        poller.add(watches.as_raw_fd(), TOK_INOTIFY)?;
+        poller.add(debounce_timer.as_raw_fd(), TOK_DEBOUNCE)?;
+        poller.add(backoff_timer.as_raw_fd(), TOK_BACKOFF)?;
+        poller.add(engine.timer_fd(), TOK_ENGINE_TIMER)?;
+        poller.add(dataplane.event_fd(), TOK_RTNETLINK)?;
+        poller.add(subscription.event_fd(), TOK_SUBSCRIPTION_RESULT)?;
+        poller.add(subscription.timer_fd(), TOK_SUBSCRIPTION_TIMER)?;
         let switch_disabled = layout.disabled();
 
         Ok(Self {
             layout,
             spec,
             logger,
-            epoll,
-            signal_fd,
+            poller,
+            signals,
             watches,
             debounce_timer,
             backoff_timer,
-            control_timer,
-            engine_timer,
-            subscription_timer,
-            subscription_worker,
-            server,
+            controls,
+            engine,
+            subscription,
+            ssid: SsidMonitor::default(),
             dataplane,
-            control_conns: BTreeMap::new(),
-            next_control_token: TOK_CONTROL_CONN_BASE,
-            engine: None,
-            engine_transaction: None,
-            activation_role: None,
-            diag_probe: None,
-            engine_cancel_requested: false,
+            diag: DomainDiagnostics::default(),
+            current_policy: None,
+            ever_armed: false,
             shutdown_requested: false,
             switch_disabled,
-            engine_line: Vec::new(),
-            generations: Generations::new(),
-            last_error: None,
-            last_error_detail: None,
-            policy_error: None,
-            subscription_error: None,
-            subscription: crate::subscription::Coordinator::default(),
             crash_count: 0,
             backoff_until: None,
             reload_requested: false,
             policy_changed: false,
             engine_config_changed: false,
             route_changed: false,
-            wifi_changed: false,
-            dataplane_error_active: false,
-            config_warnings: Vec::new(),
-            source_warnings: Vec::new(),
-            current_policy: None,
-            current_engine_user: None,
-            ssid_transport: None,
-            ssid_setup_failure: None,
-            ssid_status: None,
-            ssid_paused: false,
             policy_retry_available: true,
-            bad_page_size,
             foreign_netns,
             root_manager,
             module_prop_status: None,
@@ -383,159 +314,122 @@ impl Reactor {
     fn run(&mut self) -> u8 {
         self.settled = self.phase();
         if self.layout.disabled() {
-            // Bootstrap from Disabled is a stay. Rules a previous instance
-            // left behind still need the disable tail.
-            self.deactivate_runtime();
+            // Bootstrap from Disabled is a stay; rules left by a dead instance
+            // still need the clean disable tail.
+            self.deactivate_runtime(true);
             self.settled = self.phase();
         } else {
             self.apply_stimulus(Stimulus::Bootstrap, "cold start");
         }
         self.sync_module_prop();
-        let mut events = [libc::epoll_event { events: 0, u64: 0 }; 16];
+
+        let mut events = [libc::epoll_event { events: 0, u64: 0 }; MAX_EVENTS];
         loop {
-            // SAFETY: events is a valid buffer of the stated length; -1 means
-            // block forever — every wakeup is a real event, never a poll.
-            let n = unsafe {
-                libc::epoll_wait(
-                    self.epoll.as_raw_fd(),
-                    events.as_mut_ptr(),
-                    events.len() as i32,
-                    -1,
-                )
+            let n = match self.poller.wait(&mut events) {
+                Ok(n) => n,
+                Err(err) => {
+                    self.logger.log(&format!("epoll_wait failed: {err}"));
+                    return 1;
+                }
             };
-            if n < 0 {
-                let err = io::Error::last_os_error();
-                if err.kind() == io::ErrorKind::Interrupted {
-                    continue;
-                }
-                self.logger.log(&format!("epoll_wait failed: {err}"));
-                return 1;
-            }
-            for event in &events[..n as usize] {
-                // `epoll_event` is packed on musl; copy before matching so a
-                // guard never forms an unaligned reference to `u64`.
+            for event in &events[..n] {
                 let token = event.u64;
-                match token {
-                    TOK_SIGNAL => self.handle_signals(),
-                    TOK_CONTROL => {
-                        if self.handle_control() {
-                            self.request_shutdown("stop request");
-                        }
-                    }
-                    TOK_INOTIFY => self.handle_inotify(),
-                    TOK_DEBOUNCE => {
-                        drain_timer(&self.debounce_timer);
-                        let route_changed = std::mem::take(&mut self.route_changed);
-                        if let Some(stimulus) = self.take_debounce_stimulus() {
-                            self.apply_stimulus(stimulus, "debounced filesystem/Wi-Fi change");
-                        }
-                        if route_changed {
-                            self.maybe_retry_subscription_on_route();
-                        }
-                    }
-                    TOK_BACKOFF => {
-                        drain_timer(&self.backoff_timer);
-                        self.backoff_until = None;
-                        if self.shutdown_requested || self.layout.disabled() {
-                            self.engine_cancel_requested = true;
-                            self.cancel_engine_work();
-                        } else {
-                            self.apply_stimulus(Stimulus::BackoffExpired, "backoff retry");
-                        }
-                    }
-                    TOK_ENGINE_PIDFD => self.handle_engine_exit(),
-                    TOK_ENGINE_OUT => self.drain_engine_output(),
-                    TOK_CONTROL_TIMEOUT => self.expire_control_connections(),
-                    TOK_ENGINE_TIMER => self.handle_engine_timer(),
-                    TOK_TX_PIDFD => self.handle_transaction_pidfd(),
-                    TOK_TX_OUT => self.drain_transaction_output(),
-                    TOK_CHECK_PIDFD => self.handle_check_exit(),
-                    TOK_CHECK_OUT => self.drain_check_output(),
-                    TOK_RTNETLINK => self.handle_rtnetlink(),
-                    TOK_NL80211 => self.handle_nl80211(),
-                    TOK_SOCK_DIAG => self.handle_sock_diag(),
-                    TOK_SUBSCRIPTION_RESULT => self.handle_subscription_result(),
-                    TOK_SUBSCRIPTION_TIMER => {
-                        drain_timer(&self.subscription_timer);
-                        self.rearm_subscription_timer();
-                        self.start_scheduled_subscription_fetch("scheduled refresh");
-                    }
-                    token
-                        if token >= TOK_CONTROL_CONN_BASE
-                            && self.handle_control_connection(token) =>
-                    {
-                        self.request_shutdown("stop request");
-                    }
-                    _ => {}
-                }
+                self.dispatch_token(token);
             }
-            if self.shutdown_requested && self.engine.is_none() && self.engine_transaction.is_none()
+            if self.shutdown_requested
+                && !self.engine.has_child()
+                && !self.engine.has_transaction()
+                && !self.controls.has_pending_writes()
             {
                 self.sync_module_prop();
                 self.finish_shutdown();
                 return 0;
             }
-            // Once per wakeup rather than per transition. An engine
-            // transaction settles in its own event, not inside a stimulus;
-            // the phase the next stimulus is planned from has to follow it,
-            // or an `enable` after a finished `disable` is planned from
-            // `Stopping` and does nothing.
             self.settled = self.phase();
-            // The state a user should see is the settled one too, and the
-            // write is skipped unless the rendered line actually changed.
             self.sync_module_prop();
         }
     }
 
-    /// Mirrors the current state into the manager's `module.prop`, so the
-    /// module list doubles as a status readout (`docs/spec/interaction.md` §27.1.3).
-    ///
-    /// Best effort by construction: `module.prop` belongs to the manager, and
-    /// a status readout must never be able to fail the daemon.
-    fn sync_module_prop(&mut self) {
-        let status = self.module_prop_line();
-        if self.module_prop_status.as_deref() == Some(status.as_str()) {
-            return;
+    fn dispatch_token(&mut self, token: u64) {
+        match token {
+            TOK_SIGNAL => self.handle_signals(),
+            TOK_CONTROL => self.handle_control_accept(),
+            TOK_INOTIFY => self.handle_inotify(),
+            TOK_DEBOUNCE => self.handle_debounce(),
+            TOK_BACKOFF => self.handle_backoff(),
+            TOK_ENGINE_PIDFD => {
+                let ev = self
+                    .engine
+                    .on_active_pidfd(&self.spec, &self.poller, &mut |m| self.logger.log(m));
+                self.handle_engine_event(ev);
+            }
+            TOK_ENGINE_OUT => self.engine.on_active_output(&mut |m| self.logger.log(m)),
+            TOK_CONTROL_TIMEOUT => self.expire_controls(),
+            TOK_ENGINE_TIMER => {
+                let ev = self
+                    .engine
+                    .on_timer(&self.spec, &self.poller, &mut |m| self.logger.log(m));
+                self.handle_engine_event(ev);
+            }
+            TOK_TX_PIDFD => {
+                let ev = self
+                    .engine
+                    .on_transaction_pidfd(&self.spec, &self.poller, &mut |m| self.logger.log(m));
+                self.handle_engine_event(ev);
+            }
+            TOK_TX_OUT => self
+                .engine
+                .on_transaction_output(&mut |m| self.logger.log(m)),
+            TOK_CHECK_PIDFD => {
+                let ev = self
+                    .engine
+                    .on_check_exit(&self.spec, &self.poller, &mut |m| self.logger.log(m));
+                self.handle_engine_event(ev);
+            }
+            TOK_CHECK_OUT => self.engine.on_check_output(),
+            TOK_RTNETLINK => self.handle_rtnetlink(),
+            TOK_NL80211 => {
+                if self.ssid.on_event(self.layout.disabled(), &mut self.logger) {
+                    self.debounce_timer.arm(DEBOUNCE);
+                }
+            }
+            TOK_SOCK_DIAG => {
+                let ev = self
+                    .engine
+                    .on_sock_diag(&self.spec, &self.poller, &mut |m| self.logger.log(m));
+                self.handle_engine_event(ev);
+            }
+            TOK_SUBSCRIPTION_RESULT => self.handle_subscription_result(),
+            TOK_SUBSCRIPTION_TIMER => {
+                self.subscription.drain_timer();
+                self.subscription.rearm_timer(self.subscription_active());
+                self.start_scheduled_subscription_fetch("scheduled refresh");
+            }
+            token if token >= TOK_CONTROL_CONN_BASE => self.handle_control_conn(token),
+            _ => {}
         }
-        let path = self.layout.module_prop();
-        let Ok(current) = fs::read_to_string(&path) else {
-            return;
-        };
-        let updated = flux_core::version::module_prop_with_status(&current, &status);
-        if updated != current && write_replace(&path, updated.as_bytes()).is_err() {
-            return;
-        }
-        self.module_prop_status = Some(status);
     }
 
-    /// Reconstructs the §26 phase from committed facts after I/O.
+    // --------------------------------------------------------- lifecycle / §26
+
+    fn subscription_active(&self) -> bool {
+        !self.shutdown_requested && !self.layout.disabled()
+    }
+
+    fn steering(&self) -> bool {
+        self.dataplane.status().armed && self.engine.child().is_some_and(|child| child.registered)
+    }
+
     fn observation(&self) -> Observation {
         Observation {
             disable_present: self.switch_disabled,
             shutdown: self.shutdown_requested,
-            ssid_paused: self.ssid_paused,
-            engine_present: self.engine.is_some(),
+            ssid_paused: self.ssid.is_paused(),
+            engine_present: self.engine.has_child(),
             steering: self.steering(),
-            awaiting_commit: self.activation_role.is_some(),
-            convergence_busy: self.convergence_busy(),
+            awaiting_commit: self.engine.awaiting_commit(),
+            convergence_busy: self.engine.is_busy(),
         }
-    }
-
-    /// Whether selected flows reach the engine: the capture routes hang on
-    /// the anchor and this child's listeners are in the steering map.
-    fn steering(&self) -> bool {
-        self.dataplane.status().armed && self.engine.as_ref().is_some_and(|child| child.registered)
-    }
-
-    /// What becomes of the selected apps' traffic right now.
-    fn traffic(&self) -> Traffic {
-        let dataplane = self.dataplane.status();
-        Traffic::of(
-            self.committed_view().state,
-            dataplane.in_force,
-            dataplane.selected,
-            &dataplane.uplinks,
-        )
     }
 
     fn phase(&self) -> Phase {
@@ -546,31 +440,25 @@ impl Reactor {
         Phase::observe(observation)
     }
 
-    fn status_error(&self) -> Option<&str> {
-        self.policy_error
-            .as_ref()
-            .map(|(token, _)| token.as_str())
-            .or_else(|| {
-                self.subscription_error
-                    .as_ref()
-                    .map(|(token, _)| token.as_str())
-            })
-            .or(self.last_error.as_deref())
-    }
-
-    fn committed_view(&self) -> flux_core::runtime::CommittedView {
-        let mut view = project(self.phase(), self.status_error());
-        // SIGTERM without the disable file has always been Inactive on the
-        // wire and STOPPED on module.prop; keep both (GOV-1.2).
+    fn committed_view(&self) -> CommittedView {
+        let mut view = project(self.phase(), self.diag.status_error());
+        // SIGTERM without the disable file stays Inactive on the wire and STOPPED in module.prop.
         if !self.layout.disabled() && view.state == State::Disabled {
             view.state = State::Inactive;
         }
         view
     }
 
-    /// Tells the §26 table about the switch, if its position differs from the
-    /// one last acted on. The edge is that difference, so a duplicate event,
-    /// a lost one, and the echo of this daemon's own write are all harmless.
+    fn traffic(&self) -> Traffic {
+        let dataplane = self.dataplane.status();
+        Traffic::of(
+            self.committed_view().state,
+            dataplane.in_force,
+            dataplane.selected,
+            &dataplane.uplinks,
+        )
+    }
+
     fn sync_switch(&mut self, reason: &str) {
         let disabled = self.layout.disabled();
         if disabled != self.switch_disabled {
@@ -583,9 +471,6 @@ impl Reactor {
         }
     }
 
-    /// Ask the §26 table, then execute. `settled` is the last settled phase:
-    /// Enable/Disable must not rebuild it from the file that just changed,
-    /// or the row is lost.
     fn apply_stimulus(&mut self, stimulus: Stimulus, reason: &str) {
         let phase = self.settled;
         match stimulus {
@@ -606,131 +491,87 @@ impl Reactor {
         self.settled = self.phase();
     }
 
-    /// Each tail takes the policy out of the kernel before it touches the
-    /// engine, which is what the table's leading `Withdraw` asks for.
+    /// Executes every [`Command`] returned by [`flux_core::runtime::step`] in order.
     fn execute(&mut self, step: Step, reason: &str) {
-        if step.asks(Command::Exit) {
-            self.request_shutdown(reason);
-        } else if step.asks(Command::StopEngine) {
-            self.deactivate_runtime();
-        } else if step.asks(Command::Converge) {
-            self.converge(reason);
-        }
-    }
-
-    /// What the settled burst asks the §26 table for, if anything.
-    ///
-    /// Wi-Fi events must dump before Pause/Resume is chosen; the last
-    /// `ssid_paused` flag is the previous verdict, not this one. A burst of
-    /// route events alone asks for nothing: the data plane reacted to each
-    /// one as it arrived.
-    fn take_debounce_stimulus(&mut self) -> Option<Stimulus> {
-        if self.policy_changed || self.engine_config_changed || self.reload_requested {
-            Some(Stimulus::Settled)
-        } else if self.wifi_changed {
-            let policy = self.current_policy.as_ref().map(|policy| SsidPolicy {
-                mode: policy.flux.ssid_mode,
-                entries: policy.flux.ssids.clone(),
-            });
-            Some(if self.evaluate_ssid(policy.as_ref(), false) {
-                Stimulus::SsidPause
-            } else {
-                Stimulus::SsidResume
-            })
-        } else {
-            None
-        }
-    }
-
-    /// The one-line status the manager shows. Built from committed in-memory
-    /// state only — no kernel read — because it runs on every wakeup.
-    fn module_prop_line(&self) -> String {
-        let view = self.committed_view();
-        let error = self.status_error();
-        match view.display {
-            // The wording is §27.1.3's, character for character.
-            DisplayKind::Stopping => "🤔 [STOPPING] 正在停止".into(),
-            DisplayKind::Stopped => "😴 [STOPPED] 已停用".into(),
-            DisplayKind::Paused => "😴 [PAUSED] 当前 Wi-Fi 不符合启用条件".into(),
-            DisplayKind::Failed => {
-                let token = error.expect("Failed implies token");
-                // A failure with a policy in force is not a failure to
-                // proxy quietly: the selected apps have no route.
-                if self.traffic() == Traffic::Held {
-                    format!("🤯 [FAILED] {token} · 选中的应用已断网")
-                } else {
-                    format!("🤯 [FAILED] {token}")
+        for &command in step.commands {
+            match command {
+                Command::Withdraw => {
+                    self.withdraw_policy("data-plane teardown");
+                    self.ever_armed = false;
                 }
-            }
-            DisplayKind::Starting => "🤔 [STARTING] 正在应用配置".into(),
-            DisplayKind::Running => {
-                let child = self.engine.as_ref().expect("Running implies engine");
-                let selection = self
-                    .current_policy
-                    .as_ref()
-                    .map(|policy| {
-                        let (mode, list) = match policy.flux.apps_mode {
-                            ListMode::Whitelist => ("白名单", "选择清单"),
-                            ListMode::Blacklist => ("黑名单", "排除清单"),
-                        };
-                        format!("{mode} · {list} {} 项", policy.flux.apps.len())
-                    })
-                    .unwrap_or_default();
-                let mut line = format!("🥰 [RUNNING] PID: {} · {selection}", child.pid);
-                if let Some(error) = error {
-                    line.push_str(&format!(" · 上次更新: {error}"));
+                Command::StopEngine => {
+                    let is_disable = self.layout.disabled() && !self.shutdown_requested;
+                    self.stop_engine_for_deactivation(is_disable);
                 }
-                line
+                Command::Converge => self.converge(reason),
+                Command::RestartEngine => self.schedule_engine_restart_backoff(),
+                Command::Exit => self.request_shutdown(reason),
             }
         }
     }
 
-    /// Starts graceful shutdown without occupying the event loop. Engine
-    /// termination is driven by pidfd plus the transaction timer.
+    fn withdraw_policy(&mut self, context: &str) {
+        if let Err(error) = self.dataplane.withdraw() {
+            self.logger.log(&format!("{context}: {error}"));
+        }
+    }
+
+    fn deactivate_runtime(&mut self, is_disable: bool) {
+        self.withdraw_policy("data-plane teardown");
+        self.ever_armed = false;
+        self.stop_engine_for_deactivation(is_disable);
+    }
+
+    fn stop_engine_for_deactivation(&mut self, is_disable: bool) {
+        if is_disable {
+            self.ssid.clear_pause_for_disable();
+            self.complete_waiting_controls_with_error(
+                true,
+                "subscription_fetch_failed:disabled",
+                "subscription refresh was cancelled because Flux was disabled",
+            );
+            self.subscription.reset_on_disable();
+        }
+        self.engine
+            .cancel_work(&self.poller, &mut |m| self.logger.log(m));
+        self.reload_requested = true;
+        self.policy_changed = true;
+        self.engine_config_changed = true;
+        self.cancel_backoff();
+        if is_disable && !self.engine.has_child() && !self.engine.is_busy() {
+            self.diag.clear_on_disable();
+        }
+    }
+
     fn request_shutdown(&mut self, why: &str) {
         if self.shutdown_requested {
             return;
         }
         self.logger.log(&format!("shutting down ({why})"));
         self.shutdown_requested = true;
-        // Being told to stop is a reason to let the policy go, so a clean
-        // exit leaves nothing of Flux in the kernel. A daemon that is killed
-        // leaves its rules and its floor, and that is on purpose.
-        if let Err(error) = self.dataplane.withdraw() {
-            self.logger.log(&format!(
-                "cannot take the policy out of the kernel during shutdown: {error}"
-            ));
+        self.subscription.disarm_timer();
+        if self.dataplane.status().in_force {
+            self.withdraw_policy("cannot take the policy out of the kernel during shutdown");
+            self.ever_armed = false;
         }
-        disarm_timer(&self.subscription_timer);
-        self.engine_cancel_requested = true;
-        self.cancel_engine_work();
+        if !self.engine.is_cancelling()
+            && (self.engine.has_child() || self.engine.has_transaction())
+        {
+            self.engine
+                .cancel_work(&self.poller, &mut |m| self.logger.log(m));
+        }
     }
 
-    /// Final shutdown publish point: no supervised child remains.
     fn finish_shutdown(&mut self) {
         let _ = fs::remove_file(self.layout.control_socket());
         self.logger.log("exited");
     }
 
-    /// Drains signalfd. A signal is the same §26 row as its control request.
+    // --------------------------------------------------------- event handlers
+
     fn handle_signals(&mut self) {
-        loop {
-            let mut info = std::mem::MaybeUninit::<libc::signalfd_siginfo>::uninit();
-            // SAFETY: info is a valid buffer of exactly the size the kernel
-            // writes; the fd is our non-blocking signalfd.
-            let n = unsafe {
-                libc::read(
-                    self.signal_fd.as_raw_fd(),
-                    info.as_mut_ptr().cast(),
-                    std::mem::size_of::<libc::signalfd_siginfo>(),
-                )
-            };
-            if n != std::mem::size_of::<libc::signalfd_siginfo>() as isize {
-                break;
-            }
-            // SAFETY: the kernel filled the full struct (checked above).
-            let info = unsafe { info.assume_init() };
-            match info.ssi_signo as i32 {
+        for signo in self.signals.drain() {
+            match signo {
                 libc::SIGHUP => {
                     self.logger.log("SIGHUP: reload");
                     self.reload_requested = true;
@@ -743,396 +584,6 @@ impl Reactor {
                 _ => {}
             }
         }
-    }
-
-    /// Returns true when a `stop` request asks the daemon to exit.
-    fn handle_control(&mut self) -> bool {
-        loop {
-            let conn = match self.server.accept() {
-                Ok(Some(conn)) => conn,
-                Ok(None) => return false,
-                Err(e) => {
-                    self.logger.log(&format!("accept failed: {e}"));
-                    return false;
-                }
-            };
-            if !conn.peer_allowed() {
-                // Closing without a reply IS the protocol answer to an
-                // unauthorised peer (§10.3).
-                continue;
-            }
-            if self.control_conns.len() >= MAX_CONTROL_CONNECTIONS {
-                self.logger
-                    .log("control connection cap reached; closing peer");
-                continue;
-            }
-            let token = self.next_control_token;
-            self.next_control_token = self
-                .next_control_token
-                .checked_add(1)
-                .filter(|next| *next >= TOK_CONTROL_CONN_BASE)
-                .unwrap_or(TOK_CONTROL_CONN_BASE);
-            if let Err(e) = epoll_add(&self.epoll, conn.as_raw_fd(), token) {
-                self.logger
-                    .log(&format!("cannot watch control connection: {e}"));
-                continue;
-            }
-            self.control_conns.insert(
-                token,
-                PendingControl::Reading {
-                    conn,
-                    deadline: Instant::now() + CONTROL_TIMEOUT,
-                },
-            );
-            self.rearm_control_timer();
-            // The client normally sends immediately after connect. Try once
-            // now; EAGAIN simply leaves the connection registered in epoll.
-            if self.handle_control_connection(token) {
-                return true;
-            }
-        }
-    }
-
-    /// Advances one non-blocking, one-request/one-response control connection.
-    /// Returns true only after a `stop` response was sent (or the peer closed).
-    fn handle_control_connection(&mut self, token: u64) -> bool {
-        let Some(pending) = self.control_conns.remove(&token) else {
-            return false;
-        };
-        match pending {
-            PendingControl::Reading { conn, deadline } => match conn.recv_request() {
-                Ok(request) => {
-                    let subscribing = request == Request::Subscribe;
-                    let (response, stop_after) = self.dispatch_request(request);
-                    let Some(response) = response else {
-                        let pending = if subscribing {
-                            PendingControl::Subscribing {
-                                conn,
-                                deadline: Instant::now() + CONTROL_SUBSCRIBE_TIMEOUT,
-                            }
-                        } else {
-                            PendingControl::Converging {
-                                conn,
-                                deadline: Instant::now() + CONTROL_CONVERGE_TIMEOUT,
-                            }
-                        };
-                        self.control_conns.insert(token, pending);
-                        self.rearm_control_timer();
-                        return false;
-                    };
-                    match conn.send_response(&response) {
-                        Ok(()) => {
-                            self.rearm_control_timer();
-                            stop_after
-                        }
-                        Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                            if let Err(watch_err) = epoll_mod_events(
-                                &self.epoll,
-                                conn.as_raw_fd(),
-                                token,
-                                libc::EPOLLOUT as u32,
-                            ) {
-                                self.logger.log(&format!(
-                                    "cannot watch writable control connection: {watch_err}"
-                                ));
-                                self.rearm_control_timer();
-                                return stop_after;
-                            }
-                            self.control_conns.insert(
-                                token,
-                                PendingControl::Writing {
-                                    conn,
-                                    response: Box::new(response),
-                                    deadline,
-                                    stop_after,
-                                },
-                            );
-                            self.rearm_control_timer();
-                            false
-                        }
-                        Err(_) => {
-                            self.rearm_control_timer();
-                            stop_after
-                        }
-                    }
-                }
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                    self.control_conns
-                        .insert(token, PendingControl::Reading { conn, deadline });
-                    self.rearm_control_timer();
-                    false
-                }
-                // Malformed or oversized request: close without a reply.
-                Err(_) => {
-                    self.rearm_control_timer();
-                    false
-                }
-            },
-            PendingControl::Writing {
-                conn,
-                response,
-                deadline,
-                stop_after,
-            } => match conn.send_response(&response) {
-                Ok(()) => {
-                    self.rearm_control_timer();
-                    stop_after
-                }
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                    self.control_conns.insert(
-                        token,
-                        PendingControl::Writing {
-                            conn,
-                            response,
-                            deadline,
-                            stop_after,
-                        },
-                    );
-                    self.rearm_control_timer();
-                    false
-                }
-                Err(_) => {
-                    self.rearm_control_timer();
-                    stop_after
-                }
-            },
-            PendingControl::Converging { conn, deadline } => {
-                self.control_conns
-                    .insert(token, PendingControl::Converging { conn, deadline });
-                self.rearm_control_timer();
-                false
-            }
-            PendingControl::Subscribing { conn, deadline } => {
-                self.control_conns
-                    .insert(token, PendingControl::Subscribing { conn, deadline });
-                self.rearm_control_timer();
-                false
-            }
-        }
-    }
-
-    fn rearm_control_timer(&self) {
-        match self
-            .control_conns
-            .values()
-            .map(PendingControl::deadline)
-            .min()
-        {
-            Some(deadline) => arm_timer(
-                &self.control_timer,
-                deadline.saturating_duration_since(Instant::now()),
-            ),
-            None => disarm_timer(&self.control_timer),
-        }
-    }
-
-    fn expire_control_connections(&mut self) {
-        drain_timer(&self.control_timer);
-        let now = Instant::now();
-        let expired = self
-            .control_conns
-            .iter()
-            .filter_map(|(token, pending)| (pending.deadline() <= now).then_some(*token))
-            .collect::<Vec<_>>();
-        for token in expired {
-            let Some(pending) = self.control_conns.remove(&token) else {
-                continue;
-            };
-            let (conn, subscribing) = match pending {
-                PendingControl::Converging { conn, .. } => (conn, false),
-                PendingControl::Subscribing { conn, .. } => (conn, true),
-                _ => continue,
-            };
-            self.logger
-                .log("control convergence response budget elapsed; returning current status");
-            let mut response = self.build_status(!subscribing && self.overall_ok());
-            if subscribing {
-                response
-                    .warnings
-                    .push("subscription refresh is still in progress".to_string());
-                if response.last_error.is_none() {
-                    response.last_error = Some("subscription_refresh_in_progress".to_string());
-                }
-            }
-            let response = Box::new(response);
-            if let Err(error) = conn.send_response(&response) {
-                if error.kind() == io::ErrorKind::WouldBlock
-                    && epoll_mod_events(&self.epoll, conn.as_raw_fd(), token, libc::EPOLLOUT as u32)
-                        .is_ok()
-                {
-                    self.control_conns.insert(
-                        token,
-                        PendingControl::Writing {
-                            conn,
-                            response,
-                            deadline: Instant::now() + CONTROL_TIMEOUT,
-                            stop_after: false,
-                        },
-                    );
-                }
-            }
-        }
-        self.rearm_control_timer();
-    }
-
-    /// Completes commands that asked for convergence only after the engine
-    /// transaction reached a terminal state. The peer remains non-blocking;
-    /// backpressure transitions to the normal EPOLLOUT state.
-    fn complete_convergence_controls(&mut self) {
-        self.complete_waiting_controls(false, None);
-        if !self.subscription_worker.is_busy()
-            && !self.convergence_busy()
-            && (self.subscription.pending.is_none() || !self.overall_ok())
-        {
-            self.complete_waiting_controls(true, None);
-        }
-        self.rearm_control_timer();
-    }
-
-    fn complete_waiting_controls(
-        &mut self,
-        subscription: bool,
-        response_error: Option<(&str, &str)>,
-    ) {
-        let tokens: Vec<u64> = self
-            .control_conns
-            .iter()
-            .filter_map(|(token, pending)| {
-                let matches = if subscription {
-                    matches!(pending, PendingControl::Subscribing { .. })
-                } else {
-                    matches!(pending, PendingControl::Converging { .. })
-                };
-                matches.then_some(*token)
-            })
-            .collect();
-        for token in tokens {
-            let Some(pending) = self.control_conns.remove(&token) else {
-                continue;
-            };
-            let (conn, deadline) = match pending {
-                PendingControl::Converging { conn, deadline }
-                | PendingControl::Subscribing { conn, deadline } => (conn, deadline),
-                _ => continue,
-            };
-            let mut response = self.build_status(response_error.is_none() && self.overall_ok());
-            if let Some((token, warning)) = response_error {
-                response.last_error = Some(token.to_string());
-                response.warnings.push(warning.to_string());
-            }
-            match conn.send_response(&response) {
-                Ok(()) => {}
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                    if epoll_mod_events(&self.epoll, conn.as_raw_fd(), token, libc::EPOLLOUT as u32)
-                        .is_ok()
-                    {
-                        self.control_conns.insert(
-                            token,
-                            PendingControl::Writing {
-                                conn,
-                                response: Box::new(response),
-                                deadline,
-                                stop_after: false,
-                            },
-                        );
-                    }
-                }
-                Err(_) => {}
-            }
-        }
-    }
-
-    /// The current status with a read-only validation of both configurations
-    /// attached.
-    fn check_response(&mut self) -> Response {
-        let report = checks::quick_check(&self.layout, &self.spec);
-        let mut response = self.build_status(report.ok());
-        for error in &report.errors {
-            response.warnings.push(format!("check error: {error}"));
-        }
-        response.warnings.extend(report.warnings);
-        response
-    }
-
-    /// Executes an already-decoded request. Socket I/O remains outside this
-    /// function so a slow peer can never occupy the reactor.
-    fn dispatch_request(&mut self, request: Request) -> (Option<Response>, bool) {
-        let response = match request {
-            Request::Status => Some(self.build_status(true)),
-            Request::Check => Some(self.check_response()),
-            Request::Enable => {
-                let result = self.layout.set_enabled();
-                if let Err(e) = &result {
-                    self.logger.log(&format!("enable failed: {e}"));
-                } else {
-                    self.sync_switch("enable");
-                }
-                if result.is_ok() && self.convergence_busy() {
-                    return (None, false);
-                }
-                let mut response = self.build_status(result.is_ok());
-                if let Err(e) = result {
-                    response.warnings.push(format!("enable failed: {e}"));
-                }
-                Some(response)
-            }
-            Request::Disable => {
-                let result = self.layout.set_disabled();
-                if let Err(e) = &result {
-                    self.logger.log(&format!("disable failed: {e}"));
-                } else {
-                    self.sync_switch("disable");
-                }
-                if result.is_ok() && self.convergence_busy() {
-                    return (None, false);
-                }
-                let mut response = self.build_status(result.is_ok());
-                if let Err(e) = result {
-                    response.warnings.push(format!("disable failed: {e}"));
-                }
-                Some(response)
-            }
-            Request::Reload if self.switch_disabled => {
-                // Nothing is running to reload. What the caller can still
-                // learn is whether the next enable would start, and that is
-                // the check report.
-                self.apply_stimulus(Stimulus::Reload, "reload");
-                Some(self.check_response())
-            }
-            Request::Reload => {
-                self.reload_requested = true;
-                self.policy_retry_available = true;
-                self.apply_stimulus(Stimulus::Reload, "reload");
-                if self.convergence_busy() {
-                    return (None, false);
-                }
-                let ok = self.overall_ok();
-                Some(self.build_status(ok))
-            }
-            Request::Subscribe => match self.start_subscription_fetch("manual refresh") {
-                Ok(()) if self.subscription_worker.is_busy() || self.convergence_busy() => {
-                    return (None, false);
-                }
-                Ok(()) => Some(self.build_status(self.overall_ok())),
-                Err((token, detail)) => {
-                    let mut response = self.build_status(false);
-                    response.last_error = Some(token);
-                    if let Some(detail) = detail {
-                        response.warnings.push(detail);
-                    }
-                    Some(response)
-                }
-            },
-            Request::Stop => {
-                // Reply while the socket still exists; the connection state
-                // reports `stop_after` once the frame is sent. Plan after the
-                // snapshot so the response still shows the pre-shutdown view.
-                let response = Some(self.build_status(true));
-                self.apply_stimulus(Stimulus::Stop, "stop request");
-                response
-            }
-        };
-        (response, matches!(request, Request::Stop))
     }
 
     fn handle_inotify(&mut self) {
@@ -1157,12 +608,7 @@ impl Reactor {
                     engine_config_changed = true;
                 }
                 WatchAction::Policy => policy_changed = true,
-                WatchAction::Rebuild => {
-                    rebuild = true;
-                    policy_changed = true;
-                    engine_config_changed = true;
-                }
-                WatchAction::Overflow => {
+                WatchAction::Rebuild | WatchAction::Overflow => {
                     rebuild = true;
                     policy_changed = true;
                     engine_config_changed = true;
@@ -1174,7 +620,6 @@ impl Reactor {
                 self.logger.log(&format!("inotify rebuild failed: {error}"));
             }
         }
-        // A rebuild means events may have been lost, the switch among them.
         if switch_changed || rebuild {
             self.sync_switch("disable-file change");
         }
@@ -1184,31 +629,74 @@ impl Reactor {
             if policy_changed {
                 self.policy_retry_available = true;
             }
-            arm_timer(&self.debounce_timer, DEBOUNCE);
+            self.debounce_timer.arm(DEBOUNCE);
         }
     }
 
-    /// The data plane follows the network at once; only subscription retry
-    /// waits for the burst to settle.
+    fn handle_debounce(&mut self) {
+        self.debounce_timer.drain();
+        let route_changed = std::mem::take(&mut self.route_changed);
+        if let Some(stimulus) = self.take_debounce_stimulus() {
+            self.apply_stimulus(stimulus, "debounced filesystem/Wi-Fi change");
+        }
+        if route_changed
+            && self
+                .subscription
+                .should_retry_on_route(&mut self.dataplane, &mut self.logger)
+        {
+            self.start_scheduled_subscription_fetch("default route recovered");
+        }
+    }
+
+    fn take_debounce_stimulus(&mut self) -> Option<Stimulus> {
+        if self.policy_changed || self.engine_config_changed || self.reload_requested {
+            Some(Stimulus::Settled)
+        } else if self.ssid.wifi_changed() {
+            let policy = self.current_ssid_policy(None);
+            let (paused, follow_up) = self.ssid.evaluate(
+                &self.poller,
+                TOK_NL80211,
+                policy.as_ref(),
+                false,
+                &mut self.logger,
+            );
+            if follow_up {
+                self.debounce_timer.arm(DEBOUNCE);
+            }
+            Some(if paused {
+                Stimulus::SsidPause
+            } else {
+                Stimulus::SsidResume
+            })
+        } else {
+            None
+        }
+    }
+
+    fn handle_backoff(&mut self) {
+        self.backoff_timer.drain();
+        self.backoff_until = None;
+        if self.shutdown_requested || self.layout.disabled() {
+            self.engine
+                .cancel_work(&self.poller, &mut |m| self.logger.log(m));
+        } else {
+            self.apply_stimulus(Stimulus::BackoffExpired, "backoff retry");
+        }
+    }
+
     fn handle_rtnetlink(&mut self) {
         match self.dataplane.on_network_event() {
             Ok(false) => {}
-            Ok(true) if self.dataplane_error_active => {
-                // A data plane that could not be brought up is tried again
-                // when the network changes, like anything else that failed
-                // for a reason outside the configuration (§25).
+            Ok(true) if self.diag.dataplane_error.is_some() => {
                 self.route_changed = true;
                 self.policy_retry_available = true;
                 self.queue_policy_retry();
             }
             Ok(true) => {
                 self.route_changed = true;
-                arm_timer(&self.debounce_timer, DEBOUNCE);
+                self.debounce_timer.arm(DEBOUNCE);
             }
             Err(error) => {
-                // The kernel keeps the last state that was reached. Putting
-                // the policy in force again is the retry, and that is the
-                // ordinary policy path.
                 self.record_dataplane_error("network sync", error);
                 self.route_changed = true;
                 self.policy_retry_available = true;
@@ -1217,308 +705,353 @@ impl Reactor {
         }
     }
 
-    fn handle_nl80211(&mut self) {
-        let Some(transport) = self.ssid_transport.as_mut() else {
-            return;
-        };
-        let changed = match transport.socket.drain(transport.family.id) {
-            Ok(crate::netlink::DrainResult::Quiet) => false,
-            Ok(crate::netlink::DrainResult::Changed) => true,
-            Ok(crate::netlink::DrainResult::Resync) => {
-                self.logger
-                    .log("nl80211 overrun: scheduling a fresh interface dump");
-                true
+    // --------------------------------------------------------------- controls
+
+    fn handle_control_accept(&mut self) {
+        let ready = self.controls.accept_ready(&self.poller, &mut self.logger);
+        for (token, request) in ready {
+            let outcome = self.dispatch_request(request);
+            if self
+                .controls
+                .reply(token, outcome, &self.poller, &mut self.logger)
+            {
+                self.request_shutdown("stop request");
+                return;
             }
-            Err(error) => {
-                self.logger
-                    .log(&format!("nl80211 event read failed: {error}"));
-                true
-            }
-        };
-        // The §26 Disabled row ignores Wi-Fi changes. The socket is still
-        // drained so a subscribed descriptor can never spin epoll.
-        if changed && !self.layout.disabled() {
-            self.wifi_changed = true;
-            arm_timer(&self.debounce_timer, DEBOUNCE);
         }
     }
 
-    /// Reconciles the generic-netlink lifetime and returns whether `[ssid]`
-    /// currently holds activation. Raw SSID bytes stay in this stack frame.
-    fn evaluate_ssid(&mut self, policy: Option<&SsidPolicy>, retry_setup: bool) -> bool {
-        let Some(policy) = policy.filter(|policy| !policy.entries.is_empty()) else {
-            self.close_ssid_transport();
-            self.ssid_setup_failure = None;
-            self.ssid_status = None;
-            self.ssid_paused = false;
-            self.wifi_changed = false;
-            return false;
-        };
-
-        // A remembered setup failure is retried when the policy that failed
-        // changes, or when a policy edit asks for another attempt; otherwise
-        // it stays remembered, so a device without cfg80211 is not probed on
-        // every convergence.
-        let retry_after_failure = (retry_setup && self.ssid_transport.is_none())
-            || self
-                .ssid_setup_failure
-                .as_ref()
-                .is_some_and(|failed| failed != policy);
-        if retry_after_failure {
-            self.ssid_setup_failure = None;
-        }
-
-        if self.ssid_transport.is_none() && self.ssid_setup_failure.as_ref() != Some(policy) {
-            let mut socket = match crate::netlink::GenlSocket::open() {
-                Ok(socket) => socket,
-                Err(error) => {
-                    self.mark_ssid_setup_failed(policy, "cannot open NETLINK_GENERIC", &error);
-                    return false;
+    fn handle_control_conn(&mut self, token: u64) {
+        match self.controls.on_event(token) {
+            ControlEvent::None => {}
+            ControlEvent::StopCompleted => self.request_shutdown("stop request"),
+            ControlEvent::Request { token, request } => {
+                let outcome = self.dispatch_request(request);
+                if self
+                    .controls
+                    .reply(token, outcome, &self.poller, &mut self.logger)
+                {
+                    self.request_shutdown("stop request");
                 }
-            };
-            let family = match socket.resolve_nl80211() {
-                Ok(Some(family)) => family,
-                Ok(None) => {
+            }
+        }
+    }
+
+    fn expire_controls(&mut self) {
+        let ok = self.diag.overall_ok();
+        let base_converge = self.build_status(ok);
+        let mut base_subscribe = self.build_status(false);
+        base_subscribe
+            .warnings
+            .push("subscription refresh is still in progress".to_string());
+        if base_subscribe.last_error.is_none() {
+            base_subscribe.last_error = Some("subscription_refresh_in_progress".to_string());
+        }
+        self.controls
+            .expire_timeouts(&self.poller, &mut self.logger, |subscribing| {
+                if subscribing {
+                    base_subscribe.clone()
+                } else {
+                    base_converge.clone()
+                }
+            });
+    }
+
+    fn complete_convergence_controls(&mut self) {
+        let ok = self.diag.overall_ok();
+        let response = self.build_status(ok);
+        self.controls
+            .complete_waiting(false, &self.poller, || response.clone());
+        if !self.subscription.is_busy()
+            && !self.engine.is_busy()
+            && (!self.subscription.has_pending() || !ok)
+        {
+            self.controls
+                .complete_waiting(true, &self.poller, || response.clone());
+        }
+    }
+
+    fn complete_waiting_controls_with_error(
+        &mut self,
+        subscription: bool,
+        token: &str,
+        warning: &str,
+    ) {
+        let mut response = self.build_status(false);
+        response.last_error = Some(token.to_string());
+        response.warnings.push(warning.to_string());
+        self.controls
+            .complete_waiting(subscription, &self.poller, || response.clone());
+    }
+
+    fn check_response(&self) -> Response {
+        let report = checks::quick_check(&self.layout, &self.spec);
+        let mut response = self.build_status(report.ok());
+        for error in &report.errors {
+            response.warnings.push(format!("check error: {error}"));
+        }
+        response.warnings.extend(report.warnings);
+        response
+    }
+
+    fn dispatch_request(&mut self, request: Request) -> DispatchOutcome {
+        match request {
+            Request::Status => DispatchOutcome::Reply {
+                response: Box::new(self.build_status(true)),
+                stop_after: false,
+            },
+            Request::Check => DispatchOutcome::Reply {
+                response: Box::new(self.check_response()),
+                stop_after: false,
+            },
+            Request::Enable => {
+                let result = self.layout.set_enabled();
+                if let Err(e) = &result {
+                    self.logger.log(&format!("enable failed: {e}"));
+                } else {
+                    self.sync_switch("enable");
+                }
+                if result.is_ok() && self.engine.is_busy() {
+                    return DispatchOutcome::WaitConverge;
+                }
+                let mut response = self.build_status(result.is_ok());
+                if let Err(e) = result {
+                    response.warnings.push(format!("enable failed: {e}"));
+                }
+                DispatchOutcome::Reply {
+                    response: Box::new(response),
+                    stop_after: false,
+                }
+            }
+            Request::Disable => {
+                let result = self.layout.set_disabled();
+                if let Err(e) = &result {
+                    self.logger.log(&format!("disable failed: {e}"));
+                } else {
+                    self.sync_switch("disable");
+                }
+                if result.is_ok() && self.engine.is_busy() {
+                    return DispatchOutcome::WaitConverge;
+                }
+                let mut response = self.build_status(result.is_ok());
+                if let Err(e) = result {
+                    response.warnings.push(format!("disable failed: {e}"));
+                }
+                DispatchOutcome::Reply {
+                    response: Box::new(response),
+                    stop_after: false,
+                }
+            }
+            Request::Reload if self.switch_disabled => {
+                self.apply_stimulus(Stimulus::Reload, "reload");
+                DispatchOutcome::Reply {
+                    response: Box::new(self.check_response()),
+                    stop_after: false,
+                }
+            }
+            Request::Reload => {
+                self.reload_requested = true;
+                self.policy_retry_available = true;
+                self.apply_stimulus(Stimulus::Reload, "reload");
+                if self.engine.is_busy() {
+                    return DispatchOutcome::WaitConverge;
+                }
+                DispatchOutcome::Reply {
+                    response: Box::new(self.build_status(self.diag.overall_ok())),
+                    stop_after: false,
+                }
+            }
+            Request::Subscribe => match self.start_manual_subscription_fetch() {
+                Ok(()) if self.subscription.is_busy() || self.engine.is_busy() => {
+                    DispatchOutcome::WaitSubscribe
+                }
+                Ok(()) => DispatchOutcome::Reply {
+                    response: Box::new(self.build_status(self.diag.overall_ok())),
+                    stop_after: false,
+                },
+                Err((token, detail)) => {
+                    let mut response = self.build_status(false);
+                    response.last_error = Some(token);
+                    if let Some(detail) = detail {
+                        response.warnings.push(detail);
+                    }
+                    DispatchOutcome::Reply {
+                        response: Box::new(response),
+                        stop_after: false,
+                    }
+                }
+            },
+            Request::Stop => {
+                // Capture pre-shutdown snapshot before running the Stop row.
+                let response = Box::new(self.build_status(true));
+                self.apply_stimulus(Stimulus::Stop, "stop request");
+                DispatchOutcome::Reply {
+                    response,
+                    stop_after: true,
+                }
+            }
+        }
+    }
+
+    // --------------------------------------------------------- engine handoff
+
+    fn handle_engine_event(&mut self, event: EngineEvent) {
+        for generation in self.engine.take_discarded_generations() {
+            self.subscription.discard_generation(generation);
+        }
+        match event {
+            EngineEvent::None => {}
+            EngineEvent::CheckPassedNeedsArm { plan } => self.arm_and_launch_checked(*plan),
+            EngineEvent::ReadyToRegister => self.register_engine(),
+            EngineEvent::ActiveExited {
+                ran_for,
+                exit,
+                output_head,
+            } => {
+                self.diag.engine_error = Some((
+                    format!("engine_exited:{exit}"),
+                    (!output_head.is_empty()).then_some(output_head),
+                ));
+                if ran_for >= BACKOFF_RESET_AFTER {
+                    self.crash_count = 0;
+                }
+                if self.engine.has_transaction() {
                     self.logger
-                        .log("nl80211 is unavailable; the [ssid] list is not applied");
-                    self.ssid_setup_failure = Some(policy.clone());
-                    self.mark_ssid_unreadable();
-                    return false;
+                        .log("current engine exited while its replacement was being checked");
+                    let _ = step(self.settled, Stimulus::EngineExited);
+                } else {
+                    self.apply_stimulus(Stimulus::EngineExited, "engine exited");
                 }
-                Err(error) => {
-                    self.mark_ssid_setup_failed(policy, "cannot resolve nl80211", &error);
-                    return false;
+            }
+            EngineEvent::TransactionFailed {
+                error,
+                recovery_error,
+                retryable,
+            } => {
+                self.subscription.drop_bound_pending();
+                let mut detail = error.detail();
+                if let Some(recovery_error) = recovery_error {
+                    let note = format!("recovery also failed: {}", recovery_error.token());
+                    detail = Some(match detail {
+                        Some(existing) => format!("{existing}; {note}"),
+                        None => note,
+                    });
                 }
-            };
-            if let Err(error) = socket.join(family.mlme_group) {
-                self.mark_ssid_setup_failed(policy, "cannot join nl80211 mlme", &error);
-                return false;
+                self.diag.engine_error = Some((error.token(), detail));
+                if !self.engine.has_child()
+                    && !self.layout.disabled()
+                    && !self.shutdown_requested
+                    && retryable
+                {
+                    let wait =
+                        BACKOFF_STEPS[(self.crash_count as usize).min(BACKOFF_STEPS.len() - 1)];
+                    self.crash_count += 1;
+                    self.logger.log(&format!("retry in {wait}s"));
+                    self.schedule_backoff(wait);
+                }
+                self.resume_queued_subscription_work();
+                self.run_queued_convergence();
+                if !self.engine.is_busy() {
+                    self.complete_convergence_controls();
+                }
             }
-            if let Err(error) = epoll_add(&self.epoll, socket.as_raw_fd(), TOK_NL80211) {
-                self.mark_ssid_setup_failed(policy, "cannot watch nl80211", &error);
-                return false;
+            EngineEvent::StopConfirmationFailed => {
+                self.diag.engine_error = Some((
+                    "engine_stop_failed".to_string(),
+                    Some(
+                        "engine survived SIGKILL confirmation window; no replacement was started"
+                            .to_string(),
+                    ),
+                ));
+                self.resume_queued_subscription_work();
+                self.complete_convergence_controls();
+                self.schedule_backoff(1);
             }
-            self.logger
-                .log("nl80211 SSID event source joined before the initial dump");
-            self.ssid_transport = Some(SsidTransport { socket, family });
-            self.ssid_setup_failure = None;
+            EngineEvent::Cancelled => {
+                if self.layout.disabled() {
+                    self.diag.clear_on_disable();
+                    self.complete_convergence_controls();
+                } else if !self.shutdown_requested {
+                    self.converge("post-cancel enable");
+                    if !self.engine.is_busy() {
+                        self.complete_convergence_controls();
+                    }
+                }
+            }
         }
+    }
 
-        let Some(transport) = self.ssid_transport.as_mut() else {
-            self.mark_ssid_unreadable();
-            return false;
-        };
-        let interfaces = match transport.socket.dump_interfaces(transport.family.id) {
-            Ok(interfaces) => interfaces,
-            Err(error) => {
-                self.logger
-                    .log(&format!("nl80211 interface dump failed: {error}"));
-                self.mark_ssid_unreadable();
-                return false;
+    /// Decision 1A cold-start arming point: `sing-box check -c` just passed,
+    /// so enforce the data-plane policy BEFORE spawning `sing-box run`.
+    fn arm_and_launch_checked(&mut self, plan: engine::SwitchPlan) {
+        if self.shutdown_requested
+            || self.layout.disabled()
+            || self.ssid.is_paused()
+            || self.diag.policy_error.is_some()
+        {
+            self.engine.abort_checked(plan);
+            for generation in self.engine.take_discarded_generations() {
+                self.subscription.discard_generation(generation);
             }
+            if !self.engine.is_busy() {
+                self.complete_convergence_controls();
+            }
+            return;
+        }
+        let Some(desired) = self
+            .current_policy
+            .as_ref()
+            .map(|policy| policy.desired.clone())
+        else {
+            self.engine.abort_checked(plan);
+            for generation in self.engine.take_discarded_generations() {
+                self.subscription.discard_generation(generation);
+            }
+            self.complete_convergence_controls();
+            return;
         };
-        let follow_up = match transport.socket.drain(transport.family.id) {
-            Ok(crate::netlink::DrainResult::Quiet) => false,
-            Ok(crate::netlink::DrainResult::Changed) => true,
-            Ok(crate::netlink::DrainResult::Resync) => {
-                self.logger
-                    .log("nl80211 changed during the dump; scheduling a fresh snapshot");
+        if !self.enforce_policy(&desired) || !self.dataplane.status().armed {
+            self.engine.abort_checked(plan);
+            for generation in self.engine.take_discarded_generations() {
+                self.subscription.discard_generation(generation);
+            }
+            self.resume_queued_subscription_work();
+            self.complete_convergence_controls();
+            return;
+        }
+        let ev = self
+            .engine
+            .launch_checked(plan, &self.spec, &self.poller, &mut |m| self.logger.log(m));
+        self.handle_engine_event(ev);
+    }
+
+    fn enforce_policy(&mut self, desired: &crate::dataplane::Policy) -> bool {
+        match self.dataplane.enforce(desired) {
+            Ok(()) => {
+                self.ever_armed = true;
+                self.policy_retry_available = true;
+                self.diag.dataplane_error = None;
                 true
             }
             Err(error) => {
-                self.logger
-                    .log(&format!("nl80211 post-dump drain failed: {error}"));
-                true
-            }
-        };
-        let connected: Vec<Vec<u8>> = interfaces
-            .into_iter()
-            .filter(|interface| interface.iftype == crate::netlink::NL80211_IFTYPE_STATION)
-            .filter_map(|interface| interface.ssid)
-            .collect();
-        let connected_count = connected.len();
-        let verdict = ssid_verdict(policy.mode, &policy.entries, &connected);
-        self.ssid_status = Some(SsidStatus {
-            connected: Some(!connected.is_empty()),
-            paused: verdict.paused,
-            matched_entry: verdict.matched_entry,
-        });
-        self.ssid_paused = verdict.paused;
-        self.wifi_changed = follow_up;
-        if follow_up {
-            arm_timer(&self.debounce_timer, DEBOUNCE);
-        }
-
-        if verdict.paused {
-            match verdict.matched_entry {
-                Some(entry) => self.logger.log(&format!(
-                    "{connected_count} associated station interface(s); [ssid] blacklist matched entry {entry}; paused"
-                )),
-                None => self.logger.log(&format!(
-                    "{connected_count} associated station interface(s); [ssid] whitelist has no match; paused"
-                )),
-            }
-        } else {
-            self.logger.log(&format!(
-                "{connected_count} associated station interface(s); [ssid] does not pause activation"
-            ));
-        }
-        verdict.paused
-    }
-
-    fn mark_ssid_setup_failed(&mut self, policy: &SsidPolicy, context: &str, error: &io::Error) {
-        self.logger.log(&format!("{context}: {error}"));
-        self.ssid_setup_failure = Some(policy.clone());
-        self.mark_ssid_unreadable();
-    }
-
-    fn mark_ssid_unreadable(&mut self) {
-        self.ssid_status = Some(SsidStatus {
-            connected: None,
-            paused: false,
-            matched_entry: None,
-        });
-        self.ssid_paused = false;
-        self.wifi_changed = false;
-    }
-
-    fn close_ssid_transport(&mut self) {
-        let Some(transport) = self.ssid_transport.take() else {
-            return;
-        };
-        if let Err(error) = epoll_del(&self.epoll, transport.socket.as_raw_fd()) {
-            self.logger
-                .log(&format!("cannot remove nl80211 from epoll: {error}"));
-        }
-        // Dropping the sole owner closes the generic-netlink socket.
-        drop(transport);
-    }
-
-    fn handle_engine_exit(&mut self) {
-        // Nothing is taken out of the kernel here. The dead engine's sockets
-        // left the steering map when they closed, so until a generation is
-        // registered again a selected flow is delivered to nobody.
-        let phase = self.settled;
-        let step = step(phase, Stimulus::EngineExited);
-        match step {
-            None => self
-                .logger
-                .log(&format!("ignoring unexpected EngineExited in {phase:?}")),
-            Some(step) => self.settled = step.phase,
-        }
-        let restart = step.is_some_and(|step| step.asks(Command::RestartEngine));
-        let Some(mut child) = self.engine.take() else {
-            self.settled = self.phase();
-            return;
-        };
-        self.flush_engine_line(child.pid);
-        let output_head = engine::drain_output_head(&mut child);
-        let ran_for = child.spawned_at.elapsed();
-        let generation = child.params.generation;
-        let effective = child.effective.clone();
-        // Grace 0: pidfd already reported the exit; terminate only reaps.
-        let exit = match engine::terminate(&child, Duration::ZERO) {
-            Ok(exit) => exit,
-            Err(e) => {
-                self.logger.log(&format!("reaping dead engine failed: {e}"));
-                "unknown".to_string()
-            }
-        };
-        let _ = fs::remove_file(&effective);
-        self.logger.log(&format!(
-            "engine (generation {generation}) exited unexpectedly ({exit}) after {}s",
-            ran_for.as_secs()
-        ));
-        let activation_error = EngineError::Exited {
-            exit: exit.clone(),
-            output_head: output_head.clone(),
-        };
-        if let Some(role) = self.activation_role.take() {
-            match role {
-                WaitRole::Candidate(plan) => {
-                    self.begin_candidate_failure(plan, activation_error);
+                if self.dataplane.status().in_force {
+                    self.ever_armed = true;
                 }
-                WaitRole::Recovery { candidate_error } => {
-                    self.finish_transaction_error(candidate_error, Some(activation_error));
-                }
-            }
-            self.settled = self.phase();
-            return;
-        }
-        self.last_error = Some(format!("engine_exited:{exit}"));
-        self.last_error_detail = (!output_head.is_empty()).then_some(output_head);
-
-        if ran_for >= BACKOFF_RESET_AFTER {
-            self.crash_count = 0;
-        }
-        if self.engine_transaction.is_some() {
-            self.logger
-                .log("current engine exited while its replacement was being checked");
-        } else if restart {
-            let wait = BACKOFF_STEPS[(self.crash_count as usize).min(BACKOFF_STEPS.len() - 1)];
-            self.crash_count += 1;
-            self.logger
-                .log(&format!("restart in {wait}s (crash {})", self.crash_count));
-            self.schedule_backoff(wait);
-        }
-        self.settled = self.phase();
-    }
-
-    fn drain_engine_output(&mut self) {
-        let Some(child) = self.engine.take() else {
-            return;
-        };
-        self.drain_engine_output_of(&child);
-        self.engine = Some(child);
-    }
-
-    /// Drains the engine's stdout+stderr pipe into the daemon log, one line at
-    /// a time with the pid as prefix (§13.3: engine output must be captured).
-    fn drain_engine_output_of(&mut self, child: &EngineChild) {
-        let mut chunk = [0u8; 4096];
-        loop {
-            // SAFETY: valid non-blocking fd and buffer.
-            let n = unsafe {
-                libc::read(
-                    child.output.as_raw_fd(),
-                    chunk.as_mut_ptr().cast(),
-                    chunk.len(),
-                )
-            };
-            if n <= 0 {
-                break;
-            }
-            for byte in &chunk[..n as usize] {
-                if *byte == b'\n' {
-                    let line = String::from_utf8_lossy(&self.engine_line).into_owned();
-                    self.logger.log(&format!("engine[{}]: {line}", child.pid));
-                    self.engine_line.clear();
-                } else if self.engine_line.len() < ENGINE_LINE_CAP {
-                    self.engine_line.push(*byte);
-                }
+                self.queue_policy_retry();
+                self.record_dataplane_error("putting the policy in force", error);
+                false
             }
         }
     }
 
-    fn flush_engine_line(&mut self, pid: i32) {
-        if self.engine_line.is_empty() {
-            return;
-        }
-        let line = String::from_utf8_lossy(&self.engine_line).into_owned();
-        self.logger.log(&format!("engine[{pid}]: {line}"));
-        self.engine_line.clear();
-    }
-
-    /// Hands the running engine's listeners to the steering program, unless
-    /// this child's are there already.
     fn register_engine(&mut self) {
-        let Some(child) = self.engine.as_ref() else {
+        let Some(child) = self.engine.child() else {
             return;
         };
-        if self.activation_role.is_none() && child.registered {
+        if !self.engine.awaiting_commit() && child.registered {
             return;
         }
-        let registered = match child.listeners {
+        let result = match child.listeners {
             Some(inodes) => {
                 self.dataplane
                     .register_listeners(child.pid, child.pidfd.as_raw_fd(), inodes)
@@ -1528,180 +1061,87 @@ impl Reactor {
                 detail: "the engine's listeners were not verified".to_string(),
             }),
         };
-        match registered {
+        match result {
             Ok(()) => {
-                if let Some(child) = self.engine.as_mut() {
-                    child.registered = true;
-                }
+                self.engine.mark_registered();
                 self.finish_activation();
             }
-            Err(error) => self.fail_activation("listener registration", error),
+            Err(error) => {
+                let engine_error = EngineError::Io(io::Error::other(format!(
+                    "listener registration failed: {error}"
+                )));
+                self.record_dataplane_error("listener registration", error);
+                if let Some(ev) =
+                    self.engine
+                        .fail_activation(engine_error, &self.poller, &mut |m| self.logger.log(m))
+                {
+                    self.handle_engine_event(ev);
+                } else {
+                    self.queue_policy_retry();
+                }
+            }
         }
     }
 
-    /// Commits the generation whose listeners were just registered.
     fn finish_activation(&mut self) {
-        let candidate_generation = match self.activation_role.as_ref() {
-            Some(WaitRole::Candidate(plan)) => Some(plan.generation),
-            _ => None,
-        };
-        if let Some(generation) = candidate_generation {
+        if let Some(generation) = self.engine.candidate_generation() {
             if !self.commit_pending_subscription(Some(generation)) {
                 let error = EngineError::Io(io::Error::other(
                     "subscription cache could not be committed",
                 ));
-                let Some(WaitRole::Candidate(plan)) = self.activation_role.take() else {
-                    return;
-                };
-                let Some(child) = self.engine.take() else {
-                    self.finish_transaction_error(error, None);
-                    return;
-                };
-                self.begin_stop(
-                    child,
-                    StopNext::Recover {
-                        plan,
-                        candidate_error: error,
-                    },
-                );
+                if let Some(ev) = self
+                    .engine
+                    .fail_activation(error, &self.poller, &mut |m| self.logger.log(m))
+                {
+                    self.handle_engine_event(ev);
+                }
                 return;
             }
         }
-        let Some(child) = self.engine.as_ref() else {
+        if !self.engine.has_child() {
             let error = crate::dataplane::DataplaneError {
                 code: "engine_not_ready".to_string(),
                 detail: "listeners were registered without a supervised engine child".to_string(),
             };
-            self.fail_activation("activation commit", error);
+            self.record_dataplane_error("activation commit", error);
             return;
-        };
-        self.generations.commit(child.params.generation);
-        match self.activation_role.take() {
-            Some(WaitRole::Candidate(plan)) => {
-                if let Some(old) = plan.old {
-                    let _ = fs::remove_file(old.effective);
-                }
-                self.current_engine_user = Some(plan.user);
-                self.last_error = None;
-                self.last_error_detail = None;
-                self.logger.log(&format!(
-                    "generation {}: 4/4 listeners registered; selected flows are proxied",
-                    child.params.generation
-                ));
-            }
-            Some(WaitRole::Recovery { candidate_error }) => {
-                self.last_error = Some(candidate_error.token());
-                self.last_error_detail = candidate_error.detail();
-                self.logger.log(&format!(
-                    "generation {}: old generation recovered; selected flows are proxied",
-                    child.params.generation
-                ));
-            }
-            None => {
-                self.logger.log(&format!(
-                    "generation {}: listeners registered again",
-                    child.params.generation
-                ));
-            }
         }
-        self.engine_cancel_requested = false;
+        match self.engine.commit_activation(&mut |m| self.logger.log(m)) {
+            Some(recovered_error) => self.diag.engine_error = Some(recovered_error),
+            None => self.diag.engine_error = None,
+        }
         self.refresh_config_warnings();
         self.resume_queued_subscription_work();
         self.run_queued_convergence();
-        if self.engine_transaction.is_none() && self.activation_role.is_none() {
+        if !self.engine.is_busy() {
             self.complete_convergence_controls();
         }
     }
 
-    fn fail_activation(&mut self, operation: &str, error: crate::dataplane::DataplaneError) {
-        let detail = format!("{operation} failed: {error}");
-        let engine_error = EngineError::Io(io::Error::other(detail.clone()));
-        self.record_dataplane_error(operation, error);
-        let Some(role) = self.activation_role.take() else {
-            // The engine stays, unregistered, and what it should receive
-            // stays held. The ordinary policy retry tries again.
-            self.queue_policy_retry();
-            return;
-        };
-        let Some(child) = self.engine.take() else {
-            self.finish_transaction_error(engine_error, None);
-            return;
-        };
-        let next = match role {
-            WaitRole::Candidate(plan) => StopNext::Recover {
-                plan,
-                candidate_error: engine_error,
-            },
-            WaitRole::Recovery { candidate_error } => StopNext::FinishRecoveryFailure {
-                candidate_error,
-                recovery_error: engine_error,
-            },
-        };
-        self.begin_stop(child, next);
-    }
+    // --------------------------------------------------- convergence & Gate 1A
 
-    fn record_dataplane_error(&mut self, operation: &str, error: crate::dataplane::DataplaneError) {
-        self.logger.log(&format!("{operation} failed: {error}"));
-        self.last_error = Some(error.code);
-        self.last_error_detail = Some(error.detail);
-        self.dataplane_error_active = true;
-    }
-
-    fn clear_dataplane_error(&mut self) {
-        if self.dataplane_error_active {
-            self.last_error = None;
-            self.last_error_detail = None;
-            self.dataplane_error_active = false;
-        }
-    }
-
-    /// Takes the policy out of the kernel, for one of the reasons the
-    /// configuration gives.
-    fn withdraw_policy(&mut self, context: &str) {
-        if let Err(error) = self.dataplane.withdraw() {
-            self.logger.log(&format!("{context}: {error}"));
-        }
-    }
-
-    /// Reconciles the disable switch, the policy domain and the engine domain.
     fn converge(&mut self, reason: &str) {
         if self.shutdown_requested {
-            self.engine_cancel_requested = true;
-            self.cancel_engine_work();
+            self.engine
+                .cancel_work(&self.poller, &mut |m| self.logger.log(m));
             return;
         }
         if self.layout.disabled() {
-            self.ssid_paused = false;
-            if let Some(status) = self.ssid_status.as_mut() {
-                status.paused = false;
-                status.matched_entry = None;
-            }
-            self.complete_waiting_controls(
-                true,
-                Some((
-                    "subscription_fetch_failed:disabled",
-                    "subscription refresh was cancelled because Flux was disabled",
-                )),
-            );
-            self.rearm_control_timer();
-            disarm_timer(&self.subscription_timer);
-            self.subscription.reset_on_disable();
-            self.deactivate_runtime();
+            self.deactivate_runtime(true);
             return;
         }
 
+        // Gate 1: initial network namespace (§3.9) and state root integrity.
         if self.foreign_netns {
-            // Nothing written from here would be where the apps are, so
-            // there is no policy this process could put in force (§3.9).
-            self.last_error = Some("netns_mismatch".to_string());
-            self.last_error_detail = Some(
-                "fluxd is not in the initial network namespace; a mount namespace is not one"
-                    .to_string(),
-            );
+            self.diag.capability_error = Some((
+                "netns_mismatch".to_string(),
+                Some(
+                    "fluxd is not in the initial network namespace; a mount namespace is not one"
+                        .to_string(),
+                ),
+            ));
             return;
         }
-        // The state root is Flux's own: a drifted mode or owner is put back
-        // and logged. Only a foreign object at one of the paths stops here.
         match self.layout.ensure() {
             Ok(repairs) => {
                 for repair in repairs {
@@ -1710,32 +1150,49 @@ impl Reactor {
             }
             Err(error) => {
                 self.logger.log(&format!("state root unusable: {error}"));
-                self.last_error = Some(error.token());
+                self.diag.capability_error = Some((error.token(), Some(error.to_string())));
                 return;
             }
         }
 
-        let engine_busy = self.convergence_busy();
-        let need_start = !engine_busy && self.engine.is_none();
-        let want_engine = self.bad_page_size.is_none()
+        // Gate 2: engine binary exists and passes dynamic page-size ELF check (Decision 6A).
+        let engine_binary_ready = match checks::check_engine_binary(&self.spec.binary) {
+            Ok(()) => {
+                self.diag.capability_error = None;
+                true
+            }
+            Err((token, detail)) => {
+                self.logger
+                    .log(&format!("engine binary check failed: {token} ({detail})"));
+                self.diag.capability_error = Some((token, Some(detail)));
+                false
+            }
+        };
+
+        let engine_busy = self.engine.is_busy();
+        let need_start = !engine_busy && !self.engine.has_child();
+        let want_engine = engine_binary_ready
             && !engine_busy
             && (need_start || self.reload_requested || self.engine_config_changed);
         let want_policy =
             self.current_policy.is_none() || self.reload_requested || self.policy_changed;
 
         let retry_ssid_setup = self.policy_changed;
-        let ssid_only_change = self.wifi_changed
+        let ssid_only_change = self.ssid.wifi_changed()
             && !self.reload_requested
             && !self.policy_changed
             && !self.engine_config_changed;
-        let was_active = self.steering() && self.activation_role.is_none() && !self.ssid_paused;
+        let was_active =
+            self.steering() && !self.engine.awaiting_commit() && !self.ssid.is_paused();
+
+        // Gate 3: policy config + multi-user app range resolution (Decisions 2A & 4A).
         let mut candidate_policy = if want_policy {
             match self.read_policy_config() {
                 Ok(candidate) => Some(candidate),
                 Err((token, detail)) => {
                     self.logger
                         .log(&format!("policy candidate rejected: {token}"));
-                    self.set_policy_error(token, detail);
+                    self.diag.policy_error = Some((token, detail));
                     None
                 }
             }
@@ -1743,6 +1200,39 @@ impl Reactor {
             None
         };
         self.policy_changed = false;
+
+        // Pre-check candidate policy against the currently active engine (if any)
+        // before evaluating `[ssid]`, so a paused Wi-Fi SSID never triggers an
+        // unnecessary bootstrap subscription fetch (P2-2).
+        if let (Some(policy), Some(user)) = (candidate_policy.as_ref(), self.engine.current_user())
+        {
+            if let Err(error) = checks::validate_fakeip_bypass(&policy.flux, user) {
+                self.logger
+                    .log(&format!("policy candidate rejected: {error}"));
+                self.diag.policy_error = Some(("fakeip_bypass_overlap".to_string(), Some(error)));
+                candidate_policy = None;
+            }
+        }
+
+        // Conditional `[ssid]` evaluation (§29.5) before subscription fetch/engine work.
+        let ssid_policy = self.current_ssid_policy(candidate_policy.as_ref());
+        let (ssid_paused, follow_up) = self.ssid.evaluate(
+            &self.poller,
+            TOK_NL80211,
+            ssid_policy.as_ref(),
+            retry_ssid_setup,
+            &mut self.logger,
+        );
+        if follow_up {
+            self.debounce_timer.arm(DEBOUNCE);
+        }
+        if ssid_paused {
+            self.deactivate_runtime(false);
+            return;
+        }
+        if ssid_only_change && was_active && !engine_busy {
+            return;
+        }
 
         let subscription_url_changed = candidate_policy.as_ref().is_some_and(|candidate| {
             self.current_policy.as_ref().is_some_and(|current| {
@@ -1761,30 +1251,46 @@ impl Reactor {
                     .as_ref()
                     .map(|policy| policy.flux.clone())
             });
-        let mut candidate_user = if want_engine {
+
+        // Gate 4: schedule bootstrap subscription fetch BEFORE Decision 1A gate
+        // so fresh installs with remote URLs stay Direct while downloading!
+        let mut candidate_generated = if want_engine {
             match engine_flux.as_ref() {
                 Some(flux) => {
-                    self.ensure_subscription_schedule(&flux.nodes);
+                    if let Err((token, detail)) = self.subscription.ensure_schedule(
+                        &self.layout,
+                        &flux.nodes,
+                        self.subscription_active(),
+                        &mut self.dataplane,
+                        &mut self.logger,
+                    ) {
+                        self.diag.subscription_error = Some((token, detail));
+                    }
                     match self.read_engine_config(flux) {
-                        Ok(user) => {
-                            if self
-                                .subscription_error
-                                .as_ref()
-                                .is_some_and(|(token, _)| token == "flux_config_invalid")
-                            {
-                                self.clear_subscription_error();
+                        Ok(generated) => {
+                            if self.diag.subscription_error.as_ref().is_some_and(|(t, _)| {
+                                t == "flux_config_invalid" || t == "subscription_cache_missing"
+                            }) {
+                                self.diag.subscription_error = None;
                             }
-                            if self.policy_error.is_none()
-                                && self.last_error.as_deref() == Some("flux_config_invalid")
-                            {
-                                self.last_error = None;
-                                self.last_error_detail = None;
+                            if self.diag.engine_error.as_ref().is_some_and(|(t, _)| {
+                                matches!(
+                                    t.as_str(),
+                                    "flux_config_invalid"
+                                        | "engine_config_invalid"
+                                        | "engine_config_unfilled"
+                                        | "engine_config_missing"
+                                        | "engine_config_too_large"
+                                        | "fakeip_bypass_overlap"
+                                ) || t.starts_with("engine_config_unreadable:")
+                            }) {
+                                self.diag.engine_error = None;
                             }
-                            Some(user)
+                            Some(generated)
                         }
                         Err((token, detail)) if token == "subscription_cache_missing" => {
-                            if self.subscription_error.is_none() {
-                                self.set_subscription_error(token, detail);
+                            if self.diag.subscription_error.is_none() {
+                                self.diag.subscription_error = Some((token, detail));
                             }
                             self.logger
                                 .log("engine generation is waiting for a source response");
@@ -1794,19 +1300,19 @@ impl Reactor {
                             self.logger
                                 .log(&format!("engine candidate rejected: {token}"));
                             if token.starts_with("subscription_") {
-                                self.set_subscription_error(token, detail);
+                                self.diag.subscription_error = Some((token, detail));
                             } else {
-                                self.last_error = Some(token);
-                                self.last_error_detail = detail;
+                                self.diag.engine_error = Some((token, detail));
                             }
                             None
                         }
                     }
                 }
                 None => {
-                    self.last_error = Some("flux_config_invalid".to_string());
-                    self.last_error_detail =
-                        Some("no valid policy exists for the engine candidate".to_string());
+                    self.diag.engine_error = Some((
+                        "flux_config_invalid".to_string(),
+                        Some("no valid policy exists for the engine candidate".to_string()),
+                    ));
                     None
                 }
             }
@@ -1814,72 +1320,55 @@ impl Reactor {
             None
         };
 
-        // A new policy must be safe for the currently active engine before it
-        // is installed. A new engine is validated against the policy that will
-        // remain installed if its sibling domain is invalid (§10.5).
-        if let Some(policy) = candidate_policy.as_ref() {
-            if let Some(user) = self
-                .current_engine_user
-                .as_ref()
-                .or(candidate_user.as_ref())
-            {
-                if let Err(error) = checks::validate_fakeip_bypass(&policy.flux, user) {
-                    self.logger
-                        .log(&format!("policy candidate rejected: {error}"));
-                    self.set_policy_error("fakeip_bypass_overlap".to_string(), Some(error));
-                    candidate_policy = None;
-                }
+        // Cross-domain fakeip/bypass safety check against the generated candidate (§10.5).
+        if let (Some(policy), None, Some(generated)) = (
+            candidate_policy.as_ref(),
+            self.engine.current_user(),
+            candidate_generated.as_ref(),
+        ) {
+            if let Err(error) = checks::validate_fakeip_bypass(&policy.flux, &generated.value) {
+                self.logger
+                    .log(&format!("policy candidate rejected: {error}"));
+                self.diag.policy_error = Some(("fakeip_bypass_overlap".to_string(), Some(error)));
+                candidate_policy = None;
             }
         }
-        if let Some(user) = candidate_user.as_ref() {
+        if let Some(generated) = candidate_generated.as_ref() {
             let flux = candidate_policy
                 .as_ref()
                 .map(|policy| &policy.flux)
                 .or_else(|| self.current_policy.as_ref().map(|policy| &policy.flux));
             match flux {
                 Some(flux) => {
-                    if let Err(error) = checks::validate_fakeip_bypass(flux, user) {
+                    if let Err(error) = checks::validate_fakeip_bypass(flux, &generated.value) {
                         self.logger
                             .log(&format!("engine candidate rejected: {error}"));
-                        self.last_error = Some("fakeip_bypass_overlap".to_string());
-                        self.last_error_detail = Some(error);
-                        candidate_user = None;
+                        self.diag.engine_error =
+                            Some(("fakeip_bypass_overlap".to_string(), Some(error)));
+                        candidate_generated = None;
                     }
                 }
                 None => {
-                    self.last_error = Some("flux_config_invalid".to_string());
-                    self.last_error_detail =
-                        Some("no valid policy exists for the engine candidate".to_string());
-                    candidate_user = None;
+                    self.diag.engine_error = Some((
+                        "flux_config_invalid".to_string(),
+                        Some("no valid policy exists for the engine candidate".to_string()),
+                    ));
+                    candidate_generated = None;
                 }
             }
         }
 
-        let ssid_policy = candidate_policy
-            .as_ref()
-            .map(|policy| &policy.flux)
-            .or_else(|| self.current_policy.as_ref().map(|policy| &policy.flux))
-            .map(|flux| SsidPolicy {
-                mode: flux.ssid_mode,
-                entries: flux.ssids.clone(),
-            });
-        if self.evaluate_ssid(ssid_policy.as_ref(), retry_ssid_setup) {
-            self.deactivate_runtime();
-            return;
-        }
-        if ssid_only_change && was_active && !engine_busy {
-            return;
-        }
-
-        // The policy goes in force before the engine is thought about, and
-        // stays there whatever becomes of the engine: from here on, a flow it
-        // sends to the proxy is proxied or does not leave (§8.7).
+        // Adopt valid policy candidate into memory (kernel write is gated below).
         let adopted = candidate_policy.is_some();
         if let Some(policy) = candidate_policy {
             self.logger.configure(policy.flux.log);
             self.current_policy = Some(policy);
-            self.clear_policy_error();
-            self.configure_subscription(subscription_url_changed);
+            self.diag.policy_error = None;
+            if engine_binary_ready {
+                self.configure_subscription(subscription_url_changed);
+            } else {
+                self.subscription.disarm_timer();
+            }
             self.refresh_config_warnings();
         }
         let Some(desired) = self
@@ -1887,55 +1376,85 @@ impl Reactor {
             .as_ref()
             .map(|policy| policy.desired.clone())
         else {
-            // No configuration has ever been read, so there is nothing to
-            // hold the kernel to. Flux stays out of it and says why (§8.7).
             self.withdraw_policy("data-plane teardown");
+            self.ever_armed = false;
             self.reload_requested = false;
             self.engine_config_changed = false;
             return;
         };
-        // A candidate that was rejected leaves the policy before it in force,
-        // and after a pause or a stop that policy has to be put back.
-        if adopted || !self.dataplane.status().in_force {
-            match self.dataplane.enforce(&desired) {
-                Ok(()) => {
-                    self.policy_retry_available = true;
-                    self.clear_dataplane_error();
+        if engine_binary_ready && !self.subscription.has_schedule() {
+            self.configure_subscription(false);
+        } else if !engine_binary_ready {
+            self.subscription.disarm_timer();
+        }
+
+        // Gate 5 + Decision 1A ArmGate boundary.
+        let engine_candidate_ready = candidate_generated.is_some() || self.engine.has_child();
+        let policy_valid = self.diag.policy_error.is_none();
+        let dataplane_capable =
+            if !self.ever_armed && engine_binary_ready && policy_valid && engine_candidate_ready {
+                match self.dataplane.ensure_capable() {
+                    Ok(warnings) => {
+                        self.diag.probe_warnings = warnings;
+                        self.diag.dataplane_error = None;
+                        true
+                    }
+                    Err(error) => {
+                        self.record_dataplane_error("data-plane capability probe", error);
+                        false
+                    }
                 }
-                Err(error) => {
-                    self.queue_policy_retry();
-                    self.record_dataplane_error("putting the policy in force", error);
+            } else {
+                self.ever_armed
+            };
+
+        let gate = ArmGate {
+            ever_armed: self.ever_armed,
+            in_init_netns: !self.foreign_netns,
+            policy_valid,
+            engine_binary_ready,
+            engine_candidate_ready,
+            dataplane_capable,
+        };
+        let mut defer_cold_arm_until_checked = false;
+        match gate.decide() {
+            ArmDecision::StayDirect => {
+                if want_engine && candidate_generated.is_none() {
+                    self.subscription.drop_unbound_pending();
+                }
+                if !engine_busy {
+                    self.reload_requested = false;
+                    self.engine_config_changed = false;
+                }
+                return;
+            }
+            ArmDecision::HoldExistingPolicy => {}
+            ArmDecision::EnforcePolicy => {
+                // On cold start (`!self.ever_armed`), verify `sing-box check -c`
+                // BEFORE arming C15 (`docs/spec/failures.md:64`): a schema typo
+                // in `template.json` stays Direct, while a valid checked config
+                // arms C15 right before `sing-box run` spawns.
+                if !self.ever_armed && candidate_generated.is_some() && !self.engine.has_child() {
+                    defer_cold_arm_until_checked = true;
+                } else if adopted || !self.dataplane.status().in_force {
+                    self.enforce_policy(&desired);
                 }
             }
         }
-        if self.subscription.schedule.is_none() {
-            self.configure_subscription(false);
-        }
 
-        if want_engine
-            && candidate_user.is_none()
-            && self
-                .subscription
-                .pending
-                .as_ref()
-                .is_some_and(|pending| pending.generation.is_none())
+        if want_engine && candidate_generated.is_none() {
+            self.subscription.drop_unbound_pending();
+        }
+        if !engine_binary_ready {
+            return;
+        }
+        if !defer_cold_arm_until_checked
+            && !self.dataplane.status().armed
+            && !self.engine.has_child()
+            && !engine_busy
         {
-            self.subscription.pending = None;
-        }
-
-        if let Some(page_size) = self.bad_page_size {
-            // §25: the pinned engine binary assumes 4 KiB pages. The policy
-            // is in force and nothing here can serve it; status explains.
-            self.last_error = Some(format!("unsupported_page_size:{page_size}"));
             return;
         }
-        if !self.dataplane.status().armed && self.engine.is_none() && !engine_busy {
-            // What is in force is the floor alone: without the steering
-            // program or the anchor an engine would be started to receive
-            // nothing. The retry that arms the data plane comes back here.
-            return;
-        }
-
         if engine_busy {
             self.logger.log(&format!(
                 "{reason}: engine transaction already in progress; queued"
@@ -1945,887 +1464,201 @@ impl Reactor {
 
         self.reload_requested = false;
         self.engine_config_changed = false;
-        let need_switch = self.engine.is_some()
-            && candidate_user.as_ref().is_some_and(|user| {
-                self.current_engine_user
-                    .as_ref()
-                    .is_none_or(|current| !generated_bytes_equal(current, user))
-            });
+        let need_switch = candidate_generated
+            .as_ref()
+            .is_some_and(|generated| self.engine.needs_switch(&generated.value));
         if !need_start && !need_switch {
-            if candidate_user.is_some() {
-                let committed = self.commit_pending_subscription(None);
-                if committed
-                    && self.policy_error.is_none()
-                    && self.subscription_error.is_none()
-                    && !self.dataplane_error_active
-                {
-                    self.last_error = None;
-                    self.last_error_detail = None;
+            if let Some(generated) = candidate_generated {
+                self.engine.set_current_empty_groups(generated.empty_groups);
+                self.refresh_config_warnings();
+                if self.commit_pending_subscription(None) && self.diag.overall_ok() {
+                    self.diag.engine_error = None;
                 }
             } else {
-                self.subscription.pending = None;
+                self.subscription.clear_pending();
             }
-            // Registers a running engine whose listeners are not in the
-            // steering map yet.
             self.register_engine();
             return;
         }
-        let Some(user) = candidate_user else {
+        let Some(generated) = candidate_generated else {
             return;
         };
 
-        let generation = self.generations.allocate();
+        let generation = self.engine.generations.allocate();
+        if let Some(policy) = self.current_policy.as_ref() {
+            self.subscription
+                .bind_pending_to_generation(&policy.flux.nodes, generation);
+        }
         self.cancel_backoff();
         self.logger.log(&format!(
             "generation {generation}: transaction start ({reason})"
         ));
-        self.start_generation_check(user, generation);
-    }
-
-    /// The one deactivation tail shared by the module switch and an SSID
-    /// pause (§29.5). It takes Flux out of the kernel, stops all engine work,
-    /// and preserves a complete authority-file recomputation for the next
-    /// activation.
-    fn deactivate_runtime(&mut self) {
-        self.withdraw_policy("data-plane teardown");
-        self.engine_cancel_requested = true;
-        self.cancel_engine_work();
-        self.reload_requested = true;
-        self.policy_changed = true;
-        self.engine_config_changed = true;
-        self.cancel_backoff();
-    }
-
-    fn start_generation_check(&mut self, user: serde_json::Value, generation: u64) {
-        if let (Some(pending), Some(policy)) = (
-            self.subscription.pending.as_mut(),
-            self.current_policy.as_ref(),
-        ) {
-            pending.raw.retain(|source, _| {
-                policy
-                    .flux
-                    .nodes
-                    .remote_sources()
-                    .any(|current| current == source)
-            });
-            pending.generation = Some(generation);
-        }
-        let (port_v4, port_v6) = match engine::draw_ports() {
-            Ok(ports) => ports,
-            Err(e) => {
-                self.finish_transaction_error(EngineError::Io(e), None);
-                return;
-            }
-        };
-        let params = engine_config::EngineParams {
+        let ev = self.engine.start_generation(
+            &self.layout,
+            &self.spec,
+            &self.poller,
+            generated.value,
+            generated.empty_groups,
             generation,
-            port_v4,
-            port_v6,
-        };
-        let effective = match engine_config::build_effective(&user, &params) {
-            Ok(value) => value,
-            Err(e) => {
-                self.finish_transaction_error(EngineError::ConfigInvalid(e), None);
-                return;
-            }
-        };
-        let candidate = match engine::write_effective(&self.layout, &effective, generation) {
-            Ok(path) => path,
-            Err(e) => {
-                self.finish_transaction_error(e, None);
-                return;
-            }
-        };
-        let mut check = match engine::spawn_check(&self.spec, &candidate) {
-            Ok(check) => check,
-            Err(e) => {
-                let _ = fs::remove_file(&candidate);
-                self.finish_transaction_error(e, None);
-                return;
-            }
-        };
-        let registration = epoll_add(&self.epoll, check.pidfd(), TOK_CHECK_PIDFD)
-            .and_then(|()| epoll_add(&self.epoll, check.output_fd(), TOK_CHECK_OUT));
-        let disposition = match registration {
-            Ok(()) => CheckDisposition::Normal,
-            Err(e) => {
-                self.last_error = Some("engine_io_error".to_string());
-                self.last_error_detail = Some(format!("cannot watch engine check: {e}"));
-                self.logger.log(&format!("cannot watch engine check: {e}"));
-                let _ = check.kill();
-                CheckDisposition::SupervisionFailed
-            }
-        };
-        self.engine_transaction = Some(EngineTransaction::Checking {
-            check,
-            plan: SwitchPlan {
-                generation,
-                params,
-                candidate,
-                user,
-                old: None,
-            },
-            deadline: Instant::now() + engine::CHECK_DEADLINE,
-            disposition,
-        });
-        arm_timer(
-            &self.engine_timer,
-            if disposition == CheckDisposition::Normal {
-                engine::CHECK_DEADLINE
-            } else {
-                Duration::from_millis(10)
-            },
+            defer_cold_arm_until_checked,
+            &mut |m| self.logger.log(m),
         );
+        self.handle_engine_event(ev);
     }
 
-    fn handle_check_exit(&mut self) {
-        let Some(transaction) = self.engine_transaction.take() else {
+    // --------------------------------------------------------- subscriptions
+
+    fn start_manual_subscription_fetch(&mut self) -> Result<(), (String, Option<String>)> {
+        if self.layout.disabled() {
+            return Err((
+                "subscription_fetch_failed:disabled".to_string(),
+                Some("subscription refresh is unavailable while Flux is disabled".to_string()),
+            ));
+        }
+        let flux = crate::configuration::load(&self.layout)?;
+        self.subscription.start_fetch(
+            &flux.nodes,
+            false,
+            "manual refresh",
+            &mut self.dataplane,
+            &mut self.logger,
+        )
+    }
+
+    fn start_scheduled_subscription_fetch(&mut self, reason: &str) {
+        let config = self
+            .current_policy
+            .as_ref()
+            .map(|policy| policy.flux.nodes.clone())
+            .or_else(|| {
+                crate::configuration::load(&self.layout)
+                    .ok()
+                    .map(|flux| flux.nodes)
+            });
+        let Some(config) = config else {
             return;
         };
-        let EngineTransaction::Checking {
-            mut check,
-            plan,
-            deadline,
-            disposition,
-        } = transaction
-        else {
-            // A check fd can already be present in the current epoll batch
-            // when successful completion closes it and starts the candidate.
-            // Never discard that newer transaction on the stale event.
-            self.engine_transaction = Some(transaction);
+        if config.remote_sources().next().is_none() {
             return;
-        };
-        match check.finish() {
-            Ok(Some(result)) => self.complete_check(check, plan, disposition, result),
-            Ok(None) => {
-                self.engine_transaction = Some(EngineTransaction::Checking {
-                    check,
-                    plan,
-                    deadline,
-                    disposition,
-                });
-            }
-            Err(e) => {
-                self.logger.log(&format!(
-                    "engine check supervision failed: {} ({:?})",
-                    e.token(),
-                    e.detail()
-                ));
-                self.last_error = Some(e.token());
-                self.last_error_detail = e.detail();
-                let _ = check.kill();
-                self.engine_transaction = Some(EngineTransaction::Checking {
-                    check,
-                    plan,
-                    deadline: Instant::now() + Duration::from_secs(2),
-                    disposition: CheckDisposition::SupervisionFailed,
-                });
-                arm_timer(&self.engine_timer, Duration::from_millis(10));
-            }
+        }
+        if let Err((token, detail)) = self.subscription.start_fetch(
+            &config,
+            self.layout.disabled(),
+            reason,
+            &mut self.dataplane,
+            &mut self.logger,
+        ) {
+            self.diag.subscription_error = Some((token, detail));
+            self.complete_convergence_controls();
         }
     }
 
-    fn drain_check_output(&mut self) {
-        if let Some(EngineTransaction::Checking { check, .. }) = self.engine_transaction.as_mut() {
-            check.drain_output();
-        }
-    }
-
-    fn complete_check(
-        &mut self,
-        mut check: engine::EngineCheck,
-        mut plan: SwitchPlan,
-        disposition: CheckDisposition,
-        result: Result<(), EngineError>,
-    ) {
-        disarm_timer(&self.engine_timer);
-        match disposition {
-            CheckDisposition::Cancelled => {
-                let _ = fs::remove_file(&plan.candidate);
-                self.finish_cancelled();
+    fn handle_subscription_result(&mut self) {
+        let authority = crate::configuration::load(&self.layout);
+        match self.subscription.on_worker_result(
+            &self.layout,
+            authority,
+            self.subscription_active(),
+            &mut self.dataplane,
+            &mut self.logger,
+        ) {
+            FetchCompletion::Ignored => {}
+            FetchCompletion::Stale => self.complete_convergence_controls(),
+            FetchCompletion::AuthorityError { token, detail } => {
+                self.diag.subscription_error = Some((token, detail));
+                self.complete_convergence_controls();
             }
-            CheckDisposition::TimedOut => {
-                let error = check.timeout_error();
-                let _ = fs::remove_file(&plan.candidate);
-                self.finish_transaction_error(error, None);
+            FetchCompletion::DiscardedDisabled => {
+                self.complete_waiting_controls_with_error(
+                    true,
+                    "subscription_fetch_failed:disabled",
+                    "subscription refresh was discarded because remote acquisition is disabled",
+                );
             }
-            CheckDisposition::SupervisionFailed => {
-                let detail = self
-                    .last_error_detail
-                    .take()
-                    .unwrap_or_else(|| "engine check supervision failed".to_string());
-                let _ = fs::remove_file(&plan.candidate);
-                self.finish_transaction_error(EngineError::Io(io::Error::other(detail)), None);
-            }
-            CheckDisposition::Normal => match result {
-                Err(error) => {
-                    let _ = fs::remove_file(&plan.candidate);
-                    self.finish_transaction_error(error, None);
-                }
-                Ok(()) => {
-                    self.logger.log(&format!(
-                        "generation {}: candidate checked (ports {}/{})",
-                        plan.generation, plan.params.port_v4, plan.params.port_v6
-                    ));
-                    if self.engine_cancel_requested {
-                        let _ = fs::remove_file(&plan.candidate);
-                        self.finish_cancelled();
-                    } else if let Some(child) = self.engine.take() {
-                        // The policy stays in force across the switch. The
-                        // old generation's listeners leave the steering map
-                        // as it closes them; until the candidate's are
-                        // registered a selected flow is held, not released.
-                        plan.old = Some(OldGeneration {
-                            params: child.params,
-                            effective: child.effective.clone(),
-                        });
-                        self.begin_stop(child, StopNext::StartCandidate(plan));
-                    } else {
-                        self.start_candidate(plan);
-                    }
-                }
-            },
-        }
-    }
-
-    fn handle_engine_timer(&mut self) {
-        drain_timer(&self.engine_timer);
-        let Some(transaction) = self.engine_transaction.take() else {
-            return;
-        };
-        match transaction {
-            EngineTransaction::Checking {
-                mut check,
-                plan,
-                deadline,
-                mut disposition,
+            FetchCompletion::Processed {
+                error,
+                needs_converge,
             } => {
-                if disposition == CheckDisposition::Normal && Instant::now() >= deadline {
-                    disposition = CheckDisposition::TimedOut;
-                    if let Err(e) = check.kill() {
-                        self.logger
-                            .log(&format!("cannot kill timed-out check: {e}"));
-                    }
-                }
-                match check.finish() {
-                    Ok(Some(result)) => self.complete_check(check, plan, disposition, result),
-                    Ok(None) => {
-                        self.engine_transaction = Some(EngineTransaction::Checking {
-                            check,
-                            plan,
-                            deadline,
-                            disposition,
-                        });
-                        arm_timer(
-                            &self.engine_timer,
-                            if disposition == CheckDisposition::Normal {
-                                deadline.saturating_duration_since(Instant::now())
-                            } else {
-                                Duration::from_millis(10)
-                            },
-                        );
-                    }
-                    Err(e) => {
-                        let _ = check.kill();
-                        self.last_error = Some(e.token());
-                        self.last_error_detail = e.detail();
-                        self.engine_transaction = Some(EngineTransaction::Checking {
-                            check,
-                            plan,
-                            deadline: Instant::now() + Duration::from_secs(2),
-                            disposition: CheckDisposition::SupervisionFailed,
-                        });
-                        arm_timer(&self.engine_timer, Duration::from_millis(10));
-                    }
-                }
-            }
-            EngineTransaction::Waiting {
-                child,
-                role,
-                deadline,
-                backoff,
-            } => self.advance_waiting(child, role, deadline, backoff),
-            EngineTransaction::Stopping {
-                child,
-                next,
-                deadline,
-                kill_sent,
-            } => {
-                if engine::has_exited(&child.pidfd) {
-                    self.complete_stopped(child, next);
-                } else if Instant::now() < deadline {
-                    let remaining = deadline.saturating_duration_since(Instant::now());
-                    self.engine_transaction = Some(EngineTransaction::Stopping {
-                        child,
-                        next,
-                        deadline,
-                        kill_sent,
-                    });
-                    arm_timer(&self.engine_timer, remaining);
-                } else if !kill_sent {
-                    if let Err(e) = engine::signal(&child, libc::SIGKILL) {
-                        self.logger.log(&format!("cannot SIGKILL engine: {e}"));
-                    }
-                    let deadline = Instant::now() + Duration::from_secs(2);
-                    self.engine_transaction = Some(EngineTransaction::Stopping {
-                        child,
-                        next,
-                        deadline,
-                        kill_sent: true,
-                    });
-                    arm_timer(&self.engine_timer, Duration::from_secs(2));
-                } else {
-                    self.stop_confirmation_failed(child, next);
-                }
-            }
-        }
-    }
-
-    fn handle_transaction_pidfd(&mut self) {
-        let Some(transaction) = self.engine_transaction.take() else {
-            return;
-        };
-        match transaction {
-            EngineTransaction::Waiting {
-                child,
-                role,
-                deadline,
-                backoff,
-            } => self.advance_waiting(child, role, deadline, backoff),
-            EngineTransaction::Stopping { child, next, .. } => self.complete_stopped(child, next),
-            checking @ EngineTransaction::Checking { .. } => {
-                self.engine_transaction = Some(checking)
-            }
-        }
-    }
-
-    fn drain_transaction_output(&mut self) {
-        let Some(transaction) = self.engine_transaction.take() else {
-            return;
-        };
-        match &transaction {
-            EngineTransaction::Waiting { child, .. }
-            | EngineTransaction::Stopping { child, .. } => self.drain_engine_output_of(child),
-            EngineTransaction::Checking { .. } => {}
-        }
-        self.engine_transaction = Some(transaction);
-    }
-
-    fn start_candidate(&mut self, plan: SwitchPlan) {
-        match engine::spawn(&self.spec, &plan.candidate, plan.params) {
-            Err(error) => self.begin_candidate_failure(plan, error),
-            Ok(child) => match self.register_new_transaction_child(&child) {
-                Ok(()) => self.wait_for_child(child, WaitRole::Candidate(plan)),
-                Err(e) => self.begin_stop(
-                    child,
-                    StopNext::Recover {
-                        plan,
-                        candidate_error: EngineError::Io(e),
-                    },
-                ),
-            },
-        }
-    }
-
-    fn wait_for_child(&mut self, child: EngineChild, role: WaitRole) {
-        self.engine_transaction = Some(EngineTransaction::Waiting {
-            child,
-            role,
-            deadline: Instant::now() + engine::READY_DEADLINE,
-            backoff: Duration::from_millis(10),
-        });
-        arm_timer(&self.engine_timer, Duration::from_millis(10));
-    }
-
-    fn advance_waiting(
-        &mut self,
-        mut child: EngineChild,
-        role: WaitRole,
-        deadline: Instant,
-        backoff: Duration,
-    ) {
-        if self.engine_cancel_requested {
-            self.cleanup_cancelled_wait_role(&role);
-            self.begin_stop(child, StopNext::Cancelled);
-            return;
-        }
-        if engine::has_exited(&child.pidfd) {
-            self.finish_waiting_exit(child, role);
-            return;
-        }
-        if Instant::now() >= deadline {
-            let verified = child.sockets_verified;
-            self.fail_waiting(child, role, EngineError::NotReady { verified });
-            return;
-        }
-
-        match engine::verify_process_identity(&mut child, &self.spec) {
-            Err(error) => {
-                self.fail_waiting(child, role, EngineError::Io(error));
-                return;
-            }
-            Ok(false) => {
-                self.drop_diag_probe();
-                self.rearm_waiting(child, role, deadline, backoff);
-                return;
-            }
-            Ok(true) => {}
-        }
-
-        if self.diag_probe.is_some() {
-            self.park_waiting(child, role, deadline, backoff);
-            return;
-        }
-
-        match ProbeReady::start(self.spec.expectations(&child.params)) {
-            Err(error) => self.fail_waiting(child, role, EngineError::Io(error)),
-            Ok(probe) => {
-                if let Err(error) = epoll_add(&self.epoll, probe.as_raw_fd(), TOK_SOCK_DIAG) {
-                    self.fail_waiting(child, role, EngineError::Io(error));
+                self.diag.subscription_error = error;
+                if !needs_converge {
+                    self.resume_queued_subscription_work();
+                    self.complete_convergence_controls();
                     return;
                 }
-                self.diag_probe = Some(probe);
-                self.park_waiting(child, role, deadline, backoff);
-            }
-        }
-    }
-
-    fn handle_sock_diag(&mut self) {
-        let Some(mut probe) = self.diag_probe.take() else {
-            return;
-        };
-        let Some(EngineTransaction::Waiting {
-            mut child,
-            role,
-            deadline,
-            backoff,
-        }) = self.engine_transaction.take()
-        else {
-            self.detach_diag_probe(probe);
-            return;
-        };
-
-        if self.engine_cancel_requested {
-            self.detach_diag_probe(probe);
-            self.cleanup_cancelled_wait_role(&role);
-            self.begin_stop(child, StopNext::Cancelled);
-            return;
-        }
-        if engine::has_exited(&child.pidfd) {
-            self.detach_diag_probe(probe);
-            self.finish_waiting_exit(child, role);
-            return;
-        }
-        if Instant::now() >= deadline {
-            self.detach_diag_probe(probe);
-            let verified = child.sockets_verified;
-            self.fail_waiting(child, role, EngineError::NotReady { verified });
-            return;
-        }
-
-        match probe.on_readable() {
-            Ok(ProbeStep::Wait) => {
-                self.diag_probe = Some(probe);
-                self.park_waiting(child, role, deadline, backoff);
-            }
-            Ok(ProbeStep::Pending { verified, inodes }) => {
-                child.sockets_verified = verified;
-                self.detach_diag_probe(probe);
-                match engine::verify_listener_inodes(&mut child, inodes) {
-                    Ok(engine::Readiness::Ready) => self.promote_ready_child(child, role),
-                    Ok(engine::Readiness::Pending { .. }) => {
-                        self.rearm_waiting(child, role, deadline, backoff);
-                    }
-                    Err(error) => self.fail_waiting(child, role, error),
-                }
-            }
-            Ok(ProbeStep::Ready { inodes }) => {
-                self.detach_diag_probe(probe);
-                match engine::verify_listener_inodes(&mut child, inodes.map(Some)) {
-                    Ok(engine::Readiness::Ready) => self.promote_ready_child(child, role),
-                    Ok(engine::Readiness::Pending { .. }) => {
-                        self.rearm_waiting(child, role, deadline, backoff);
-                    }
-                    Err(error) => self.fail_waiting(child, role, error),
-                }
-            }
-            Err(error) if dump_retryable(&error) => {
-                self.detach_diag_probe(probe);
-                self.rearm_waiting(child, role, deadline, backoff);
-            }
-            Err(error) => {
-                self.detach_diag_probe(probe);
-                self.fail_waiting(child, role, EngineError::Io(error));
-            }
-        }
-    }
-
-    fn park_waiting(
-        &mut self,
-        child: EngineChild,
-        role: WaitRole,
-        deadline: Instant,
-        backoff: Duration,
-    ) {
-        let wait = deadline
-            .saturating_duration_since(Instant::now())
-            .max(Duration::from_millis(1));
-        self.engine_transaction = Some(EngineTransaction::Waiting {
-            child,
-            role,
-            deadline,
-            backoff,
-        });
-        arm_timer(&self.engine_timer, wait);
-    }
-
-    fn rearm_waiting(
-        &mut self,
-        child: EngineChild,
-        role: WaitRole,
-        deadline: Instant,
-        backoff: Duration,
-    ) {
-        let wait = backoff.min(deadline.saturating_duration_since(Instant::now()));
-        self.engine_transaction = Some(EngineTransaction::Waiting {
-            child,
-            role,
-            deadline,
-            backoff: (backoff * 2).min(Duration::from_millis(250)),
-        });
-        arm_timer(&self.engine_timer, wait);
-    }
-
-    fn fail_waiting(&mut self, child: EngineChild, role: WaitRole, error: EngineError) {
-        let next = match role {
-            WaitRole::Candidate(plan) => StopNext::Recover {
-                plan,
-                candidate_error: error,
-            },
-            WaitRole::Recovery { candidate_error } => StopNext::FinishRecoveryFailure {
-                candidate_error,
-                recovery_error: error,
-            },
-        };
-        self.begin_stop(child, next);
-    }
-
-    fn finish_waiting_exit(&mut self, mut child: EngineChild, role: WaitRole) {
-        self.drop_diag_probe();
-        self.flush_engine_line(child.pid);
-        let output_head = engine::drain_output_head(&mut child);
-        let exit =
-            engine::terminate(&child, Duration::ZERO).unwrap_or_else(|e| format!("reap-error:{e}"));
-        let error = EngineError::Exited { exit, output_head };
-        match role {
-            WaitRole::Candidate(plan) => self.begin_candidate_failure(plan, error),
-            WaitRole::Recovery { candidate_error } => {
-                self.finish_transaction_error(candidate_error, Some(error));
-            }
-        }
-    }
-
-    fn drop_diag_probe(&mut self) {
-        if let Some(probe) = self.diag_probe.take() {
-            self.detach_diag_probe(probe);
-        }
-    }
-
-    fn detach_diag_probe(&self, probe: ProbeReady) {
-        let _ = epoll_del(&self.epoll, probe.as_raw_fd());
-    }
-
-    fn promote_ready_child(&mut self, child: EngineChild, role: WaitRole) {
-        self.drop_diag_probe();
-        if let Err(e) = self.retag_transaction_child(&child, TOK_ENGINE_PIDFD, TOK_ENGINE_OUT) {
-            let next = match role {
-                WaitRole::Candidate(plan) => StopNext::Recover {
-                    plan,
-                    candidate_error: EngineError::Io(e),
-                },
-                WaitRole::Recovery { candidate_error } => StopNext::FinishRecoveryFailure {
-                    candidate_error,
-                    recovery_error: EngineError::Io(e),
-                },
-            };
-            self.begin_stop(child, next);
-            return;
-        }
-        disarm_timer(&self.engine_timer);
-        self.logger.log(&format!(
-            "generation {}: 4/4 sockets verified by pid+inode (pid {}, starttime {})",
-            child.params.generation, child.pid, child.start_time
-        ));
-        self.engine = Some(child);
-        self.activation_role = Some(role);
-        self.engine_cancel_requested = false;
-        self.register_engine();
-    }
-
-    fn begin_candidate_failure(&mut self, mut plan: SwitchPlan, error: EngineError) {
-        self.subscription.discard_generation(plan.generation);
-        self.logger.log(&format!(
-            "generation {}: candidate failed: {}",
-            plan.generation,
-            error.token()
-        ));
-        let _ = fs::remove_file(&plan.candidate);
-        if self.engine_cancel_requested {
-            if let Some(old) = plan.old.take() {
-                let _ = fs::remove_file(old.effective);
-            }
-            self.finish_cancelled();
-            return;
-        }
-        let Some(old) = plan.old.take() else {
-            self.finish_transaction_error(error, None);
-            return;
-        };
-        match engine::spawn(&self.spec, &old.effective, old.params) {
-            Err(recovery_error) => {
-                self.finish_transaction_error(error, Some(recovery_error));
-            }
-            Ok(child) => match self.register_new_transaction_child(&child) {
-                Ok(()) => self.wait_for_child(
-                    child,
-                    WaitRole::Recovery {
-                        candidate_error: error,
-                    },
-                ),
-                Err(e) => self.begin_stop(
-                    child,
-                    StopNext::FinishRecoveryFailure {
-                        candidate_error: error,
-                        recovery_error: EngineError::Io(e),
-                    },
-                ),
-            },
-        }
-    }
-
-    fn begin_stop(&mut self, child: EngineChild, next: StopNext) {
-        self.drop_diag_probe();
-        if let Err(e) = self.retag_transaction_child(&child, TOK_TX_PIDFD, TOK_TX_OUT) {
-            self.logger
-                .log(&format!("cannot retag engine supervision fds: {e}"));
-        }
-        if let Err(e) = engine::signal(&child, libc::SIGTERM) {
-            self.logger.log(&format!("cannot SIGTERM engine: {e}"));
-        }
-        self.engine_transaction = Some(EngineTransaction::Stopping {
-            child,
-            next,
-            deadline: Instant::now() + engine::TERMINATE_GRACE,
-            kill_sent: false,
-        });
-        arm_timer(&self.engine_timer, engine::TERMINATE_GRACE);
-    }
-
-    fn complete_stopped(&mut self, mut child: EngineChild, next: StopNext) {
-        disarm_timer(&self.engine_timer);
-        self.flush_engine_line(child.pid);
-        let output = engine::drain_output_head(&mut child);
-        let exit =
-            engine::terminate(&child, Duration::ZERO).unwrap_or_else(|e| format!("reap-error:{e}"));
-        if !output.is_empty() {
-            self.logger
-                .log(&format!("engine[{}] final output: {output}", child.pid));
-        }
-        self.logger.log(&format!(
-            "engine generation {} stopped ({exit})",
-            child.params.generation
-        ));
-        match next {
-            StopNext::StartCandidate(plan) => {
-                if self.engine_cancel_requested {
-                    let _ = fs::remove_file(&child.effective);
-                    let _ = fs::remove_file(&plan.candidate);
-                    self.finish_cancelled();
-                } else {
-                    self.start_candidate(plan);
-                }
-            }
-            StopNext::Recover {
-                plan,
-                candidate_error,
-            } => {
-                let _ = fs::remove_file(&child.effective);
-                self.begin_candidate_failure(plan, candidate_error);
-            }
-            StopNext::FinishRecoveryFailure {
-                candidate_error,
-                recovery_error,
-            } => {
-                let _ = fs::remove_file(&child.effective);
-                self.finish_transaction_error(candidate_error, Some(recovery_error));
-            }
-            StopNext::Cancelled => {
-                let _ = fs::remove_file(&child.effective);
-                self.finish_cancelled();
-            }
-        }
-    }
-
-    fn stop_confirmation_failed(&mut self, child: EngineChild, next: StopNext) {
-        let failed_generation = match &next {
-            StopNext::StartCandidate(plan) | StopNext::Recover { plan, .. } => {
-                Some(plan.generation)
-            }
-            StopNext::FinishRecoveryFailure { .. } | StopNext::Cancelled => None,
-        };
-        if let Some(generation) = failed_generation {
-            self.subscription.discard_generation(generation);
-        }
-        match &next {
-            StopNext::StartCandidate(plan) => {
-                let _ = fs::remove_file(&plan.candidate);
-            }
-            StopNext::Recover { plan, .. } => {
-                if let Some(old) = &plan.old {
-                    let _ = fs::remove_file(&old.effective);
-                }
-            }
-            StopNext::FinishRecoveryFailure { .. } | StopNext::Cancelled => {}
-        }
-        self.logger
-            .log("engine survived SIGKILL confirmation window; retaining supervision");
-        self.last_error = Some("engine_stop_failed".to_string());
-        self.last_error_detail = Some(
-            "engine survived SIGKILL confirmation window; no replacement was started".to_string(),
-        );
-        if let Err(e) = self.retag_transaction_child(&child, TOK_ENGINE_PIDFD, TOK_ENGINE_OUT) {
-            self.logger
-                .log(&format!("cannot restore engine supervision tags: {e}"));
-        }
-        self.generations.commit(child.params.generation);
-        self.engine = Some(child);
-        self.engine_transaction = None;
-        self.engine_cancel_requested = false;
-        disarm_timer(&self.engine_timer);
-        self.resume_queued_subscription_work();
-        self.complete_convergence_controls();
-        self.schedule_backoff(1);
-    }
-
-    fn cancel_engine_work(&mut self) {
-        self.drop_diag_probe();
-        let Some(transaction) = self.engine_transaction.take() else {
-            if let Some(role) = self.activation_role.take() {
-                self.cleanup_cancelled_wait_role(&role);
-            }
-            if let Some(child) = self.engine.take() {
-                self.begin_stop(child, StopNext::Cancelled);
-            } else {
-                self.engine_cancel_requested = false;
-            }
-            return;
-        };
-        match transaction {
-            EngineTransaction::Checking {
-                mut check,
-                plan,
-                deadline,
-                ..
-            } => {
-                let _ = check.kill();
-                self.engine_transaction = Some(EngineTransaction::Checking {
-                    check,
-                    plan,
-                    deadline,
-                    disposition: CheckDisposition::Cancelled,
-                });
-                arm_timer(&self.engine_timer, Duration::from_millis(10));
-            }
-            EngineTransaction::Waiting { child, role, .. } => {
-                self.cleanup_cancelled_wait_role(&role);
-                self.begin_stop(child, StopNext::Cancelled);
-            }
-            EngineTransaction::Stopping { child, next, .. } => {
-                self.cleanup_cancelled_stop_next(&next);
-                self.begin_stop(child, StopNext::Cancelled);
-            }
-        }
-    }
-
-    fn cleanup_cancelled_wait_role(&self, role: &WaitRole) {
-        if let WaitRole::Candidate(plan) = role {
-            if let Some(old) = &plan.old {
-                let _ = fs::remove_file(&old.effective);
-            }
-        }
-    }
-
-    fn cleanup_cancelled_stop_next(&self, next: &StopNext) {
-        match next {
-            StopNext::StartCandidate(plan) => {
-                let _ = fs::remove_file(&plan.candidate);
-            }
-            StopNext::Recover { plan, .. } => {
-                if let Some(old) = &plan.old {
-                    let _ = fs::remove_file(&old.effective);
-                }
-            }
-            StopNext::FinishRecoveryFailure { .. } | StopNext::Cancelled => {}
-        }
-    }
-
-    fn finish_cancelled(&mut self) {
-        self.drop_diag_probe();
-        self.engine_transaction = None;
-        disarm_timer(&self.engine_timer);
-        if let Some(child) = self.engine.take() {
-            self.begin_stop(child, StopNext::Cancelled);
-        } else {
-            self.engine_cancel_requested = false;
-            if self.layout.disabled() {
-                self.last_error = None;
-                self.last_error_detail = None;
-                self.complete_convergence_controls();
-            } else if !self.shutdown_requested {
-                self.converge("post-cancel enable");
-                if !self.convergence_busy() {
+                self.policy_changed = true;
+                self.policy_retry_available = true;
+                self.engine_config_changed = true;
+                self.converge("subscription refresh");
+                if !self.engine.is_busy() {
                     self.complete_convergence_controls();
                 }
             }
         }
     }
 
-    fn finish_transaction_error(
-        &mut self,
-        error: EngineError,
-        recovery_error: Option<EngineError>,
-    ) {
-        if self
-            .subscription
-            .pending
+    fn configure_subscription(&mut self, sources_changed: bool) {
+        let Some(config) = self
+            .current_policy
             .as_ref()
-            .is_some_and(|pending| pending.generation.is_some())
-        {
-            self.subscription.pending = None;
+            .map(|policy| policy.flux.nodes.clone())
+        else {
+            return;
+        };
+        let outcome = self.subscription.configure(
+            &self.layout,
+            &config,
+            sources_changed,
+            self.subscription_active(),
+            &mut self.dataplane,
+            &mut self.logger,
+        );
+        if let Some(error) = outcome.error {
+            self.diag.subscription_error = Some(error);
         }
-        self.engine_transaction = None;
-        disarm_timer(&self.engine_timer);
-        let retryable = is_retryable(&error);
-        self.last_error = Some(error.token());
-        self.last_error_detail = error.detail();
-        if let Some(recovery_error) = recovery_error {
-            let note = format!("recovery also failed: {}", recovery_error.token());
-            self.last_error_detail = Some(match self.last_error_detail.take() {
-                Some(detail) => format!("{detail}; {note}"),
-                None => note,
-            });
+        if outcome.cleared_remote_sources {
+            self.diag.subscription_error = None;
+            self.complete_waiting_controls_with_error(
+                true,
+                "subscription_fetch_failed:disabled",
+                "nodes.sources has no remote subscription",
+            );
         }
-        if self.engine.is_none() && !self.layout.disabled() && !self.shutdown_requested && retryable
-        {
-            let step = BACKOFF_STEPS[(self.crash_count as usize).min(BACKOFF_STEPS.len() - 1)];
-            self.crash_count += 1;
-            self.logger.log(&format!("retry in {step}s"));
-            self.schedule_backoff(step);
+    }
+
+    fn resume_queued_subscription_work(&mut self) {
+        if self.engine.is_busy() {
+            return;
         }
-        self.resume_queued_subscription_work();
-        self.run_queued_convergence();
-        if !self.convergence_busy() {
-            self.complete_convergence_controls();
+        if self.subscription.state.reconfigure_queued {
+            self.subscription.state.reconfigure_queued = false;
+            self.subscription.state.fetch_queued = false;
+            self.engine_config_changed = true;
+            self.configure_subscription(true);
+            return;
+        }
+        if self.subscription.state.fetch_queued {
+            self.subscription.state.fetch_queued = false;
+            if let Err((token, detail)) = self.start_manual_subscription_fetch() {
+                self.diag.subscription_error = Some((token, detail));
+            }
+        }
+    }
+
+    fn commit_pending_subscription(&mut self, generation: Option<u64>) -> bool {
+        let Some(policy) = self.current_policy.as_ref() else {
+            return true;
+        };
+        match self.subscription.commit_pending(
+            &self.layout,
+            &policy.flux.nodes,
+            generation,
+            &mut self.logger,
+        ) {
+            Ok(_) => true,
+            Err((token, detail)) => {
+                self.diag.subscription_error = Some((token, Some(detail)));
+                false
+            }
         }
     }
 
@@ -2838,509 +1671,35 @@ impl Reactor {
         }
     }
 
-    fn subscription_config_from_authority(&self) -> Result<NodeConfig, (String, Option<String>)> {
-        self.flux_config_from_authority().map(|flux| flux.nodes)
-    }
+    // --------------------------------------------------- config & diagnostics
 
-    fn flux_config_from_authority(&self) -> Result<FluxConfig, (String, Option<String>)> {
-        crate::configuration::load(&self.layout)
-    }
-
-    fn start_subscription_fetch(&mut self, reason: &str) -> Result<(), (String, Option<String>)> {
-        if self.layout.disabled() {
-            return Err((
-                "subscription_fetch_failed:disabled".to_string(),
-                Some("subscription refresh is unavailable while Flux is disabled".to_string()),
-            ));
-        }
-        let config = self.subscription_config_from_authority()?;
-        self.start_subscription_fetch_with(&config, reason)?;
-        Ok(())
-    }
-
-    fn start_subscription_fetch_with(
-        &mut self,
-        config: &NodeConfig,
-        reason: &str,
-    ) -> Result<(), (String, Option<String>)> {
-        if self.layout.disabled() {
-            return Err((
-                "subscription_fetch_failed:disabled".to_string(),
-                Some("subscription refresh is unavailable while Flux is disabled".to_string()),
-            ));
-        }
-        if config.remote_sources().next().is_none() {
-            return Err((
-                "subscription_fetch_failed:disabled".to_string(),
-                Some("nodes.sources has no remote subscription".to_string()),
-            ));
-        }
-        if self
-            .subscription
-            .pending
-            .as_ref()
-            .is_some_and(|pending| pending.generation.is_some())
-        {
-            self.subscription.fetch_queued = true;
-            return Ok(());
-        }
-        if self.subscription_worker.is_busy() {
-            return Ok(());
-        }
-        self.subscription.pending = None;
-        self.refresh_default_route_observation("subscription fetch start");
-        self.subscription.fetch_route_epoch = self.subscription.route_recovery_epoch;
-        self.subscription.fetch_epoch = self.subscription.fetch_epoch.saturating_add(1);
-        let request = crate::subscription::FetchRequest {
-            sources: config.remote_sources().cloned().collect(),
-            policy: config.fetch.clone(),
-            epoch: self.subscription.fetch_epoch,
-        };
-        match self.subscription_worker.start(request) {
-            Ok(true) => {
-                self.logger
-                    .log(&format!("subscription fetch started ({reason})"));
-                Ok(())
-            }
-            Ok(false) => Ok(()),
-            Err(error) => Err((
-                "subscription_fetch_failed:worker".into(),
-                Some(format!("cannot start subscription worker: {error}")),
-            )),
-        }
-    }
-
-    fn handle_subscription_result(&mut self) {
-        let Some(completed) = self.subscription_worker.take_result() else {
-            return;
-        };
-        if completed.epoch != self.subscription.fetch_epoch {
-            self.logger
-                .log("discarded a late subscription fetch result");
-            self.rearm_subscription_timer();
-            self.complete_convergence_controls();
-            return;
-        }
-        let flux = match self.flux_config_from_authority() {
-            Ok(config) => config,
-            Err((token, detail)) => {
-                self.set_subscription_error(token, detail);
-                self.rearm_subscription_timer();
-                self.complete_convergence_controls();
-                return;
-            }
-        };
-        let config = &flux.nodes;
-        self.ensure_subscription_schedule(config);
-        if self.layout.disabled() || config.remote_sources().next().is_none() {
-            self.subscription.pending = None;
-            self.complete_waiting_controls(
-                true,
-                Some((
-                    "subscription_fetch_failed:disabled",
-                    "subscription refresh was discarded because remote acquisition is disabled",
-                )),
+    fn read_policy_config(&self) -> Result<PolicyCandidate, (String, Option<String>)> {
+        let flux = crate::configuration::load(&self.layout)?;
+        let (uid_ranges, mut warnings) = checks::resolve_app_policy(&flux)?;
+        if !flux.capture.wifi && !flux.capture.cellular {
+            warnings.push(
+                "capture_all_off: [capture] wifi and cellular are both false; selected apps are never proxied"
+                    .to_string(),
             );
-            self.rearm_control_timer();
-            return;
         }
-        if self
-            .subscription
-            .pending
-            .as_ref()
-            .is_some_and(|pending| pending.generation.is_some())
-        {
-            self.subscription.fetch_queued = true;
-            self.rearm_subscription_timer();
-            return;
-        }
-
-        let mut raw = std::collections::BTreeMap::new();
-        let mut failures = Vec::new();
-        let mut transport_failed = false;
-        let requested: BTreeSet<_> = completed
-            .sources
-            .iter()
-            .map(|(source, _)| source.clone())
-            .collect();
-        self.subscription.fetch_queued |= config
-            .remote_sources()
-            .any(|source| !requested.contains(source));
-        for (source, result) in completed.sources {
-            let position = config.sources.iter().find_map(|input| match input {
-                flux_core::subscription::NodeSource::Remote {
-                    source: current,
-                    position,
-                } if current == &source => Some(position),
-                _ => None,
-            });
-            let Some(position) = position else { continue }; // A late result cannot revive a removed source.
-            match result {
-                Ok(bytes) => match config.policy.remote(&bytes) {
-                    Ok(_) => {
-                        raw.insert(source, bytes);
-                    }
-                    Err(error) => {
-                        let (token, detail) =
-                            crate::subscription::subscription_error_status(&error);
-                        failures.push((token, format!("{position}: {detail}")));
-                    }
-                },
-                Err(error) => {
-                    transport_failed = true;
-                    failures.push((error.token, format!("{position}: {}", error.detail)));
-                }
-            }
-        }
-        self.subscription.retry_on_route = transport_failed;
-        if transport_failed {
-            self.refresh_default_route_observation("subscription fetch failure");
-            if self.subscription.route_recovery_epoch != self.subscription.fetch_route_epoch {
-                self.subscription.retry_on_route = false;
-                self.subscription.fetch_queued = true;
-            }
-        }
-        self.rearm_subscription_timer();
-        if let Some((token, _)) = failures.first() {
-            self.set_subscription_error(
-                token.clone(),
-                Some(
-                    failures
-                        .iter()
-                        .map(|(token, detail)| format!("{token}: {detail}"))
-                        .collect::<Vec<_>>()
-                        .join("; "),
-                ),
-            );
-        } else {
-            self.clear_subscription_error();
-        }
-        if raw.is_empty() {
-            self.subscription.pending = None;
-            self.resume_queued_subscription_work();
-            self.complete_convergence_controls();
-            return;
-        }
-        self.subscription.pending = Some(crate::subscription::Pending {
-            raw,
-            generation: None,
-        });
-        self.policy_changed = true;
-        self.policy_retry_available = true;
-        self.engine_config_changed = true;
-        self.converge("subscription refresh");
-        if !self.convergence_busy() {
-            self.complete_convergence_controls();
-        }
-    }
-
-    fn configure_subscription(&mut self, sources_changed: bool) {
-        let Some(config) = self
-            .current_policy
-            .as_ref()
-            .map(|policy| policy.flux.nodes.clone())
-        else {
-            return;
+        let desired = crate::dataplane::Policy {
+            uid_ranges,
+            cidr_mode: flux.cidr_mode,
+            cidrs_v4: flux.bypass_v4.clone(),
+            cidrs_v6: flux.bypass_v6.clone(),
+            capture: flux.capture,
         };
-        if sources_changed
-            && self
-                .subscription
-                .pending
-                .as_ref()
-                .is_some_and(|pending| pending.generation.is_some())
-        {
-            self.subscription.reconfigure_queued = true;
-            return;
-        }
-        self.ensure_subscription_schedule(&config);
-        if let Err(error) = crate::subscription::prune_cache(&self.layout, &config) {
-            self.logger.log(&format!("source cache cleanup: {error}"));
-        }
-        if config.remote_sources().next().is_none() {
-            self.subscription.retry_on_route = false;
-            self.subscription.pending = None;
-            self.subscription.fetch_queued = false;
-            self.subscription.reconfigure_queued = false;
-            self.clear_subscription_error();
-            self.complete_waiting_controls(
-                true,
-                Some((
-                    "subscription_fetch_failed:disabled",
-                    "nodes.sources has no remote subscription",
-                )),
-            );
-            self.rearm_control_timer();
-        }
+        Ok(PolicyCandidate {
+            flux,
+            desired,
+            warnings,
+        })
     }
 
-    fn ensure_subscription_schedule(&mut self, config: &NodeConfig) {
-        let sources: Vec<_> = config.remote_sources().cloned().collect();
-        if sources.is_empty() {
-            self.subscription.schedule = None;
-            disarm_timer(&self.subscription_timer);
-            return;
-        }
-        let introduced_source = sources.iter().any(|source| {
-            self.subscription
-                .schedule
-                .as_ref()
-                .is_none_or(|(previous, _)| !previous.contains(source))
-        });
-        let schedule = (sources, config.fetch.interval);
-        if self.subscription.schedule.as_ref() != Some(&schedule) {
-            self.subscription.schedule = Some(schedule);
-            self.rearm_subscription_timer();
-        }
-        if introduced_source {
-            let snapshots = crate::subscription::source_snapshots(
-                &self.layout,
-                config,
-                self.subscription
-                    .pending
-                    .as_ref()
-                    .map(|pending| &pending.raw),
-            );
-            if snapshots.raw.len() < config.remote_sources().count() {
-                if let Err((token, detail)) =
-                    self.start_subscription_fetch_with(config, "new source configuration")
-                {
-                    self.set_subscription_error(token, detail);
-                }
-            }
-        }
-    }
-
-    fn rearm_subscription_timer(&self) {
-        // This is the schedule derived from the latest valid configuration.
-        // Re-reading current_policy here can see its predecessor while the
-        // configuration transaction is still applying an interval change.
-        let Some((url, interval)) = self.subscription.schedule.as_ref() else {
-            disarm_timer(&self.subscription_timer);
-            return;
-        };
-        if self.shutdown_requested || self.layout.disabled() || url.is_empty() || *interval == 0 {
-            disarm_timer(&self.subscription_timer);
-        } else {
-            arm_timer(&self.subscription_timer, Duration::from_secs(*interval));
-        }
-    }
-
-    fn start_scheduled_subscription_fetch(&mut self, reason: &str) {
-        let config = self
-            .current_policy
-            .as_ref()
-            .map(|policy| policy.flux.nodes.clone())
-            .or_else(|| self.subscription_config_from_authority().ok());
-        let Some(config) = config else {
-            return;
-        };
-        if config.remote_sources().next().is_none() {
-            return;
-        }
-        if let Err((token, detail)) = self.start_subscription_fetch_with(&config, reason) {
-            self.set_subscription_error(token, detail);
-            self.complete_convergence_controls();
-        }
-    }
-
-    fn maybe_retry_subscription_on_route(&mut self) {
-        let recovery_epoch = self.subscription.route_recovery_epoch;
-        self.refresh_default_route_observation("subscription route recovery");
-        if !self.subscription.retry_on_route
-            || self.subscription.route_recovery_epoch == recovery_epoch
-        {
-            return;
-        }
-        self.subscription.retry_on_route = false;
-        self.start_scheduled_subscription_fetch("default route recovered");
-    }
-
-    fn refresh_default_route_observation(&mut self, context: &str) {
-        let route_ready = match self.dataplane.refresh_default_route_ready() {
-            Ok(ready) => ready,
-            Err(error) => {
-                self.logger.log(&format!(
-                    "cannot evaluate the default route during {context}: {error}"
-                ));
-                return;
-            }
-        };
-        if !self.subscription.default_route_was_ready && route_ready {
-            self.subscription.route_recovery_epoch =
-                self.subscription.route_recovery_epoch.wrapping_add(1);
-        }
-        self.subscription.default_route_was_ready = route_ready;
-    }
-
-    fn resume_queued_subscription_work(&mut self) {
-        if self.convergence_busy() {
-            return;
-        }
-        if self.subscription.reconfigure_queued {
-            self.subscription.reconfigure_queued = false;
-            self.subscription.fetch_queued = false;
-            self.engine_config_changed = true;
-            self.configure_subscription(true);
-            return;
-        }
-        if self.subscription.fetch_queued {
-            self.subscription.fetch_queued = false;
-            if let Err((token, detail)) =
-                self.start_subscription_fetch("queued subscription refresh")
-            {
-                self.set_subscription_error(token, detail);
-            }
-        }
-    }
-
-    fn commit_pending_subscription(&mut self, generation: Option<u64>) -> bool {
-        let Some(pending) = self.subscription.take_pending_if_generation(generation) else {
-            return true;
-        };
-        let Some(policy) = self.current_policy.as_ref() else {
-            return true;
-        };
-        let mut failures = Vec::new();
-        for (source, raw) in pending.raw {
-            if !policy
-                .flux
-                .nodes
-                .remote_sources()
-                .any(|current| current == &source)
-            {
-                continue;
-            }
-            let path = self.layout.source_cache(&source);
-            let unchanged =
-                crate::layout::read_capped(&path, crate::subscription::MAX_SUBSCRIPTION_BYTES + 1)
-                    .is_ok_and(|current| current == raw);
-            if !unchanged {
-                if let Err(error) = self
-                    .layout
-                    .ensure_source_cache()
-                    .and_then(|()| crate::layout::write_private_replace(&path, &raw))
-                {
-                    failures.push(format!("source {}: {error}", source.id()));
-                }
-            }
-        }
-        if failures.is_empty() {
-            self.logger
-                .log("accepted source responses committed atomically");
-            true
-        } else {
-            self.set_subscription_error(
-                "subscription_fetch_failed:cache_write".into(),
-                Some(failures.join("; ")),
-            );
-            false
-        }
-    }
-
-    fn convergence_busy(&self) -> bool {
-        self.engine_transaction.is_some() || self.activation_role.is_some()
-    }
-
-    fn queue_policy_retry(&mut self) {
-        if !self.policy_retry_available {
-            return;
-        }
-        self.policy_retry_available = false;
-        self.policy_changed = true;
-        arm_timer(&self.debounce_timer, DEBOUNCE);
-    }
-
-    fn set_policy_error(&mut self, token: String, detail: Option<String>) {
-        self.policy_error = Some((token.clone(), detail.clone()));
-        self.last_error = Some(token);
-        self.last_error_detail = detail;
-    }
-
-    fn clear_policy_error(&mut self) {
-        let Some((token, _)) = self.policy_error.take() else {
-            return;
-        };
-        if self.last_error.as_deref() == Some(token.as_str()) {
-            self.last_error = None;
-            self.last_error_detail = None;
-        }
-    }
-
-    fn set_subscription_error(&mut self, token: String, detail: Option<String>) {
-        self.subscription_error = Some((token.clone(), detail.clone()));
-        self.last_error = Some(token);
-        self.last_error_detail = detail;
-    }
-
-    fn clear_subscription_error(&mut self) {
-        let Some((token, _)) = self.subscription_error.take() else {
-            return;
-        };
-        if self.last_error.as_deref() == Some(token.as_str()) {
-            self.last_error = None;
-            self.last_error_detail = None;
-        }
-    }
-
-    fn overall_ok(&self) -> bool {
-        self.last_error.is_none()
-            && self.policy_error.is_none()
-            && self.subscription_error.is_none()
-    }
-
-    fn schedule_backoff(&mut self, seconds: u64) {
-        let delay = Duration::from_secs(seconds);
-        self.backoff_until = Some(Instant::now() + delay);
-        arm_timer(&self.backoff_timer, delay);
-    }
-
-    fn cancel_backoff(&mut self) {
-        self.backoff_until = None;
-        disarm_timer(&self.backoff_timer);
-    }
-
-    fn backoff_seconds(&self) -> u64 {
-        let Some(deadline) = self.backoff_until else {
-            return 0;
-        };
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        remaining
-            .as_secs()
-            .saturating_add(u64::from(remaining.subsec_nanos() != 0))
-    }
-
-    fn register_new_transaction_child(&self, child: &EngineChild) -> io::Result<()> {
-        epoll_add(&self.epoll, child.pidfd.as_raw_fd(), TOK_TX_PIDFD)?;
-        epoll_add(&self.epoll, child.output.as_raw_fd(), TOK_TX_OUT)
-    }
-
-    fn retag_transaction_child(
-        &self,
-        child: &EngineChild,
-        pidfd_token: u64,
-        output_token: u64,
-    ) -> io::Result<()> {
-        epoll_retag(
-            &self.epoll,
-            child.pidfd.as_raw_fd(),
-            pidfd_token,
-            libc::EPOLLIN as u32,
-        )?;
-        epoll_retag(
-            &self.epoll,
-            child.output.as_raw_fd(),
-            output_token,
-            libc::EPOLLIN as u32,
-        )
-    }
-
-    /// Reads only the engine domain. Policy parsing and package resolution are
-    /// deliberately independent so a broken sibling file cannot roll back a
-    /// valid update (§10.5).
     fn read_engine_config(
         &mut self,
         flux: &FluxConfig,
-    ) -> Result<serde_json::Value, (String, Option<String>)> {
+    ) -> Result<GeneratedConfig, (String, Option<String>)> {
         let path = self.layout.template_json();
         let bytes = match crate::layout::read_capped(&path, MAX_ENGINE_CONFIG_BYTES + 1) {
             Ok(bytes) => bytes,
@@ -3380,12 +1739,9 @@ impl Reactor {
         let snapshots = crate::subscription::source_snapshots(
             &self.layout,
             &flux.nodes,
-            self.subscription
-                .pending
-                .as_ref()
-                .map(|pending| &pending.raw),
+            self.subscription.pending_raw(),
         );
-        self.source_warnings = snapshots.warnings;
+        self.diag.source_warnings = snapshots.warnings;
         let nodes = flux_core::subscription::assemble_nodes(&flux.nodes, |source| {
             snapshots.raw.get(source).map(|raw| raw.as_ref())
         })
@@ -3394,135 +1750,169 @@ impl Reactor {
             (token, Some(detail))
         })?;
 
-        engine_config::generate_from_template(&template, &nodes).map(|mut generated| {
-            engine_config::complete_cache_path(&mut generated, &self.layout.engine_cache().to_string_lossy());
-            generated
-        }).map_err(|error| {
-            if matches!(error, engine_config::EngineConfigError::UnfilledGroups(_))
-                && snapshots.raw.len() < flux.nodes.remote_sources().count() {
-                return ("subscription_cache_missing".to_string(), Some("no available input fills the template groups; waiting for the configured subscription".to_string()));
-            }
-            let token = match error {
-                engine_config::EngineConfigError::UnfilledGroups(_) => "engine_config_unfilled",
-                _ => "engine_config_invalid",
-            };
-            (
-                token.to_string(),
-                Some(engine::describe_config_error(&error)),
-            )
-        })
+        engine_config::generate_from_template(&template, &nodes)
+            .map(|mut generated| {
+                engine_config::complete_cache_path(
+                    &mut generated.value,
+                    &self.layout.engine_cache().to_string_lossy(),
+                );
+                generated
+            })
+            .map_err(|error| {
+                if matches!(error, engine_config::EngineConfigError::UnfilledGroups(_))
+                    && snapshots.raw.len() < flux.nodes.remote_sources().count()
+                {
+                    return (
+                        "subscription_cache_missing".to_string(),
+                        Some(
+                            "no available input fills the template groups; waiting for the configured subscription"
+                                .to_string(),
+                        ),
+                    );
+                }
+                let token = match error {
+                    engine_config::EngineConfigError::UnfilledGroups(_) => "engine_config_unfilled",
+                    _ => "engine_config_invalid",
+                };
+                (token.to_string(), Some(engine::describe_config_error(&error)))
+            })
     }
 
-    fn read_policy_config(&self) -> Result<PolicyCandidate, (String, Option<String>)> {
-        let flux = self.flux_config_from_authority()?;
-
-        let mut warnings = Vec::new();
-        if !flux.capture.wifi && !flux.capture.cellular {
-            warnings.push(
-                "capture_all_off: [capture] wifi and cellular are both false; selected apps are never proxied"
-                    .to_string(),
-            );
-        }
-        if flux.capture.hotspot {
-            // The key is part of the schema; the mechanism behind it is not
-            // built yet (§11.2). Saying so beats a switch that silently does
-            // nothing.
-            warnings.push(
-                "capture_hotspot_inert: [capture] hotspot = true has no effect yet; hotspot clients are not proxied"
-                    .to_string(),
-            );
-        }
-        let selected_uids =
-            if flux.apps_mode == flux_core::config::ListMode::Whitelist && flux.apps.is_empty() {
-                warnings.push("flux.toml selects no apps: nothing will be proxied".to_string());
-                BTreeSet::new()
-            } else {
-                let packages = crate::packages::read().map_err(|error| {
-                    (
-                        "packages_list_unreadable".to_string(),
-                        Some(error.to_string()),
-                    )
-                })?;
-                let index = PackageIndex::parse(&packages);
-                // Diagnose every entry before resolving the set: set resolution
-                // stops at the first bad selector without naming it, and the
-                // user needs every offending line at once.
-                let failures: Vec<String> = flux
-                    .apps
-                    .iter()
-                    .filter_map(|selector| {
-                        index
-                            .resolve(selector)
-                            .err()
-                            .map(|error| checks::describe_selector_failure(selector, &error))
-                    })
-                    .collect();
-                if !failures.is_empty() {
-                    return Err(("selector_invalid".to_string(), Some(failures.join("; "))));
-                }
-                let selected = flux.resolve_selected_uids(&index).map_err(|error| {
-                    (
-                        "flux_config_invalid".to_string(),
-                        Some(crate::configuration::describe_flux_error(&error)),
-                    )
-                })?;
-                for selector in &flux.apps {
-                    let selection = index.resolve(selector).map_err(|error| {
-                        (
-                            "selector_invalid".to_string(),
-                            Some(checks::describe_selector_failure(selector, &error)),
-                        )
-                    })?;
-                    if let Some(warning) = checks::system_uid_warning(selector, selection.uid) {
-                        warnings.push(warning);
-                    }
-                    let siblings = index
-                        .shared_with(selection.uid % flux_core::selector::USER_ID_STRIDE)
-                        .into_iter()
-                        .filter(|&package| package != selector.package())
-                        .collect::<Vec<_>>();
-                    if !siblings.is_empty() {
-                        warnings.push(format!(
-                            "uid {} also covers: {}",
-                            selection.uid,
-                            siblings.join(", ")
-                        ));
-                    }
-                }
-                selected
-            };
-
-        let desired = crate::dataplane::Policy {
-            uids: selected_uids,
-            cidr_mode: flux.cidr_mode,
-            cidrs_v4: flux.bypass_v4.clone(),
-            cidrs_v6: flux.bypass_v6.clone(),
-            capture: flux.capture,
-        };
-        Ok(PolicyCandidate {
-            flux,
-            desired,
-            warnings,
-        })
+    fn current_ssid_policy(&self, candidate: Option<&PolicyCandidate>) -> Option<SsidPolicy> {
+        candidate
+            .map(|policy| &policy.flux)
+            .or_else(|| self.current_policy.as_ref().map(|policy| &policy.flux))
+            .map(|flux| SsidPolicy {
+                mode: flux.ssid_mode,
+                entries: flux.ssids.clone(),
+            })
     }
 
     fn refresh_config_warnings(&mut self) {
-        self.config_warnings = self
+        self.diag.config_warnings = self
             .current_policy
             .as_ref()
             .map(|policy| policy.warnings.clone())
             .unwrap_or_default();
-        if let Some(user) = self.current_engine_user.as_ref() {
-            self.config_warnings.extend(checks::sing_box_warnings(user));
+        for tag in self.engine.current_empty_groups() {
+            self.diag.config_warnings.push(format!(
+                "region_empty:{tag}: no nodes matched regional group `{tag}`; pruned from parent selectors or bound to block"
+            ));
+        }
+        if let Some(user) = self.engine.current_user() {
+            self.diag
+                .config_warnings
+                .extend(checks::sing_box_warnings(user));
             if !engine_config::has_dns_hijack_rule(user) {
-                self.config_warnings.push(
+                self.diag.config_warnings.push(
                     "no hijack-dns rule; selected apps' DNS will be forwarded verbatim and domain rules will not apply"
                         .to_string(),
                 );
             }
             if let Some(policy) = self.current_policy.as_ref() {
-                self.config_warnings
+                self.diag
+                    .config_warnings
                     .extend(checks::private_space_warning(&policy.flux, user));
+            }
+        }
+    }
+
+    fn record_dataplane_error(&mut self, operation: &str, error: crate::dataplane::DataplaneError) {
+        self.logger.log(&format!("{operation} failed: {error}"));
+        self.diag.dataplane_error = Some((error.code, Some(error.detail)));
+    }
+
+    fn queue_policy_retry(&mut self) {
+        if !self.policy_retry_available {
+            return;
+        }
+        self.policy_retry_available = false;
+        self.policy_changed = true;
+        self.debounce_timer.arm(DEBOUNCE);
+    }
+
+    fn schedule_engine_restart_backoff(&mut self) {
+        let wait = BACKOFF_STEPS[(self.crash_count as usize).min(BACKOFF_STEPS.len() - 1)];
+        self.crash_count += 1;
+        self.logger
+            .log(&format!("restart in {wait}s (crash {})", self.crash_count));
+        self.schedule_backoff(wait);
+    }
+
+    fn schedule_backoff(&mut self, seconds: u64) {
+        let delay = Duration::from_secs(seconds);
+        self.backoff_until = Some(Instant::now() + delay);
+        self.backoff_timer.arm(delay);
+    }
+
+    fn cancel_backoff(&mut self) {
+        self.backoff_until = None;
+        self.backoff_timer.disarm();
+    }
+
+    fn backoff_seconds(&self) -> u64 {
+        let Some(deadline) = self.backoff_until else {
+            return 0;
+        };
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        remaining
+            .as_secs()
+            .saturating_add(u64::from(remaining.subsec_nanos() != 0))
+    }
+
+    // --------------------------------------------------- status & module.prop
+
+    fn sync_module_prop(&mut self) {
+        let status = self.module_prop_line();
+        if self.module_prop_status.as_deref() == Some(status.as_str()) {
+            return;
+        }
+        let path = self.layout.module_prop();
+        let Ok(current) = fs::read_to_string(&path) else {
+            return;
+        };
+        let updated = flux_core::version::module_prop_with_status(&current, &status);
+        if updated != current && write_replace(&path, updated.as_bytes()).is_err() {
+            return;
+        }
+        self.module_prop_status = Some(status);
+    }
+
+    fn module_prop_line(&self) -> String {
+        let view = self.committed_view();
+        let error = self.diag.status_error();
+        match view.display {
+            // The wording is §27.1.3's, character for character.
+            DisplayKind::Stopping => "🤔 [STOPPING] 正在停止".into(),
+            DisplayKind::Stopped => "😴 [STOPPED] 已停用".into(),
+            DisplayKind::Paused => "😴 [PAUSED] 当前 Wi-Fi 不符合启用条件".into(),
+            DisplayKind::Failed => {
+                let token = error.expect("Failed implies token");
+                if self.traffic() == Traffic::Held {
+                    format!("🤯 [FAILED] {token} · 选中的应用已断网")
+                } else {
+                    format!("🤯 [FAILED] {token}")
+                }
+            }
+            DisplayKind::Starting => "🤔 [STARTING] 正在应用配置".into(),
+            DisplayKind::Running => {
+                let child = self.engine.child().expect("Running implies engine");
+                let selection = self
+                    .current_policy
+                    .as_ref()
+                    .map(|policy| {
+                        let (mode, list) = match policy.flux.apps_mode {
+                            ListMode::Whitelist => ("白名单", "选择清单"),
+                            ListMode::Blacklist => ("黑名单", "排除清单"),
+                        };
+                        format!("{mode} · {list} {} 项", policy.flux.apps.len())
+                    })
+                    .unwrap_or_default();
+                let mut line = format!("🥰 [RUNNING] PID: {} · {selection}", child.pid);
+                if let Some(error) = error {
+                    line.push_str(&format!(" · 上次更新: {error}"));
+                }
+                line
             }
         }
     }
@@ -3532,11 +1922,8 @@ impl Reactor {
         let disabled = self.layout.disabled();
         let view = self.committed_view();
         let state = view.state;
-        // Only a promoted generation is reported as running. A candidate may
-        // already have a pid and some sockets, but exposing it here would let
-        // clients mistake partial readiness for the commit point.
         let engine_status = if view.engine_running {
-            let child = self.engine.as_ref().expect("engine_running implies child");
+            let child = self.engine.child().expect("engine_running implies child");
             EngineStatus {
                 running: true,
                 pid: Some(child.pid as u32),
@@ -3559,7 +1946,7 @@ impl Reactor {
                     "disabled: the switch file {} exists; `fluxd enable` removes it",
                     self.layout.disable_file().display()
                 ));
-                if self.engine.is_some() || self.convergence_busy() {
+                if self.engine.has_child() || self.engine.is_busy() {
                     warnings.push(
                         "disable is pending: the engine has not confirmed termination".to_string(),
                     );
@@ -3573,43 +1960,13 @@ impl Reactor {
             }
             Presence::Absent => {
                 warnings.extend(self.dataplane.status().warnings.iter().cloned());
+                warnings.extend(self.diag.probe_warnings.iter().cloned());
             }
         }
-        if let Some(detail) = &self.last_error_detail {
-            warnings.push(detail.clone());
-        }
-        if let Some((_, Some(detail))) = &self.policy_error {
-            if self.last_error_detail.as_ref() != Some(detail) {
-                warnings.push(detail.clone());
-            }
-        }
-        if let Some((_, Some(detail))) = &self.subscription_error {
-            if self.last_error_detail.as_ref() != Some(detail)
-                && !warnings.iter().any(|warning| warning == detail)
-            {
-                warnings.push(detail.clone());
-            }
-        }
-        if !disabled {
-            if self
-                .ssid_status
-                .as_ref()
-                .is_some_and(|status| status.connected.is_none())
-            {
-                warnings.push(
-                    "ssid_unreadable: Wi-Fi state cannot be read; the [ssid] list is not applied"
-                        .to_string(),
-                );
-            }
-            if self.ssid_paused {
-                warnings.push(
-                    "ssid_paused: the connected Wi-Fi network is excluded by [ssid]; Flux resumes when it changes"
-                        .to_string(),
-                );
-            }
-        }
-        warnings.extend(self.config_warnings.iter().cloned());
-        warnings.extend(self.source_warnings.iter().cloned());
+        self.diag.push_error_details(&mut warnings);
+        warnings.extend(self.ssid.warnings(disabled));
+        warnings.extend(self.diag.config_warnings.iter().cloned());
+        warnings.extend(self.diag.source_warnings.iter().cloned());
 
         let counters = match self.dataplane.counters() {
             Ok(counters) => counters,
@@ -3626,9 +1983,10 @@ impl Reactor {
             apps_mode: self
                 .current_policy
                 .as_ref()
-                .map_or(ListMode::Whitelist, |policy| policy.flux.apps_mode),
+                .map_or(ListMode::Blacklist, |policy| policy.flux.apps_mode),
             cidr_mode: dataplane.cidr_mode,
             selected: dataplane.selected,
+            uid_ranges: dataplane.uid_ranges,
             cidrs_v4: dataplane.cidrs_v4,
             cidrs_v6: dataplane.cidrs_v6,
             self_addresses: dataplane.self_addresses,
@@ -3639,29 +1997,21 @@ impl Reactor {
             version: flux_core::VERSION.to_string(),
             state,
             traffic,
-            generation: self.generations.committed(),
+            generation: self.engine.generations.committed(),
             backoff_seconds: self.backoff_seconds(),
             root_manager: self.root_manager.clone(),
             engine: engine_status,
             policy,
-            ssid: self.ssid_status,
+            ssid: self.ssid.status(),
             capture: dataplane.capture,
             uplinks: dataplane.uplinks.clone(),
             counters,
             warnings,
             hints,
-            last_error: if self.ssid_paused {
+            last_error: if self.ssid.is_paused() {
                 None
             } else {
-                self.policy_error
-                    .as_ref()
-                    .map(|(token, _)| token.clone())
-                    .or_else(|| {
-                        self.subscription_error
-                            .as_ref()
-                            .map(|(token, _)| token.clone())
-                    })
-                    .or_else(|| self.last_error.clone())
+                self.diag.status_error().map(str::to_string)
             },
         }
     }
@@ -3702,172 +2052,6 @@ fn clean_manager_value(value: Option<String>, fallback: &str) -> String {
         .unwrap_or_else(|| fallback.to_string())
 }
 
-/// Whether a failed cold start should be retried on the backoff timer.
-/// Deterministic config/binary failures wait for a config event instead.
-fn is_retryable(e: &EngineError) -> bool {
-    match e {
-        EngineError::Exited { .. }
-        | EngineError::NotReady { .. }
-        | EngineError::SocketOwnerMismatch { .. }
-        | EngineError::SpawnFailed(_)
-        | EngineError::WriteEffective(_)
-        | EngineError::Io(_) => true,
-        EngineError::BinaryMissing(_)
-        | EngineError::ConfigInvalid(_)
-        | EngineError::CheckFailed { .. } => false,
-    }
-}
-
-/// Engine rotation is decided by the serialized generated artifact, including
-/// insertion order. `Value` equality is intentionally not the criterion.
-fn generated_bytes_equal(left: &serde_json::Value, right: &serde_json::Value) -> bool {
-    match (serde_json::to_vec(left), serde_json::to_vec(right)) {
-        (Ok(left), Ok(right)) => left == right,
-        _ => false,
-    }
-}
-
-// ---------------------------------------------------------------- fd plumbing
-
-fn epoll_create() -> io::Result<OwnedFd> {
-    // SAFETY: plain epoll_create1; the fd is immediately owned.
-    let fd = unsafe { libc::epoll_create1(libc::EPOLL_CLOEXEC) };
-    if fd < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    // SAFETY: just returned by the kernel, not owned elsewhere.
-    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
-}
-
-fn epoll_add(epoll: &OwnedFd, fd: RawFd, token: u64) -> io::Result<()> {
-    let mut event = libc::epoll_event {
-        events: libc::EPOLLIN as u32,
-        u64: token,
-    };
-    // SAFETY: valid epoll fd, valid target fd, valid event struct.
-    let rc = unsafe { libc::epoll_ctl(epoll.as_raw_fd(), libc::EPOLL_CTL_ADD, fd, &mut event) };
-    if rc != 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(())
-}
-
-fn epoll_del(epoll: &OwnedFd, fd: RawFd) -> io::Result<()> {
-    // SAFETY: both descriptors are live; EPOLL_CTL_DEL ignores the event pointer.
-    let rc = unsafe {
-        libc::epoll_ctl(
-            epoll.as_raw_fd(),
-            libc::EPOLL_CTL_DEL,
-            fd,
-            std::ptr::null_mut(),
-        )
-    };
-    if rc != 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(())
-}
-
-fn epoll_mod_events(epoll: &OwnedFd, fd: RawFd, token: u64, events: u32) -> io::Result<()> {
-    let mut event = libc::epoll_event { events, u64: token };
-    // SAFETY: valid epoll fd, target fd and event struct.
-    let rc = unsafe { libc::epoll_ctl(epoll.as_raw_fd(), libc::EPOLL_CTL_MOD, fd, &mut event) };
-    if rc != 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(())
-}
-
-fn epoll_retag(epoll: &OwnedFd, fd: RawFd, token: u64, events: u32) -> io::Result<()> {
-    match epoll_mod_events(epoll, fd, token, events) {
-        Ok(()) => Ok(()),
-        Err(e) if e.raw_os_error() == Some(libc::ENOENT) => {
-            let mut event = libc::epoll_event { events, u64: token };
-            // SAFETY: valid epoll fd, target fd and event struct.
-            let rc =
-                unsafe { libc::epoll_ctl(epoll.as_raw_fd(), libc::EPOLL_CTL_ADD, fd, &mut event) };
-            if rc != 0 {
-                return Err(io::Error::last_os_error());
-            }
-            Ok(())
-        }
-        Err(e) => Err(e),
-    }
-}
-
-/// Blocks `SIGTERM`/`SIGINT`/`SIGHUP` and returns a non-blocking signalfd for
-/// them. Children undo the mask in [`engine::spawn`]'s child path.
-fn make_signalfd() -> io::Result<OwnedFd> {
-    // SAFETY: sigset manipulation on a local, fully initialised set.
-    unsafe {
-        let mut mask: libc::sigset_t = std::mem::zeroed();
-        libc::sigemptyset(&mut mask);
-        for sig in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
-            libc::sigaddset(&mut mask, sig);
-        }
-        if libc::sigprocmask(libc::SIG_BLOCK, &mask, std::ptr::null_mut()) != 0 {
-            return Err(io::Error::last_os_error());
-        }
-        let fd = libc::signalfd(-1, &mask, libc::SFD_NONBLOCK | libc::SFD_CLOEXEC);
-        if fd < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(OwnedFd::from_raw_fd(fd))
-    }
-}
-
-fn make_timerfd() -> io::Result<OwnedFd> {
-    // SAFETY: plain timerfd_create; the fd is immediately owned.
-    let fd = unsafe {
-        libc::timerfd_create(
-            libc::CLOCK_MONOTONIC,
-            libc::TFD_NONBLOCK | libc::TFD_CLOEXEC,
-        )
-    };
-    if fd < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    // SAFETY: just returned by the kernel, not owned elsewhere.
-    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
-}
-
-/// Arms a one-shot expiry `after` from now. Re-arming replaces the previous
-/// value — exactly the trailing-debounce semantics we need.
-fn arm_timer(fd: &OwnedFd, after: Duration) {
-    let spec = libc::itimerspec {
-        it_interval: libc::timespec {
-            tv_sec: 0,
-            tv_nsec: 0,
-        },
-        it_value: libc::timespec {
-            tv_sec: after.as_secs() as _,
-            // A zero it_value would DISARM; clamp to 1ns for "immediately".
-            tv_nsec: (after
-                .subsec_nanos()
-                .max(if after.as_secs() == 0 { 1 } else { 0 }))
-                as libc::c_long,
-        },
-    };
-    // SAFETY: valid timerfd and a fully initialised itimerspec.
-    unsafe { libc::timerfd_settime(fd.as_raw_fd(), 0, &spec, std::ptr::null_mut()) };
-}
-
-fn disarm_timer(fd: &OwnedFd) {
-    // SAFETY: valid timerfd; an all-zero itimerspec disarms.
-    unsafe {
-        let spec: libc::itimerspec = std::mem::zeroed();
-        libc::timerfd_settime(fd.as_raw_fd(), 0, &spec, std::ptr::null_mut());
-    }
-}
-
-fn drain_timer(fd: &OwnedFd) {
-    let mut expirations = [0u8; 8];
-    // SAFETY: valid fd and an 8-byte buffer, as timerfd reads require.
-    unsafe {
-        libc::read(fd.as_raw_fd(), expirations.as_mut_ptr().cast(), 8);
-    }
-}
-
 /// Replaces a file's contents through a same-directory temporary and a rename,
 /// so a reader (the manager parsing `module.prop`) never observes a half-written
 /// file and a failed write leaves the original intact.
@@ -3899,12 +2083,10 @@ fn write_replace(path: &Path, data: &[u8]) -> io::Result<()> {
     result
 }
 
-/// Writes one machine-owned secret with the same fsync-then-rename shape as
-/// the engine candidate transaction, while keeping the previous path intact
-/// until the final atomic replacement.
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::engine::{generated_bytes_equal, is_retryable};
 
     #[test]
     fn backoff_schedule_is_capped() {
@@ -3931,13 +2113,11 @@ mod tests {
 
     #[test]
     fn retryability_split_matches_the_design() {
-        // Crash-like failures retry on the timer…
         assert!(is_retryable(&EngineError::NotReady { verified: 2 }));
         assert!(is_retryable(&EngineError::Exited {
             exit: "code=1".into(),
             output_head: String::new(),
         }));
-        // …deterministic config problems wait for a config event instead.
         assert!(!is_retryable(&EngineError::BinaryMissing("x".into())));
         assert!(!is_retryable(&EngineError::CheckFailed {
             exit: "code=1".into(),

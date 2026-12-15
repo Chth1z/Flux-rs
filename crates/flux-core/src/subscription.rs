@@ -1210,11 +1210,14 @@ sources = ["trojan://private-value@example.invalid:443#same", "hy2://secret-valu
 
     #[test]
     fn manual_and_remote_pool_preserves_source_order_and_cleanup_boundary() {
-        let config = crate::config::FluxConfig::parse_files(
+        let config = crate::config::FluxConfig::parse(
             br#"[nodes]
-sources = ["trojan://placeholder@example.invalid:443#traffic%20node", "https://example.invalid/sub"]"#,
-            Some(br#"[nodes.refine]
-rename = [{match = "old", replace = "remote"}]"#), |_| unreachable!()).unwrap();
+sources = ["trojan://placeholder@example.invalid:443#traffic%20node", "https://example.invalid/sub"]
+
+[nodes.refine]
+rename = [{match = "old", replace = "remote"}]"#,
+        )
+        .unwrap();
         let raw = br#"{"outbounds":[{"type":"trojan","tag":"old","server":"example.invalid","server_port":443,"password":"placeholder"}]}"#;
         assert_eq!(assemble_nodes(&config.nodes, |_| None).unwrap().len(), 1);
         let pool = assemble_nodes(&config.nodes, |_| Some(raw.as_slice())).unwrap();
@@ -1223,7 +1226,7 @@ rename = [{match = "old", replace = "remote"}]"#), |_| unreachable!()).unwrap();
         let template = json!({"outbounds":[{"type":"selector","tag":"AUTO","outbounds":[]}]});
         let generated = crate::engine_config::generate_from_template(&template, &pool).unwrap();
         assert_eq!(
-            generated["outbounds"][0]["outbounds"],
+            generated.value["outbounds"][0]["outbounds"],
             json!(["traffic node", "remote"])
         );
     }

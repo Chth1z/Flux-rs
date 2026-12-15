@@ -6,6 +6,8 @@
 //! The coordinator owns schedule, pending batch and epoch state. The reactor
 //! is notified when a candidate should open (blueprint §28.3–§28.7).
 
+use std::borrow::Cow;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
@@ -14,11 +16,11 @@ use std::time::Duration;
 
 use ureq::tls::{Certificate, RootCerts, TlsConfig};
 
-use crate::layout::{read_capped, Layout};
-use flux_core::config::{FetchConfig, NodeConfig};
+use crate::epoll::Timer;
+use crate::layout::{read_capped, write_private_replace, Layout};
+use crate::logger::Logger;
+use flux_core::config::{FetchConfig, FluxConfig, NodeConfig};
 use flux_core::subscription::{NodeSource, RemoteSource};
-use std::borrow::Cow;
-use std::collections::BTreeMap;
 
 /// Accepted input snapshots for one immutable candidate. Missing/unreadable
 /// sources are visible while independently available sources remain usable.
@@ -275,6 +277,478 @@ impl Worker {
             self.busy = false;
         }
         result
+    }
+}
+
+/// Result of [`SubscriptionManager::configure`].
+pub(crate) struct ConfigureOutcome {
+    /// Non-empty when a bootstrap fetch failed to launch.
+    pub error: Option<(String, Option<String>)>,
+    /// True when remote sources became empty and waiting `subscribe` peers must
+    /// be answered with `subscription_fetch_failed:disabled`.
+    pub cleared_remote_sources: bool,
+}
+
+/// Result of [`SubscriptionManager::on_worker_result`].
+pub(crate) enum FetchCompletion {
+    /// No result was queued or a pending generation still owns the batch.
+    Ignored,
+    /// Stale epoch: complete any waiting controls.
+    Stale,
+    /// Authority `flux.toml` could not be parsed on completion.
+    AuthorityError {
+        token: String,
+        detail: Option<String>,
+    },
+    /// Disabled or remote sources removed while in flight.
+    DiscardedDisabled,
+    /// Fetch batch processed cleanly.
+    Processed {
+        /// First failure summary if any source failed, or `None` to clear.
+        error: Option<(String, Option<String>)>,
+        /// True when at least one valid remote response is staged in `pending`
+        /// and the reactor should converge.
+        needs_converge: bool,
+    },
+}
+
+/// Owns the subscription worker, refresh timer, pending batch and route-recovery
+/// epoch state so the reactor stays free of fetch-lifecycle bookkeeping.
+pub(crate) struct SubscriptionManager {
+    worker: Worker,
+    timer: Timer,
+    pub state: Coordinator,
+}
+
+impl SubscriptionManager {
+    pub fn new() -> io::Result<Self> {
+        Ok(Self {
+            worker: Worker::new()?,
+            timer: Timer::new()?,
+            state: Coordinator::default(),
+        })
+    }
+
+    pub fn event_fd(&self) -> RawFd {
+        self.worker.event_fd()
+    }
+
+    pub fn timer_fd(&self) -> RawFd {
+        self.timer.as_raw_fd()
+    }
+
+    pub fn is_busy(&self) -> bool {
+        self.worker.is_busy()
+    }
+
+    pub fn has_pending(&self) -> bool {
+        self.state.pending.is_some()
+    }
+
+    pub fn has_schedule(&self) -> bool {
+        self.state.schedule.is_some()
+    }
+
+    pub fn pending_raw(&self) -> Option<&BTreeMap<RemoteSource, Vec<u8>>> {
+        self.state.pending.as_ref().map(|pending| &pending.raw)
+    }
+
+    pub fn drain_timer(&self) {
+        self.timer.drain();
+    }
+
+    pub fn disarm_timer(&self) {
+        self.timer.disarm();
+    }
+
+    pub fn reset_on_disable(&mut self) {
+        self.timer.disarm();
+        self.state.reset_on_disable();
+    }
+
+    pub fn discard_generation(&mut self, generation: u64) {
+        self.state.discard_generation(generation);
+    }
+
+    pub fn bind_pending_to_generation(&mut self, nodes: &NodeConfig, generation: u64) {
+        if let Some(pending) = self.state.pending.as_mut() {
+            pending
+                .raw
+                .retain(|source, _| nodes.remote_sources().any(|current| current == source));
+            pending.generation = Some(generation);
+        }
+    }
+
+    pub fn drop_unbound_pending(&mut self) {
+        if self
+            .state
+            .pending
+            .as_ref()
+            .is_some_and(|pending| pending.generation.is_none())
+        {
+            self.state.pending = None;
+        }
+    }
+
+    pub fn drop_bound_pending(&mut self) {
+        if self
+            .state
+            .pending
+            .as_ref()
+            .is_some_and(|pending| pending.generation.is_some())
+        {
+            self.state.pending = None;
+        }
+    }
+
+    pub fn clear_pending(&mut self) {
+        self.state.pending = None;
+    }
+
+    pub fn rearm_timer(&self, active: bool) {
+        let Some((sources, interval)) = self.state.schedule.as_ref() else {
+            self.timer.disarm();
+            return;
+        };
+        if !active || sources.is_empty() || *interval == 0 {
+            self.timer.disarm();
+        } else {
+            self.timer.arm(Duration::from_secs(*interval));
+        }
+    }
+
+    pub fn refresh_default_route(
+        &mut self,
+        dataplane: &mut crate::dataplane::Manager,
+        context: &str,
+        logger: &mut Logger,
+    ) {
+        let route_ready = match dataplane.refresh_default_route_ready() {
+            Ok(ready) => ready,
+            Err(error) => {
+                logger.log(&format!(
+                    "cannot evaluate the default route during {context}: {error}"
+                ));
+                return;
+            }
+        };
+        if !self.state.default_route_was_ready && route_ready {
+            self.state.route_recovery_epoch = self.state.route_recovery_epoch.wrapping_add(1);
+        }
+        self.state.default_route_was_ready = route_ready;
+    }
+
+    pub fn start_fetch(
+        &mut self,
+        config: &NodeConfig,
+        disabled: bool,
+        reason: &str,
+        dataplane: &mut crate::dataplane::Manager,
+        logger: &mut Logger,
+    ) -> Result<(), (String, Option<String>)> {
+        if disabled {
+            return Err((
+                "subscription_fetch_failed:disabled".to_string(),
+                Some("subscription refresh is unavailable while Flux is disabled".to_string()),
+            ));
+        }
+        if config.remote_sources().next().is_none() {
+            return Err((
+                "subscription_fetch_failed:disabled".to_string(),
+                Some("nodes.sources has no remote subscription".to_string()),
+            ));
+        }
+        if self
+            .state
+            .pending
+            .as_ref()
+            .is_some_and(|pending| pending.generation.is_some())
+        {
+            self.state.fetch_queued = true;
+            return Ok(());
+        }
+        if self.worker.is_busy() {
+            return Ok(());
+        }
+        self.state.pending = None;
+        self.refresh_default_route(dataplane, "subscription fetch start", logger);
+        self.state.fetch_route_epoch = self.state.route_recovery_epoch;
+        self.state.fetch_epoch = self.state.fetch_epoch.saturating_add(1);
+        let request = FetchRequest {
+            sources: config.remote_sources().cloned().collect(),
+            policy: config.fetch.clone(),
+            epoch: self.state.fetch_epoch,
+        };
+        match self.worker.start(request) {
+            Ok(true) => {
+                logger.log(&format!("subscription fetch started ({reason})"));
+                Ok(())
+            }
+            Ok(false) => Ok(()),
+            Err(error) => Err((
+                "subscription_fetch_failed:worker".into(),
+                Some(format!("cannot start subscription worker: {error}")),
+            )),
+        }
+    }
+
+    /// Reconciles the refresh timer schedule and immediately launches a
+    /// bootstrap fetch when a newly introduced remote source has no cache yet.
+    pub fn ensure_schedule(
+        &mut self,
+        layout: &Layout,
+        config: &NodeConfig,
+        active: bool,
+        dataplane: &mut crate::dataplane::Manager,
+        logger: &mut Logger,
+    ) -> Result<(), (String, Option<String>)> {
+        let sources: Vec<_> = config.remote_sources().cloned().collect();
+        if sources.is_empty() {
+            self.state.schedule = None;
+            self.timer.disarm();
+            return Ok(());
+        }
+        let introduced_source = sources.iter().any(|source| {
+            self.state
+                .schedule
+                .as_ref()
+                .is_none_or(|(previous, _)| !previous.contains(source))
+        });
+        let schedule = (sources, config.fetch.interval);
+        if self.state.schedule.as_ref() != Some(&schedule) {
+            self.state.schedule = Some(schedule);
+            self.rearm_timer(active);
+        }
+        if introduced_source {
+            let snapshots = source_snapshots(layout, config, self.pending_raw());
+            if snapshots.raw.len() < config.remote_sources().count() {
+                self.start_fetch(
+                    config,
+                    !active,
+                    "new source configuration",
+                    dataplane,
+                    logger,
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Updates schedule and prunes obsolete cache files after a policy adoption.
+    pub fn configure(
+        &mut self,
+        layout: &Layout,
+        config: &NodeConfig,
+        sources_changed: bool,
+        active: bool,
+        dataplane: &mut crate::dataplane::Manager,
+        logger: &mut Logger,
+    ) -> ConfigureOutcome {
+        if sources_changed
+            && self
+                .state
+                .pending
+                .as_ref()
+                .is_some_and(|pending| pending.generation.is_some())
+        {
+            self.state.reconfigure_queued = true;
+            return ConfigureOutcome {
+                error: None,
+                cleared_remote_sources: false,
+            };
+        }
+        let error = self
+            .ensure_schedule(layout, config, active, dataplane, logger)
+            .err();
+        if let Err(err) = prune_cache(layout, config) {
+            logger.log(&format!("source cache cleanup: {err}"));
+        }
+        if config.remote_sources().next().is_none() {
+            self.state.retry_on_route = false;
+            self.state.pending = None;
+            self.state.fetch_queued = false;
+            self.state.reconfigure_queued = false;
+            return ConfigureOutcome {
+                error,
+                cleared_remote_sources: true,
+            };
+        }
+        ConfigureOutcome {
+            error,
+            cleared_remote_sources: false,
+        }
+    }
+
+    /// Processes a completed worker fetch when epoll signals `event_fd`.
+    pub fn on_worker_result(
+        &mut self,
+        layout: &Layout,
+        authority: Result<FluxConfig, (String, Option<String>)>,
+        active: bool,
+        dataplane: &mut crate::dataplane::Manager,
+        logger: &mut Logger,
+    ) -> FetchCompletion {
+        let Some(completed) = self.worker.take_result() else {
+            return FetchCompletion::Ignored;
+        };
+        if completed.epoch != self.state.fetch_epoch {
+            logger.log("discarded a late subscription fetch result");
+            self.rearm_timer(active);
+            return FetchCompletion::Stale;
+        }
+        let flux = match authority {
+            Ok(config) => config,
+            Err((token, detail)) => {
+                self.rearm_timer(active);
+                return FetchCompletion::AuthorityError { token, detail };
+            }
+        };
+        let config = &flux.nodes;
+        let _ = self.ensure_schedule(layout, config, active, dataplane, logger);
+        if !active || config.remote_sources().next().is_none() {
+            self.state.pending = None;
+            return FetchCompletion::DiscardedDisabled;
+        }
+        if self
+            .state
+            .pending
+            .as_ref()
+            .is_some_and(|pending| pending.generation.is_some())
+        {
+            self.state.fetch_queued = true;
+            self.rearm_timer(active);
+            return FetchCompletion::Ignored;
+        }
+
+        let mut raw = BTreeMap::new();
+        let mut failures = Vec::new();
+        let mut transport_failed = false;
+        let requested: BTreeSet<_> = completed
+            .sources
+            .iter()
+            .map(|(source, _)| source.clone())
+            .collect();
+        self.state.fetch_queued |= config
+            .remote_sources()
+            .any(|source| !requested.contains(source));
+
+        for (source, result) in completed.sources {
+            let position = config.sources.iter().find_map(|input| match input {
+                NodeSource::Remote {
+                    source: current,
+                    position,
+                } if current == &source => Some(position),
+                _ => None,
+            });
+            let Some(position) = position else { continue };
+            match result {
+                Ok(bytes) => match config.policy.remote(&bytes) {
+                    Ok(_) => {
+                        raw.insert(source, bytes);
+                    }
+                    Err(error) => {
+                        let (token, detail) = subscription_error_status(&error);
+                        failures.push((token, format!("{position}: {detail}")));
+                    }
+                },
+                Err(error) => {
+                    transport_failed = true;
+                    failures.push((error.token, format!("{position}: {}", error.detail)));
+                }
+            }
+        }
+        self.state.retry_on_route = transport_failed;
+        if transport_failed {
+            self.refresh_default_route(dataplane, "subscription fetch failure", logger);
+            if self.state.route_recovery_epoch != self.state.fetch_route_epoch {
+                self.state.retry_on_route = false;
+                self.state.fetch_queued = true;
+            }
+        }
+        self.rearm_timer(active);
+        let error = failures.first().map(|(token, _)| {
+            (
+                token.clone(),
+                Some(
+                    failures
+                        .iter()
+                        .map(|(token, detail)| format!("{token}: {detail}"))
+                        .collect::<Vec<_>>()
+                        .join("; "),
+                ),
+            )
+        });
+        if raw.is_empty() {
+            self.state.pending = None;
+            return FetchCompletion::Processed {
+                error,
+                needs_converge: false,
+            };
+        }
+        self.state.pending = Some(Pending {
+            raw,
+            generation: None,
+        });
+        FetchCompletion::Processed {
+            error,
+            needs_converge: true,
+        }
+    }
+
+    /// Evaluates whether a debounced route change recovered default egress
+    /// after a transport-failed fetch.
+    pub fn should_retry_on_route(
+        &mut self,
+        dataplane: &mut crate::dataplane::Manager,
+        logger: &mut Logger,
+    ) -> bool {
+        let recovery_epoch = self.state.route_recovery_epoch;
+        self.refresh_default_route(dataplane, "subscription route recovery", logger);
+        if !self.state.retry_on_route || self.state.route_recovery_epoch == recovery_epoch {
+            return false;
+        }
+        self.state.retry_on_route = false;
+        true
+    }
+
+    /// Atomically persists accepted remote bytes for `generation` to the source
+    /// cache. Returns `Ok(true)` if bytes were written or already up-to-date.
+    pub fn commit_pending(
+        &mut self,
+        layout: &Layout,
+        nodes: &NodeConfig,
+        generation: Option<u64>,
+        logger: &mut Logger,
+    ) -> Result<bool, (String, String)> {
+        let Some(pending) = self.state.take_pending_if_generation(generation) else {
+            return Ok(true);
+        };
+        let mut failures = Vec::new();
+        for (source, raw) in pending.raw {
+            if !nodes.remote_sources().any(|current| current == &source) {
+                continue;
+            }
+            let path = layout.source_cache(&source);
+            let unchanged =
+                read_capped(&path, MAX_SUBSCRIPTION_BYTES + 1).is_ok_and(|current| current == raw);
+            if !unchanged {
+                if let Err(error) = layout
+                    .ensure_source_cache()
+                    .and_then(|()| write_private_replace(&path, &raw))
+                {
+                    failures.push(format!("source {}: {error}", source.id()));
+                }
+            }
+        }
+        if failures.is_empty() {
+            logger.log("accepted source responses committed atomically");
+            Ok(true)
+        } else {
+            Err((
+                "subscription_fetch_failed:cache_write".into(),
+                failures.join("; "),
+            ))
+        }
     }
 }
 

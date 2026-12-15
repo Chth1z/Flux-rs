@@ -1,32 +1,48 @@
-//! flux.toml parsing, canonicalisation and hard limits.
+//! `flux.toml` parsing, canonicalisation, multi-user app resolution and hard limits.
 //!
-//! Implements blueprint §10.2 and §11.2. Every selectable dimension uses the
-//! same two modes and one list. Entries beginning with @ are expanded by a
-//! caller-supplied reader, keeping this crate free of filesystem access while
-//! making the path decision depend on that first character alone (§11.2.2).
+//! Implements blueprint §10.2, §11.2, and Decisions 2A, 4A, 5A:
 //!
-//! Unknown keys, non-canonical values, duplicates and capacity overruns reject
-//! the whole candidate. Nothing is truncated or partially applied (§11.2.3).
+//! * Single Flux configuration file (`config/flux.toml`): optional
+//!   `[nodes.fetch]`, `[nodes.refine]`, `[nodes.groups]` and `[log]` tables use
+//!   built-in defaults when omitted.
+//! * Every selectable dimension uses the same two modes (`whitelist`/`blacklist`)
+//!   and one list. Entries beginning with `@` are expanded by a caller-supplied
+//!   reader, keeping this crate free of filesystem access (§11.2.2).
+//! * `[capture]` holds cleanly two role booleans (`wifi`, `cellular`). Presence
+//!   of `hotspot` fails cleanly with the permanent AOSP IPv6 offload boundary.
+//! * Unknown keys, non-canonical values, duplicates and capacity overruns reject
+//!   the whole candidate; nothing is truncated or partially applied (§11.2.3).
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::subscription::{NodePolicy, NodeSource, RemoteSource};
-
 use serde::{Deserialize, Serialize};
 
-use crate::admission::{MAX_CIDRS, MAX_UIDS};
+use crate::admission::{uid_ranges, MAX_CIDRS, MAX_UID_RANGES};
 use crate::cidr::{reserved_v4, reserved_v6, CidrError, Ipv4Cidr, Ipv6Cidr};
-use crate::selector::{compose_uid, AppSelector, PackageIndex, SelectorError};
+use crate::selector::{
+    compose_uid, is_system_app_id, AppSelector, PackageIndex, ResolvedApps, SelectionWarning,
+    SelectorError, UidRange, UserScope, USER_ID_MAX,
+};
+use crate::subscription::{NodePolicy, NodeSource, RemoteSource};
 
-/// Largest accepted flux.toml or referenced list file, in bytes (§11.2.3).
+/// Largest accepted `flux.toml` or referenced list file, in bytes (§11.2.3).
 pub const MAX_CONFIG_BYTES: usize = 256 * 1024;
 
-const TOP_LEVEL_KEYS: &[&str] = &["apps", "cidr", "ssid", "capture", "nodes"];
-const CAPTURE_KEYS: &[&str] = &["wifi", "cellular", "hotspot"];
+/// Default captive-portal login packages excluded by the shipped `flux.toml`
+/// (Decision 2A: covers both GMS and AOSP/LineageOS devices).
+pub const DEFAULT_CAPTIVE_PORTAL_PACKAGES: [&str; 2] = [
+    "com.google.android.captiveportallogin",
+    "com.android.captiveportallogin",
+];
+
+const TOP_LEVEL_KEYS: &[&str] = &["apps", "cidr", "ssid", "capture", "nodes", "log"];
+const CAPTURE_KEYS: &[&str] = &["wifi", "cellular"];
 const DIMENSION_KEYS: &[&str] = &["mode", "list"];
+const NODES_KEYS: &[&str] = &["sources", "fetch", "refine", "groups"];
 const FETCH_KEYS: &[&str] = &["interval", "timeout", "retries", "user_agent"];
 const REFINEMENT_KEYS: &[&str] = &["exclude_pattern", "rename", "strip_emoji", "max_tag_length"];
 const RENAME_KEYS: &[&str] = &["match", "replace"];
+const LOG_KEYS: &[&str] = &["max_size_mib", "retain"];
 
 /// The two directions shared by every list dimension (§11.2).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -128,9 +144,10 @@ impl Default for LogConfig {
     }
 }
 
-/// Role booleans for the three capture identities (§27.2).
+/// Role booleans for the two capture identities (Decision 5A, §27.2).
 ///
-/// Table absence uses these defaults. Names and ifindexes are not keys.
+/// Table absence uses these defaults (`wifi = true`, `cellular = true`).
+/// Interface names, ifindexes and `hotspot` are not representable here.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CaptureConfig {
     /// Proxy selected apps while the default network is Wi-Fi.
@@ -139,9 +156,6 @@ pub struct CaptureConfig {
     /// Proxy selected apps while the default network is cellular.
     #[serde(default = "default_true")]
     pub cellular: bool,
-    /// Proxy what this device forwards for its hotspot clients.
-    #[serde(default)]
-    pub hotspot: bool,
 }
 
 impl Default for CaptureConfig {
@@ -149,7 +163,6 @@ impl Default for CaptureConfig {
         Self {
             wifi: true,
             cellular: true,
-            hotspot: false,
         }
     }
 }
@@ -197,7 +210,7 @@ impl Default for RefinementConfig {
 /// Why a configuration was rejected.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ConfigError {
-    /// The main file was larger than MAX_CONFIG_BYTES.
+    /// The main file was larger than [`MAX_CONFIG_BYTES`].
     TooLarge(usize),
     /// The file was not valid UTF-8 or valid TOML.
     Syntax(String),
@@ -212,11 +225,11 @@ pub enum ConfigError {
     WrongType(String),
     /// A value had the right type but is outside the schema.
     InvalidValue(String),
-    /// More app UIDs would be selected than the ABI permits.
+    /// More app entries or resulting kernel UID ranges than [`MAX_UID_RANGES`].
     TooManyApps(usize),
-    /// More IPv4 policy prefixes than the trie holds, including fixed entries.
+    /// More IPv4 policy prefixes than [`MAX_CIDRS`].
     TooManyBypassV4(usize),
-    /// More IPv6 policy prefixes than the trie holds, including fixed entries.
+    /// More IPv6 policy prefixes than [`MAX_CIDRS`].
     TooManyBypassV6(usize),
     /// The same selector appeared twice after canonicalisation.
     DuplicateApp(String),
@@ -228,25 +241,34 @@ pub enum ConfigError {
     RemovedTable {
         /// The deleted table name, without brackets.
         name: String,
-        /// User-facing instruction naming capture identity.
+        /// User-facing explanation.
         detail: String,
     },
+    /// A key the current schema deleted; the message explains why.
+    RemovedKey {
+        /// The deleted dotted key path.
+        key: String,
+        /// User-facing explanation.
+        detail: String,
+    },
+    /// A non-empty `[apps]` whitelist resolved to zero installed UIDs (Decision 2A).
+    NoSelectableApps,
     /// A selector could not be parsed or resolved.
     Selector(SelectorError),
     /// A CIDR could not be parsed.
     Cidr(CidrError),
-    /// An @ reference did not name one direct child of config/.
+    /// An `@` reference did not name one direct child of `config/`.
     InvalidListPath(String),
     /// A referenced list file could not be read.
     ListFileUnreadable {
-        /// The direct-child name from the @ entry.
+        /// The direct-child name from the `@` entry.
         path: String,
         /// The caller's read failure.
         detail: String,
     },
-    /// A referenced list file exceeded MAX_CONFIG_BYTES.
+    /// A referenced list file exceeded [`MAX_CONFIG_BYTES`].
     ListFileTooLarge {
-        /// The direct-child name from the @ entry.
+        /// The direct-child name from the `@` entry.
         path: String,
         /// Observed byte count.
         size: usize,
@@ -274,7 +296,7 @@ impl From<CidrError> for ConfigError {
     }
 }
 
-/// A validated flux.toml.
+/// A validated `flux.toml`.
 ///
 /// Lists are expanded, canonical and de-duplicated. CIDR vectors contain only
 /// user policy; fixed safety entries remain separate (§11.2.3).
@@ -294,10 +316,9 @@ pub struct FluxConfig {
     pub ssid_mode: ListMode,
     /// Exact SSIDs compared byte-for-byte by the daemon (§29.1).
     pub ssids: Vec<String>,
-    /// Three capture-identity roles. Absent table = today: Wi-Fi and
-    /// cellular on, hotspot off.
+    /// Two capture-identity roles (`wifi`, `cellular`). Absent table = on/on.
     pub capture: CaptureConfig,
-    /// Ordered sources with compiled advanced policy.
+    /// Ordered sources with compiled fetch, refinement and grouping policy.
     pub nodes: NodeConfig,
     /// Daemon log retention.
     pub log: LogConfig,
@@ -321,29 +342,19 @@ impl Default for FluxConfig {
 }
 
 impl FluxConfig {
-    /// Parses a configuration that does not use @file references.
+    /// Parses a configuration that does not use `@file` references.
     pub fn parse(bytes: &[u8]) -> Result<Self, ConfigError> {
         Self::parse_with_list_files(bytes, |path| {
             Err(format!("no list-file reader was supplied for '{path}'"))
         })
     }
 
-    /// Parses a configuration and expands every @file through read_file.
+    /// Parses `flux.toml` and expands every `@file` through `read_file`.
     ///
-    /// path has already been proven to be one direct child name. Referenced
-    /// files cannot recurse and use the same byte limit as flux.toml (§11.2.2).
+    /// `path` has already been proven to be one direct child name. Referenced
+    /// files cannot recurse and use the same byte limit as `flux.toml` (§11.2.2).
     pub fn parse_with_list_files(
         bytes: &[u8],
-        mut read_file: impl FnMut(&str) -> Result<Vec<u8>, String>,
-    ) -> Result<Self, ConfigError> {
-        Self::parse_files(bytes, None, &mut read_file)
-    }
-
-    /// Parses the disjoint main/advanced documents and expands local lists.
-    /// Both documents become one candidate; there is no overlay precedence.
-    pub fn parse_files(
-        bytes: &[u8],
-        advanced: Option<&[u8]>,
         mut read_file: impl FnMut(&str) -> Result<Vec<u8>, String>,
     ) -> Result<Self, ConfigError> {
         let value = parse_document(bytes)?;
@@ -356,9 +367,9 @@ impl FluxConfig {
         let (ssid_mode, raw_ssids) = dimension(table, "ssid", ListMode::Blacklist, &mut read_file)?;
         let (bypass_v4, bypass_v6) = parse_cidrs(&raw_cidrs)?;
         let capture = parse_capture(table)?;
+        let nodes = parse_nodes(table, &mut read_file)?;
+        let log = parse_log(table)?;
 
-        let (mut nodes, log) = parse_advanced(advanced)?;
-        nodes.sources = parse_nodes(table, &nodes.policy, &mut read_file)?;
         Ok(Self {
             apps_mode,
             apps: parse_apps(&raw_apps)?,
@@ -373,44 +384,108 @@ impl FluxConfig {
         })
     }
 
-    /// Resolves the app dimension to the concrete UID set installed in the map.
+    /// Resolves `[apps]` into canonical kernel UID ranges and non-fatal
+    /// diagnostics across `active_users` (Decisions 2A & 4A).
     ///
-    /// Blacklist mode selects every third-party app ID for user 0 and for every
-    /// explicitly mentioned user, then subtracts listed UIDs (§11.2.3).
-    pub fn resolve_selected_uids(
+    /// * User `0` is always included, merged with `active_users` (e.g. Work
+    ///   Profile `10`, Dual Apps `95`) and any explicit `userId:pkg` user IDs.
+    /// * Bare `packageName` targets every active user; `userId:packageName`
+    ///   targets only that user.
+    /// * `blacklist` subtracts resolved excluded UIDs from
+    ///   `[u*100000+10000 ..= u*100000+19999]` for each active user. Missing
+    ///   packages emit [`SelectionWarning::NotInstalled`] and never reject the
+    ///   policy.
+    /// * `whitelist` emits [`SelectionWarning::NotInstalled`] for missing
+    ///   packages and selects the remaining valid entries, failing with
+    ///   [`ConfigError::NoSelectableApps`] only when a non-empty whitelist
+    ///   resolves to zero UIDs.
+    /// * `appId == 0` is always refused (§2.3).
+    pub fn resolve_apps(
         &self,
         packages: &PackageIndex,
-    ) -> Result<BTreeSet<u32>, ConfigError> {
-        let listed = self
-            .apps
+        active_users: &[u32],
+    ) -> Result<ResolvedApps, ConfigError> {
+        let mut users: BTreeSet<u32> = active_users
             .iter()
-            .map(|selector| packages.resolve(selector).map(|selection| selection.uid))
-            .collect::<Result<BTreeSet<_>, _>>()?;
-        let selected = match self.apps_mode {
-            ListMode::Whitelist => listed,
-            ListMode::Blacklist => {
-                let mut users = self
-                    .apps
-                    .iter()
-                    .map(|selector| selector.user_id())
-                    .collect::<BTreeSet<_>>();
-                users.insert(0);
-                let mut selected = BTreeSet::new();
-                for user_id in users {
-                    for app_id in packages.application_ids() {
-                        let uid = compose_uid(user_id, app_id)?;
-                        if !listed.contains(&uid) {
-                            selected.insert(uid);
-                        }
-                    }
+            .copied()
+            .filter(|&user_id| user_id <= USER_ID_MAX)
+            .collect();
+        users.insert(0);
+        for selector in &self.apps {
+            if let UserScope::One(user_id) = selector.scope() {
+                users.insert(user_id);
+            }
+        }
+
+        let mut listed_uids = BTreeSet::new();
+        let mut warnings = Vec::new();
+        for selector in &self.apps {
+            let Some(app_id) = packages.app_id(selector.package()) else {
+                warnings.push(SelectionWarning::NotInstalled {
+                    selector: selector.canonical(),
+                    package: selector.package().to_string(),
+                });
+                continue;
+            };
+
+            let target_users: Vec<u32> = match selector.scope() {
+                UserScope::One(user_id) => vec![user_id],
+                UserScope::AllActive => users.iter().copied().collect(),
+            };
+            let mut representative_uid = None;
+            for user_id in target_users {
+                let uid = compose_uid(user_id, app_id)?;
+                representative_uid.get_or_insert(uid);
+                listed_uids.insert(uid);
+            }
+            if is_system_app_id(app_id) {
+                if let Some(uid) = representative_uid {
+                    warnings.push(SelectionWarning::SystemUid {
+                        selector: selector.canonical(),
+                        uid,
+                        app_id,
+                    });
                 }
-                selected
+            }
+            let shared = packages.shared_with(app_id);
+            if shared.len() > 1 {
+                warnings.push(SelectionWarning::SharedUid {
+                    selector: selector.canonical(),
+                    others: shared
+                        .into_iter()
+                        .filter(|&pkg| pkg != selector.package())
+                        .map(str::to_string)
+                        .collect(),
+                });
+            }
+        }
+
+        let ranges = match self.apps_mode {
+            ListMode::Whitelist => {
+                if !self.apps.is_empty() && listed_uids.is_empty() {
+                    return Err(ConfigError::NoSelectableApps);
+                }
+                uid_ranges(&listed_uids)
+            }
+            ListMode::Blacklist => {
+                let base: Vec<UidRange> = users
+                    .iter()
+                    .copied()
+                    .map(UidRange::user_app_range)
+                    .collect::<Result<Vec<_>, _>>()?;
+                UidRange::subtract(&base, &listed_uids)
             }
         };
-        if selected.len() > MAX_UIDS as usize {
-            return Err(ConfigError::TooManyApps(selected.len()));
+
+        if ranges.len() > MAX_UID_RANGES as usize {
+            return Err(ConfigError::TooManyApps(ranges.len()));
         }
-        Ok(selected)
+
+        Ok(ResolvedApps {
+            ranges,
+            users: users.into_iter().collect(),
+            warnings,
+        })
     }
 
     /// The reserved destinations, never proxied (blueprint §11.2.3, D21).
@@ -520,7 +595,7 @@ fn validate_list_path(path: &str) -> Result<(), ConfigError> {
 }
 
 fn parse_apps(raw: &[String]) -> Result<Vec<AppSelector>, ConfigError> {
-    if raw.len() > MAX_UIDS as usize {
+    if raw.len() > MAX_UID_RANGES as usize {
         return Err(ConfigError::TooManyApps(raw.len()));
     }
     let mut apps = Vec::with_capacity(raw.len());
@@ -587,11 +662,18 @@ fn parse_capture(table: &toml::value::Table) -> Result<CaptureConfig, ConfigErro
     let Some(capture) = optional_table(table, "capture", "")? else {
         return Ok(CaptureConfig::default());
     };
+    if capture.contains_key("hotspot") {
+        return Err(ConfigError::RemovedKey {
+            key: "capture.hotspot".to_string(),
+            detail: "capture.hotspot was removed: Android IPv6 tether offload intercepts \
+                     forwarded traffic at TC ingress before routing. Delete this key."
+                .to_string(),
+        });
+    }
     reject_unknown_keys(capture, "capture", CAPTURE_KEYS)?;
     Ok(CaptureConfig {
         wifi: optional_bool(capture, "wifi", true, "capture")?,
         cellular: optional_bool(capture, "cellular", true, "capture")?,
-        hotspot: optional_bool(capture, "hotspot", false, "capture")?,
     })
 }
 
@@ -649,13 +731,75 @@ fn optional_table<'a>(
 
 fn parse_nodes(
     top: &toml::value::Table,
+    read_file: &mut impl FnMut(&str) -> Result<Vec<u8>, String>,
+) -> Result<NodeConfig, ConfigError> {
+    let Some(table) = optional_table(top, "nodes", "")? else {
+        return Ok(NodeConfig::default());
+    };
+    reject_unknown_keys(table, "nodes", NODES_KEYS)?;
+
+    let mut fetch_policy = FetchConfig::default();
+    if let Some(fetch) = optional_table(table, "fetch", "nodes.")? {
+        reject_unknown_keys(fetch, "nodes.fetch", FETCH_KEYS)?;
+        fetch_policy.interval =
+            optional_u64(fetch, "interval", fetch_policy.interval, "nodes.fetch")?;
+        fetch_policy.timeout = optional_u64(fetch, "timeout", fetch_policy.timeout, "nodes.fetch")?;
+        if fetch_policy.timeout == 0 {
+            return Err(ConfigError::InvalidValue(
+                "nodes.fetch.timeout must be positive".into(),
+            ));
+        }
+        fetch_policy.retries = u32::try_from(optional_u64(
+            fetch,
+            "retries",
+            u64::from(fetch_policy.retries),
+            "nodes.fetch",
+        )?)
+        .map_err(|_| ConfigError::InvalidValue("nodes.fetch.retries exceeds u32".into()))?;
+        fetch_policy.user_agent = optional_string(fetch, "user_agent", "", "nodes.fetch")?;
+        if fetch_policy
+            .user_agent
+            .bytes()
+            .any(|byte| byte < 0x20 || byte == 0x7f)
+        {
+            return Err(ConfigError::InvalidValue(
+                "nodes.fetch.user_agent contains a control character".into(),
+            ));
+        }
+    }
+
+    let mut groups = BTreeMap::new();
+    if let Some(group_table) = optional_table(table, "groups", "nodes.")? {
+        for (name, value) in group_table {
+            if matches!(name.as_str(), "PROXY" | "GLOBAL" | "AUTO") || name.is_empty() {
+                return Err(ConfigError::InvalidValue(
+                    "nodes.groups cannot redefine an all-node selector or empty tag".into(),
+                ));
+            }
+            let pattern = value.as_str().ok_or_else(|| {
+                ConfigError::WrongType("nodes.groups values must be strings".into())
+            })?;
+            groups.insert(name.clone(), pattern.to_owned());
+        }
+    }
+
+    let refinement = parse_refinement(table)?;
+    let policy = NodePolicy::compile(refinement, &groups)
+        .map_err(|error| ConfigError::InvalidValue(error.to_string()))?;
+
+    let sources = parse_node_sources(table, &policy, read_file)?;
+    Ok(NodeConfig {
+        sources,
+        fetch: fetch_policy,
+        policy,
+    })
+}
+
+fn parse_node_sources(
+    table: &toml::value::Table,
     policy: &NodePolicy,
     read_file: &mut impl FnMut(&str) -> Result<Vec<u8>, String>,
 ) -> Result<Vec<NodeSource>, ConfigError> {
-    let Some(table) = optional_table(top, "nodes", "")? else {
-        return Ok(Vec::new());
-    };
-    reject_unknown_keys(table, "nodes", &["sources"])?;
     let Some(entries) = table.get("sources") else {
         return Ok(Vec::new());
     };
@@ -748,88 +892,27 @@ fn manual_source(
     Ok(NodeSource::Manual { node, position })
 }
 
-fn parse_advanced(bytes: Option<&[u8]>) -> Result<(NodeConfig, LogConfig), ConfigError> {
-    let value = parse_document(bytes.unwrap_or_default())
-        .map_err(|error| ConfigError::InvalidValue(format!("advanced.toml: {error:?}")))?;
-    let top = value.as_table().expect("TOML document is a table");
-    reject_unknown_keys(top, "advanced", &["nodes", "log"])?;
-    let mut fetch_policy = FetchConfig::default();
-    let mut refinement = RefinementConfig::default();
-    let mut groups = BTreeMap::new();
-    if let Some(table) = optional_table(top, "nodes", "advanced.")? {
-        reject_unknown_keys(table, "nodes", &["fetch", "refine", "groups"])?;
-        if let Some(fetch) = optional_table(table, "fetch", "nodes.")? {
-            reject_unknown_keys(fetch, "nodes.fetch", FETCH_KEYS)?;
-            fetch_policy.interval =
-                optional_u64(fetch, "interval", fetch_policy.interval, "nodes.fetch")?;
-            fetch_policy.timeout =
-                optional_u64(fetch, "timeout", fetch_policy.timeout, "nodes.fetch")?;
-            if fetch_policy.timeout == 0 {
-                return Err(ConfigError::InvalidValue(
-                    "nodes.fetch.timeout must be positive".into(),
-                ));
-            }
-            fetch_policy.retries = u32::try_from(optional_u64(
-                fetch,
-                "retries",
-                u64::from(fetch_policy.retries),
-                "nodes.fetch",
-            )?)
-            .map_err(|_| ConfigError::InvalidValue("nodes.fetch.retries exceeds u32".into()))?;
-            fetch_policy.user_agent = optional_string(fetch, "user_agent", "", "nodes.fetch")?;
-            if fetch_policy
-                .user_agent
-                .bytes()
-                .any(|byte| byte < 0x20 || byte == 0x7f)
-            {
-                return Err(ConfigError::InvalidValue(
-                    "nodes.fetch.user_agent contains a control character".into(),
-                ));
-            }
-        }
-        if let Some(table) = optional_table(table, "groups", "nodes.")? {
-            for (name, value) in table {
-                if matches!(name.as_str(), "PROXY" | "GLOBAL" | "AUTO") || name.is_empty() {
-                    return Err(ConfigError::InvalidValue(
-                        "nodes.groups cannot redefine an all-node selector or empty tag".into(),
-                    ));
-                }
-                let pattern = value.as_str().ok_or_else(|| {
-                    ConfigError::WrongType("nodes.groups values must be strings".into())
-                })?;
-                groups.insert(name.clone(), pattern.to_owned());
-            }
-        }
-        refinement = parse_refinement(table)?;
-    }
+fn parse_log(top: &toml::value::Table) -> Result<LogConfig, ConfigError> {
     let mut log = LogConfig::default();
-    if let Some(table) = optional_table(top, "log", "advanced.")? {
-        reject_unknown_keys(table, "log", &["max_size_mib", "retain"])?;
-        log.max_bytes = optional_u64(table, "max_size_mib", 4, "log")?
-            .checked_mul(1024 * 1024)
-            .filter(|bytes| *bytes > 0)
-            .ok_or_else(|| {
-                ConfigError::InvalidValue(
-                    "log.max_size_mib must be positive and fit in u64 bytes".into(),
-                )
-            })?;
-        log.retain = u32::try_from(optional_u64(table, "retain", 1, "log")?)
-            .map_err(|_| ConfigError::InvalidValue("log.retain exceeds u32".into()))?;
-    }
-    let policy = NodePolicy::compile(refinement, &groups)
-        .map_err(|error| ConfigError::InvalidValue(format!("advanced.toml: {error}")))?;
-    Ok((
-        NodeConfig {
-            sources: Vec::new(),
-            fetch: fetch_policy,
-            policy,
-        },
-        log,
-    ))
+    let Some(table) = optional_table(top, "log", "")? else {
+        return Ok(log);
+    };
+    reject_unknown_keys(table, "log", LOG_KEYS)?;
+    log.max_bytes = optional_u64(table, "max_size_mib", 4, "log")?
+        .checked_mul(1024 * 1024)
+        .filter(|bytes| *bytes > 0)
+        .ok_or_else(|| {
+            ConfigError::InvalidValue(
+                "log.max_size_mib must be positive and fit in u64 bytes".into(),
+            )
+        })?;
+    log.retain = u32::try_from(optional_u64(table, "retain", 1, "log")?)
+        .map_err(|_| ConfigError::InvalidValue("log.retain exceeds u32".into()))?;
+    Ok(log)
 }
 
-fn parse_refinement(subscription: &toml::value::Table) -> Result<RefinementConfig, ConfigError> {
-    let Some(value) = subscription.get("refine") else {
+fn parse_refinement(nodes: &toml::value::Table) -> Result<RefinementConfig, ConfigError> {
+    let Some(value) = nodes.get("refine") else {
         return Ok(RefinementConfig::default());
     };
     let table = value
@@ -999,22 +1082,24 @@ fn levenshtein(left: &str, right: &str) -> usize {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
     #[test]
-    fn source_types_order_deduplication_and_advanced_groups_share_one_candidate() {
-        let main = br#"[nodes]
-sources = ["https://example.invalid/sub", {node = "http://user:password@example.invalid:8080#custom"}, "https://example.invalid/sub", "@nodes.txt"]"#;
-        let advanced = br#"[nodes.groups]
+    fn unified_flux_toml_parses_sources_groups_refinement_and_log() {
+        let source = br#"[nodes]
+sources = ["https://example.invalid/sub", {node = "http://user:password@example.invalid:8080#custom"}, "https://example.invalid/sub", "@nodes.txt"]
+[nodes.groups]
 CUSTOM = "custom"
 [nodes.refine]
 rename = [{match = "provider", replace = "custom remote"}]
 [log]
 retain = 0
 "#;
-        let config = super::FluxConfig::parse_files(main, Some(advanced), |_| {
+        let config = FluxConfig::parse_with_list_files(source, |_| {
             Ok(b"# comment\nhttp://user:password@example.invalid:8081#local\n".to_vec())
         })
         .unwrap();
-        assert_eq!(config.apps_mode, super::ListMode::Blacklist);
+        assert_eq!(config.apps_mode, ListMode::Blacklist);
         assert_eq!(config.nodes.remote_sources().count(), 1);
         assert_eq!(config.log.retain, 0);
         let raw = br#"{"outbounds":[{"type":"trojan","tag":"provider","server":"example.invalid","server_port":443,"password":"placeholder"}]}"#;
@@ -1031,35 +1116,29 @@ retain = 0
             .iter()
             .all(|node| node.groups.iter().any(|tag| tag == "CUSTOM")));
         assert!(crate::subscription::assemble_nodes(&config.nodes, |_| None).is_ok());
+
         for bad in [
             b"[nodes.groups]\nCUSTOM = '['".as_slice(),
             b"[nodes.refine]\nexclude_pattern = '['",
             b"[nodes.fetch]\ntimeout = 0",
             b"[log]\nmax_size_mib = 0",
         ] {
-            assert!(super::FluxConfig::parse_files(b"", Some(bad), |_| unreachable!()).is_err());
+            assert!(FluxConfig::parse(bad).is_err());
         }
-        assert_eq!(
-            super::FluxConfig::parse_files(
-                include_bytes!("../../../module/flux.toml"),
-                Some(include_bytes!("../../../module/advanced.toml")),
-                |_| unreachable!()
-            )
-            .unwrap(),
-            super::tests::shipped_default()
-        );
     }
 
     #[test]
     fn manual_nodes_expand_files_without_provider_cleanup() {
-        let config = super::FluxConfig::parse_files(
-            b"[nodes]\nsources = ['trojan://placeholder@example.invalid:443#traffic', '@nodes.txt']\n",
-            Some(b"[nodes.refine]\nmax_tag_length = 2\n"),
+        let config = FluxConfig::parse_with_list_files(
+            b"[nodes]\nsources = ['trojan://placeholder@example.invalid:443#traffic', '@nodes.txt']\n\
+              [nodes.refine]\nmax_tag_length = 2\n",
             |path| {
                 assert_eq!(path, "nodes.txt");
-                Ok(b"# whole-line comment\nhy2://user%3Asecret@example.invalid:443#my%20node\n".to_vec())
+                Ok(b"# whole-line comment\nhy2://user%3Asecret@example.invalid:443#my%20node\n"
+                    .to_vec())
             },
-        ).unwrap();
+        )
+        .unwrap();
         let nodes = crate::subscription::assemble_nodes(&config.nodes, |_| None).unwrap();
         assert_eq!(nodes[0].outbound["tag"], "traffic");
         assert_eq!(nodes[1].outbound["tag"], "my node");
@@ -1069,43 +1148,36 @@ retain = 0
 
     #[test]
     fn manual_uri_errors_identify_entry_without_credentials() {
-        let malformed = super::FluxConfig::parse(
+        let malformed = FluxConfig::parse(
             b"[nodes]\nsources = ['hy2://placeholder-secret@example.invalid:443' unexpected]\n",
         )
         .unwrap_err();
-        assert!(matches!(malformed, super::ConfigError::Syntax(ref detail)
+        assert!(matches!(malformed, ConfigError::Syntax(ref detail)
             if detail.contains("line 2") && !detail.contains("placeholder-secret") && !detail.contains("hy2://")));
-        let error = super::FluxConfig::parse(
+        let error = FluxConfig::parse(
             b"[nodes]\nsources = ['vless://private-placeholder@example.invalid:443?type=xhttp']\n",
         )
         .unwrap_err();
-        assert!(matches!(error, super::ConfigError::InvalidValue(ref detail)
+        assert!(matches!(error, ConfigError::InvalidValue(ref detail)
             if detail.contains("entry 1") && detail.contains("transport") && !detail.contains("private-placeholder")));
         assert!(matches!(
-            super::FluxConfig::parse(b"[subscription]\nstrip_emoji = false\n"),
-            Err(super::ConfigError::UnknownKey { .. })
+            FluxConfig::parse(b"[subscription]\nstrip_emoji = false\n"),
+            Err(ConfigError::UnknownKey { .. })
         ));
     }
-
-    use super::*;
 
     #[test]
     fn parses_complete_schema_and_safe_defaults() {
         let source = br#"
 [apps]
 mode = "whitelist"
-list = ["0:com.example.browser"]
+list = ["0:com.example.browser", "com.example.chat"]
 [cidr]
 mode = "blacklist"
 list = ["192.0.2.0/24", "2001:db8:10::/48"]
 [ssid]
 mode = "whitelist"
 list = ["Office"]
-"#;
-        let config = FluxConfig::parse_files(
-            source,
-            Some(
-                br#"
 [nodes.fetch]
 interval = 0
 timeout = 5
@@ -1115,12 +1187,10 @@ exclude_pattern = "announcement"
 rename = [{ match = "old", replace = "new" }]
 strip_emoji = false
 max_tag_length = 48
-"#,
-            ),
-            |_| unreachable!(),
-        )
-        .unwrap();
+"#;
+        let config = FluxConfig::parse(source).unwrap();
         assert_eq!(config.apps[0].canonical(), "0:com.example.browser");
+        assert_eq!(config.apps[1].canonical(), "com.example.chat");
         assert_eq!(config.bypass_v4[0].to_string(), "192.0.2.0/24");
         assert_eq!(config.bypass_v6[0].to_string(), "2001:db8:10::/48");
         assert_eq!(config.ssid_mode, ListMode::Whitelist);
@@ -1138,13 +1208,15 @@ max_tag_length = 48
     }
 
     #[test]
-    fn capture_table_is_three_role_booleans() {
-        let config =
-            FluxConfig::parse(b"[capture]\nwifi = false\ncellular = true\nhotspot = true\n")
-                .unwrap();
+    fn capture_table_is_two_role_booleans_and_rejects_hotspot() {
+        let config = FluxConfig::parse(b"[capture]\nwifi = false\ncellular = true\n").unwrap();
         assert!(!config.capture.wifi);
         assert!(config.capture.cellular);
-        assert!(config.capture.hotspot);
+        assert!(matches!(
+            FluxConfig::parse(b"[capture]\nhotspot = false\n"),
+            Err(ConfigError::RemovedKey { ref key, ref detail })
+                if key == "capture.hotspot" && detail.contains("offload")
+        ));
         assert_eq!(
             FluxConfig::parse(b"[capture]\nvpn = false\n").unwrap_err(),
             ConfigError::UnknownKey {
@@ -1241,17 +1313,87 @@ max_tag_length = 48
     }
 
     #[test]
-    fn app_blacklist_expands_installed_application_ids() {
+    fn range_subtraction_blacklist_covers_active_users_and_tolerates_missing_packages() {
         let packages = PackageIndex::parse(
-            "com.keep 10231 0 /data/user/0/com.keep default none 0\n\
-             com.skip 10232 0 /data/user/0/com.skip default none 0\n\
+            "com.google.android.captiveportallogin 10178 0 /data/user/0/captive default none 0\n\
+             com.keep 10231 0 /data/user/0/com.keep default none 0\n\
              android 1000 0 /data/system default none 0\n",
         );
-        let config =
-            FluxConfig::parse(b"[apps]\nmode = \"blacklist\"\nlist = [\"0:com.skip\"]").unwrap();
+        let config = FluxConfig::parse(
+            b"[apps]\nmode = \"blacklist\"\nlist = [\"com.google.android.captiveportallogin\", \"com.android.captiveportallogin\"]\n",
+        )
+        .unwrap();
+        let resolved = config.resolve_apps(&packages, &[0, 95]).unwrap();
+        assert_eq!(resolved.users, vec![0, 95]);
         assert_eq!(
-            config.resolve_selected_uids(&packages).unwrap(),
-            BTreeSet::from([10_231])
+            resolved.ranges,
+            vec![
+                UidRange {
+                    first: 10_000,
+                    last: 10_177
+                },
+                UidRange {
+                    first: 10_179,
+                    last: 19_999
+                },
+                UidRange {
+                    first: 9_510_000,
+                    last: 9_510_177
+                },
+                UidRange {
+                    first: 9_510_179,
+                    last: 9_519_999
+                },
+            ]
+        );
+        assert_eq!(resolved.selected_uid_count(), 19_998);
+        assert_eq!(
+            resolved.warnings,
+            vec![SelectionWarning::NotInstalled {
+                selector: "com.android.captiveportallogin".to_string(),
+                package: "com.android.captiveportallogin".to_string(),
+            }]
+        );
+    }
+
+    #[test]
+    fn whitelist_warns_on_missing_and_refuses_only_when_non_empty_resolves_to_zero() {
+        let packages = PackageIndex::parse(
+            "com.keep 10231 0 /data/user/0/com.keep default none 0\n\
+             com.root 0 0 /data/system default none 0\n",
+        );
+        // Mixed valid + missing: succeeds with warning.
+        let partial = FluxConfig::parse(
+            b"[apps]\nmode = \"whitelist\"\nlist = [\"com.keep\", \"com.uninstalled\"]\n",
+        )
+        .unwrap();
+        let resolved = partial.resolve_apps(&packages, &[0, 95]).unwrap();
+        assert_eq!(
+            resolved.ranges,
+            vec![UidRange::single(10_231), UidRange::single(9_510_231)]
+        );
+        assert_eq!(resolved.warnings.len(), 1);
+
+        // Non-empty whitelist where nothing resolves: refuses.
+        let typo =
+            FluxConfig::parse(b"[apps]\nmode = \"whitelist\"\nlist = [\"com.typo\"]\n").unwrap();
+        assert_eq!(
+            typo.resolve_apps(&packages, &[0]),
+            Err(ConfigError::NoSelectableApps)
+        );
+
+        // Explicitly empty whitelist: valid, selects nothing.
+        let empty = FluxConfig::parse(b"[apps]\nmode = \"whitelist\"\nlist = []\n").unwrap();
+        let empty_res = empty.resolve_apps(&packages, &[0]).unwrap();
+        assert!(empty_res.ranges.is_empty());
+        assert_eq!(empty_res.selected_uid_count(), 0);
+
+        // Root appId 0 is ALWAYS refused.
+        let root =
+            FluxConfig::parse(b"[apps]\nmode = \"whitelist\"\nlist = [\"com.root\"]\n").unwrap();
+        assert_eq!(
+            root.resolve_apps(&packages, &[0]),
+            Err(ConfigError::Selector(SelectorError::AppIdOutOfRange(0)))
         );
     }
 
@@ -1260,9 +1402,9 @@ max_tag_length = 48
         assert_eq!(
             FluxConfig::parse_with_list_files(
                 b"[apps]\nlist = [\"com.x\", \"@apps.txt\"]",
-                |_| Ok(b"0:com.x\n".to_vec()),
+                |_| Ok(b"com.x\n".to_vec()),
             ),
-            Err(ConfigError::DuplicateApp("0:com.x".to_string()))
+            Err(ConfigError::DuplicateApp("com.x".to_string()))
         );
         assert!(matches!(
             FluxConfig::parse(b"[cidr]\nlist = [\"10.0.0.1/8\"]"),
@@ -1280,9 +1422,16 @@ max_tag_length = 48
     }
 
     /// What a fresh installation is configured as: every default, plus
-    /// private address space listed as direct.
+    /// default captive-portal exclusions (Decision 2A) and private address
+    /// space listed as direct (Decision 3A).
     pub(super) fn shipped_default() -> FluxConfig {
-        let mut config = FluxConfig::default();
+        let mut config = FluxConfig {
+            apps: DEFAULT_CAPTIVE_PORTAL_PACKAGES
+                .iter()
+                .map(|pkg| AppSelector::parse(pkg).expect("default captive portal package"))
+                .collect(),
+            ..FluxConfig::default()
+        };
         for text in crate::cidr::PRIVATE_PREFIXES {
             match (Ipv4Cidr::parse(text), Ipv6Cidr::parse(text)) {
                 (Ok(prefix), _) => config.bypass_v4.push(prefix),
@@ -1297,11 +1446,8 @@ max_tag_length = 48
     fn shipped_default_uses_the_live_schema() {
         let config = FluxConfig::parse(include_bytes!("../../../module/flux.toml"))
             .expect("shipped default must parse");
-        // The one thing the shipped file says that an empty one does not:
-        // the local network is direct. It says so as configuration, in the
-        // list the user edits, and with exactly the prefixes the code calls
-        // private.
         assert_eq!(config, shipped_default());
+        assert_eq!(config.apps_mode, ListMode::Blacklist);
         assert_eq!(config.cidr_mode, ListMode::Blacklist);
         assert_eq!(
             config.bypass_v4.len() + config.bypass_v6.len(),
@@ -1309,17 +1455,15 @@ max_tag_length = 48
         );
     }
 
-    /// Over capacity is an error, never a truncation: a silently trimmed list
-    /// is a policy the user never wrote and cannot see (§11.2.3).
     #[test]
     fn over_capacity_is_rejected_rather_than_truncated() {
-        let apps = (0..=MAX_UIDS)
+        let apps = (0..=MAX_UID_RANGES)
             .map(|i| format!("\"0:com.e{i}\""))
             .collect::<Vec<_>>()
             .join(", ");
         assert_eq!(
             FluxConfig::parse(format!("[apps]\nlist = [{apps}]").as_bytes()),
-            Err(ConfigError::TooManyApps(MAX_UIDS as usize + 1))
+            Err(ConfigError::TooManyApps(MAX_UID_RANGES as usize + 1))
         );
 
         assert!(matches!(
@@ -1331,8 +1475,6 @@ max_tag_length = 48
         ));
     }
 
-    /// The reserved prefixes are reachable without being mixed into the
-    /// user's list, so inverting the list cannot invert them.
     #[test]
     fn the_reserved_set_is_separate_from_user_entries() {
         let config =

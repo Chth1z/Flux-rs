@@ -139,6 +139,8 @@ mod tests {
             status.state == State::Active && status.engine.sockets_verified == 4
         });
         assert_eq!(active.traffic, Traffic::Proxied);
+        assert_eq!(active.policy.selected, 1);
+        assert_eq!(active.policy.uid_ranges, 1);
 
         let mut old_client = connect_selected(uid, Duration::from_secs(8))
             .expect("connect captured pre-switch flow");

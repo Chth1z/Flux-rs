@@ -24,6 +24,7 @@ pub mod cidr;
 pub mod config;
 pub mod control_wire;
 pub mod egress;
+pub mod elf;
 pub mod engine_config;
 pub mod migration;
 pub mod runtime;

@@ -123,8 +123,10 @@ pub struct PolicyCounts {
     pub apps_mode: ListMode,
     /// Destination CIDR list direction currently in force (§27.2.2).
     pub cidr_mode: ListMode,
-    /// Selected UIDs.
+    /// Selected UIDs covered by the active ranges.
     pub selected: u32,
+    /// Number of canonical kernel UID ranges (`uidrange` rules per transport/question).
+    pub uid_ranges: u32,
     /// The user's IPv4 prefixes. The reserved set is not counted.
     pub cidrs_v4: u32,
     /// The user's IPv6 prefixes. The reserved set is not counted.
@@ -136,9 +138,10 @@ pub struct PolicyCounts {
 impl Default for PolicyCounts {
     fn default() -> Self {
         Self {
-            apps_mode: ListMode::Whitelist,
+            apps_mode: ListMode::Blacklist,
             cidr_mode: ListMode::Blacklist,
             selected: 0,
+            uid_ranges: 0,
             cidrs_v4: 0,
             cidrs_v6: 0,
             self_addresses: 0,
@@ -325,7 +328,7 @@ pub struct Response {
     /// Conditional Wi-Fi activation status; null when `[ssid]` is empty.
     #[serde(default)]
     pub ssid: Option<SsidStatus>,
-    /// `[capture]` roles currently in the candidate. Defaults are on/on/off.
+    /// `[capture]` roles currently in the candidate. Defaults are on/on.
     #[serde(default)]
     pub capture: CaptureConfig,
     /// The engine's uplink per family. Derivative of a kernel route query.
@@ -412,6 +415,7 @@ mod tests {
                 apps_mode: ListMode::Whitelist,
                 cidr_mode: ListMode::Blacklist,
                 selected: 3,
+                uid_ranges: 2,
                 cidrs_v4: 12,
                 cidrs_v6: 6,
                 self_addresses: 4,

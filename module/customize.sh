@@ -95,7 +95,7 @@ fi
 # migration, and preserves existing user files before atomic publication.
 DEFAULTS="$MODPATH/.install-defaults"
 mkdir -p "$DEFAULTS" || abort "! Cannot prepare installation defaults."
-for payload in default-flux.toml default-advanced.toml default-template.json; do
+for payload in default-flux.toml default-template.json; do
 	unzip -jo "$ZIPFILE" "etc/$payload" -d "$DEFAULTS" >/dev/null || abort "! Cannot extract $payload."
 	[ -s "$DEFAULTS/$payload" ] || abort "! Missing installation default: $payload."
 done
@@ -110,7 +110,7 @@ if [ "$LEGACY_CONFIG" = true ]; then
 else
 	"$MODPATH/bin/fluxd" install --root "$RUNTIME_ROOT" --defaults "$DEFAULTS" || abort "! Configuration installation failed."
 fi
-rm -f "$DEFAULTS/default-flux.toml" "$DEFAULTS/default-advanced.toml" "$DEFAULTS/default-template.json"
+rm -f "$DEFAULTS/default-flux.toml" "$DEFAULTS/default-template.json"
 rmdir "$DEFAULTS"
 
 # Installation itself must never start capturing traffic. The switch is the

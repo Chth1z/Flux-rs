@@ -44,8 +44,8 @@ use std::process::{self, Command};
 use std::time::{Duration, Instant};
 
 use flux_core::admission::{
-    Family, Observed, Outcome, Policy, Prefix, Verdict, ANCHOR, ANSWER_METRIC, FLOOR_METRIC,
-    LOOKUP_RULE_PRIORITY, LOOKUP_TABLE, RULE_PRIORITY, TABLE,
+    Family, Observed, Outcome, Policy, Prefix, UidRange, Verdict, ANCHOR, ANSWER_METRIC,
+    FLOOR_METRIC, LOOKUP_RULE_PRIORITY, LOOKUP_TABLE, RULE_PRIORITY, TABLE,
 };
 use flux_core::cidr::{Ipv4Cidr, Ipv6Cidr};
 use flux_core::config::ListMode;
@@ -97,10 +97,18 @@ fn main() {
     manager.withdraw().expect("clear what an earlier run left");
     assert_clean("before the suite");
 
+    isolated_probe_and_no_host_mutation(netns);
+    if netns {
+        cold_start_arm_failure_leaves_no_floor();
+    }
+
     in_force_before_any_engine(&mut manager);
     let engine = Engine::spawn();
     capture_and_boundaries(&mut manager, &engine);
     policy_edits(&mut manager);
+    if netns {
+        multi_user_range_subtraction(&mut manager);
+    }
     a_large_destination_list(&mut manager);
     if netns {
         network_changes(&mut manager);
@@ -119,12 +127,57 @@ fn main() {
 
 fn base_policy() -> Policy {
     Policy {
-        uids: BTreeSet::from([PROBE_UID]),
+        uid_ranges: vec![UidRange::single(PROBE_UID)],
         cidr_mode: ListMode::Blacklist,
         cidrs_v4: vec![Ipv4Cidr::parse("203.0.113.128/25").unwrap()],
         cidrs_v6: Vec::new(),
         ..Policy::default()
     }
+}
+
+/// Full capability probe runs in an isolated netns + cross-process pidfd_getfd
+/// without leaving any rule, route or anchor in the caller's namespace.
+fn isolated_probe_and_no_host_mutation(netns: bool) {
+    println!("# isolated probe leaves host namespace clean");
+    let report = dataplane::Manager::probe().expect("isolated dataplane probe");
+    if netns {
+        assert!(
+            report.warnings.is_empty(),
+            "unshare(CLONE_NEWNET) should succeed in netns mode: {:?}",
+            report.warnings
+        );
+    }
+    assert_clean("after Manager::probe()");
+}
+
+/// Decision 1A: when cold-start arming fails (here `bpf_denied` after dropping
+/// capabilities), `Manager::enforce` leaves zero rules and zero floor behind.
+fn cold_start_arm_failure_leaves_no_floor() {
+    println!("# cold-start arm failure leaves no floor (Decision 1A)");
+    let (mut reader, mut writer) = pipe();
+    let pid = child(|| {
+        // SAFETY: drop root + capabilities in this child so `BPF_MAP_CREATE`
+        // fails with `EPERM` (`bpf_denied`) while `Rtnl::open()` still works.
+        let rc = unsafe { libc::setresuid(OTHER_UID, OTHER_UID, OTHER_UID) };
+        assert_eq!(rc, 0);
+        let mut manager = dataplane::Manager::open().expect("open non-root manager");
+        let err = manager
+            .enforce(&base_policy())
+            .expect_err("cold-start enforce without CAP_BPF must fail");
+        assert_eq!(err.code, "bpf_denied", "unexpected error: {err}");
+        assert!(
+            !manager.status().in_force && !manager.status().armed,
+            "cold-start failure must stay Direct: {:?}",
+            manager.status()
+        );
+        writer.write_all(b"OK").expect("signal");
+    });
+    drop(writer);
+    let mut out = String::new();
+    reader.read_to_string(&mut out).expect("read child result");
+    reap(pid);
+    assert_eq!(out, "OK", "child did not complete Decision 1A assertion");
+    assert_clean("after cold-start arm failure");
 }
 
 fn register(manager: &mut dataplane::Manager, engine: &Engine) {
@@ -321,7 +374,7 @@ fn policy_edits(manager: &mut dataplane::Manager) {
 
     // A second, adjacent UID joins: the range grows, nobody loses a rule.
     let mut policy = base_policy();
-    policy.uids.insert(OTHER_UID);
+    policy.uid_ranges.push(UidRange::single(OTHER_UID));
     manager.enforce(&policy).expect("grow selection");
     let observed = manager.observed_for_test().expect("dump");
     assert_eq!(observed.rules.len(), 8, "one range: {:?}", observed.rules);
@@ -329,7 +382,7 @@ fn policy_edits(manager: &mut dataplane::Manager) {
     expect_tcp_captured(OTHER_UID, DST_V4, source);
 
     // The first leaves.
-    policy.uids.remove(&PROBE_UID);
+    policy.uid_ranges = vec![UidRange::single(OTHER_UID)];
     manager.enforce(&policy).expect("shrink selection");
     expect_direct(PROBE_UID, DST_V4);
     expect_tcp_captured(OTHER_UID, DST_V4, source);
@@ -348,6 +401,52 @@ fn policy_edits(manager: &mut dataplane::Manager) {
     manager.enforce(&base_policy()).expect("blacklist again");
     expect_tcp_captured(PROBE_UID, DST_V4, source);
     expect_direct(PROBE_UID, DST_V4_BYPASSED);
+    assert_plan_settled(manager);
+}
+
+/// Multi-user range-subtraction blacklist (Decisions 2A & 4A): user 0 and
+/// Dual-Apps user 95 cover `[10000..=19999]` and `[9510000..=9519999]` minus
+/// excluded captive-portal UIDs in just 4 canonical ranges (32 total rules).
+fn multi_user_range_subtraction(manager: &mut dataplane::Manager) {
+    println!("# multi-user range-subtraction blacklist");
+    let network = manager.network_for_test().clone();
+    let Some(uplink) = &network.v4 else {
+        println!("  skipped: no IPv4 uplink");
+        return;
+    };
+    let source = IpAddr::V4(uplink.source);
+
+    let base = vec![
+        UidRange::user_app_range(0).unwrap(),
+        UidRange::user_app_range(95).unwrap(),
+    ];
+    let excluded = BTreeSet::from([10_178u32, 9_510_178u32]);
+    let ranges = UidRange::subtract(&base, &excluded);
+    assert_eq!(ranges.len(), 4, "{ranges:?}");
+
+    let mut policy = base_policy();
+    policy.uid_ranges = ranges;
+    manager.enforce(&policy).expect("enforce multi-user ranges");
+
+    let status = manager.status();
+    assert_eq!(status.uid_ranges, 4, "{status:?}");
+    assert_eq!(status.selected, 19_998, "{status:?}");
+    let observed = manager.observed_for_test().expect("dump");
+    assert_eq!(observed.rules.len(), 32, "{:?}", observed.rules);
+
+    // Primary user 0: normal app captured, captive-portal UID direct.
+    expect_tcp_captured(10_200, DST_V4, source);
+    expect_direct(10_178, DST_V4);
+    // Dual-Apps user 95: normal app captured, captive-portal UID direct.
+    expect_tcp_captured(9_510_200, DST_V4, source);
+    expect_direct(9_510_178, DST_V4);
+    // Platform UID 1000 is outside [10000..=19999] -> never swept in.
+    expect_direct(1_000, DST_V4);
+
+    // Restore base policy for the remaining scenarios.
+    manager
+        .enforce(&base_policy())
+        .expect("restore base policy");
     assert_plan_settled(manager);
 }
 
@@ -440,6 +539,12 @@ fn network_changes(manager: &mut dataplane::Manager) {
         "events were pending"
     );
     assert!(manager.network_for_test().v4.is_none());
+    assert!(
+        !manager
+            .self_addresses_for_test()
+            .contains(&IpAddr::V4(Ipv4Addr::new(100, 64, 7, 2))),
+        "flushed address must be pruned from self_addr after reconcile"
+    );
     let observed = manager.observed_for_test().expect("dump");
     assert!(!observed.routes.iter().any(|route| {
         route.dst.family() == Family::V4 && matches!(route.verdict, Verdict::Local { .. })
@@ -473,6 +578,36 @@ fn network_changes(manager: &mut dataplane::Manager) {
     assert!(manager.on_network_event().expect("sync"));
     let uplink = manager.network_for_test().v4.clone().expect("IPv4 is back");
     assert_eq!(uplink.source, Ipv4Addr::new(100, 64, 7, 3));
+    assert!(
+        manager
+            .self_addresses_for_test()
+            .contains(&IpAddr::V4(Ipv4Addr::new(100, 64, 7, 3))),
+        "new uplink address must be in self_addr"
+    );
+    expect_local_service_reachable(IpAddr::V4(uplink.source));
+    expect_tcp_captured(PROBE_UID, DST_V4, IpAddr::V4(uplink.source));
+
+    // 3-step self_addr swap (add new -> reconcile -> prune old): switch uplink
+    // address from 100.64.7.3 to 100.64.7.4 and verify old address is pruned
+    // while new address stays directly reachable and becomes the capture src.
+    ip(&["addr", "add", "100.64.7.4/24", "dev", UPLINK]);
+    ip(&["addr", "del", "100.64.7.3/24", "dev", UPLINK]);
+    ip(&[
+        "route",
+        "replace",
+        "default",
+        "via",
+        "100.64.7.1",
+        "dev",
+        UPLINK,
+    ]);
+    assert!(manager.on_network_event().expect("sync addr swap"));
+    let uplink = manager.network_for_test().v4.clone().expect("swapped IPv4");
+    assert_eq!(uplink.source, Ipv4Addr::new(100, 64, 7, 4));
+    let self_addrs = manager.self_addresses_for_test();
+    assert!(self_addrs.contains(&IpAddr::V4(Ipv4Addr::new(100, 64, 7, 4))));
+    assert!(!self_addrs.contains(&IpAddr::V4(Ipv4Addr::new(100, 64, 7, 3))));
+    expect_local_service_reachable(IpAddr::V4(uplink.source));
     expect_tcp_captured(PROBE_UID, DST_V4, IpAddr::V4(uplink.source));
 
     // A foreign flush — what netd does when it restarts — removes every rule

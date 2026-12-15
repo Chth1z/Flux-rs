@@ -262,10 +262,14 @@ pub fn load_sk_lookup(name: &str, program: &[Insn]) -> Result<OwnedFd, LoadError
     })
 }
 
-/// Attaches a socket-lookup program to this process's network namespace.
+/// Attaches a socket-lookup program to the calling thread's network namespace.
 /// The attachment lasts as long as the returned descriptor.
+///
+/// Opens `/proc/thread-self/ns/net` rather than `/proc/self/ns/net` so a
+/// worker thread that called `unshare(CLONE_NEWNET)` attaches to its isolated
+/// namespace rather than the thread-group leader's `init_net`.
 pub fn attach_netns(program: &OwnedFd) -> io::Result<OwnedFd> {
-    let netns = std::fs::File::open("/proc/self/ns/net")?;
+    let netns = std::fs::File::open("/proc/thread-self/ns/net")?;
     let mut attr = LinkCreate {
         prog_fd: program.as_raw_fd() as u32,
         target_fd: netns.as_raw_fd() as u32,

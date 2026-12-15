@@ -4,7 +4,6 @@
 use crate::layout::{read_capped, Layout};
 use flux_core::config::{ConfigError, FluxConfig, MAX_CONFIG_BYTES};
 use flux_core::selector::SelectorError;
-use std::io;
 
 pub fn load(layout: &Layout) -> Result<FluxConfig, (String, Option<String>)> {
     let main = read_capped(&layout.flux_toml(), MAX_CONFIG_BYTES + 1).map_err(|error| {
@@ -13,17 +12,7 @@ pub fn load(layout: &Layout) -> Result<FluxConfig, (String, Option<String>)> {
             Some(format!("flux.toml: {error}")),
         )
     })?;
-    let advanced = match read_capped(&layout.advanced_toml(), MAX_CONFIG_BYTES + 1) {
-        Ok(bytes) => Some(bytes),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
-        Err(error) => {
-            return Err((
-                "flux_config_unreadable".into(),
-                Some(format!("advanced.toml: {error}")),
-            ))
-        }
-    };
-    parse(layout, &main, advanced.as_deref()).map_err(|error| {
+    parse(layout, &main).map_err(|error| {
         (
             "flux_config_invalid".into(),
             Some(describe_flux_error(&error)),
@@ -31,12 +20,8 @@ pub fn load(layout: &Layout) -> Result<FluxConfig, (String, Option<String>)> {
     })
 }
 
-pub fn parse(
-    layout: &Layout,
-    main: &[u8],
-    advanced: Option<&[u8]>,
-) -> Result<FluxConfig, ConfigError> {
-    FluxConfig::parse_files(main, advanced, |name| {
+pub fn parse(layout: &Layout, main: &[u8]) -> Result<FluxConfig, ConfigError> {
+    FluxConfig::parse_with_list_files(main, |name| {
         read_capped(&layout.config_dir().join(name), MAX_CONFIG_BYTES + 1)
             .map_err(|error| error.to_string())
     })
@@ -54,10 +39,10 @@ pub fn describe_flux_error(e: &ConfigError) -> String {
             if key == "capture" || key.starts_with("capture.") {
                 match closest {
                     Some(hint) => format!(
-                        "unknown key `{key}` under [capture] (did you mean `{hint}`?); legal keys are wifi, cellular, hotspot"
+                        "unknown key `{key}` under [capture] (did you mean `{hint}`?); legal keys are wifi, cellular"
                     ),
                     None => format!(
-                        "unknown key `{key}` under [capture]; legal keys are wifi, cellular, hotspot"
+                        "unknown key `{key}` under [capture]; legal keys are wifi, cellular"
                     ),
                 }
             } else {
@@ -69,13 +54,17 @@ pub fn describe_flux_error(e: &ConfigError) -> String {
         }
         ConfigError::WrongType(detail) => detail.clone(),
         ConfigError::InvalidValue(detail) => detail.clone(),
-        ConfigError::TooManyApps(n) => format!("{n} apps exceed the selection limit"),
+        ConfigError::TooManyApps(n) => format!("{n} UID ranges exceed the kernel selection limit"),
         ConfigError::TooManyBypassV4(n) => format!("{n} IPv4 bypass prefixes exceed the limit"),
         ConfigError::TooManyBypassV6(n) => format!("{n} IPv6 bypass prefixes exceed the limit"),
         ConfigError::DuplicateApp(app) => format!("app `{app}` is listed twice"),
         ConfigError::DuplicateBypass(prefix) => format!("CIDR `{prefix}` is listed twice"),
         ConfigError::DuplicateSsid(_) => "an SSID entry is listed twice".to_string(),
         ConfigError::RemovedTable { detail, .. } => detail.clone(),
+        ConfigError::RemovedKey { detail, .. } => detail.clone(),
+        ConfigError::NoSelectableApps => {
+            "none of the packages listed in [apps] (whitelist) are installed".to_string()
+        }
         ConfigError::Selector(e) => describe_selector_error(e),
         ConfigError::Cidr(e) => describe_cidr_error(e),
         ConfigError::InvalidListPath(path) => {

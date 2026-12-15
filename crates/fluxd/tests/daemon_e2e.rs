@@ -41,6 +41,17 @@ fn main() {
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
 fn main() {
+    // Allow daemon_e2e to simulate a sing-box schema rejection during `check -c`
+    // without touching the shared `tests/common/fake_engine.rs` fixture.
+    let args: Vec<String> = std::env::args().collect();
+    if args.len() == 4 && args[1] == "check" && args[2] == "-c" {
+        if let Ok(text) = std::fs::read_to_string(&args[3]) {
+            if text.contains("fake-check-fail-sentinel") {
+                eprintln!("fake-engine check: simulated sing-box schema rejection");
+                std::process::exit(1);
+            }
+        }
+    }
     fake_engine::maybe_run();
     tests::run_all();
 }
@@ -91,6 +102,10 @@ mod tests {
                 // A host has no Android package database. Without one app
                 // to select there are no selected apps to hold or to proxy.
                 .env("FLUX_TEST_PACKAGES_LIST", self.root.join("packages.list"))
+                // Simulate primary user 0 plus a secondary work/clone user 95
+                // so multi-user bare-package resolution & range subtraction are
+                // exercised end-to-end.
+                .env("FLUX_TEST_USERS", "0,95")
                 .stdin(Stdio::null())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped());
@@ -173,8 +188,10 @@ mod tests {
             scenario_status_and_cold_start(&env, full);
             scenario_second_instance_rejected(&env, daemon.id());
             scenario_disable_enable(&env, full);
-            scenario_held_without_an_engine(&env, full);
+            scenario_decision_1a_bootstrap_direct(&env, full);
             if full {
+                scenario_bootstrap_remote_subscription_and_empty_region(&env);
+                scenario_multi_user_blacklist_and_missing_app_warning(&env);
                 scenario_reload_hot_switch(&env);
                 scenario_engine_crash_backoff(&env);
                 scenario_reactor_crash_recovery(&env, &mut daemon);
@@ -353,11 +370,12 @@ mod tests {
         println!("PASS disable/enable flips the switch file and the engine");
     }
 
-    /// A policy is in force from the moment it has been read, whatever
-    /// becomes of the engine. With a valid `flux.toml` and an engine
-    /// configuration that cannot start, the selected apps are held, and both
-    /// `status` and the manager line say so.
-    fn scenario_held_without_an_engine(env: &Env, full: bool) {
+    /// Decision 1A bootstrap gate: before the data plane enters force for an
+    /// enabled session (`ever_armed == false`), an invalid or unfilled engine
+    /// configuration MUST fail loud and stay `Traffic::Direct` (never bricking
+    /// the device on a fresh or re-enabled broken config). Once repaired, it
+    /// arms and proxies normally.
+    fn scenario_decision_1a_bootstrap_direct(env: &Env, full: bool) {
         let template = env.root.join("config/template.json");
         let good = std::fs::read(&template).expect("template.json");
 
@@ -367,29 +385,55 @@ mod tests {
         let (code, _, stderr) = env.run(&["enable"]);
         assert_eq!(code, 0, "enable persists the switch: {stderr}");
 
-        let held = wait_status(env, Duration::from_secs(10), |response| {
+        let direct = wait_status(env, Duration::from_secs(10), |response| {
             response.last_error.as_deref() == Some("engine_config_invalid")
         });
-        assert_eq!(held.state, State::Inactive);
-        assert!(!held.engine.running);
+        assert_eq!(direct.state, State::Inactive);
+        assert!(!direct.engine.running);
         assert_eq!(
-            held.traffic,
-            Traffic::Held,
-            "a valid policy is in force without an engine"
+            direct.traffic,
+            Traffic::Direct,
+            "Decision 1A: invalid template before first arm must stay Direct"
         );
         let line = wait_prop(env, "[FAILED] engine_config_invalid");
         assert!(
-            line.ends_with("选中的应用已断网"),
-            "the manager line must say the selected apps are offline: {line}"
+            !line.contains("选中的应用已断网"),
+            "Direct bootstrap failure must not claim selected apps are offline: {line}"
         );
         let (_, stdout, _) = env.run(&["status"]);
-        assert!(stdout.contains("traffic:    held"), "{stdout}");
+        assert!(stdout.contains("traffic:    direct"), "{stdout}");
 
-        // Repairing the file is noticed by itself, and the same policy that
-        // held the apps is the one that now proxies them.
+        // P0-2 regression (`docs/spec/failures.md:64`): valid JSONC that fails
+        // `sing-box check -c` before first arm must ALSO stay Direct.
+        std::fs::write(
+            &template,
+            serde_json::json!({
+                "outbounds": [{ "type": "direct", "tag": "fake-check-fail-sentinel" }]
+            })
+            .to_string(),
+        )
+        .expect("write schema-failing template");
+        let check_failed = wait_status(env, Duration::from_secs(10), |response| {
+            response.last_error.as_deref() == Some("engine_check_failed")
+        });
+        assert_eq!(check_failed.state, State::Inactive);
+        assert!(!check_failed.engine.running);
+        assert_eq!(
+            check_failed.traffic,
+            Traffic::Direct,
+            "Decision 1A: cold-start `sing-box check` failure must stay Direct"
+        );
+        let check_line = wait_prop(env, "[FAILED] engine_check_failed");
+        assert!(
+            !check_line.contains("选中的应用已断网"),
+            "Direct check failure must not claim selected apps are offline: {check_line}"
+        );
+
+        // Repairing the file is noticed automatically, passes check -> arms C15
+        // -> spawns the engine.
         std::fs::write(&template, good).expect("repair");
         let repaired = wait_status(env, Duration::from_secs(15), |response| {
-            response.last_error.as_deref() != Some("engine_config_invalid")
+            response.last_error.as_deref() != Some("engine_check_failed")
                 && (!full || response.state == State::Active)
         });
         if full {
@@ -398,7 +442,167 @@ mod tests {
         } else {
             assert_eq!(repaired.traffic, Traffic::Held);
         }
-        println!("PASS a policy in force without an engine holds the selected apps");
+        println!(
+            "PASS Decision 1A: pre-arm invalid JSON & failed `sing-box check` stay Direct and auto-arm on repair"
+        );
+    }
+
+    /// Decision 1A critical edge case + C15 empty-region pruning:
+    /// On a fresh/re-enabled install with an unfilled template and a remote
+    /// subscription URL (no cache yet), the daemon MUST stay Direct while the
+    /// bootstrap subscription fetch runs, then automatically arm & activate
+    /// once fetched — pruning empty regional groups instead of falling back to
+    /// `DIRECT` and surfacing `region_empty:<tag>` as a non-fatal warning.
+    fn scenario_bootstrap_remote_subscription_and_empty_region(env: &Env) {
+        let flux_path = env.root.join("config/flux.toml");
+        let template_path = env.root.join("config/template.json");
+        let prev_flux = std::fs::read(&flux_path).expect("flux.toml");
+        let prev_template = std::fs::read(&template_path).expect("template.json");
+
+        let provider = Provider::new("Tokyo JP");
+        provider
+            .delay
+            .store(1_500, std::sync::atomic::Ordering::SeqCst);
+
+        let (code, _, stderr) = env.run(&["disable"]);
+        assert_eq!(code, 0, "disable: {stderr}");
+
+        std::fs::write(
+            &template_path,
+            serde_json::json!({
+                "outbounds": [
+                    { "type": "direct", "tag": "DIRECT" },
+                    { "type": "selector", "tag": "PROXY", "outbounds": ["HK", "JP"] },
+                    { "type": "selector", "tag": "HK", "outbounds": [] },
+                    { "type": "selector", "tag": "JP", "outbounds": [] }
+                ]
+            })
+            .to_string(),
+        )
+        .expect("write unfilled template");
+        std::fs::write(
+            &flux_path,
+            format!(
+                "[apps]\nmode = 'whitelist'\nlist = ['{SELECTED_PACKAGE}']\n\
+                 [nodes]\nsources = ['{}']\n\
+                 [nodes.fetch]\ninterval = 0\ntimeout = 5\nretries = 0\n",
+                provider.url()
+            ),
+        )
+        .expect("write remote flux.toml");
+
+        let (code, _, stderr) = env.run(&["enable"]);
+        assert_eq!(code, 0, "enable: {stderr}");
+
+        // While the delayed provider responds, the daemon must remain Direct
+        // (not bricked) and have launched the bootstrap fetch.
+        let waiting = wait_status(env, Duration::from_secs(5), |response| {
+            response.last_error.as_deref() == Some("subscription_cache_missing")
+                || response.state == State::Active
+        });
+        if waiting.state != State::Active {
+            assert_eq!(
+                waiting.traffic,
+                Traffic::Direct,
+                "bootstrap fetch with missing cache must stay Direct: {waiting:?}"
+            );
+        }
+
+        let active = wait_status(env, Duration::from_secs(15), |response| {
+            response.state == State::Active && response.engine.running
+        });
+        assert_eq!(active.traffic, Traffic::Proxied);
+        assert!(provider.count() >= 1, "bootstrap fetch must have run");
+        assert!(
+            active
+                .warnings
+                .iter()
+                .any(|w| w.starts_with("region_empty:HK:")),
+            "empty HK region must surface region_empty:HK warning: {:?}",
+            active.warnings
+        );
+        assert_eq!(
+            active.last_error, None,
+            "region_empty is a warning, not an error"
+        );
+        wait_prop(env, "[RUNNING]");
+
+        let eff_path = active
+            .engine
+            .effective_config
+            .as_deref()
+            .expect("effective config path");
+        let eff: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(eff_path).expect("read effective")).unwrap();
+        let outbounds = eff["outbounds"].as_array().expect("outbounds");
+        let proxy = outbounds
+            .iter()
+            .find(|o| o["tag"] == "PROXY")
+            .expect("PROXY group");
+        assert_eq!(
+            proxy["outbounds"],
+            serde_json::json!(["JP"]),
+            "empty HK must be pruned from PROXY instead of becoming DIRECT"
+        );
+        assert!(
+            !outbounds.iter().any(|o| o["tag"] == "HK"),
+            "unreferenced empty HK group must be removed"
+        );
+
+        std::fs::write(&flux_path, prev_flux).expect("restore flux.toml");
+        std::fs::write(&template_path, prev_template).expect("restore template.json");
+        let (code, stdout, stderr) = env.run(&["reload"]);
+        assert_eq!(code, 0, "restore reload: {stdout} {stderr}");
+        println!("PASS Decision 1A bootstrap remote fetch stayed Direct then armed with C15 empty-region pruning");
+    }
+
+    /// Decisions 2A & 4A: multi-user bare package resolution (`FLUX_TEST_USERS=0,95`)
+    /// produces exact subtracted kernel UID ranges across both users, and a
+    /// missing package in blacklist mode emits `app_not_installed:<pkg>` as a
+    /// warning while keeping `[RUNNING]`.
+    fn scenario_multi_user_blacklist_and_missing_app_warning(env: &Env) {
+        let flux_path = env.root.join("config/flux.toml");
+        let prev_flux = std::fs::read(&flux_path).expect("flux.toml");
+
+        // Whitelist with bare package across users 0 and 95 -> 2 UIDs, 2 ranges.
+        let wl = env.status();
+        assert_eq!(wl.policy.selected, 2, "bare pkg covers user 0 and user 95");
+        assert_eq!(
+            wl.policy.uid_ranges, 2,
+            "two single-UID ranges across users 0 and 95"
+        );
+
+        // Blacklist excluding SELECTED_PACKAGE plus a non-existent package.
+        std::fs::write(
+            &flux_path,
+            format!(
+                "[apps]\nmode = 'blacklist'\nlist = ['{SELECTED_PACKAGE}', 'com.example.not_installed']\n\
+                 [log]\nmax_size_mib = 2\nretain = 2\n"
+            ),
+        )
+        .expect("write blacklist flux.toml");
+        let (code, stdout, stderr) = env.run(&["reload"]);
+        assert_eq!(code, 0, "blacklist reload: {stdout} {stderr}");
+
+        let bl = wait_status(env, Duration::from_secs(10), |response| {
+            response.policy.uid_ranges == 4
+        });
+        assert_eq!(bl.state, State::Active);
+        assert_eq!(bl.policy.selected, 19_998, "(10000 - 1) * 2 active users");
+        assert_eq!(bl.last_error, None);
+        assert!(
+            bl.warnings
+                .iter()
+                .any(|w| w.starts_with("app_not_installed:com.example.not_installed")),
+            "missing package in blacklist must warn: {:?}",
+            bl.warnings
+        );
+        wait_prop(env, "[RUNNING]");
+
+        std::fs::write(&flux_path, prev_flux).expect("restore flux.toml");
+        let (code, stdout, stderr) = env.run(&["reload"]);
+        assert_eq!(code, 0, "restore reload: {stdout} {stderr}");
+        println!("PASS multi-user blacklist range subtraction (4 ranges / 19998 UIDs) + missing-app warning");
     }
 
     fn scenario_reload_hot_switch(env: &Env) {
@@ -476,6 +680,11 @@ mod tests {
                 inactive.traffic,
                 Traffic::Held,
                 "a dead engine takes nothing out of force"
+            );
+            let line = wait_prop(env, "[FAILED] engine_exited:signal=9");
+            assert!(
+                line.ends_with("选中的应用已断网"),
+                "runtime C15 failure must say selected apps are offline: {line}"
             );
 
             previous = wait_status(env, Duration::from_secs(10), |response| {
@@ -718,14 +927,11 @@ mod tests {
         let baseline = scheduled();
         // Loopback port zero cannot be a subscription service. No external
         // network or route changes are needed to exercise failed refreshes.
+        // Optional `[nodes.fetch]` lives directly in single-file `flux.toml`.
         std::fs::write(
             &config_path,
-            "[apps]\nmode = 'whitelist'\n[nodes]\nsources = ['http://127.0.0.1:0']\n",
-        )
-        .unwrap();
-        std::fs::write(
-            env.root.join("config/advanced.toml"),
-            "[nodes.fetch]\ninterval = 1\ntimeout = 1\nretries = 0\n",
+            "[apps]\nmode = 'whitelist'\n[nodes]\nsources = ['http://127.0.0.1:0']\n\
+             [nodes.fetch]\ninterval = 1\ntimeout = 1\nretries = 0\n",
         )
         .unwrap();
         let _ = env.run(&["reload"]);
@@ -744,12 +950,8 @@ mod tests {
 
         std::fs::write(
             &config_path,
-            "[apps]\nmode = 'whitelist'\n[nodes]\nsources = ['http://127.0.0.1:0']\n",
-        )
-        .unwrap();
-        std::fs::write(
-            env.root.join("config/advanced.toml"),
-            "[nodes.fetch]\ninterval = 0\ntimeout = 1\nretries = 0\n",
+            "[apps]\nmode = 'whitelist'\n[nodes]\nsources = ['http://127.0.0.1:0']\n\
+             [nodes.fetch]\ninterval = 0\ntimeout = 1\nretries = 0\n",
         )
         .unwrap();
         let _ = env.run(&["reload"]);
@@ -863,11 +1065,9 @@ mod tests {
         let second = Provider::new("duplicate");
         let main_path = env.root.join("config/flux.toml");
         let template_path = env.root.join("config/template.json");
-        let advanced_path = env.root.join("config/advanced.toml");
         let previous = (
             std::fs::read(&main_path).unwrap(),
             std::fs::read(&template_path).unwrap(),
-            std::fs::read(&advanced_path).ok(),
         );
         let configure = |urls: &[String]| {
             let mut sources = vec!["trojan://fixture-only@example.invalid:443#manual".to_string()];
@@ -875,7 +1075,8 @@ mod tests {
             std::fs::write(
                 &main_path,
                 format!(
-                    "[apps]\nmode = 'whitelist'\n[nodes]\nsources = {}\n",
+                    "[apps]\nmode = 'whitelist'\n[nodes]\nsources = {}\n\
+                     [nodes.fetch]\ninterval = 0\ntimeout = 5\nretries = 0\n",
                     serde_json::to_string(&sources).unwrap()
                 ),
             )
@@ -899,11 +1100,6 @@ mod tests {
             }
         };
         std::fs::write(&template_path, r#"{"outbounds":[{"type":"direct","tag":"DIRECT"},{"type":"selector","tag":"AUTO","outbounds":[]}]}"#).unwrap();
-        std::fs::write(
-            &advanced_path,
-            "[nodes.fetch]\ninterval = 0\ntimeout = 5\nretries = 0\n",
-        )
-        .unwrap();
         configure(&[first.url(), second.url()]);
         let _ = env.run(&["reload"]);
         wait(&|| {
@@ -979,10 +1175,6 @@ mod tests {
 
         std::fs::write(&main_path, previous.0).unwrap();
         std::fs::write(&template_path, previous.1).unwrap();
-        match previous.2 {
-            Some(bytes) => std::fs::write(&advanced_path, bytes).unwrap(),
-            None => std::fs::remove_file(&advanced_path).unwrap(),
-        }
         let _ = env.run(&["reload"]);
         println!("PASS source collision recovery, ordered cache reuse, unchanged generation, invalid response and late removal");
     }

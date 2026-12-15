@@ -64,6 +64,11 @@ const PACKAGES_FILE_MASK: u32 = IN_CLOSE_WRITE | IN_ATTRIB | SELF_GONE;
 /// On the parent, while the file is absent: only its arrival matters.
 #[cfg(any(target_os = "linux", target_os = "android"))]
 const PACKAGES_PARENT_MASK: u32 = IN_CREATE | IN_MOVED_TO | SELF_GONE;
+/// On `/data/user_de` and `/data/user`: only top-level user directory creation,
+/// removal or rename matters (subdirectories are not watched, so idle wakeup
+/// rate is zero).
+#[cfg(any(target_os = "linux", target_os = "android"))]
+const USERS_DIR_MASK: u32 = IN_CREATE | IN_DELETE | IN_MOVED_TO | IN_MOVED_FROM | SELF_GONE;
 
 /// One parsed `inotify_event`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -117,12 +122,26 @@ impl PackagesWatch {
 ///
 /// `packages_name` is the file name of the package list, which is what an
 /// event on its parent is compared with.
+#[cfg(test)]
 pub fn classify(
     event: &WatchEvent,
     module_wd: i32,
     config_wd: i32,
     packages: PackagesWatch,
     packages_name: &str,
+) -> Option<WatchAction> {
+    classify_with_users(event, module_wd, config_wd, packages, packages_name, &[])
+}
+
+/// Maps one inotify event onto a [`WatchAction`], including watches on Android
+/// per-user root directories (`/data/user_de`, `/data/user`).
+pub fn classify_with_users(
+    event: &WatchEvent,
+    module_wd: i32,
+    config_wd: i32,
+    packages: PackagesWatch,
+    packages_name: &str,
+    user_wds: &[i32],
 ) -> Option<WatchAction> {
     if event.mask & IN_Q_OVERFLOW != 0 {
         return Some(WatchAction::Overflow);
@@ -136,6 +155,12 @@ pub fn classify(
             return (arrived || event.mask & SELF_GONE != 0).then_some(WatchAction::Policy);
         }
         _ => {}
+    }
+    if user_wds.contains(&event.wd) {
+        if event.mask & SELF_GONE != 0 {
+            return Some(WatchAction::Rebuild);
+        }
+        return crate::packages::parse_user_id(&event.name).map(|_| WatchAction::Policy);
     }
     if event.wd != module_wd && event.wd != config_wd {
         // A watch that has since been replaced. Its last words are not news.
@@ -168,16 +193,26 @@ pub struct WatchSet {
     /// spells it.
     packages_name: String,
     packages: PackagesWatch,
+    user_dirs: Vec<PathBuf>,
+    user_wds: Vec<i32>,
 }
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
 impl WatchSet {
     /// Creates the fd and installs the initial watches.
     pub fn open(layout: &Layout) -> io::Result<Self> {
-        Self::open_with(layout, &crate::packages::path())
+        Self::open_with(
+            layout,
+            &crate::packages::path(),
+            crate::packages::user_dirs(),
+        )
     }
 
-    fn open_with(layout: &Layout, packages_path: &Path) -> io::Result<Self> {
+    fn open_with(
+        layout: &Layout,
+        packages_path: &Path,
+        user_dirs: Vec<PathBuf>,
+    ) -> io::Result<Self> {
         // SAFETY: inotify_init1; the fd is owned immediately.
         let fd = unsafe { libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC) };
         if fd < 0 {
@@ -195,6 +230,8 @@ impl WatchSet {
                 .map(|name| name.to_string_lossy().into_owned())
                 .unwrap_or_default(),
             packages: PackagesWatch::Absent,
+            user_dirs,
+            user_wds: Vec::new(),
         };
         set.rebuild(layout)?;
         Ok(set)
@@ -210,7 +247,27 @@ impl WatchSet {
         self.module_wd = add_watch(self.fd.as_raw_fd(), layout.module_dir(), MODULE_MASK)?;
         self.config_wd = add_watch(self.fd.as_raw_fd(), &layout.config_dir(), CONFIG_MASK)?;
         self.arm_packages();
+        self.arm_user_dirs();
         Ok(())
+    }
+
+    fn arm_user_dirs(&mut self) {
+        let fd = self.fd.as_raw_fd();
+        let mut next = Vec::new();
+        for dir in &self.user_dirs {
+            if let Ok(wd) = add_watch(fd, dir, USERS_DIR_MASK) {
+                if !next.contains(&wd) {
+                    next.push(wd);
+                }
+            }
+        }
+        for old in &self.user_wds {
+            if !next.contains(old) {
+                // SAFETY: removing a watch of this inotify instance; EINVAL is harmless.
+                unsafe { libc::inotify_rm_watch(fd, *old as _) };
+            }
+        }
+        self.user_wds = next;
     }
 
     /// Points the package-list watch at whatever the path leads to now.
@@ -249,14 +306,16 @@ impl WatchSet {
             }
             let mut packages_changed = false;
             for event in parse_inotify(&buf[..n as usize]) {
-                let action = classify(
+                let action = classify_with_users(
                     &event,
                     self.module_wd,
                     self.config_wd,
                     self.packages,
                     &self.packages_name,
+                    &self.user_wds,
                 );
-                packages_changed |= action == Some(WatchAction::Policy);
+                let is_packages_event = self.packages.wd() == Some(event.wd);
+                packages_changed |= is_packages_event && action == Some(WatchAction::Policy);
                 actions.extend(action);
             }
             // Before the caller reads the file: a replacement landing in
@@ -431,6 +490,65 @@ mod tests {
         );
     }
 
+    #[test]
+    fn numeric_user_dir_events_trigger_policy_and_ignore_non_numeric() {
+        assert_eq!(
+            classify_with_users(
+                &event(9, IN_CREATE, "95"),
+                1,
+                2,
+                PackagesWatch::Absent,
+                LIST,
+                &[9]
+            ),
+            Some(WatchAction::Policy)
+        );
+        assert_eq!(
+            classify_with_users(
+                &event(9, IN_DELETE, "10"),
+                1,
+                2,
+                PackagesWatch::Absent,
+                LIST,
+                &[9]
+            ),
+            Some(WatchAction::Policy)
+        );
+        assert_eq!(
+            classify_with_users(
+                &event(9, IN_CREATE, ".tmp"),
+                1,
+                2,
+                PackagesWatch::Absent,
+                LIST,
+                &[9]
+            ),
+            None
+        );
+        assert_eq!(
+            classify_with_users(
+                &event(9, IN_CREATE, "1000"),
+                1,
+                2,
+                PackagesWatch::Absent,
+                LIST,
+                &[9]
+            ),
+            None
+        );
+        assert_eq!(
+            classify_with_users(
+                &event(9, IN_DELETE_SELF, ""),
+                1,
+                2,
+                PackagesWatch::Absent,
+                LIST,
+                &[9]
+            ),
+            Some(WatchAction::Rebuild)
+        );
+    }
+
     #[cfg(any(target_os = "linux", target_os = "android"))]
     mod on_a_real_filesystem {
         use super::super::*;
@@ -441,6 +559,7 @@ mod tests {
             root: PathBuf,
             layout: Layout,
             list: PathBuf,
+            user_de: PathBuf,
         }
 
         impl Fixture {
@@ -451,10 +570,13 @@ mod tests {
                 // A directory Flux does not own, with neighbours in it.
                 let system = root.join("system");
                 fs::create_dir_all(&system).expect("system dir");
+                let user_de = root.join("user_de");
+                fs::create_dir_all(&user_de).expect("user_de dir");
                 let layout = Layout::at(root.join("state"));
                 layout.ensure().expect("layout");
                 Self {
                     list: system.join("packages.list"),
+                    user_de,
                     root,
                     layout,
                 }
@@ -492,7 +614,12 @@ mod tests {
         fn neighbours_of_the_package_list_do_not_wake_the_daemon() {
             let fixture = Fixture::new("neighbours");
             fs::write(&fixture.list, "a 10001\n").expect("seed");
-            let mut set = WatchSet::open_with(&fixture.layout, &fixture.list).expect("inotify");
+            let mut set = WatchSet::open_with(
+                &fixture.layout,
+                &fixture.list,
+                vec![fixture.user_de.clone()],
+            )
+            .expect("inotify");
             assert!(matches!(set.packages(), PackagesWatch::File(_)));
 
             fixture.neighbour_is_written();
@@ -507,7 +634,12 @@ mod tests {
         fn a_replaced_package_list_is_seen_and_followed() {
             let fixture = Fixture::new("replace");
             fs::write(&fixture.list, "a 10001\n").expect("seed");
-            let mut set = WatchSet::open_with(&fixture.layout, &fixture.list).expect("inotify");
+            let mut set = WatchSet::open_with(
+                &fixture.layout,
+                &fixture.list,
+                vec![fixture.user_de.clone()],
+            )
+            .expect("inotify");
             let PackagesWatch::File(first) = set.packages() else {
                 panic!("the file exists and must be watched itself");
             };
@@ -535,7 +667,12 @@ mod tests {
         #[test]
         fn an_absent_package_list_is_awaited_through_its_parent() {
             let fixture = Fixture::new("absent");
-            let mut set = WatchSet::open_with(&fixture.layout, &fixture.list).expect("inotify");
+            let mut set = WatchSet::open_with(
+                &fixture.layout,
+                &fixture.list,
+                vec![fixture.user_de.clone()],
+            )
+            .expect("inotify");
             assert!(matches!(set.packages(), PackagesWatch::Parent(_)));
 
             // A neighbour arriving is not the list arriving.
@@ -554,6 +691,38 @@ mod tests {
             assert!(poll_readable(set.as_raw_fd(), 2_000).is_some());
             assert!(set.drain().expect("drain").contains(&WatchAction::Policy));
             assert!(matches!(set.packages(), PackagesWatch::Parent(_)));
+        }
+
+        #[test]
+        fn user_directory_creation_and_removal_trigger_policy_without_subfile_noise() {
+            let fixture = Fixture::new("users");
+            fs::write(&fixture.list, "a 10001\n").expect("seed");
+            let user0 = fixture.user_de.join("0");
+            fs::create_dir_all(&user0).expect("user 0");
+            let mut set = WatchSet::open_with(
+                &fixture.layout,
+                &fixture.list,
+                vec![fixture.user_de.clone()],
+            )
+            .expect("inotify");
+
+            // Activity inside an existing user dir must never wake the daemon.
+            fs::write(user0.join("pkg.tmp"), b"noise").expect("write inside user 0");
+            assert!(
+                poll_readable(set.as_raw_fd(), 200).is_none(),
+                "writes inside an existing user directory woke the daemon"
+            );
+
+            // Adding a profile (e.g. Dual Apps 95) triggers a policy refresh.
+            let user95 = fixture.user_de.join("95");
+            fs::create_dir(&user95).expect("create user 95");
+            assert!(poll_readable(set.as_raw_fd(), 2_000).is_some());
+            assert!(set.drain().expect("drain").contains(&WatchAction::Policy));
+
+            // Removing it also triggers a policy refresh.
+            fs::remove_dir(&user95).expect("remove user 95");
+            assert!(poll_readable(set.as_raw_fd(), 2_000).is_some());
+            assert!(set.drain().expect("drain").contains(&WatchAction::Policy));
         }
 
         /// Waits for `fd` to become readable. `None` on timeout.
