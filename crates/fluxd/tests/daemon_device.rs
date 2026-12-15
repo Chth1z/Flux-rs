@@ -460,7 +460,7 @@ mod tests {
                 ));
             }
             if Instant::now() >= deadline {
-                let log_tail = fs::read_to_string(daemon.root.join("fluxd.log"))
+                let log_tail = fs::read_to_string(daemon.root.join("run/fluxd.log"))
                     .unwrap_or_default()
                     .lines()
                     .rev()

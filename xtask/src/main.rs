@@ -15,13 +15,10 @@
 //!   resolved official asset, which is never rebuilt.
 
 mod doc_check;
-mod elf;
 mod engine_release;
 mod freeze;
 mod package;
-mod sha256;
 mod util;
-mod zip;
 
 use std::process::{Command, ExitCode};
 

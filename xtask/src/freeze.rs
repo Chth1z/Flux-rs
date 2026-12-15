@@ -122,7 +122,30 @@ pub fn run() -> Result<(), String> {
         source_commit.as_bytes(),
     )?;
 
-    let manifest = toml::Value::Table(toml::Table::from_iter([
+    let manifest = build_manifest(
+        &source_commit,
+        release.freeze_table(),
+        &rustc_verbose,
+        &ndk.revision,
+        &clang.android_version,
+        &actions,
+    );
+    let rendered = toml::to_string_pretty(&manifest)
+        .map_err(|error| format!("serialize freeze manifest: {error}"))?;
+    util::write_bytes(dest.join("manifest.toml").as_path(), rendered.as_bytes())?;
+    println!("freeze: wrote {}", dest.display());
+    Ok(())
+}
+
+fn build_manifest(
+    source_commit: &str,
+    engine: toml::Value,
+    rustc_verbose: &str,
+    ndk_revision: &str,
+    clang_android_version: &str,
+    actions: &BTreeMap<String, String>,
+) -> toml::Value {
+    toml::Value::Table(toml::Table::from_iter([
         ("schema".into(), SCHEMA.into()),
         ("source_commit".into(), source_commit.into()),
         (
@@ -133,7 +156,7 @@ pub fn run() -> Result<(), String> {
                 ("release".into(), "cargo xtask release TAG".into()),
             ])),
         ),
-        ("engine".into(), release.freeze_table()),
+        ("engine".into(), engine),
         (
             "toolchain".into(),
             toml::Value::Table(toml::Table::from_iter([(
@@ -144,24 +167,19 @@ pub fn run() -> Result<(), String> {
         (
             "ndk".into(),
             toml::Value::Table(toml::Table::from_iter([
-                ("revision".into(), ndk.revision.into()),
-                ("path".into(), ndk.path.display().to_string().into()),
+                ("revision".into(), ndk_revision.into()),
+                ("android_api".into(), 31i64.into()),
             ])),
         ),
         (
             "clang".into(),
-            toml::Value::Table(toml::Table::from_iter([
-                ("android".into(), clang.android.into()),
-                ("android_version".into(), clang.android_version.into()),
-            ])),
+            toml::Value::Table(toml::Table::from_iter([(
+                "android_version".into(),
+                clang_android_version.into(),
+            )])),
         ),
-        ("actions".into(), actions_table(&actions)),
-    ]));
-    let rendered = toml::to_string_pretty(&manifest)
-        .map_err(|error| format!("serialize freeze manifest: {error}"))?;
-    util::write_bytes(dest.join("manifest.toml").as_path(), rendered.as_bytes())?;
-    println!("freeze: wrote {}", dest.display());
-    Ok(())
+        ("actions".into(), actions_table(actions)),
+    ]))
 }
 
 pub fn collect_action_pins(root: &Path) -> Result<BTreeMap<String, String>, String> {
@@ -332,7 +350,6 @@ fn probe_ndk() -> Result<Ndk, String> {
 /// The one C compiler a build depends on: the NDK's, as linker and for the
 /// C parts of Rust dependencies. Flux compiles no C of its own.
 struct Clang {
-    android: String,
     android_version: String,
 }
 
@@ -352,10 +369,7 @@ fn probe_clang(ndk: &Path) -> Result<Clang, String> {
         android.to_str().ok_or("android clang path is not UTF-8")?,
         &["--version"],
     )?);
-    Ok(Clang {
-        android: android.display().to_string(),
-        android_version,
-    })
+    Ok(Clang { android_version })
 }
 
 #[cfg(test)]
@@ -402,5 +416,37 @@ mod tests {
         let error = load(&work).unwrap_err();
         assert!(error.contains("cargo xtask freeze"), "{error}");
         std::fs::remove_dir_all(&work).unwrap();
+    }
+
+    #[test]
+    fn manifest_records_versions_without_local_host_paths() {
+        let manifest = build_manifest(
+            "0123456789abcdef0123456789abcdef01234567",
+            toml::Value::Table(toml::Table::new()),
+            "rustc 1.85.0",
+            "27.3.13750724",
+            "Android clang version 18.0.3",
+            &BTreeMap::new(),
+        );
+        let ndk = manifest["ndk"].as_table().unwrap();
+        assert_eq!(
+            ndk.get("revision").and_then(toml::Value::as_str),
+            Some("27.3.13750724")
+        );
+        assert_eq!(
+            ndk.get("android_api").and_then(toml::Value::as_integer),
+            Some(31)
+        );
+        assert!(ndk.get("path").is_none(), "must not leak local NDK path");
+
+        let clang = manifest["clang"].as_table().unwrap();
+        assert_eq!(
+            clang.get("android_version").and_then(toml::Value::as_str),
+            Some("Android clang version 18.0.3")
+        );
+        assert!(
+            clang.get("android").is_none(),
+            "must not leak local clang path"
+        );
     }
 }

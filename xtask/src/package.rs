@@ -20,7 +20,8 @@
 //! state and asserts the two archives hash identically (§17.4 exit
 //! criterion 4).
 
-use crate::{elf, engine_release, freeze, sha256, util, zip};
+use crate::{engine_release, freeze, util};
+use flux_core::{elf, sha256, zip};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 

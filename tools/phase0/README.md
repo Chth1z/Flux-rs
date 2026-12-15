@@ -10,14 +10,15 @@ to check it against a kernel, never to state it.
 | `build-android.sh` | Cross-builds `fluxd` and the two device suites into `scratch/device/` | build host only |
 | `device-suites.sh` | Runs `plane` and `daemon_device` on a device | **yes** — see its header |
 | `device-measure.sh` | Measures the installed daemon: idle wakeups and what causes them, its inotify watches, whom Android charges for proxied bytes, the class of each network's resolvers, what the module switch leaves in the kernel, what a selected flow gets while the engine or the daemon is dead | only its `switch`, `hold` and `orphan` subcommands |
-| `route-admit-prove.c` | The falsification probe that preceded the data plane: every mechanism it relies on, exercised with objects of its own | yes — see its header |
-| `netns/` | Kernel-table experiments that need no device: the floor under a capture route, a forwarded neighbour, replies to an inbound connection. `netns/run.sh` reproduces a results file | **no** — each runs in a network namespace of its own, as root |
-| `tether-forward-observe.sh`, `tether-forward-snap.sh` | Hotspot inventory: is a downstream up, do forwarded packets pass `FORWARD` | **no** |
 
-The harnesses of the two earlier data planes — the TC/veth probes `q1` to
-`q10` and the `LOCAL_OUT` module stages — were deleted with the code they
-measured. They are in `git show 19c526f:tools/phase0/`, and the platform facts
-that still govern the design are distilled in `docs/decisions.md`.
+The harnesses of the earlier data planes and pre-implementation probes — the
+TC/veth probes `q1` to `q10`, the `LOCAL_OUT` module stages, the C
+falsification probe `route-admit-prove.c`, the hotspot inventory scripts
+`tether-forward-*.sh`, and the standalone `netns/` shell/Python scripts — were
+retired once `crates/fluxd/tests/plane.rs` and `daemon_netns.rs` covered those
+invariants directly. They remain in git history alongside `results/`, and the
+platform facts that still govern the design are distilled in
+`docs/decisions.md`.
 
 ## The two device suites
 
@@ -57,11 +58,11 @@ A pass ends with `DEVICE_SUITES_OK` and leaves no rule, route, netdev or BPF
 link of Flux's in the kernel. The script stops a running product daemon first
 and starts it again on every exit path; it never touches the module switch.
 
-On a Linux host the first suite runs in a network namespace of its own and
-touches nothing outside it (`FLUX_PLANE_TEST=netns`, as root). That is the run
-CI does. It proves the logic against a real kernel; it does not prove the 5.15
-verifier, Android's netd or SELinux, which is why the device run is not
-optional (blueprint §15.1).
+On a Linux host both `plane` and `daemon_netns` run in network namespaces of
+their own and touch nothing outside them (`FLUX_PLANE_TEST=netns`, as root).
+That is the run CI does. It proves the logic and the real daemon end-to-end
+against a real kernel; it does not prove the 5.15 verifier, Android's netd or
+SELinux, which is why the device run is not optional (blueprint §15.1).
 
 ## `device-measure.sh`
 

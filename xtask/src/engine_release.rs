@@ -9,7 +9,8 @@ use std::process::Command;
 
 use serde_json::Value;
 
-use crate::{elf, sha256, util};
+use crate::util;
+use flux_core::{elf, sha256};
 
 const API: &str = "https://api.github.com/repos/SagerNet/sing-box";
 

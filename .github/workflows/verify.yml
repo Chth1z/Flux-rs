@@ -61,6 +61,16 @@ jobs:
           sudo env FLUX_PLANE_TEST=netns RUST_BACKTRACE=1 "$bin" | tee plane.log
           grep -qx PLANE_OK plane.log
 
+      - name: Real daemon in a network namespace
+        run: |
+          set -eu
+          bin=$(cargo test -p fluxd --test daemon_netns --no-run --message-format=json \
+            | jq -r 'select(.reason == "compiler-artifact" and .target.name == "daemon_netns") | .executable // empty' \
+            | tail -n 1)
+          test -x "$bin"
+          sudo env FLUX_PLANE_TEST=netns RUST_BACKTRACE=1 "$bin" | tee daemon_netns.log
+          grep -qx DAEMON_NETNS_OK daemon_netns.log
+
       # Mechanical documentation checks (docs/README.md): relative links,
       # spec §N.M cross-references, xtask commands, workflow SHA pins,
       # AGENTS.md budget, and zero retired R09x identifiers in source.
@@ -116,6 +126,7 @@ jobs:
           export PATH="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin:$PATH"
           command -v aarch64-linux-android31-clang
           cargo build --workspace --target aarch64-linux-android
+          cargo clippy -p fluxd --target aarch64-linux-android --all-targets -- -D warnings
 
       # Blueprint §13.4: two
       # clean packaging runs must produce byte-identical archives, with the
