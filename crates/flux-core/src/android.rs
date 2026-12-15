@@ -1,0 +1,861 @@
+//! Pure parsers for Android system diagnostic files and query outputs.
+//!
+//! Zero I/O, zero `unsafe`, zero extra dependencies: every wire constant here
+//! comes directly from AOSP source:
+//!
+//! * `BinaryXmlSerializer.java` / `BinaryXmlPullParser.java` /
+//!   `FastDataInput.java` (`frameworks/libs/modules-utils`) for Android 12+
+//!   ABX (`ABX\0`) serialization of `/data/system/users/0/settings_global.xml`,
+//!   plus a plain-text XML fallback for non-ABX ROMs.
+//! * `SettingsState.java` (`SettingsProvider`) for `<settings>` / `<setting>`
+//!   tag and attribute names (`name`, `value`, `defaultValue`, `valueBase64`,
+//!   `defaultValueBase64`, old-encoding `"null"`).
+//! * `PackageManagerShellCommand.java` / `ResolveInfo.java` / `ServiceInfo.java`
+//!   for `cmd package query-services --user 0 -a android.net.VpnService`
+//!   (`BIND_VPN_SERVICE` advisory detection, blueprint §11.3, §24.3).
+
+use std::collections::BTreeSet;
+
+use crate::admission::UidRange;
+use crate::selector::{compose_uid, PackageIndex};
+
+/// Exact §24.3 warning emitted when Android Private DNS is not `off`.
+pub const PRIVATE_DNS_WARNING: &str = "system private DNS is on; name resolution bypasses Flux";
+
+/// Magic header for Android Binary XML version 0 (`PROTOCOL_MAGIC_VERSION_0`).
+pub const ABX_MAGIC_V0: [u8; 4] = *b"ABX\0";
+
+/// Maximum interned string table size in AOSP `FastDataInput` (`MAX_UNSIGNED_SHORT`).
+const MAX_UNSIGNED_SHORT: usize = 0xFFFF;
+
+/// Android `XmlPullParser` token IDs (lower nibble of ABX event byte).
+const TOKEN_START_DOCUMENT: u8 = 0;
+const TOKEN_END_DOCUMENT: u8 = 1;
+const TOKEN_START_TAG: u8 = 2;
+const TOKEN_END_TAG: u8 = 3;
+const TOKEN_TEXT: u8 = 4;
+const TOKEN_CDSECT: u8 = 5;
+const TOKEN_ENTITY_REF: u8 = 6;
+const TOKEN_IGNORABLE_WHITESPACE: u8 = 7;
+const TOKEN_PROCESSING_INSTRUCTION: u8 = 8;
+const TOKEN_COMMENT: u8 = 9;
+const TOKEN_DOCDECL: u8 = 10;
+const TOKEN_ATTRIBUTE: u8 = 15;
+
+/// Android `BinaryXmlSerializer` data type tags (upper nibble of ABX event byte).
+const TYPE_NULL: u8 = 1 << 4;
+const TYPE_STRING: u8 = 2 << 4;
+const TYPE_STRING_INTERNED: u8 = 3 << 4;
+const TYPE_BYTES_HEX: u8 = 4 << 4;
+const TYPE_BYTES_BASE64: u8 = 5 << 4;
+const TYPE_INT: u8 = 6 << 4;
+const TYPE_INT_HEX: u8 = 7 << 4;
+const TYPE_LONG: u8 = 8 << 4;
+const TYPE_LONG_HEX: u8 = 9 << 4;
+const TYPE_FLOAT: u8 = 10 << 4;
+const TYPE_DOUBLE: u8 = 11 << 4;
+const TYPE_BOOLEAN_TRUE: u8 = 12 << 4;
+const TYPE_BOOLEAN_FALSE: u8 = 13 << 4;
+
+/// System Private DNS state observed from `/data/system/users/0/settings_global.xml`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PrivateDnsMode {
+    /// Explicitly disabled (`private_dns_mode = "off"`).
+    Off,
+    /// Explicitly active (`"opportunistic"`, `"hostname"`, or another non-`"off"` value).
+    Active(String),
+    /// Valid Android `<settings>` document with no explicit `private_dns_mode`
+    /// row; Android 9+ defaults unset Private DNS to `"opportunistic"` (not `off`).
+    DefaultOpportunistic,
+}
+
+impl PrivateDnsMode {
+    /// Whether system Private DNS is explicitly turned off.
+    pub fn is_off(&self) -> bool {
+        matches!(self, Self::Off)
+    }
+
+    /// The §24.3 warning when Private DNS is not `off`.
+    pub fn warning(&self) -> Option<&'static str> {
+        if self.is_off() {
+            None
+        } else {
+            Some(PRIVATE_DNS_WARNING)
+        }
+    }
+}
+
+/// Parses Android's `settings_global.xml` (ABX `ABX\0` or plain UTF-8 XML) and
+/// extracts the effective `private_dns_mode` state without calling Binder
+/// (blueprint §1.3.3 ①, §24.3).
+///
+/// Returns `None` when `bytes` is empty, malformed, truncated, or does not
+/// represent an Android `<settings>` document so callers degrade cleanly to
+/// silence on non-Android hosts or unreadable files.
+pub fn parse_private_dns_mode(bytes: &[u8]) -> Option<PrivateDnsMode> {
+    if bytes.starts_with(&ABX_MAGIC_V0) {
+        parse_abx_private_dns_mode(bytes)
+    } else {
+        parse_text_xml_private_dns_mode(bytes)
+    }
+}
+
+fn classify_setting_value(
+    value: Option<&str>,
+    value_base64: bool,
+    default_value: Option<&str>,
+    default_value_base64: bool,
+) -> PrivateDnsMode {
+    let effective = value
+        .filter(|v| !v.eq_ignore_ascii_case("null"))
+        .or(value_base64.then_some("<base64>"))
+        .or_else(|| default_value.filter(|v| !v.eq_ignore_ascii_case("null")))
+        .or(default_value_base64.then_some("<base64>"));
+
+    match effective {
+        Some(v) if v.trim().eq_ignore_ascii_case("off") => PrivateDnsMode::Off,
+        Some(v) if !v.trim().is_empty() => PrivateDnsMode::Active(v.trim().to_string()),
+        _ => PrivateDnsMode::DefaultOpportunistic,
+    }
+}
+
+#[derive(Default)]
+struct SettingCapture {
+    active: bool,
+    name: Option<String>,
+    value: Option<String>,
+    value_base64: bool,
+    default_value: Option<String>,
+    default_value_base64: bool,
+}
+
+impl SettingCapture {
+    fn reset(&mut self, is_setting: bool) {
+        self.active = is_setting;
+        self.name = None;
+        self.value = None;
+        self.value_base64 = false;
+        self.default_value = None;
+        self.default_value_base64 = false;
+    }
+
+    fn finish(&mut self, found: &mut Option<PrivateDnsMode>) {
+        if self.active && self.name.as_deref() == Some("private_dns_mode") {
+            *found = Some(classify_setting_value(
+                self.value.as_deref(),
+                self.value_base64,
+                self.default_value.as_deref(),
+                self.default_value_base64,
+            ));
+        }
+        self.reset(false);
+    }
+
+    fn record_attr(&mut self, attr_name: &str, attr_value: Option<String>) {
+        if !self.active {
+            return;
+        }
+        match attr_name {
+            "name" => self.name = attr_value,
+            "value" => self.value = attr_value,
+            "valueBase64" => self.value_base64 = attr_value.is_some(),
+            "defaultValue" => self.default_value = attr_value,
+            "defaultValueBase64" => self.default_value_base64 = attr_value.is_some(),
+            _ => {}
+        }
+    }
+}
+
+struct AbxReader<'a> {
+    data: &'a [u8],
+    pos: usize,
+    interned: Vec<String>,
+}
+
+impl<'a> AbxReader<'a> {
+    fn new(data: &'a [u8]) -> Self {
+        Self {
+            data,
+            pos: ABX_MAGIC_V0.len(),
+            interned: Vec::new(),
+        }
+    }
+
+    fn remaining(&self) -> usize {
+        self.data.len().saturating_sub(self.pos)
+    }
+
+    fn read_u8(&mut self) -> Option<u8> {
+        let byte = *self.data.get(self.pos)?;
+        self.pos += 1;
+        Some(byte)
+    }
+
+    fn read_u16_be(&mut self) -> Option<u16> {
+        let slice = self.data.get(self.pos..self.pos + 2)?;
+        self.pos += 2;
+        Some(u16::from_be_bytes([slice[0], slice[1]]))
+    }
+
+    fn skip(&mut self, len: usize) -> Option<()> {
+        let end = self.pos.checked_add(len)?;
+        if end > self.data.len() {
+            return None;
+        }
+        self.pos = end;
+        Some(())
+    }
+
+    fn read_utf(&mut self) -> Option<String> {
+        let len = usize::from(self.read_u16_be()?);
+        let end = self.pos.checked_add(len)?;
+        let raw = self.data.get(self.pos..end)?;
+        self.pos = end;
+        Some(decode_modified_utf8(raw))
+    }
+
+    fn read_interned_utf(&mut self) -> Option<String> {
+        let index = usize::from(self.read_u16_be()?);
+        if index == MAX_UNSIGNED_SHORT {
+            let s = self.read_utf()?;
+            if self.interned.len() < MAX_UNSIGNED_SHORT {
+                self.interned.push(s.clone());
+            }
+            Some(s)
+        } else {
+            self.interned.get(index).cloned()
+        }
+    }
+}
+
+/// Decodes Java Modified UTF-8 (`FastDataInput.readUTF`) without ever failing
+/// on unrelated settings containing NUL (`0xC0 0x80`) or CESU-8 surrogates.
+fn decode_modified_utf8(raw: &[u8]) -> String {
+    if !raw.windows(2).any(|w| w == [0xC0, 0x80]) {
+        if let Ok(s) = std::str::from_utf8(raw) {
+            return s.to_string();
+        }
+    }
+    let mut normalized = Vec::with_capacity(raw.len());
+    let mut i = 0;
+    while i < raw.len() {
+        if i + 1 < raw.len() && raw[i] == 0xC0 && raw[i + 1] == 0x80 {
+            normalized.push(0);
+            i += 2;
+        } else {
+            normalized.push(raw[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&normalized).into_owned()
+}
+
+fn parse_abx_private_dns_mode(bytes: &[u8]) -> Option<PrivateDnsMode> {
+    let mut reader = AbxReader::new(bytes);
+    let mut saw_settings_root = false;
+    let mut depth: usize = 0;
+    let mut found: Option<PrivateDnsMode> = None;
+    let mut current = SettingCapture::default();
+
+    while reader.remaining() > 0 {
+        let event = reader.read_u8()?;
+        let token = event & 0x0f;
+        let dtype = event & 0xf0;
+
+        match token {
+            TOKEN_START_DOCUMENT => {
+                current.finish(&mut found);
+            }
+            TOKEN_END_DOCUMENT => {
+                current.finish(&mut found);
+                break;
+            }
+            TOKEN_START_TAG => {
+                current.finish(&mut found);
+                let tag = match dtype {
+                    TYPE_STRING_INTERNED => reader.read_interned_utf()?,
+                    TYPE_STRING => reader.read_utf()?,
+                    _ => return None,
+                };
+                depth = depth.checked_add(1)?;
+                if tag == "settings" {
+                    saw_settings_root = true;
+                }
+                current.reset(tag == "setting");
+            }
+            TOKEN_END_TAG => {
+                current.finish(&mut found);
+                let _tag = match dtype {
+                    TYPE_STRING_INTERNED => reader.read_interned_utf()?,
+                    TYPE_STRING => reader.read_utf()?,
+                    _ => return None,
+                };
+                depth = depth.checked_sub(1)?;
+            }
+            TOKEN_ATTRIBUTE => {
+                let attr_name = reader.read_interned_utf()?;
+                let attr_val = match dtype {
+                    TYPE_NULL => None,
+                    TYPE_BOOLEAN_TRUE => Some("true".to_string()),
+                    TYPE_BOOLEAN_FALSE => Some("false".to_string()),
+                    TYPE_STRING => Some(reader.read_utf()?),
+                    TYPE_STRING_INTERNED => Some(reader.read_interned_utf()?),
+                    TYPE_BYTES_HEX | TYPE_BYTES_BASE64 => {
+                        let len = usize::from(reader.read_u16_be()?);
+                        reader.skip(len)?;
+                        Some(String::new())
+                    }
+                    TYPE_INT | TYPE_INT_HEX | TYPE_FLOAT => {
+                        reader.skip(4)?;
+                        None
+                    }
+                    TYPE_LONG | TYPE_LONG_HEX | TYPE_DOUBLE => {
+                        reader.skip(8)?;
+                        None
+                    }
+                    _ => return None,
+                };
+                current.record_attr(&attr_name, attr_val);
+            }
+            TOKEN_TEXT
+            | TOKEN_CDSECT
+            | TOKEN_ENTITY_REF
+            | TOKEN_IGNORABLE_WHITESPACE
+            | TOKEN_PROCESSING_INSTRUCTION
+            | TOKEN_COMMENT
+            | TOKEN_DOCDECL => {
+                current.finish(&mut found);
+                match dtype {
+                    TYPE_NULL => {}
+                    TYPE_STRING => {
+                        let _ = reader.read_utf()?;
+                    }
+                    TYPE_STRING_INTERNED => {
+                        let _ = reader.read_interned_utf()?;
+                    }
+                    _ => return None,
+                }
+            }
+            _ => return None,
+        }
+    }
+
+    current.finish(&mut found);
+    if !saw_settings_root || depth != 0 {
+        return None;
+    }
+    Some(found.unwrap_or(PrivateDnsMode::DefaultOpportunistic))
+}
+
+fn parse_text_xml_private_dns_mode(bytes: &[u8]) -> Option<PrivateDnsMode> {
+    let text = std::str::from_utf8(bytes).ok()?;
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let trimmed = text.trim_start();
+    if !trimmed.starts_with('<') {
+        return None;
+    }
+
+    let mut saw_settings_root = false;
+    let mut closed_settings_root = false;
+    let mut found: Option<PrivateDnsMode> = None;
+    let mut rest = trimmed;
+
+    while let Some(open) = rest.find('<') {
+        rest = &rest[open + 1..];
+        if let Some(after_comment) = rest.strip_prefix("!--") {
+            let end = after_comment.find("-->")?;
+            rest = &after_comment[end + 3..];
+            continue;
+        }
+        if let Some(after_pi) = rest.strip_prefix('?') {
+            let end = after_pi.find("?>")?;
+            rest = &after_pi[end + 2..];
+            continue;
+        }
+        if let Some(after_cdata) = rest.strip_prefix("![CDATA[") {
+            let end = after_cdata.find("]]>")?;
+            rest = &after_cdata[end + 3..];
+            continue;
+        }
+        if let Some(after_close) = rest.strip_prefix('/') {
+            let end = after_close.find('>')?;
+            if after_close[..end].trim() == "settings" {
+                closed_settings_root = true;
+            }
+            rest = &after_close[end + 1..];
+            continue;
+        }
+        if rest.starts_with('!') {
+            let end = rest.find('>')?;
+            rest = &rest[end + 1..];
+            continue;
+        }
+
+        let (tag_body, after_tag) = split_xml_tag(rest)?;
+        rest = after_tag;
+
+        let tag_body = tag_body.trim();
+        let self_closing = tag_body.ends_with('/');
+        let tag_body = tag_body.strip_suffix('/').unwrap_or(tag_body).trim_end();
+        let (tag_name, attrs) = match tag_body.find(|c: char| c.is_ascii_whitespace()) {
+            Some(idx) => (&tag_body[..idx], &tag_body[idx..]),
+            None => (tag_body, ""),
+        };
+
+        if tag_name == "settings" {
+            saw_settings_root = true;
+            if self_closing {
+                closed_settings_root = true;
+            }
+        } else if tag_name == "setting" {
+            let mut capture = SettingCapture::default();
+            capture.reset(true);
+            parse_xml_attributes(attrs, &mut capture)?;
+            capture.finish(&mut found);
+        }
+    }
+
+    if !saw_settings_root || !closed_settings_root {
+        return None;
+    }
+    Some(found.unwrap_or(PrivateDnsMode::DefaultOpportunistic))
+}
+
+fn split_xml_tag(input: &str) -> Option<(&str, &str)> {
+    let mut quote: Option<u8> = None;
+    for (idx, byte) in input.bytes().enumerate() {
+        match quote {
+            Some(q) if byte == q => quote = None,
+            Some(_) => {}
+            None if byte == b'"' || byte == b'\'' => quote = Some(byte),
+            None if byte == b'>' => return Some((&input[..idx], &input[idx + 1..])),
+            None => {}
+        }
+    }
+    None
+}
+
+fn parse_xml_attributes(mut input: &str, capture: &mut SettingCapture) -> Option<()> {
+    loop {
+        input = input.trim_start();
+        if input.is_empty() {
+            return Some(());
+        }
+        let eq = input.find('=')?;
+        let name = input[..eq].trim();
+        let after_eq = input[eq + 1..].trim_start();
+        let quote = after_eq.as_bytes().first().copied()?;
+        if quote != b'"' && quote != b'\'' {
+            return None;
+        }
+        let value_rest = &after_eq[1..];
+        let end_quote = value_rest.find(quote as char)?;
+        let raw_val = &value_rest[..end_quote];
+        capture.record_attr(name, Some(unescape_xml(raw_val)));
+        input = &value_rest[end_quote + 1..];
+    }
+}
+
+fn unescape_xml(raw: &str) -> String {
+    if !raw.contains('&') {
+        return raw.to_string();
+    }
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while let Some(amp) = rest.find('&') {
+        out.push_str(&rest[..amp]);
+        rest = &rest[amp + 1..];
+        if let Some(semi) = rest.find(';') {
+            match &rest[..semi] {
+                "amp" => out.push('&'),
+                "lt" => out.push('<'),
+                "gt" => out.push('>'),
+                "quot" => out.push('"'),
+                "apos" => out.push('\''),
+                other => {
+                    out.push('&');
+                    out.push_str(other);
+                    out.push(';');
+                }
+            }
+            rest = &rest[semi + 1..];
+        } else {
+            out.push('&');
+            break;
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Parses the verbose output of `cmd package query-services --user 0 -a
+/// android.net.VpnService` (AOSP `PackageManagerShellCommand.java` +
+/// `ResolveInfo.dump` + `ServiceInfo.dump`), returning the set of package names
+/// that declare a service guarded by `android.permission.BIND_VPN_SERVICE`.
+pub fn parse_vpn_service_packages(output: &str) -> BTreeSet<String> {
+    let mut packages = BTreeSet::new();
+    let mut in_service = false;
+    let mut in_app_info = false;
+    let mut service_pkg: Option<&str> = None;
+    let mut has_bind_vpn = false;
+
+    let flush = |packages: &mut BTreeSet<String>, pkg: &mut Option<&str>, has_perm: &mut bool| {
+        if *has_perm {
+            if let Some(name) = pkg.take() {
+                if !name.is_empty() {
+                    packages.insert(name.to_string());
+                }
+            }
+        }
+        *pkg = None;
+        *has_perm = false;
+    };
+
+    for line in output.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("Service #") && trimmed.ends_with(':') {
+            flush(&mut packages, &mut service_pkg, &mut has_bind_vpn);
+            in_service = true;
+            in_app_info = false;
+            continue;
+        }
+        if !in_service {
+            continue;
+        }
+        if trimmed == "ApplicationInfo:" {
+            in_app_info = true;
+            continue;
+        }
+        if !in_app_info {
+            if let Some(pkg) = trimmed.strip_prefix("packageName=") {
+                if service_pkg.is_none() {
+                    let pkg = pkg.trim();
+                    if !pkg.is_empty() {
+                        service_pkg = Some(pkg);
+                    }
+                }
+            } else if trimmed == "permission=android.permission.BIND_VPN_SERVICE" {
+                has_bind_vpn = true;
+            }
+        }
+    }
+    flush(&mut packages, &mut service_pkg, &mut has_bind_vpn);
+    packages
+}
+
+/// Emits §24.3 warnings for every `(user_id, package)` declaring
+/// `BIND_VPN_SERVICE` whose resolved kernel UID is currently selected by
+/// `ranges`.
+pub fn vpn_provider_warnings(
+    ranges: &[UidRange],
+    packages: &PackageIndex,
+    vpn_services: &BTreeSet<(u32, String)>,
+) -> Vec<String> {
+    let mut warnings = Vec::new();
+    for (user_id, pkg) in vpn_services {
+        let Some(app_id) = packages.app_id(pkg) else {
+            continue;
+        };
+        let Ok(uid) = compose_uid(*user_id, app_id) else {
+            continue;
+        };
+        if ranges.iter().any(|range| range.contains(uid)) {
+            warnings.push(format!(
+                "{user_id}:{pkg} declares BIND_VPN_SERVICE; its outer socket will be captured"
+            ));
+        }
+    }
+    warnings
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Minimal ABX v0 encoder matching AOSP `BinaryXmlSerializer` for tests.
+    struct AbxBuilder {
+        buf: Vec<u8>,
+        interned: Vec<String>,
+    }
+
+    impl AbxBuilder {
+        fn new() -> Self {
+            let mut buf = Vec::new();
+            buf.extend_from_slice(&ABX_MAGIC_V0);
+            buf.push(TOKEN_START_DOCUMENT | TYPE_NULL);
+            Self {
+                buf,
+                interned: Vec::new(),
+            }
+        }
+
+        fn write_utf(&mut self, s: &str) {
+            let bytes = s.as_bytes();
+            self.buf
+                .extend_from_slice(&(bytes.len() as u16).to_be_bytes());
+            self.buf.extend_from_slice(bytes);
+        }
+
+        fn write_interned(&mut self, s: &str) {
+            if let Some(pos) = self.interned.iter().position(|x| x == s) {
+                self.buf.extend_from_slice(&(pos as u16).to_be_bytes());
+            } else {
+                self.buf
+                    .extend_from_slice(&(MAX_UNSIGNED_SHORT as u16).to_be_bytes());
+                self.write_utf(s);
+                self.interned.push(s.to_string());
+            }
+        }
+
+        fn start_tag(&mut self, name: &str) {
+            self.buf.push(TOKEN_START_TAG | TYPE_STRING_INTERNED);
+            self.write_interned(name);
+        }
+
+        fn end_tag(&mut self, name: &str) {
+            self.buf.push(TOKEN_END_TAG | TYPE_STRING_INTERNED);
+            self.write_interned(name);
+        }
+
+        fn attr_str(&mut self, name: &str, value: &str) {
+            self.buf.push(TOKEN_ATTRIBUTE | TYPE_STRING);
+            self.write_interned(name);
+            self.write_utf(value);
+        }
+
+        fn attr_interned(&mut self, name: &str, value: &str) {
+            self.buf.push(TOKEN_ATTRIBUTE | TYPE_STRING_INTERNED);
+            self.write_interned(name);
+            self.write_interned(value);
+        }
+
+        fn attr_bool(&mut self, name: &str, value: bool) {
+            self.buf.push(
+                TOKEN_ATTRIBUTE
+                    | if value {
+                        TYPE_BOOLEAN_TRUE
+                    } else {
+                        TYPE_BOOLEAN_FALSE
+                    },
+            );
+            self.write_interned(name);
+        }
+
+        fn attr_int(&mut self, name: &str, value: i32) {
+            self.buf.push(TOKEN_ATTRIBUTE | TYPE_INT);
+            self.write_interned(name);
+            self.buf.extend_from_slice(&value.to_be_bytes());
+        }
+
+        fn attr_long(&mut self, name: &str, value: i64) {
+            self.buf.push(TOKEN_ATTRIBUTE | TYPE_LONG);
+            self.write_interned(name);
+            self.buf.extend_from_slice(&value.to_be_bytes());
+        }
+
+        fn attr_bytes(&mut self, name: &str, bytes: &[u8]) {
+            self.buf.push(TOKEN_ATTRIBUTE | TYPE_BYTES_HEX);
+            self.write_interned(name);
+            self.buf
+                .extend_from_slice(&(bytes.len() as u16).to_be_bytes());
+            self.buf.extend_from_slice(bytes);
+        }
+
+        fn finish(mut self) -> Vec<u8> {
+            self.buf.push(TOKEN_END_DOCUMENT | TYPE_NULL);
+            self.buf
+        }
+    }
+
+    #[test]
+    fn abx_parser_reads_off_opportunistic_hostname_and_skips_typed_attrs() {
+        let make = |mode: Option<&str>| {
+            let mut b = AbxBuilder::new();
+            b.start_tag("settings");
+            b.attr_int("version", 232);
+            b.start_tag("setting");
+            b.attr_str("id", "1");
+            b.attr_str("name", "adb_enabled");
+            b.attr_str("value", "1");
+            b.attr_long("ts", 123456789);
+            b.attr_bytes("sig", &[0xde, 0xad, 0xbe, 0xef]);
+            b.attr_bool("defaultSysSet", true);
+            b.end_tag("setting");
+            if let Some(m) = mode {
+                b.start_tag("setting");
+                b.attr_str("id", "2");
+                b.attr_str("name", "private_dns_mode");
+                b.attr_str("value", m);
+                b.attr_interned("package", "android");
+                b.attr_bool("defaultSysSet", false);
+                b.end_tag("setting");
+            }
+            b.end_tag("settings");
+            b.finish()
+        };
+
+        let off = parse_private_dns_mode(&make(Some("off"))).unwrap();
+        assert_eq!(off, PrivateDnsMode::Off);
+        assert_eq!(off.warning(), None);
+
+        let opp = parse_private_dns_mode(&make(Some("opportunistic"))).unwrap();
+        assert_eq!(opp, PrivateDnsMode::Active("opportunistic".to_string()));
+        assert_eq!(opp.warning(), Some(PRIVATE_DNS_WARNING));
+
+        let host = parse_private_dns_mode(&make(Some("hostname"))).unwrap();
+        assert_eq!(host, PrivateDnsMode::Active("hostname".to_string()));
+        assert_eq!(host.warning(), Some(PRIVATE_DNS_WARNING));
+
+        let unset = parse_private_dns_mode(&make(None)).unwrap();
+        assert_eq!(unset, PrivateDnsMode::DefaultOpportunistic);
+        assert_eq!(unset.warning(), Some(PRIVATE_DNS_WARNING));
+    }
+
+    #[test]
+    fn abx_parser_rejects_truncated_corrupt_and_non_settings_documents() {
+        assert_eq!(parse_private_dns_mode(b""), None);
+        assert_eq!(parse_private_dns_mode(b"ABX\0\xff"), None);
+
+        let mut non_settings = AbxBuilder::new();
+        non_settings.start_tag("packages");
+        non_settings.end_tag("packages");
+        assert_eq!(parse_private_dns_mode(&non_settings.finish()), None);
+
+        let mut valid = AbxBuilder::new();
+        valid.start_tag("settings");
+        valid.start_tag("setting");
+        valid.attr_str("name", "private_dns_mode");
+        valid.attr_str("value", "off");
+        valid.end_tag("setting");
+        valid.end_tag("settings");
+        let full = valid.finish();
+        // Truncate inside the string payload.
+        assert_eq!(parse_private_dns_mode(&full[..full.len() - 7]), None);
+    }
+
+    #[test]
+    fn abx_parser_tolerates_modified_utf8_nul_in_unrelated_settings() {
+        let mut b = AbxBuilder::new();
+        b.start_tag("settings");
+        b.start_tag("setting");
+        b.attr_str("name", "weird_oem_key");
+        // Write raw Modified UTF-8 NUL (0xC0 0x80) inside value.
+        b.buf.push(TOKEN_ATTRIBUTE | TYPE_STRING);
+        b.write_interned("value");
+        b.buf.extend_from_slice(&4u16.to_be_bytes());
+        b.buf.extend_from_slice(&[b'a', 0xC0, 0x80, b'b']);
+        b.end_tag("setting");
+        b.start_tag("setting");
+        b.attr_str("name", "private_dns_mode");
+        b.attr_str("value", "off");
+        b.end_tag("setting");
+        b.end_tag("settings");
+        assert_eq!(
+            parse_private_dns_mode(&b.finish()),
+            Some(PrivateDnsMode::Off)
+        );
+    }
+
+    #[test]
+    fn text_xml_parser_handles_plain_android_settings_and_fallbacks() {
+        let xml_off = br#"<?xml version='1.0' encoding='UTF-8' standalone='yes' ?>
+<!-- comment with <setting name="private_dns_mode" value="hostname" /> -->
+<settings version="200">
+  <setting id="1" name="adb_enabled" value="1" />
+  <setting id="2" name="private_dns_mode" value="off" defaultValue="opportunistic" />
+</settings>"#;
+        assert_eq!(parse_private_dns_mode(xml_off), Some(PrivateDnsMode::Off));
+
+        let xml_default_off = br#"<settings version="200">
+  <setting id="2" name="private_dns_mode" value="null" defaultValue="off" />
+</settings>"#;
+        assert_eq!(
+            parse_private_dns_mode(xml_default_off),
+            Some(PrivateDnsMode::Off)
+        );
+
+        let xml_hostname = br#"<settings version="200">
+  <setting id="2" name="private_dns_mode" value="hostname" />
+</settings>"#;
+        assert_eq!(
+            parse_private_dns_mode(xml_hostname),
+            Some(PrivateDnsMode::Active("hostname".to_string()))
+        );
+
+        let xml_absent =
+            br#"<settings version="200"><setting name="adb_enabled" value="1"/></settings>"#;
+        assert_eq!(
+            parse_private_dns_mode(xml_absent),
+            Some(PrivateDnsMode::DefaultOpportunistic)
+        );
+
+        assert_eq!(parse_private_dns_mode(b"not xml at all"), None);
+        assert_eq!(parse_private_dns_mode(b"<packages></packages>"), None);
+    }
+
+    #[test]
+    fn parse_vpn_service_packages_requires_bind_vpn_service_permission() {
+        let output = r#"3 services found:
+  Service #0:
+    priority=0 preferredOrder=0 match=0x108000 specificIndex=-1 isDefault=false
+    ServiceInfo:
+      name=com.wireguard.android.backend.GoBackend$VpnService
+      packageName=com.wireguard.android
+      enabled=true exported=true directBootAware=false
+      permission=android.permission.BIND_VPN_SERVICE
+      flags=0x0
+      ApplicationInfo:
+        packageName=com.wireguard.android
+  Service #1:
+    priority=0 preferredOrder=0 match=0x108000 specificIndex=-1 isDefault=false
+    ServiceInfo:
+      name=com.example.spoof.NotAVpnService
+      packageName=com.example.spoof
+      permission=null
+      flags=0x0
+      ApplicationInfo:
+        packageName=com.example.spoof
+  Service #2:
+    ServiceInfo:
+      name=io.nekohasekai.sfa.bg.VPNService
+      packageName=io.nekohasekai.sfa
+      permission=android.permission.BIND_VPN_SERVICE
+      flags=0x0
+"#;
+        let pkgs = parse_vpn_service_packages(output);
+        assert_eq!(
+            pkgs,
+            BTreeSet::from([
+                "com.wireguard.android".to_string(),
+                "io.nekohasekai.sfa".to_string(),
+            ])
+        );
+        assert!(parse_vpn_service_packages("No services found\n").is_empty());
+        assert!(parse_vpn_service_packages("").is_empty());
+    }
+
+    #[test]
+    fn vpn_provider_warnings_cover_only_selected_user_packages() {
+        let index = PackageIndex::parse(
+            "com.wireguard.android 10200 0 /data/user/0/com.wireguard.android default 0\n\
+             io.nekohasekai.sfa 10201 0 /data/user/0/io.nekohasekai.sfa default 0\n\
+             com.example.browser 10202 0 /data/user/0/com.example.browser default 0\n",
+        );
+        // Select user 0 WireGuard (10200) and user 95 SFA (9510201), but not user 0 SFA (10201).
+        let ranges = vec![UidRange::single(10_200), UidRange::single(9_510_201)];
+        let vpn_services = BTreeSet::from([
+            (0, "com.wireguard.android".to_string()),
+            (0, "io.nekohasekai.sfa".to_string()),
+            (95, "io.nekohasekai.sfa".to_string()),
+            (0, "com.uninstalled.vpn".to_string()),
+        ]);
+        let warnings = vpn_provider_warnings(&ranges, &index, &vpn_services);
+        assert_eq!(
+            warnings,
+            vec![
+                "0:com.wireguard.android declares BIND_VPN_SERVICE; its outer socket will be captured",
+                "95:io.nekohasekai.sfa declares BIND_VPN_SERVICE; its outer socket will be captured",
+            ]
+        );
+    }
+}

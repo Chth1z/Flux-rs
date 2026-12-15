@@ -19,6 +19,14 @@ use flux_core::selector::USER_ID_MAX;
 /// Source of truth for package-to-UID mapping.
 pub const PACKAGES_LIST_PATH: &str = "/data/system/packages.list";
 
+/// Android Global settings store (ABX on Android 12+, XML on older ROMs),
+/// read directly without Binder for §1.3.3 ① / §24.3 Private DNS detection.
+pub const SETTINGS_GLOBAL_PATH: &str = "/data/system/users/0/settings_global.xml";
+
+/// Cap on `settings_global.xml` reads so a corrupted file cannot allocate
+/// without bound.
+pub const MAX_SETTINGS_GLOBAL_BYTES: usize = 4 * 1024 * 1024;
+
 /// Device-encrypted per-user storage roots scanned for active Android user IDs
 /// without calling Binder (Decision 4A).
 pub const USER_DE_DIR: &str = "/data/user_de";
@@ -131,6 +139,213 @@ pub fn read() -> io::Result<String> {
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "packages.list is not UTF-8"))
 }
 
+/// Where Android's global settings XML/ABX file is read from.
+pub fn settings_global_path() -> PathBuf {
+    if cfg!(debug_assertions) {
+        if let Some(path) = std::env::var_os("FLUX_TEST_SETTINGS_GLOBAL") {
+            return PathBuf::from(path);
+        }
+    }
+    PathBuf::from(SETTINGS_GLOBAL_PATH)
+}
+
+/// Best-effort, Binder-free Private DNS check (blueprint §1.3.3 ①, §24.3).
+///
+/// Returns the §24.3 warning when `/data/system/users/0/settings_global.xml`
+/// parses as a valid Android `<settings>` document and `private_dns_mode` is
+/// not `off`. Degrades silently to `None` when the file is absent, unreadable,
+/// oversize, or malformed (e.g. on Linux development hosts or unprivileged
+/// `fluxd check`).
+pub fn private_dns_warning() -> Option<String> {
+    private_dns_warning_from(&settings_global_path())
+}
+
+pub(crate) fn private_dns_warning_from(path: &Path) -> Option<String> {
+    let file = std::fs::File::open(path).ok()?;
+    let mut bytes = Vec::new();
+    file.take((MAX_SETTINGS_GLOBAL_BYTES + 1) as u64)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() > MAX_SETTINGS_GLOBAL_BYTES {
+        return None;
+    }
+    flux_core::android::parse_private_dns_mode(&bytes)
+        .and_then(|mode| mode.warning())
+        .map(str::to_string)
+}
+
+/// Whether `package` has a per-user data directory under `user_id` without
+/// invoking Binder. User `0` is always treated as present for packages already
+/// returned by `cmd package query-services --user 0`.
+pub fn user_package_present(user_id: u32, package: &str) -> bool {
+    if user_id == 0 {
+        return true;
+    }
+    if cfg!(debug_assertions)
+        && std::env::var_os("FLUX_TEST_USERS").is_some()
+        && std::env::var_os("FLUX_TEST_USERS_DIR").is_none()
+    {
+        return true;
+    }
+    user_dirs()
+        .iter()
+        .any(|root| root.join(user_id.to_string()).join(package).exists())
+}
+
+/// Hard deadline for the single advisory `cmd package` query in `fluxd check`
+/// (blueprint §11.3: best-effort, never blocks or fails a gate).
+#[cfg(any(target_os = "linux", target_os = "android"))]
+const VPN_QUERY_DEADLINE: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Maximum stdout captured from the advisory `cmd package` query.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+const MAX_VPN_QUERY_BYTES: usize = 512 * 1024;
+
+/// Best-effort advisory query for installed packages declaring a service with
+/// `android.permission.BIND_VPN_SERVICE` (blueprint §11.3, §24.3).
+///
+/// CLI `fluxd check` only — the daemon reactor never calls this. Runs at most
+/// one bounded `cmd package` subprocess and degrades silently to an empty set
+/// on any spawn error, non-zero exit, or timeout.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub fn query_vpn_service_packages() -> BTreeSet<String> {
+    if cfg!(debug_assertions) {
+        if let Some(cmd) = std::env::var_os("FLUX_TEST_CMD_PACKAGE") {
+            let cmd_str = cmd.to_string_lossy();
+            return query_vpn_service_packages_with(
+                &cmd_str,
+                &[
+                    "query-services",
+                    "--user",
+                    "0",
+                    "-a",
+                    "android.net.VpnService",
+                ],
+                VPN_QUERY_DEADLINE,
+            );
+        }
+    }
+    query_vpn_service_packages_with(
+        "cmd",
+        &[
+            "package",
+            "query-services",
+            "--user",
+            "0",
+            "-a",
+            "android.net.VpnService",
+        ],
+        VPN_QUERY_DEADLINE,
+    )
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub(crate) fn query_vpn_service_packages_with(
+    program: &str,
+    args: &[&str],
+    deadline: std::time::Duration,
+) -> BTreeSet<String> {
+    use std::os::unix::io::AsRawFd;
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    let Ok(mut child) = Command::new(program)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+    else {
+        return BTreeSet::new();
+    };
+    let Some(mut stdout) = child.stdout.take() else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return BTreeSet::new();
+    };
+
+    // SAFETY: fcntl F_GETFL/F_SETFL on the pipe fd owned by `stdout`.
+    unsafe {
+        let fd = stdout.as_raw_fd();
+        let flags = libc::fcntl(fd, libc::F_GETFL);
+        if flags >= 0 {
+            libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
+        }
+    }
+
+    let mut out = Vec::new();
+    let mut buf = [0u8; 4096];
+    let mut eof = false;
+    let until = Instant::now() + deadline;
+
+    let status = loop {
+        if !eof {
+            loop {
+                match stdout.read(&mut buf) {
+                    Ok(0) => {
+                        eof = true;
+                        break;
+                    }
+                    Ok(n) => {
+                        let room = MAX_VPN_QUERY_BYTES.saturating_sub(out.len());
+                        if room > 0 {
+                            out.extend_from_slice(&buf[..n.min(room)]);
+                        }
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(_) => {
+                        eof = true;
+                        break;
+                    }
+                }
+            }
+        }
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                if !eof {
+                    loop {
+                        match stdout.read(&mut buf) {
+                            Ok(0) => break,
+                            Ok(n) => {
+                                let room = MAX_VPN_QUERY_BYTES.saturating_sub(out.len());
+                                if room > 0 {
+                                    out.extend_from_slice(&buf[..n.min(room)]);
+                                }
+                            }
+                            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                            Err(_) => break,
+                        }
+                    }
+                }
+                break Some(status);
+            }
+            Ok(None) => {
+                if Instant::now() >= until {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break None;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+        }
+    };
+
+    let Some(status) = status else {
+        return BTreeSet::new();
+    };
+    if !status.success() {
+        return BTreeSet::new();
+    }
+    let text = String::from_utf8_lossy(&out);
+    flux_core::android::parse_vpn_service_packages(&text)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -178,5 +393,81 @@ mod tests {
         assert_eq!(active_users_in(&[&missing]), vec![0]);
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn private_dns_warning_from_reads_settings_and_silently_ignores_missing_or_off() {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let root = std::env::temp_dir().join(format!(
+            "flux-settings-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+
+        assert_eq!(private_dns_warning_from(&root.join("missing.xml")), None);
+
+        let off_path = root.join("off.xml");
+        fs::write(
+            &off_path,
+            br#"<settings version="200"><setting name="private_dns_mode" value="off"/></settings>"#,
+        )
+        .unwrap();
+        assert_eq!(private_dns_warning_from(&off_path), None);
+
+        let on_path = root.join("on.xml");
+        fs::write(
+            &on_path,
+            br#"<settings version="200"><setting name="private_dns_mode" value="hostname"/></settings>"#,
+        )
+        .unwrap();
+        assert_eq!(
+            private_dns_warning_from(&on_path).as_deref(),
+            Some(flux_core::android::PRIVATE_DNS_WARNING)
+        );
+
+        let corrupt_path = root.join("corrupt.xml");
+        fs::write(&corrupt_path, b"ABX\0\xff").unwrap();
+        assert_eq!(private_dns_warning_from(&corrupt_path), None);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[test]
+    fn query_vpn_service_packages_handles_output_errors_and_timeouts() {
+        use std::time::Duration;
+
+        let script = r#"
+printf '1 services found:\n  Service #0:\n    ServiceInfo:\n      packageName=com.wireguard.android\n      permission=android.permission.BIND_VPN_SERVICE\n'
+"#;
+        let pkgs =
+            query_vpn_service_packages_with("/bin/sh", &["-c", script], Duration::from_secs(2));
+        assert_eq!(pkgs, BTreeSet::from(["com.wireguard.android".to_string()]));
+
+        // Non-zero exit degrades cleanly to empty.
+        assert!(query_vpn_service_packages_with(
+            "/bin/sh",
+            &["-c", "exit 1"],
+            Duration::from_secs(2)
+        )
+        .is_empty());
+
+        // Missing binary degrades cleanly to empty.
+        assert!(query_vpn_service_packages_with(
+            "/nonexistent/flux-cmd-binary",
+            &[],
+            Duration::from_secs(1)
+        )
+        .is_empty());
+
+        // Hung subprocess is killed at deadline and degrades cleanly to empty.
+        assert!(query_vpn_service_packages_with(
+            "/bin/sh",
+            &["-c", "sleep 5"],
+            Duration::from_millis(80)
+        )
+        .is_empty());
     }
 }

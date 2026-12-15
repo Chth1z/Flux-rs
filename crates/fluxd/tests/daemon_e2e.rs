@@ -42,6 +42,7 @@ fn main() {
 #[cfg(any(target_os = "linux", target_os = "android"))]
 fn main() {
     // Allow daemon_e2e to simulate a sing-box schema rejection during `check -c`
+    // and `cmd package query-services` for BIND_VPN_SERVICE advisory detection
     // without touching the shared `tests/common/fake_engine.rs` fixture.
     let args: Vec<String> = std::env::args().collect();
     if args.len() == 4 && args[1] == "check" && args[2] == "-c" {
@@ -51,6 +52,15 @@ fn main() {
                 std::process::exit(1);
             }
         }
+    }
+    if args.get(1).map(String::as_str) == Some("query-services") {
+        println!(
+            "1 services found:\n  Service #0:\n    ServiceInfo:\n      \
+             name=com.example.selected.VpnService\n      \
+             packageName=com.example.selected\n      \
+             permission=android.permission.BIND_VPN_SERVICE\n      flags=0x0"
+        );
+        std::process::exit(0);
     }
     fake_engine::maybe_run();
     tests::run_all();
@@ -106,6 +116,10 @@ mod tests {
                 // so multi-user bare-package resolution & range subtraction are
                 // exercised end-to-end.
                 .env("FLUX_TEST_USERS", "0,95")
+                .env(
+                    "FLUX_TEST_SETTINGS_GLOBAL",
+                    self.root.join("settings_global.xml"),
+                )
                 .stdin(Stdio::null())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped());
@@ -186,6 +200,7 @@ mod tests {
 
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             scenario_status_and_cold_start(&env, full);
+            scenario_private_dns_and_vpn_warnings(&env);
             scenario_second_instance_rejected(&env, daemon.id());
             scenario_disable_enable(&env, full);
             scenario_decision_1a_bootstrap_direct(&env, full);
@@ -309,6 +324,86 @@ mod tests {
         );
         assert!(stdout.contains("warning:"), "{stdout}");
         wait_prop(env, if full { "[RUNNING]" } else { "[FAILED]" });
+    }
+
+    fn scenario_private_dns_and_vpn_warnings(env: &Env) {
+        let settings_path = env.root.join("settings_global.xml");
+
+        // Absent settings_global.xml degrades cleanly to silence.
+        assert!(
+            !env.status()
+                .warnings
+                .iter()
+                .any(|w| w == flux_core::android::PRIVATE_DNS_WARNING),
+            "absent settings_global.xml must not emit a Private DNS warning"
+        );
+
+        // Active Private DNS surfaces in both `status` and `check`.
+        std::fs::write(
+            &settings_path,
+            br#"<settings version="200"><setting name="private_dns_mode" value="opportunistic"/></settings>"#,
+        )
+        .expect("write settings_global.xml");
+        let status = env.status();
+        assert_eq!(
+            status
+                .warnings
+                .iter()
+                .filter(|w| w.as_str() == flux_core::android::PRIVATE_DNS_WARNING)
+                .count(),
+            1,
+            "status must report Private DNS warning when opportunistic: {:?}",
+            status.warnings
+        );
+
+        // `fluxd check` reports both Private DNS and best-effort BIND_VPN_SERVICE
+        // without failing the check gate.
+        let out = env
+            .command(&["check"])
+            .env(
+                "FLUX_TEST_CMD_PACKAGE",
+                std::env::current_exe().expect("own path"),
+            )
+            .output()
+            .expect("spawn fluxd check");
+        assert!(
+            out.status.success(),
+            "check must stay ok with advisory warnings: stderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            stdout.contains(flux_core::android::PRIVATE_DNS_WARNING),
+            "check stdout missing Private DNS warning: {stdout}"
+        );
+        assert!(
+            stdout.contains(
+                "0:com.example.selected declares BIND_VPN_SERVICE; its outer socket will be captured"
+            ),
+            "check stdout missing user 0 BIND_VPN_SERVICE warning: {stdout}"
+        );
+        assert!(
+            stdout.contains(
+                "95:com.example.selected declares BIND_VPN_SERVICE; its outer socket will be captured"
+            ),
+            "check stdout missing user 95 BIND_VPN_SERVICE warning: {stdout}"
+        );
+
+        // Turning Private DNS explicitly off clears the warning immediately.
+        std::fs::write(
+            &settings_path,
+            br#"<settings version="200"><setting name="private_dns_mode" value="off"/></settings>"#,
+        )
+        .expect("write settings_global.xml off");
+        assert!(
+            !env.status()
+                .warnings
+                .iter()
+                .any(|w| w == flux_core::android::PRIVATE_DNS_WARNING),
+            "private_dns_mode=off must clear the Private DNS warning"
+        );
+        let _ = std::fs::remove_file(&settings_path);
+        println!("PASS Private DNS (status+check) and BIND_VPN_SERVICE advisory warnings");
     }
 
     fn scenario_second_instance_rejected(env: &Env, supervisor_pid: u32) {

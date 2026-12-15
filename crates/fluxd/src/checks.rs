@@ -38,18 +38,21 @@ impl CheckReport {
 }
 
 /// The full check: everything [`quick_check`] covers plus a real
-/// `sing-box check -c` subprocess run against a throwaway effective config.
+/// `sing-box check -c` subprocess run against a throwaway effective config
+/// and the best-effort `BIND_VPN_SERVICE` advisory query (§11.3, §24.3).
 /// CLI-only; the daemon must use [`quick_check`].
 pub fn full_check(layout: &Layout, spec: &EngineSpec) -> CheckReport {
-    let (mut report, generated) = quick_check_inner(layout, spec);
+    let (mut report, flux, generated) = quick_check_inner(layout, spec);
     run_engine_check(spec, generated.as_ref(), &mut report);
+    check_vpn_providers(flux.as_ref(), &mut report);
     report
 }
 
 /// The bounded-time check: `flux.toml`, `packages.list` resolution,
 /// `template.json` generation and §9 constraints, clash_api hardening
-/// (`docs/spec/interaction.md` §27.2.4), engine binary presence, and whether
-/// this kernel accepts the data plane. No subprocesses.
+/// (`docs/spec/interaction.md` §27.2.4), Binder-free Private DNS detection
+/// (§1.3.3 ①, §24.3), engine binary presence, and whether this kernel accepts
+/// the data plane. No subprocesses.
 pub fn quick_check(layout: &Layout, spec: &EngineSpec) -> CheckReport {
     quick_check_inner(layout, spec).0
 }
@@ -57,7 +60,7 @@ pub fn quick_check(layout: &Layout, spec: &EngineSpec) -> CheckReport {
 fn quick_check_inner(
     layout: &Layout,
     spec: &EngineSpec,
-) -> (CheckReport, Option<serde_json::Value>) {
+) -> (CheckReport, Option<FluxConfig>, Option<serde_json::Value>) {
     let mut report = CheckReport::default();
     let flux = check_flux_toml(layout, &mut report);
     let generated = check_template_json(layout, flux.as_ref(), &mut report);
@@ -69,11 +72,56 @@ fn quick_check_inner(
             .warnings
             .extend(private_space_warning(flux, generated));
     }
+    if let Some(warning) = crate::packages::private_dns_warning() {
+        report.warnings.push(warning);
+    }
     if let Err((token, detail)) = check_engine_binary(&spec.binary) {
         report.errors.push(format!("{token}: {detail}"));
     }
     check_kernel(&mut report);
-    (report, generated)
+    (report, flux, generated)
+}
+
+/// Best-effort advisory check for selected packages declaring
+/// `BIND_VPN_SERVICE` (blueprint §11.3, §24.3). Runs at most one bounded
+/// `cmd package` subprocess and degrades silently to nothing on any error.
+fn check_vpn_providers(flux: Option<&FluxConfig>, report: &mut CheckReport) {
+    let Some(flux) = flux else {
+        return;
+    };
+    if flux.apps_mode == ListMode::Whitelist && flux.apps.is_empty() {
+        return;
+    }
+    let Ok(packages_text) = crate::packages::read() else {
+        return;
+    };
+    let active_users = crate::packages::active_users();
+    let index = PackageIndex::parse(&packages_text);
+    let Ok(resolved) = flux.resolve_apps(&index, &active_users) else {
+        return;
+    };
+    if resolved.ranges.is_empty() {
+        return;
+    }
+    let vpn_pkgs = crate::packages::query_vpn_service_packages();
+    if vpn_pkgs.is_empty() {
+        return;
+    }
+    let mut vpn_services = std::collections::BTreeSet::new();
+    for pkg in vpn_pkgs {
+        for &user_id in &resolved.users {
+            if crate::packages::user_package_present(user_id, &pkg) {
+                vpn_services.insert((user_id, pkg.clone()));
+            }
+        }
+    }
+    report
+        .warnings
+        .extend(flux_core::android::vpn_provider_warnings(
+            &resolved.ranges,
+            &index,
+            &vpn_services,
+        ));
 }
 
 /// Verifies the engine binary exists and, when it is an ELF image, that every

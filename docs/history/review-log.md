@@ -1451,3 +1451,19 @@ SM-S9180 / `5.15.211-Qkernel-g7a72da9438` / KernelSU 3.3.0。安装前生产为 
 4. **托管 GitHub Actions CI（5/5 全绿，Run `49596562691`，commit `b32718f`）：** 在 `ubuntu-26.04`（`rustc 1.100.0`、`promote_secondaries=0`）与 `windows-latest` 托管 runner 上，全部 5 个作业（`fmt / clippy / test` 含 `plane` netns、`doc-check` 与官方 `sing-box` 模板校验；`host-safe gate on Windows`；`aarch64-linux-android` 含 NDK 交叉编译、15 项清单双构建字节一致 `verify-package` 与产物上传；`cargo deny`；`shellcheck` 含 `module_lifecycle_test.sh`）一次通过。顺带暴露并修复了 5 项托管环境差异（`rustls 0.23.49` ring 弃用告警、`rustc 1.100` `as_chunks` clippy lint、`foldhash` Zlib 许可、ANSI 颜色下 `plane` 路径解析，以及 `promote_secondaries=0` 下 `self_addr` 三步切换测试子网）。
 
 **处置：** 更新 `blueprint.md` §4、§20 第 7/12 条、`plan/implementation.md` §17.0.2/§17.0.3 与 `plan/rc7.md` 第 2/3 节，关闭批 0（5.15 设备重跑）与批 D（托管 CI 全线验证）。
+
+
+### 0.6.90 2026-12-16 批 E 收口：无 Binder Private DNS 与 `BIND_VPN_SERVICE` 诊断告警
+
+**核对一手 AOSP 源码：**
+
+1. `frameworks/libs/modules-utils/java/com/android/modules/utils/{BinaryXmlSerializer,BinaryXmlPullParser,FastDataInput}.java` 与 `SettingsProvider/.../SettingsState.java`：Android 12+ 将 `/data/system/users/0/settings_global.xml` 序列化为 `ABX\0`（大端序、事件字节低 4 位为 `XmlPullParser` token、高 4 位为 `TYPE_*`、字符串表 `0xFFFF` interning + Java Modified UTF-8）；每个设置项为 `<setting name="..." value="..." defaultValue="..." />`。
+2. `PackageManagerShellCommand.java`（`runQueryIntentServices`）+ `ResolveInfo.java` + `ServiceInfo.java`：`cmd package query-services --user 0 -a android.net.VpnService` 逐条输出 `Service #N:` 块，其 `ServiceInfo:` 内含 `packageName=<pkg>` 与 `permission=android.permission.BIND_VPN_SERVICE`。
+
+**落地与约束：**
+
+- 新增纯逻辑模块 `crates/flux-core/src/android.rs`（零 `unsafe`、零 I/O、零新增依赖）：实现 `parse_private_dns_mode`（完整支持 ABX `ABX\0` 与明文 XML，校验标签深度平衡与 `<settings>` 根，缺省/损坏/非 Android 宿主静默降级 `None`）及 `parse_vpn_service_packages` / `vpn_provider_warnings`。
+- `fluxd` 在 `status` 与 `check` 按需直读 `/data/system/users/0/settings_global.xml`（上限 4 MiB），不增设 inotify 监听、不轮询、零空闲唤醒；daemon `check` 去重告警。
+- `fluxd check`（仅 CLI `full_check`，不进入 reactor `quick_check`）按 §11.3 执行单次有界（2s 超时、512 KiB 输出上限、非阻塞排空并在超时时 kill+reap）`cmd package query-services --user 0 -a android.net.VpnService`，结合 `/data/user_de` / `/data/user` 多用户目录存在性发出 `{user}:{pkg} declares BIND_VPN_SERVICE; its outer socket will be captured` 告警；任何失败静默降级，永不阻断任何门禁。
+
+**处置：** 更新 `blueprint.md` §5、`plan/implementation.md` §17.0.2 与 `plan/rc7.md` 第 2/3 节；至此 `1.0.0-rc.7` 全部纯软件合同差距已清零，剩余仅为外部硬件与管理器实测门（批 B、批 C）。

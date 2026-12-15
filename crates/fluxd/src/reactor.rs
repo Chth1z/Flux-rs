@@ -790,7 +790,11 @@ impl Reactor {
         for error in &report.errors {
             response.warnings.push(format!("check error: {error}"));
         }
-        response.warnings.extend(report.warnings);
+        for warning in report.warnings {
+            if !response.warnings.contains(&warning) {
+                response.warnings.push(warning);
+            }
+        }
         response
     }
 
@@ -1967,6 +1971,9 @@ impl Reactor {
         warnings.extend(self.ssid.warnings(disabled));
         warnings.extend(self.diag.config_warnings.iter().cloned());
         warnings.extend(self.diag.source_warnings.iter().cloned());
+        if let Some(warning) = crate::packages::private_dns_warning() {
+            warnings.push(warning);
+        }
 
         let counters = match self.dataplane.counters() {
             Ok(counters) => counters,

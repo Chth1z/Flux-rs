@@ -19,6 +19,7 @@
 //! reading the section it cites.
 
 pub mod admission;
+pub mod android;
 pub mod bpf;
 pub mod cidr;
 pub mod config;

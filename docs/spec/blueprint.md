@@ -1417,6 +1417,7 @@ Flux-rs/
 │   │       ├── lib.rs
 │   │       ├── config.rs          # unified flux.toml parse, canonicalise, hard ceilings
 │   │       ├── selector.rs        # multi-user package/UID range-subtraction, 2A tolerance
+│   │       ├── android.rs         # pure ABX/XML settings_global parser & VPN service query parser
 │   │       ├── cidr.rs            # CIDR canonicalise, the reserved set, the private prefixes
 │   │       ├── admission.rs       # §8.3 plan: rules, routes and floors; §10.5 transition order
 │   │       ├── egress.rs          # §8.6 class of an uplink
@@ -1440,7 +1441,7 @@ Flux-rs/
 │       │   ├── control.rs         # SOCK_SEQPACKET server, client, session FSM
 │       │   ├── reactor.rs         # thin event-loop adapter: Stimulus in, Commands out
 │       │   ├── watch.rs           # inotify WatchSet: config/, packages.list, /data/user_de/
-│       │   ├── packages.rs        # reads /data/system/packages.list & /data/user_de/ users
+│       │   ├── packages.rs        # reads packages.list, /data/user_de/, settings_global.xml & check-only VPN query
 │       │   ├── netlink/           # rtnetlink, SOCK_DIAG, generic netlink; framing lives here only
 │       │   ├── bpf.rs             # raw bpf(2): maps, program load, netns link; nowhere else
 │       │   ├── dataplane.rs       # isolated probe, anchor, steering objects, 3-step self_addr & reconcile
