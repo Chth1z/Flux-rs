@@ -588,24 +588,26 @@ fn network_changes(manager: &mut dataplane::Manager) {
     expect_tcp_captured(PROBE_UID, DST_V4, IpAddr::V4(uplink.source));
 
     // 3-step self_addr swap (add new -> reconcile -> prune old): switch uplink
-    // address from 100.64.7.3 to 100.64.7.4 and verify old address is pruned
-    // while new address stays directly reachable and becomes the capture src.
-    ip(&["addr", "add", "100.64.7.4/24", "dev", UPLINK]);
+    // address from 100.64.7.3/24 to a distinct primary subnet 100.64.8.4/24
+    // (avoiding secondary-address deletion when promote_secondaries=0) and
+    // verify the old address is pruned while the new address stays reachable
+    // and becomes the capture src.
+    ip(&["addr", "add", "100.64.8.4/24", "dev", UPLINK]);
     ip(&["addr", "del", "100.64.7.3/24", "dev", UPLINK]);
     ip(&[
         "route",
         "replace",
         "default",
         "via",
-        "100.64.7.1",
+        "100.64.8.1",
         "dev",
         UPLINK,
     ]);
     assert!(manager.on_network_event().expect("sync addr swap"));
     let uplink = manager.network_for_test().v4.clone().expect("swapped IPv4");
-    assert_eq!(uplink.source, Ipv4Addr::new(100, 64, 7, 4));
+    assert_eq!(uplink.source, Ipv4Addr::new(100, 64, 8, 4));
     let self_addrs = manager.self_addresses_for_test();
-    assert!(self_addrs.contains(&IpAddr::V4(Ipv4Addr::new(100, 64, 7, 4))));
+    assert!(self_addrs.contains(&IpAddr::V4(Ipv4Addr::new(100, 64, 8, 4))));
     assert!(!self_addrs.contains(&IpAddr::V4(Ipv4Addr::new(100, 64, 7, 3))));
     expect_local_service_reachable(IpAddr::V4(uplink.source));
     expect_tcp_captured(PROBE_UID, DST_V4, IpAddr::V4(uplink.source));
