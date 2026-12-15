@@ -6,15 +6,13 @@
 
 ---
 
-## 17.0 当前实施状态（2026-10-02）
+## 17.0 当前实施状态（2026-12-15）
 
-**数据面是「准入即路由」，工作区版本 `1.0.0-rc.7`。** 选中 App 的流由内核自己的策略路由判给本机（`uidrange` + `ipproto` 规则 → 表 20260 里的 `throw` / `local`，每条 `local` 下面垫一条 `unreachable`），经 loopback 原样交付，一段 `sk_lookup` 程序把它交给引擎的监听 socket。没有内核模块、没有 netfilter 钩子、没有 TC。合同是 `spec/blueprint.md` §2、§6–§8、§10.5、§26。
+**数据面是「B1+ 加固路由准入」，工作区版本 `1.0.0-rc.7`。** 选中 App 的流由内核自己的策略路由判给本机（按活跃 Android 用户范围减法生成的 `uidrange` + `ipproto` 规则 → 表 20260/20261 里的 `throw` / `local`，每条 `local` 下面垫一条 `unreachable`），经 loopback 原样交付，一段 `sk_lookup` 程序把它交给官方未修改 sing-box 的四个监听 socket。没有内核模块、没有 netfilter 钩子、没有 TC。合同是 `spec/blueprint.md` §2、§6–§8、§10.5、§26。
 
-**合同在 2026-10-02 改了两处，都是所有者的决定。** C15：策略生效期间，配置送往代理的流要么被代理，要么不出本机，任何故障都不把它变成直连（§0.6.84）。C16：保留集只留交不到代理手里的目的，私网地址段是配置，选中应用的名字查询一律进引擎（§0.6.86）。两处的实现都在网络命名空间（6.18）里实测过，**尚未上过设备**。
+**2026-12-15 终极方案定稿（C17，§0.6.88）：** 经多代理对抗评审、AOSP 五代 GKI（5.15–6.18）源码核对与 WSL2 6.18 网络命名空间实测，冻结 **B1+（加固路由准入）** 为唯一技术主干，所有者批准并落地 1A–6A 全部决定：① **1A** 冷启动能力/引导门控 fail-loud 直连 + 武装后严格启动/运行期 C15；② **2A** 出厂 `[apps]` 默认排除两个认证门户包 + 黑/白名单缺失包非对称语义；③ **3A** 保持出厂 `[cidr]` 四段私网直连（`:53` 仍进引擎）；④ **4A** 合并 `advanced.toml` 入 `flux.toml`（仅 2 份配置）+ 跨全部活跃 Android 用户（`/data/user_de/`）范围减法；⑤ **5A** 永久移除 `[capture] hotspot`（AOSP IPv6 tether offload 边界）；⑥ **6A** `flux_core::elf` 动态校验 `PT_LOAD` 页对齐与同余（保持官方引擎不变）。另完成三步 `self_addr` 同步、`unshare(CLONE_NEWNET)` + `fork()` 跨进程 `pidfd_getfd` 隔离探针、`reactor.rs` 拆出 `epoll.rs`/`ssid.rs`、空地区组修剪或回落 `flux-empty-group`（`block`，绝不 `DIRECT`），以及默认模板切换官方 SagerNet `.srs` 规则集。
 
-来路：rc.4（2026-09-18，C13）把捕获点从 TC + veth 换成 `LOCAL_OUT` `.ko`；rc.5、rc.6 在那条路上完善。2026-10-01 所有者把项目移交并授权大幅修改；同日的复核发现那个 `.ko` 需要八个不在 android13-5.15 KMI 清单里的符号，只在测试机那台未裁剪的第三方内核上能加载（§0.6.74）。数据面随后整体替换（C14，§0.6.75），`kmod/`、`bpf/`、ioctl UAPI 与 leftover 身份一并删除。
-
-rc.7 立案时的主题——三个捕获身份与 `[capture]`——没有变，所有者 2026-09-19 的锁定仍然有效；变的是机制。还剩什么见 `docs/plan/rc7.md`。不实现 TCX、WebUI、默认控制面、校园网自动旁路；不把 iptables TPROXY 当第二条路径。
+来路：rc.4（2026-09-18，C13）把捕获点从 TC + veth 换成 `LOCAL_OUT` `.ko`；rc.5、rc.6 在那条路上完善。2026-10-01 复核发现那个 `.ko` 需要八个不在 android13-5.15 KMI 清单里的符号，数据面整体替换为路由准入（C14，§0.6.74–§0.6.75），并在 2026-10-02 确立 C15/C16（§0.6.84–§0.6.86）、2026-12-15 确立 C17（§0.6.88）。还剩什么见 `docs/plan/rc7.md`。不实现热点代理、TCX、WebUI、默认控制面、校园网自动旁路，不把 iptables TPROXY 当第二条路径。
 
 | 范围 | 当前状态 | 主要证据 |
 |---|---|---|
@@ -23,13 +21,13 @@ rc.7 立案时的主题——三个捕获身份与 `[capture]`——没有变，
 | rc.2 主题 1：§26 纯函数 | 已落地 | `crates/flux-core/src/runtime.rs`；`cargo test -p flux-core` |
 | rc.2 主题 2：ingress 快路径 | 已落地；5.15.211 Phase 4 加载通过 | `bpf/flux.bpf.c` `flx_in` I1b；ABI 未 bump；见 §0.6.19 |
 | rc.2 主题 3：attach 模块 | 已落地 | `crates/fluxd/src/dataplane/attachment.rs`；MAP_SPECS 生成 C 占位 |
-| 1.0.0-rc.3 | 已命名工作区版本 | 批 0–7 见 `docs/plan/rc3.md`；设备 Phase 4–6 见 §0.6.27 |
-| 1.0.0-rc.4 | 批 0–6b 通过并在 SM-S9180 全日用安装；批 7 工作区命名未做 | `docs/plan/rc4.md`；§0.6.32–0.6.49。S6 为本机 dst 投递。日用路径已切到唯一 LOCAL_OUT（§0.6.48） |
-| 1.0.0-rc.5 | 批 0–7 落地。工作区版本 `1.0.0-rc.5`（`versionCode` 10000005）。合同已折 LOCAL_OUT（§0.6.54）；`miss_*` 分计数（§0.6.55）；TX→RX 目录与 `[interfaces]` 非捕获门（§0.6.56）；设备套件在 SM-S9180 对准唯一数据面（§0.6.57）；产品不再嵌入 BPF 分类器（§0.6.58）；命名 §0.6.59 | `docs/plan/rc5.md` |
-| 1.0.0-rc.6 | 批 0–6 落地。工作区版本 `1.0.0-rc.6`（`versionCode` 10000006）。GOV-1.2 已锁；观察收口（§0.6.62）；拆 attachment（§0.6.63）；删 `[interfaces]`（§0.6.64）；`bpf/` leftover（§0.6.65）；命名与 clippy（§0.6.66）；命名 §0.6.67。SM-S9180 `PHASE_SUITES_OK` 且日用 Active（§0.6.68） | `docs/plan/rc6.md` |
-| 1.0.0-rc.7 | **数据面已替换为路由准入 + `sk_lookup` 导向，工作区版本 `1.0.0-rc.7`（`versionCode` 10000007）。** `fc0fde6`–`bf9d324` 那一版：`plane` 套件在 WSL netns（6.18）与 SM-S9180（5.15.211）通过；`daemon_device` 在 SM-S9180 上用官方 sing-box 1.14.1 通过；作为那台手机的日用数据面运行，空闲五分钟零唤醒（§0.6.82、§0.6.83）。**C15、C16 之后的这一版**：`plane` 在 netns（6.18）通过，含地板、引擎替换、daemon 被杀、名字查询各场景；**设备上未跑**，那台手机上运行的仍是前一版。`[capture] wifi/cellular` 已在新机制上生效；`hotspot` 键保留、未实现、会警告 | `docs/plan/rc7.md`；§0.6.69–§0.6.87；`tools/phase0/results/2026-10-01-…-route-admission.txt`、`2026-10-02-…-route-admission-product.txt`、`2026-10-02-…-route-admission-committed.txt`、`2026-10-02-netns-floor-and-lookups.txt` |
+| 1.0.0-rc.3 | 已命名工作区版本 | 批 0–7 见 `docs/history/rc3.md`；设备 Phase 4–6 见 §0.6.27 |
+| 1.0.0-rc.4 | 批 0–6b 通过并在 SM-S9180 全日用安装；批 7 工作区命名未做 | `docs/history/rc4.md`；§0.6.32–0.6.49。S6 为本机 dst 投递。日用路径已切到唯一 LOCAL_OUT（§0.6.48） |
+| 1.0.0-rc.5 | 批 0–7 落地。工作区版本 `1.0.0-rc.5`（`versionCode` 10000005）。合同已折 LOCAL_OUT（§0.6.54）；`miss_*` 分计数（§0.6.55）；TX→RX 目录与 `[interfaces]` 非捕获门（§0.6.56）；设备套件在 SM-S9180 对准唯一数据面（§0.6.57）；产品不再嵌入 BPF 分类器（§0.6.58）；命名 §0.6.59 | `docs/history/rc5.md` |
+| 1.0.0-rc.6 | 批 0–6 落地。工作区版本 `1.0.0-rc.6`（`versionCode` 10000006）。GOV-1.2 已锁；观察收口（§0.6.62）；拆 attachment（§0.6.63）；删 `[interfaces]`（§0.6.64）；`bpf/` leftover（§0.6.65）；命名与 clippy（§0.6.66）；命名 §0.6.67。SM-S9180 `PHASE_SUITES_OK` 且日用 Active（§0.6.68） | `docs/history/rc6.md` |
+| 1.0.0-rc.7 | **B1+ 加固路由准入与 C15/C16/C17 全部代码与文档已落地，工作区版本 `1.0.0-rc.7`（`versionCode` 10000007）。** 2 份配置、多用户范围减法、冷启动能力/引导门控、三步 `self_addr`、跨进程隔离探针、动态 ELF 校验、空地区组修剪/`block`、官方 `.srs` 规则集与 15 项打包清单均已在 Windows 与 WSL2（6.18 netns）全门禁验证；**C15/C16/C17 设备重跑待手机在线执行** | `docs/plan/rc7.md`；§0.6.69–§0.6.88；`tools/phase0/results/` |
 | 发布剩余 | **尚未具备正式发布结论** | §20 验收见 §17.0.3；rc.7 剩余项见 `docs/plan/rc7.md` 第 3 节 |
-| rc.3 主题 | 批 0–7 已落地（合同、TrustedSnapshot、开关三态、WatchSet、ProbeReady、PolicyEpoch 双 bank、Planner Commands、EngineSpec cwd、CLI 退出码、订阅批次预算、typed map、l3_end 解析、fragment 计数名、freeze 清单、诊断 canary）；批 8 可选、未做 | `docs/plan/rc3.md` |
+| rc.3 主题 | 批 0–7 已落地（合同、TrustedSnapshot、开关三态、WatchSet、ProbeReady、PolicyEpoch 双 bank、Planner Commands、EngineSpec cwd、CLI 退出码、订阅批次预算、typed map、l3_end 解析、fragment 计数名、freeze 清单、诊断 canary）；批 8 可选、未做 | `docs/history/rc3.md` |
 
 ### 17.0.1 设计哲学返工清单
 
@@ -37,20 +35,17 @@ rc.2 按 PHIL-1/2/4 与蓝图 §5：不为单一实现预建 trait；非法生�
 
 ### 17.0.2 现行合同与当前实现的差距
 
-合同是目标；下面每一行是合同已经写了、实现还没做到，或者合同明确留给所有者决定的事。**这张表空了才能发布**（§20 第 14 条）。
+合同是目标；下面每一行是合同已经写了、实现还没做到，或者仍待实机/托管环境验证的发布门。**这张表空了才能发布**（§20 第 14 条）。
 
 | 条款 | 合同说什么 | 现状 | 归属 |
 |---|---|---|---|
-| §1.3、§11.2 `[capture] hotspot` | 热点在范围内 | 键已解析；机制未建；设为 `true` 只产生 `capture_hotspot_inert` 警告 | `plan/rc7.md` 批 A |
 | §1.3.3 ①、§24.3 | 系统 Private DNS 不是 `off` 时 `status` 警告 | 未实现：代码里没有读取 `private_dns_mode` | 实现者；注意不得走 binder（§29.2 同源） |
 | §24.3 `BIND_VPN_SERVICE` 警告 | 选中 VPN provider 时尽力警告 | 未实现（D8 之后一直如此） | 实现者，best-effort |
-| §2.2、§8.8、§20 第 7 条 | 策略生效期间送往代理的流不直连：引擎不在时被留住，daemon 被杀后无路由 | 已实现，netns（6.18）实测；**5.15 设备上未测** | 设备重跑，`plan/rc7.md` 批 0 |
-| §1.3.3、§8.3、§20 第 12 条 | 选中应用的名字查询不看名单，一律进引擎 | 已实现，netns 实测；**设备上经系统解析器的查询未测** | 同上 |
-| §11.2.3 | 出厂 `[cidr]` 把四个私网段列为直连 | 已按此出厂；**默认值本身**属于出厂配置 | 所有者，`plan/rc7.md` 3.2 |
-| §28.2 | 没有匹配节点的分组填 `DIRECT` | 行为如合同所写，但与 §2.2 的原则相抵：出厂模板的 `PROXY` 默认选第一个地区组，那个组没有节点时所有「走代理」的流量从引擎直连出去 | 实现者在随后的提交里修正，所有者审阅 |
+| §2.2、§8.8、§20 第 7 条 | 策略武装后送往代理的流不直连；冷启动能力/引导门控直连；多用户范围减法覆盖次用户 | 已实现，netns（6.18）实测；**5.15 设备上未重跑** | 设备重跑，`plan/rc7.md` 批 0 |
+| §1.3.3、§8.3、§20 第 12 条 | 选中应用的名字查询不看名单，一律进引擎 | 已实现，netns 实测；**设备上经系统解析器的查询未重跑** | 同上 |
 | §20 第 15 条 | stock GKI 内核上的实测 | 没有这样的设备；全部实测来自一台第三方 5.15 构建 | `plan/rc7.md` 批 B |
 | §12.8、§20 第 10 条 | Magisk 与 APatch 下的实测 | 只测过 KernelSU | `plan/rc7.md` 批 C |
-| §15.1 CI 的 netns 数据面步骤 | 托管 runner 上跑通 | 分支已 push，`fc0fde6` 上的那次运行没有走到这一步：新版 stable 的 lint 与 NDK 安装脚本先失败了 | `plan/rc7.md` 批 D |
+| §15.1 CI 的 netns 数据面步骤 | 托管 runner 上跑通 | `tools/ci/setup-ndk.sh` 已修复并在本地验证；待推送至远端触发托管 runner 复验 | `plan/rc7.md` 批 D |
 | §3.4 CLAT | IPv4 上行是 `v4-*` 时按基础接口归类 | 宿主测试覆盖；测试机运营商是原生双栈，未在 CLAT 网络上实测 | 遇到这样的网络时测 |
 
 校园网仍只有现象记录，没有现场根因，不写进本版合同。
@@ -62,17 +57,17 @@ rc.2 按 PHIL-1/2/4 与蓝图 §5：不为单一实现预建 trait；非法生�
 | §20 条目 | 当前结论 | 发布前剩余动作 |
 |---|---|---|
 | 1、6：真实引擎原目的地址 | `plane` 双栈 TCP/UDP 原目的与源地址通过；`daemon_device` 用官方引擎按包名归属通过（SM-S9180，§0.6.82） | 对签署候选 ZIP 重跑 |
-| 2：仓库结构 | 三个 crate；构建里没有 C，没有 `.ko`、`.o`；§26、准入规划与导向程序都在 flux-core | 审核本次模块调整 |
-| 3：官方引擎来源 | rc.1 解析 1.14.1 的路径保留 | 正式版本按同一路径重新解析 |
-| 4：页大小 | 4 KiB 产品边界保留 | 正式发布说明由所有者审核 |
-| 5：未选 UID 的代价 | 每条规则每次路由查找 5.4–7.4 ns，每包为零（SM-S9180 实测，§14.1） | 候选真机短时 sanity check |
-| 7：没有任何故障放走选中的流 | netns（6.18）：引擎不在时被留住、旁观者什么也收不到、期间发起的连接由下一代接住；daemon 被杀后无路由。SM-S9180 上测过的是前一版的「捕获撤回、新流直连」，**对本条不构成证据** | 两个设备套件加 `device-measure.sh hold` 与 `orphan` 在 5.15 上重跑 |
+| 2：仓库结构 | 三个 crate；构建里没有 C，没有 `.ko`、`.o`；§26、`ArmGate`、`elf`、准入规划与导向程序都在 flux-core；`fluxd` 已拆出 `epoll`/`ssid` | 审核本次模块调整 |
+| 3：官方引擎来源 | 沿用上游最新稳定发布解析路径（2026-12 实测 `sing-box 1.14.9`） | 正式版本按同一路径重新解析并冻结 |
+| 4：页大小 | 运行期用 `flux_core::elf` 动态校验 `bin/sing-box` 的 `PT_LOAD` 对齐与同余；冷启动不兼容直连报错（C17） | 正式发布说明由所有者审核 |
+| 5：未选 UID 的代价 | 每条规则每次路由查找 5.4–7.4 ns，每包为零（SM-S9180 实测，§14.1）；黑名单范围减法典型仅 4–32 条规则/族 | 候选真机短时 sanity check |
+| 7：没有任何故障放走选中的流 | netns（6.18）：冷启动门控直连，武装后引擎不在时被留住、旁观者什么也收不到、期间发起的连接由下一代接住；daemon 被杀后无路由。SM-S9180 尚未重跑本版 | 两个设备套件加 `device-measure.sh hold` 与 `orphan` 在 5.15 上重跑 |
 | 8：系统共存 | 不碰 netd 的规则、fwmark、sysctl；自己的对象只有带标记的规则与路由、锚、导向程序 | 候选设备前后枚举 diff |
-| 9：卸载与残留 | `stop` 与 `disable` 后内核里没有任何 Flux 对象（SM-S9180，§0.6.82，前一版）；被杀的 daemon 留下规则、`throw` 与地板，没有 daemon 时 `stop` / `disable` 自己清掉它们（netns，§0.6.84） | 设备上重跑；候选卸载并重启后的残留检查 |
+| 9：卸载与残留 | `stop` 与 `disable` 后内核里没有任何 Flux 对象；无 daemon 时 `stop` / `disable` 自己清掉地板（netns，§0.6.84） | 设备上重跑；候选卸载并重启后的残留检查 |
 | 10：三个管理器 | 只在 KernelSU 上跑过新数据面 | Magisk、APatch 各一次 smoke |
-| 11：可复现打包 | rc.1 双构建通过 | 冻结清单后再跑两次干净打包 |
+| 11：可复现打包 | 15 项清单 `verify-package` 双构建验证 | 冻结清单后再跑两次干净打包 |
 | 12：DNS 精度 | 历史 Q9 可查；私网解析器上的名字查询进引擎只在 netns 里测过 | 候选在解析器为私网地址的 Wi-Fi 与蜂窝上各验证被选与未选 DNS |
-| 13：用户边界说明 | 词表不因投影合并而改 | 所有者审核对外表述 |
+| 13：用户边界说明 | 已同步 C17 与诚实边界（`SO_BINDTODEVICE`、Android 18 `27Q2` 观察点） | 所有者审核对外表述 |
 | 14：实现差距 | §17.0.2 的表非空 | 逐行清掉或由所有者改合同 |
 | 15：stock 内核 | 未测 | 一台 stock GKI 设备上跑两个设备套件 |
 

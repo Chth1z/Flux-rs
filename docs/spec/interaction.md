@@ -60,8 +60,7 @@ state machine. RUNNING requires the Active evidence of §10.1, not merely a live
 PID, and makes no claim about Internet reachability. **A failure line says what
 it costs**: under §2.2 a failure with a policy in force means the selected apps
 are offline, and the manager's list is where a user who has just lost their
-network will look. The suffix is absent when the failure left no policy in
-force, because then the apps are direct and nothing needs saying. Whitelist mode renders
+network will look. The suffix is absent when the failure left no policy in force — including cold-start capability or unconfigured-bootstrap failures under C17 (§23.1) — because then the apps are direct and nothing needs saying. Whitelist mode renders
 `白名单 · 选择清单 N 项`; blacklist renders `黑名单 · 排除清单 N 项`. N counts
 expanded configuration entries, not selected UIDs or every package sharing a
 UID. The number of selected UIDs remains available from `status`.
@@ -83,9 +82,8 @@ Three implementation constraints: compare before writing and do not write when t
 
 /data/adb/flux-rs/
 ├── config/                          User authority; the running daemon is read-only
-│   ├── flux.toml
-│   ├── advanced.toml                 Optional; absent means built-in defaults
-│   ├── template.json
+│   ├── flux.toml                    Single Flux configuration (policy, nodes, optional fetch/refine/groups/log)
+│   ├── template.json                sing-box configuration template
 │   └── *.txt                        List files referenced with @ (§27.2.2)
 └── run/                             Persistent machine-managed data
     ├── fluxd.log                     Current log; numbered retained files beside it
@@ -100,18 +98,17 @@ Three implementation constraints: compare before writing and do not write when t
 
 **There is no `disable` under the state root.** There is exactly one switch, in the module directory, created and deleted by the root manager.
 
-**Everything under `config/` is yours; nothing under `run/` is.** This boundary is the entire configuration model:
+**Everything under `config/` is yours; nothing under `run/` is.** This boundary is the entire configuration model, with cleanly two user configuration files:
 
-- `config/flux.toml`: which apps are selected, which destinations are Direct, and where nodes come from. `[interfaces]` is not a key: its presence is a parse failure (§2.2.3(5)). `[capture]` is three role booleans (`wifi`, `cellular`, `hotspot`); absence is on/on/off. Unknown keys and non-booleans fail to parse;
-- `config/advanced.toml`: fetch, refinement, group matching and log retention (§11.2.4), with no duplicate fields or override order between files;
+- `config/flux.toml`: which apps are selected, which destinations are Direct, where nodes come from, and optional `[nodes.fetch]`, `[nodes.refine]`, `[nodes.groups]`, and `[log]` tables (built-in defaults when omitted, §11.2.4). `[interfaces]` is not a key: its presence is a parse failure (§2.2.3(5)). `[capture]` is two role booleans (`wifi`, `cellular`); absence is on/on. Unknown keys, `hotspot` (permanent AOSP IPv6 tether-offload boundary, §1.3), and non-booleans fail to parse;
 - `config/template.json`: the sing-box configuration template—the DNS, routing rules, and selector skeleton. **This is what you edit**, not the file the engine actually runs;
 - `run/sing-box.<gen>.json`: generated from the template + raw subscription, one read-only file per generation, deleted when the generation changes.
 
 The running daemon MUST NOT write any file under `config/`. Installation copies
 missing bootstrap files and performs only the explicit schema migration of
-§13.2.3. The template is always preserved. An absent advanced file uses built-in
-defaults; the packaged advanced example documents optional settings. Missing
-main configuration is an error, distinct from an explicitly empty valid file.
+§13.2.3 (including folding any legacy `config/advanced.toml` into `config/flux.toml`).
+The template is always preserved. Missing main configuration is an error, distinct
+from an explicitly empty valid file.
 
 `run/` is not wiped at boot or upgrade. Its caches support offline reconstruction;
 its socket and lock must remain intact while the daemon is alive. Explicit
@@ -123,13 +120,17 @@ See §28 for generation rules, the subscription pipeline, and failure handling; 
 ### 27.2.2 The only `flux.toml` schema
 
 Every traffic-selection dimension has the same shape: a mode and a list. The
-full main and advanced schemas are §11.2 and §11.2.4; this section states the
-user-visible contract. The minimal main configuration is:
+full schema (including optional `[nodes.fetch]`, `[nodes.refine]`,
+`[nodes.groups]`, and `[log]`) is §11.2 and §11.2.4; this section states the
+user-visible contract. The shipped main configuration starts with:
 
 ```toml
 [apps]
 mode = "blacklist"
-list = []
+list = [
+  "com.google.android.captiveportallogin",
+  "com.android.captiveportallogin",
+]
 
 [nodes]
 sources = []        # HTTP(S) subscriptions, sharing URIs and/or @nodes.txt
@@ -138,14 +139,22 @@ sources = []        # HTTP(S) subscriptions, sharing URIs and/or @nodes.txt
 Rules:
 
 - Unknown keys are rejected, with the closest valid key reported.
-- `[capture]` accepts only `wifi`, `cellular` and `hotspot` as booleans.
-  A missing table is `true` / `true` / `false`. A name (`wlan0`) or extra
-  role (`vpn`) is a parse failure. `wifi` and `cellular` both false is not a
-  parse failure: nothing is proxied and `status` warns. `hotspot = true` is
-  accepted and warns that it has no effect yet (§1.3).
+- `[capture]` accepts only `wifi` and `cellular` as booleans. A missing table
+  is `true` / `true`. A name (`wlan0`), `hotspot` (permanent AOSP IPv6
+  tether-offload boundary, §1.3), or extra role (`vpn`) is a parse failure.
+  `wifi` and `cellular` both false is not a parse failure: nothing is proxied
+  and `status` warns.
+- A bare `packageName` in `[apps]` applies to **every active Android user**
+  (`0`, Work Profile, Private Space, Dual Apps); an explicit `userId:packageName`
+  targets only that user (§11.3, C17). Blacklist mode subtracts excluded UIDs
+  from each active user's `[10000, 19999]` application range.
 - Packages and CIDRs MUST be canonical, deduplicated and within capacity.
-- A missing package, or a shared-UID expansion, MUST be shown explicitly by
-  `check`.
+- A missing package in `blacklist` mode produces a non-fatal
+  `app_not_installed:<pkg>` warning so cross-ROM defaults (such as the two
+  captive-portal packages) never break startup. In `whitelist` mode, missing
+  entries warn while valid entries stay active; only a non-empty whitelist that
+  resolves to zero installed UIDs is rejected (§23.1). Shared-UID expansion is
+  shown explicitly by `check` and `status`.
 - A list entry beginning with `@` names a file inside `config/`, one entry per
   line, `#` starting a comment. **Whether an entry is a path is decided by the
   leading `@` alone** — never by testing whether it parses as a CIDR, which
@@ -164,7 +173,7 @@ Rules:
 
 ### 27.2.3 Bootstrap engine configuration
 
-The packaged path is `etc/default-template.json`; the repository source is `module/template.json`; the installed device path is `config/template.json`. The default retains the original DNS splitting, fakeip, `clash_mode`, rule-sets and outbound menus: `PROXY` selects `HK`/`TW`/`JP`/`SG`/`US`, and `GLOBAL` selects `PROXY`. Adding a node source MUST NOT rewrite these menus.
+The packaged path is `etc/default-template.json`; the repository source is `module/template.json`; the installed device path is `config/template.json`. The default retains the original DNS splitting, fakeip, `clash_mode`, official upstream SagerNet `.srs` rule-sets (`SagerNet/sing-geosite`, `SagerNet/sing-geoip`), and outbound menus: `PROXY` selects `HK`/`TW`/`JP`/`SG`/`US`, and `GLOBAL` selects `PROXY`. Adding a node source MUST NOT rewrite these menus.
 
 Four properties MUST hold for the defaults (`cargo xtask template-check` checks each one and then runs one real `check` with the official sing-box):
 
@@ -172,7 +181,7 @@ Four properties MUST hold for the defaults (`cargo xtask template-check` checks 
 |---|---|
 | No `inbounds` | Flux injects two tproxy inbounds at runtime; a template inbound would compete for their listeners |
 | No **active** `experimental.clash_api` | The default opens no control port. The original's block is carried in the file **commented out**, so the panel is discoverable without being enabled behind the user's back; §27.2.4 defines the rules once they uncomment it |
-| The five regional groups start empty; `PROXY` and `GLOBAL` keep their written menus | Generation fills empty groups and appends nodes (§28.2); it never replaces a nonempty menu. With no nodes to fill the groups, Flux reports the incomplete candidate |
+| The five regional groups start empty; `PROXY` and `GLOBAL` keep their written menus | Generation fills empty groups and appends nodes (§28.2); it never replaces a nonempty menu. When nodes exist but some regional groups match none, empty groups are pruned from parent selectors (`PROXY`/`GLOBAL`/`AUTO`) if populated siblings remain, or filled with an internal `block` outbound (`flux-empty-group`) if directly referenced — never `DIRECT` — with a `region_empty:<tag>` warning. With zero nodes overall, Flux reports `engine_config_unfilled` |
 | fakeip ranges avoid the reserved destinations and the private prefixes the shipped `flux.toml` lists as direct | The shipped configuration sends the entire ULA `fc00::/7` direct; a fakeip inside it is sent Direct, silently breaking all IPv6 fakeip. Determine containment from parsed prefixes against the reserved set and `PRIVATE_PREFIXES` of `flux_core::cidr`, not string prefixes—both `fd00::/8` and `FD00::/8` MUST be rejected |
 
 The template ships with no server, no subscription and no credential: its five
@@ -279,7 +288,7 @@ The process exit code is not `Response.ok`. Three outcomes stay distinct:
 By default, `fluxd bugreport` generates a redacted ZIP:
 
 - Includes status, version, root manager, a limited log tail, the rules, Flux's table, the anchor and the BPF links as the kernel lists them, and configuration shape;
-- Does not include raw `flux.toml`, `advanced.toml`, node-list files, source caches, migration backups, `template.json`, or generated `sing-box.<gen>.json`;
+- Does not include raw `flux.toml`, legacy `advanced.toml`, node-list files, source caches, migration backups, `template.json`, or generated `sing-box.<gen>.json`;
 - Applies stable redaction to sensitive address and interface values by default;
 - Excludes logcat by default; only `--with-logcat` explicitly includes it and emits a warning;
 - `--raw` disables address redaction and emits a warning;
@@ -298,9 +307,9 @@ A fresh install follows this deterministic order:
 
 1. The installer creates the state root and the two missing bootstrap configuration files;
 2. It creates `disable` in the module directory, so **the module appears off in the manager immediately after installation**, and installation itself captures no traffic;
-3. The user edits `config/flux.toml` and `config/template.json`. **A node source comes before the switch**: the shipped `[apps]` selects every app, and a policy that selects apps and has no working proxy for them keeps them offline (§2.2);
+3. The user edits `config/flux.toml` and `config/template.json` to add node sources (`[nodes] sources`). If the module is enabled before any node source is configured, the Capability/Bootstrap Gate (§23.1, C17) reports `engine_config_unfilled` and keeps traffic **Direct** rather than locking out the phone;
 4. Enable the module in the manager (or run `fluxd enable`; both write the same file), then reboot once after the first installation;
-5. The daemon puts the policy in force, assembles the available manual and remote nodes, and checks the complete generated candidate before activation (§28.6). It fetches a subscription only when one is configured, as itself — the fetch is not a selected app's and is not held. A failed fetch does not prevent an independently complete candidate from running; an incomplete or invalid first candidate stays Inactive with its reason, and with the selected apps offline until it is fixed or the switch is turned off;
+5. The daemon verifies device capability, assembles the available manual and remote nodes, and validates the complete generated candidate before activation (§28.6). It fetches a subscription only when one is configured, as itself — the fetch is not a selected app's and is not held. On cold start with no valid candidate yet (or on an incompatible device), Flux stays `Inactive` and leaves traffic **Direct** with its concrete error token. Once capable and a valid non-empty candidate is ready (including on every subsequent reboot with cached/manual nodes), Flux arms the policy **before** starting `sing-box` and holds it fail-closed across engine crashes, reloads, and daemon crashes until the switch is turned off or `[ssid]` pauses it (§2.2);
 6. Use `fluxd status` or the manager description to confirm the engine and, per family, the uplink being proxied; use `fluxd check` for configuration and capability diagnostics.
 
 `check` is a diagnostic command, not a prerequisite for enabling: the activation

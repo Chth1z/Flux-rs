@@ -22,17 +22,17 @@
 | **我是用户，这东西是干什么的** | **`guide/introduction.md`**（不含术语） |
 | **要评审或提出一个设计** | **`philosophy.md`**（英文），先过 PHIL-10 的 checklist |
 | **动手写代码，不知道从哪开始** | **`plan/implementation.md`**，按阶段顺序读 |
-| **1.0.0-rc.7 还剩什么** | **`plan/rc7.md`**（热点、stock GKI 实测、待所有者决定的两个问题） |
-| 查阅 1.0.0-rc.6 架构收口 | `plan/rc6.md`（批 0–6 已落地；它描述的 `.ko` 数据面已被 rc.7 取代） |
-| 查阅 1.0.0-rc.5 完善路径 | `plan/rc5.md`（批 0–7 已落地） |
-| 查阅 1.0.0-rc.4 唯一数据面 | `plan/rc4.md`（批 0–6b 已落地；批 7 命名未做） |
-| 查阅 1.0.0-rc.3 核心与架构升级 | `plan/rc3.md`（批 0–7 已落地） |
+| **1.0.0-rc.7 还剩什么** | **`plan/rc7.md`**（设备验证、stock GKI 实测、三管理器 smoke、托管 CI） |
+| 查阅 1.0.0-rc.6 架构收口 | `history/rc6.md`（批 0–6 已落地；它描述的 `.ko` 数据面已被 rc.7 取代） |
+| 查阅 1.0.0-rc.5 完善路径 | `history/rc5.md`（批 0–7 已落地） |
+| 查阅 1.0.0-rc.4 唯一数据面 | `history/rc4.md`（批 0–6b 已落地；批 7 命名未做） |
+| 查阅 1.0.0-rc.3 核心与架构升级 | `history/rc3.md`（批 0–7 已落地） |
 | 实现某个模块 | `spec/blueprint.md`，从头读到尾。它是完整合同，不需要再叠任何东西 |
 | 了解技术架构 | `guide/architecture.md` |
 | 怎么装、怎么配、出问题怎么办 | `guide/how-to.md` |
 | 校园网开 Flux 后不可用、参考配置如何适配 | [`guide/network-policy.md`](guide/network-policy.md) |
 | 新机器上把全部门禁跑起来 | `guide/dev-setup.md` |
-| 上机跑测试 | `../tools/phase0/README.md`（现行的两个设备套件）；当年十问的记录在 `history/phase0.md`，0.9.5 的整张回归表在 `plan/device-regression-0.9.5.md` |
+| 上机跑测试 | `../tools/phase0/README.md`（现行的两个设备套件）；当年十问的记录在 `history/phase0.md`，0.9.5 的整张回归表在 `history/device-regression-0.9.5.md` |
 | 查一个错误码的含义 | `spec/failures.md` |
 | 改用户看得见的东西 | `spec/interaction.md`（§27） |
 | 质疑某条断言的依据 | `history/review-log.md` |

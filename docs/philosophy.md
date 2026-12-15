@@ -106,7 +106,7 @@ Look at a timer and ask: **what state does it query when it fires?**
 
 NeoZygisk describes its monitor as a *"single-threaded, event-driven application"* built on `epoll` plus `signalfd` (`loader/src/ptracer/monitor.hpp:21-22`), reserving `poll(…, 0)` for non-blocking liveness probes.
 
-Flux already has six event sources on one epoll: signalfd, inotify, rtnetlink, pidfd, the BPF fault ring buffer, and timerfd. The capability is present; what is usually missing is wiring an existing event to a behaviour the user can feel.
+Flux already has seven event sources on one epoll: signalfd, inotify, rtnetlink, nl80211, pidfd, control socket, and timerfd. The capability is present; what is usually missing is wiring an existing event to a behaviour the user can feel.
 
 ### This rules out
 
@@ -156,7 +156,7 @@ In this project: the on/off switch is the root manager's own `disable` file and 
 
 The good counter-example is `bpfmatcher`, whose `--stop` unlinks exactly the four paths named in the policy and nothing else (`README.md:61`, `bpf-matcher.c:628-637`).
 
-Flux matches on the full identity — netns, ifindex, ifname, parent, chain, preference, handle, protocol, kind, direct-action, program name, map set — and dumps the plan twice, refusing to proceed if the two dumps differ.
+Flux matches on the full identity — netns, rule priority, table id, `RTPROT_FLUX` (`proto 202`), TAP anchor `ifindex`/`ifname`, and fd-scoped `BPF_LINK_TYPE_NETNS` link id — and never flushes a table or deletes an object without proving ownership from the live kernel state.
 
 ### This rules out
 

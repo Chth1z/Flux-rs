@@ -58,19 +58,24 @@ direct because something failed:
 
 `fluxd status` says which of the three it is — `proxied`, `held` or `direct` —
 and the manager's module description ends a failure line with
-`选中的应用已断网` whenever the selected apps are being held. The shipped
-`[apps]` selects every ordinary app, so with no working node the whole phone is
-offline until the configuration is fixed or the switch is turned off: **fill
-in a node source before you enable the module.**
+`选中的应用已断网` whenever the selected apps are being held (`traffic == held`).
+On cold start, the **Capability/Bootstrap Gate** (C17) keeps traffic **Direct**
+and reports the error loudly if the device is incompatible or no node source has
+been configured yet (`engine_config_unfilled`), so an unconfigured install never
+locks out the phone. Once capable and a valid non-empty candidate exists
+(including on reboot with cached/manual nodes), Flux arms the policy **before**
+starting `sing-box` and holds it fail-closed until the switch is turned off or
+`[ssid]` pauses it.
 
 Flux does not occupy the system VPN slot, load a kernel module, attach
 netfilter, TC or cgroup hooks, use fwmarks or iptables, touch Android's own
 rules and routes, change a system-wide sysctl, inject SELinux policy, or ship a
 Flux WebUI. Everything it puts in the kernel carries its own tag, and it
-removes only what carries that tag. Hotspot / tethering capture is not
-implemented yet: `[capture] hotspot` is reserved, off by default, and turning
-it on only produces a warning. A selected app's flow is answered before
-Android's VPN rules are consulted; that composition has no switch.
+removes only what carries that tag. Hotspot / tethering capture is permanently
+out of scope (Android's IPv6 tether offload in `offload.c` redirects forwarded
+traffic on TC ingress before routing); `[capture]` holds cleanly `wifi` and
+`cellular`. A selected app's flow is answered before Android's VPN rules are
+consulted; that composition has no switch.
 
 ## Requirements
 
@@ -79,18 +84,18 @@ Android's VPN rules are consulted; that composition has no switch.
 | Root manager | Magisk, KernelSU, or APatch (no minimum beyond module support) |
 | CPU | arm64/aarch64 |
 | Kernel floor | 5.15 |
-| Base page | exactly 4096 bytes |
-| Runtime | initial Android network namespace; policy routing, TUN/TAP and `bpf(2)`, all of which a GKI kernel has |
+| Base page | Checked dynamically against `bin/sing-box` ELF `PT_LOAD` alignment & congruence (`flux_core::elf`; official releases through `1.14.9` require `4096`) |
+| Runtime | initial Android network namespace; policy routing, TUN/TAP, `pidfd_getfd`, and `bpf(2)`, all enabled across stock GKI `5.15`–`6.18` |
 
 The version and kernel floor are courtesy filters, not capability proof.
-Activation performs the real operations and stays `Inactive` on the first
-unsupported capability or ownership conflict, with the selected apps held and
-the reason in `status`. Flux uses stock kernel
-interfaces only and depends on no exported kernel symbol, so it does not care
-whose build of the kernel it is. A 16 KiB base-page device is currently
-unsupported; the previously tested sing-box 1.13.19 ELF has 4 KiB `PT_LOAD`
-alignment; `fluxd` itself is built with at least 16 KiB alignment so it can
-report the refusal cleanly.
+Activation runs an isolated `unshare(CLONE_NEWNET)` + cross-process
+`pidfd_getfd` capability probe and stays `Inactive` (fail-loud **Direct** on
+cold start) on the first unsupported capability or ELF page-size mismatch. Flux
+uses stock kernel interfaces only and depends on no exported kernel symbol, so
+it does not care whose build of the kernel it is. `fluxd` itself is built 16 KiB
+aligned and congruent, and dynamically checks `bin/sing-box` against
+`sysconf(_SC_PAGESIZE)` so any future 16 KiB-aligned official upstream release
+works automatically without patching `sing-box`.
 
 All device measurements so far come from one phone, an SM-S9180 on a
 third-party 5.15 kernel under KernelSU. A stock GKI kernel, Magisk and APatch
@@ -143,8 +148,13 @@ captured traffic is routed.
 - An app's explicit Android network identity is not inherited by sing-box's
   new root-owned outbound socket. Official sing-box outbound controls remain
   the user's responsibility.
-- A socket an app has bound to a network device is not captured; it goes where
-  the app bound it.
+- A socket an app explicitly binds to a network device (`SO_BINDTODEVICE`,
+  available unprivileged since Linux 5.7) is not captured; it goes where the
+  app bound it.
+- **2027 external horizon (Android 18 / `27Q2`):** `android17-qpr2-release`
+  merged `loopback_permission_enabled_map` (currently `false` on Android 16).
+  If a future Android release enables it globally, every `lo`-based Android
+  TProxy design (including Flux-rs) must be re-evaluated (`docs/spec/blueprint.md` §2.2.3(9)).
 - `[capture] wifi` / `cellular` follow the class of the device's default
   network, not the interface an individual packet would have left on.
 - A peer cannot connect *into* a selected app from an address the
@@ -172,21 +182,21 @@ manager's module description doubles as a live status readout, for example
 `🥰 [RUNNING] PID: 1234 · 黑名单 · 排除清单 3 项`.
 This reports local capture readiness, not Internet connectivity.
 
-Configuration responsibilities are separate:
+Configuration lives in cleanly **two user files**:
 
-- `/data/adb/flux-rs/config/flux.toml` — which apps, which destinations and
-  which Wi-Fi networks, each as a mode plus a list; which classes of network
-  to proxy on (`[capture]` wifi / cellular; hotspot is reserved); and the
-  ordered `nodes.sources` list. Apps and SSID default to an empty blacklist;
-  use an explicit whitelist to select only named apps. The shipped CIDR
-  blacklist holds the four private ranges. Capture
-  defaults to wifi and cellular on. The destination list may be large: each
-  entry is a route in the kernel's own table, so a list of tens of thousands
-  of prefixes costs nothing per packet.
-- `/data/adb/flux-rs/config/advanced.toml` — optional fetch, refinement, group
-  matching and daemon-log retention policy. Omitted settings use built-in defaults.
+- `/data/adb/flux-rs/config/flux.toml` — which apps (supporting all active
+  Android users — primary `0`, Work Profile, Private Space, Dual Apps — via bare
+  `packageName` or single-user `u:packageName`, with GMS/AOSP captive-portal
+  login packages excluded by default), which destinations and which Wi-Fi
+  networks (each as `mode` + `list`), which network classes to proxy on
+  (`[capture]` `wifi` / `cellular`), the ordered `[nodes] sources` list, plus
+  optional `[nodes.fetch]`, `[nodes.refine]`, `[nodes.groups]`, and `[log]`
+  tables (built-in defaults when omitted). The shipped `[cidr]` blacklist holds
+  the four private ranges. Each destination entry is a kernel route, so tens of
+  thousands of prefixes cost nothing per packet.
 - `/data/adb/flux-rs/config/template.json` — the sing-box configuration
-  template: DNS, routing rules, and the skeleton of the selector groups.
+  template: DNS, routing rules, official upstream SagerNet `.srs` rule-sets, and
+  the skeleton of the selector groups.
 
 **You edit the template; Flux generates what the engine runs.** From the
 template plus manual and available subscription nodes it produces `run/sing-box.<generation>.json`,
@@ -208,22 +218,26 @@ must not open a port that every app on the device can reach, but you should not
 have to discover the panel exists either.
 
 Until something fills those groups the template is not a runnable configuration,
-and Flux says so instead of starting the engine on it: `check` and the module
-description report which groups are waiting. A region your provider has no node
-for becomes `DIRECT`, so one unused group never takes the configuration down.
+and Flux stays `Inactive` (fail-loud Direct on cold start) reporting
+`engine_config_unfilled`. Once nodes exist, any regional group matching zero
+nodes is **pruned** from parent selectors (`PROXY`/`GLOBAL`/`AUTO`) when
+populated siblings remain, or bound to an internal `flux-empty-group` `block`
+outbound if directly referenced — **never `DIRECT`** — with a
+`region_empty:<tag>` warning.
 
 **The running daemon only reads `config/`.** Installation owns one-time
-configuration migrations. `run/` contains logs, caches, generated files and IPC;
+configuration migrations (including folding any legacy `config/advanced.toml`
+into `config/flux.toml`). `run/` contains logs, caches, generated files and IPC;
 it persists across reboot and upgrade. Never unlink a live daemon lock or socket.
 A missing main configuration is an error, not a request to select more apps.
 
 After editing the configuration, enable the module in the manager and reboot
-once. Flux puts your selection in force, validates the complete configuration
-and fetches a subscription when configured — as itself, so the fetch is not
-held. Valid manual nodes can run while an optional subscription is
-unavailable; the fetch error remains visible. Until an engine is running the
-selected apps are offline, and the module description says why. Later toggles
-and saved configuration edits take effect without rebooting.
+once. Once capable and a valid non-empty candidate exists, Flux arms your policy
+before starting `sing-box`, validates the complete configuration, and fetches a
+subscription when configured — as itself, so the fetch is not held. Valid manual
+nodes can run while an optional subscription is unavailable; the fetch error
+remains visible. Later toggles and saved configuration edits take effect without
+rebooting.
 
 For details or diagnostics after that first reboot:
 
@@ -252,10 +266,10 @@ Manual names remain untouched, and conflicting tags report source positions.
 
 The original regional menus remain unchanged: use a matching regional name,
 reference a node tag in a menu, or add an empty `AUTO` selector for all nodes.
-Provider cleanup belongs to `advanced.toml`'s `nodes.refine`; acquisition to
-`nodes.fetch`; optional selector matching to `nodes.groups`. No overlapping
-configuration layers or user modes are needed. Native engine policy stays in
-the template. See the [configuration guide](docs/guide/how-to.md) for examples.
+Optional `[nodes.refine]`, `[nodes.fetch]`, `[nodes.groups]`, and `[log]` live
+directly inside `flux.toml`. No second TOML file, overlapping configuration
+layers, or user modes are needed. Native engine policy stays in the template.
+See the [configuration guide](docs/guide/how-to.md) for examples.
 
 Accepted raw responses live in `run/cache/sources/<source-id>.raw`, identified by
 the exact URL. There is no second URL marker file. Local policy edits reuse the

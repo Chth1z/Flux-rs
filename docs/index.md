@@ -96,6 +96,7 @@
 | 技术决策的判据 | `philosophy.md` |
 | 准入对象（规则优先级、表号、所有权标记、锚名、容量） | `../crates/flux-core/src/admission.rs` 的常量。没有私有内核 ABI（§6） |
 | 导向程序与 map 形状 | `../crates/flux-core/src/steer.rs`：程序与 map 由同一份常量在同一进程里生成 |
+| 引擎二进制页对齐检查 | `../crates/flux-core/src/elf.rs`：按宿主实际页大小解析 `PT_LOAD` 的 `p_align` 与偏移/虚址同余（§3.8） |
 | engine 资产选择 | 上游最新稳定发布，解析规则在 §9.7；包内 `build-info.toml` 记录本次实际结果 |
 | 实测数据 | `../tools/phase0/results/`，只增不改 |
 | 研究引用的第三方源码 | `../tools/clone-manifest.md` + `../tools/reclone.sh` 重建 `clone/` |

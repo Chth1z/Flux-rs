@@ -60,7 +60,7 @@ cd /mnt/d/Github/Flux-rs
 CARGO_TARGET_DIR=/tmp/flux-linux   cargo clippy --workspace --all-targets -- -D warnings
 CARGO_TARGET_DIR=/tmp/flux-linux   cargo test --workspace
 CARGO_TARGET_DIR=/tmp/flux-android cargo clippy -p fluxd --target aarch64-linux-android --all-targets -- -D warnings
-shellcheck --shell=sh --severity=warning module/*.sh
+shellcheck --shell=sh --severity=warning module/*.sh tools/ci/*.sh
 CARGO_TARGET_DIR=/tmp/flux-linux   sh tools/phase8/module_lifecycle_test.sh
 ```
 

@@ -112,7 +112,7 @@ does not (`../governance.md` GOV-6.2).
 | ABI / target | `arm64-v8a` / `aarch64-linux-android`, API 31 |
 | Build API level | `aarch64-linux-android` API 31 — a compile target, not a runtime gate |
 | Kernel baseline | **5.15** (owner, 2026-08-25). The real gate is a successful load, attach and behaviour at run time; admitting a device by version string is forbidden. Consequence: devices that shipped with Android 12 (GKI 5.10 at most) are out of scope, so the supportable set is roughly devices that shipped with Android 13 or later |
-| Base page | `4096` only. On any other value no engine is started, and what the policy sends to the proxy is held (§3.8) |
+| Base page | Checked dynamically against `bin/sing-box`'s `PT_LOAD` `p_align` and `(p_offset % page_size) == (p_vaddr % page_size)` congruence via `flux_core::elf` (§3.8). Official arm64 assets through `1.14.9` remain `0x1000`-aligned (`4096` only); on an incompatible page size cold start stays Direct with `unsupported_page_size:<ps>` |
 | Root manager | one module envelope shared by Magisk, KernelSU and APatch |
 | Engine | unmodified official sing-box; builds resolve the latest stable release (§9.7) |
 | Licence | Flux-rs's own code is `GPL-3.0-only`; third parties keep theirs |
@@ -120,8 +120,9 @@ does not (`../governance.md` GOV-6.2).
 
 ## 1.2 What Flux MUST do
 
-1. Resolve `userId:packageName` to a UID exactly, and state the shared-UID
-   merge semantics openly.
+1. Resolve `packageName` (all active Android users) and `userId:packageName`
+   (one user) to canonical UID ranges via range-subtraction (§1.4, §11.3), and
+   state shared-UID merge semantics openly.
 2. Capture IPv4/IPv6 TCP client flows **initiated by** a selected UID and
    IPv4/IPv6 UDP datagrams sent by that UID, by answering the flow's own route
    lookup (§8.3). The app's socket and its packets are left alone: nothing is
@@ -143,19 +144,25 @@ does not (`../governance.md` GOV-6.2).
 7. Drive every state change from rtnetlink, inotify, pidfd, signalfd, the
    control socket and timerfd. **No periodic polling** (§29.3 records the one
    deliberate exception and why it is not polling).
-8. **Obey the configuration.** While a policy is in force, a flow it sends to
-   the proxy is proxied or does not leave the device: no failure of the
-   engine, of the daemon or of a capability turns it into a direct one.
-   Direct is what the configuration says is direct, and the state in which
-   there is no valid configuration to obey. `status` gives the reason either
-   way (§2.2).
+8. **Obey the configuration without bricking unconfigured or incapable devices
+   (C15, C17).** On cold start, stay Direct and fail loudly while the device is
+   incapable or no valid non-empty candidate exists (§2.2.1, §23.1). Once
+   capable and a valid non-empty candidate is present (including on reboot with
+   cached/manual nodes), arm the policy **before** starting `sing-box`; while in
+   force, every flow sent to the proxy is proxied or does not leave the device
+   until the switch is turned off, `stop` runs, or `[ssid]` pauses (§2.2).
+   `status` gives the reason either way.
 9. Produce a single clean module ZIP that installs under all three managers.
 10. Generate the engine configuration from a user-owned template and an
     optional subscription (§28), never by editing a user-owned file.
 
 ## 1.3 Non-goals
 
-LAN ingress, bridging and forwarded traffic other than the hotspot role below;
+LAN ingress, bridging and **hotspot / tethering forwarded traffic** (permanent
+boundary, C17: Android's IPv6 tether offload in
+`clone/aosp-Connectivity/bpf/progs/offload.c:64-247` redirects established IPv6
+TCP and all UDP on TC ingress before routing, and Flux will not disable system
+offload or ship an IPv4-only hotspot proxy);
 inbound TCP server proxying; ICMP, ICMPv6, ESP and every transport other than
 TCP and UDP; nesting inside, taking over, or bypassing a VPN TUN (a selected
 app's flow is answered by Flux's rule before netd's VPN rules are consulted;
@@ -167,16 +174,16 @@ attach**, including the child `SETSOCKOPT` and `POST_BIND` slots; domain, DNS,
 SNI, rule-set, node selection or connection-quality learning inside eBPF;
 multiple proxy cores, modes, plugins or a backend registry; a Flux-built WebUI
 or a Flux-owned Clash proxy layer; policy invented from online learning or
-traffic statistics; recovery-mode installation, 32-bit, x86 or riscv; a 16 KiB
-base page; broad SELinux patches; replacing AOSP BPF programs or flushing
+traffic statistics; recovery-mode installation, 32-bit, x86 or riscv; patching
+or rebuilding the official sing-box binary for 16 KiB pages; broad SELinux
+patches; replacing AOSP BPF programs or flushing
 system qdiscs and rules; detecting, migrating, rejecting or cleaning up an
 older Flux installation; pre-building a schema registry, migration framework or
 compatibility matrix for a future version.
 
-**Hotspot is in scope and not yet built.** `[capture] hotspot` is part of the
-schema (§11.2) because the owner put the role in scope on 2026-09-19; the
-mechanism behind it has not landed. Until it does, setting it changes nothing
-and says so (`capture_hotspot_inert`, §2.2.3(1)).
+**`[capture] hotspot` is permanently removed (C17).** Its presence in `flux.toml`
+MUST fail parsing, naming the AOSP IPv6 tether-offload boundary (`../history/review-log.md`
+§0.6.87, §0.6.88).
 
 **Subscription is no longer on this list.** It was excluded from 0.9.1 by
 R091-03 as a scope freeze rather than a permanent refusal, and the owner moved
@@ -458,19 +465,14 @@ Flux MUST NOT inject any `package_name` rule and MUST NOT maintain a package
 table on the user's behalf; that is sing-box's authority. `../guide/` should say
 the capability exists, because it is the second half of precise routing.
 
-**The user's destination list applies to :53 as well.** The previous cgroup
-implementation had `should_bypass_v4/v6` return 0 whenever `dport == 53`, so a
-user bypass could never exempt port 53
-(`crates/flux-platform/src/bpf/prog/flx_sock_addr.c:261-292`); CHIZI's
-`dns_mode: hijack` goes further and skips the UID check outright. **Flux adopts
-neither.** A destination the user listed as direct is direct for every port;
-forcing an app's query to a listed resolver through the proxy anyway would be
-hidden behaviour the user cannot turn off. Let the explicit configuration speak.
-
 ## 1.4 Unit of selection, and the limits of identity
 
-- The configuration unit is `userId:packageName`; the kernel enforcement unit is
-  `UID = userId * 100000 + appId`.
+- The configuration unit is either a bare `packageName` — matching **every
+  active Android user** (`0`, Work Profile `10`, Private Space `11+`, Dual Apps
+  `95`/`999`, discovered from `/data/user_de/` without Binder, §11.3, C17) — or
+  an explicit `userId:packageName` targeting only that user. The kernel
+  enforcement unit is `UID = userId * 100000 + appId`, emitted as canonical
+  disjoint `UidRange` intervals.
 - **`appId` 0 is never accepted**, and that single refusal is what the loop
   argument of §2.3 rests on: the engine runs as root, so a uid it cannot be
   named by is a uid it cannot capture itself through.
@@ -483,9 +485,18 @@ hidden behaviour the user cannot turn off. Let the explicit configuration speak.
   Flux does not refuse it: the user is root on their own device, and a proxy
   that silently drops the app it was asked to proxy is the failure mode this
   project exists to avoid (PHIL-6).
-- **Blacklist mode expands only `[10000, 19999]`.** "Proxy everything except
-  these apps" must never sweep the platform in; a platform uid enters the policy
-  only by being written down.
+- **Blacklist mode uses per-user range subtraction over `[10000, 19999]`.** For
+  each active user `u`, Flux starts from `[u * 100000 + 10000 ..= u * 100000 +
+  19999]` and subtracts excluded UIDs. This never sweeps platform UIDs in,
+  covers newly installed apps immediately with zero rule churn, handles
+  arbitrary app counts without a 1024-UID ceiling, and typically emits only
+  4–32 rules per family.
+- **Missing packages are mode-asymmetric (C17).** In `blacklist` mode, a listed
+  package absent from `packages.list` emits a non-fatal
+  `app_not_installed:<pkg>` warning (allowing cross-ROM defaults such as the
+  two captive-portal packages). In `whitelist` mode, missing entries warn while
+  valid entries apply; only a non-empty whitelist resolving to zero installed
+  UIDs is rejected.
 - A shared UID selects every package and process under it, with no way to
   distinguish them per flow. `check` and `status` MUST list every package
   sharing the UID.
@@ -591,45 +602,49 @@ Measured on SM-S9180: `packages.list` holds **429 apps** in the
 for — structurally impossible.**
 
 The capacities are the ones below, and this table is the only place they are
-stated in prose; the constants are `MAX_UIDS` and `MAX_CIDRS` in
+stated in prose; the constants are `MAX_UID_RANGES` and `MAX_CIDRS` in
 `flux-core/src/admission.rs` and `SELF_CAPACITY` in `flux-core/src/steer.rs`.
 
 | Object | Capacity | Basis |
 |---|---:|---|
-| Simultaneously selected UIDs | 1024 | covers selecting everything on a full device; 429 measured, with room to double |
+| Canonical UID ranges | 1024 | blacklist range subtraction over active users (§1.4) emits ~4–32 ranges even on multi-user devices with >1000 apps; ceiling bounds worst-case rule count (4096 rules/family) |
 | User prefixes | 65 536 per family | §1.6.1; each is one route, or a capture route and the floor under it |
 | Addresses of this device | 1024 per family | a phone carries a few dozen; the maps are preallocated, so the figure is also their fixed size |
 
 Contiguous UIDs share a rule (§8.3), so the number of rules is the number of
 *ranges*, times two transports, times the two questions a flow can ask, in
-each family's rule list. Android assigns application UIDs consecutively, so
-"every app" is a handful of ranges; the worst case — 1024 selected UIDs, no
-two adjacent — is 4096 rules per family. What a rule costs is §2.2.4.
+each family's rule list. With range subtraction in blacklist mode, selecting
+every app across active users emits one range per user plus one split per
+excluded app; the worst case — 1024 disjoint ranges — is 4096 rules per family.
+What a rule costs is §2.2.4.
 
 Exceeding a capacity refuses the candidate policy and keeps the current one
 (§11.2.3). Nothing is truncated.
 
 ### 1.6.3a Retired: the LPM-trie crash gate
 
-Flux creates no BPF LPM trie. The user's prefixes are kernel routes (§1.6.1),
-so the 6.6.0–6.6.46 trie defect cannot be reached and the version gate that
-guarded it is gone. With it went the only place in the design where a kernel
-version string could deny activation: every capability is now decided by
-attempting the real operation (§3.7).
+Retired: Flux creates no BPF LPM trie (§1.6.1), so the 6.6.0–6.6.46 trie defect and its kernel-version gate do not exist (§3.7).
 
 ### 1.6.4 The self-address maps hold what the kernel reports, unfiltered
 
 The steering program asks one question of an address: "is this an address of
 this device?" (§7). A tentative, deprecated or temporary address is one, so the
 maps hold **every** address an `RTM_GETADDR` dump returns, whatever its flags,
-and are made equal to that dump on every address event: additions first,
-removals after, because an address missing from the map is the unsafe
-direction. There is no flag filter and no eviction policy to get wrong.
+and are synchronised in **three steps** around route reconciliation (§8.7):
+(1) add newly observed addresses to `flux_self4`/`flux_self6`, (2) reconcile
+capture routes to the new uplink `prefsrc`, and (3) prune vanished addresses
+only after reconciliation succeeds. Removing an old address *before*
+reconciliation would leave an in-flight route naming a source the steering
+program no longer recognises. There is no flag filter and no eviction policy to
+get wrong.
 
 IPv6 privacy addresses rotate; a rotated-out address leaves the dump and
 therefore the map. The capacity of §1.6.3 is two orders of magnitude above
 what a phone holds, and a dump that would not fit fails the sync with
-`self_addresses:E2BIG` rather than running with a partial set.
+`self_addresses:E2BIG` rather than running with a partial set. Between the
+kernel assigning a new address (`RTM_NEWADDR`) and the daemon processing that
+event, a flow from the brand-new address is temporarily unrecognised (published
+race, §2.2.3).
 
 All of `127.0.0.0/8` is treated as this device by value; only `127.0.0.1` is an
 address the kernel reports, and the rest of the block must not depend on that.
@@ -649,12 +664,7 @@ address the kernel reports, and the rest of the block must not depend on that.
 
 ### 1.6.6 Retired: per-UID counters
 
-There is no per-UID accounting in the data plane, because there is no program
-on the packet path to count in: an established flow runs none of Flux's code.
-The question the counter answered — "which app sent how much through the
-proxy" — belongs to the engine, which sees every captured flow with its package
-name (§1.3.5). What Flux counts is what only Flux can know: lookups that were
-steered, and admitted flows that found no listener (§6.1).
+Retired: no Flux code runs on established packets (§2.1); per-app accounting belongs to sing-box (§1.3.5), while Flux counts steered/miss/error lookups (§6.1).
 
 # Part 2: The data path and its failure semantics
 
@@ -746,10 +756,15 @@ destination because an engine died, a configuration was being switched or a
 daemon was killed does the one thing the user asked not to happen, at the
 moment they are least able to notice (C15).
 
-**So the contract has two states and no third.** A policy is *in force* from
-the moment a valid configuration has been read, with the switch on and no
-`[ssid]` pause, until the switch, `stop` or a pause takes it out again (§26).
-While it is in force:
+**So the contract has two states and no third.** Under the Capability/Bootstrap
+Gate (C17), a policy becomes *in force* at the moment cold-start prerequisites
+all hold — initial netns, capable kernel/SELinux (proven by isolated probe),
+valid `flux.toml` and `packages.list`, page-size-compatible `bin/sing-box`, and
+a valid non-empty engine candidate (including cached/manual nodes on reboot) —
+with the switch on and no `[ssid]` pause, **before** starting `sing-box`
+(§8.7, §26). Once in force, it remains strictly in force across engine crashes,
+reloads, bad updates, and daemon `SIGKILL` until the switch, `stop`, or an
+`[ssid]` pause takes it out again. While it is in force:
 
 | What the configuration says about a flow | What becomes of it |
 |---|---|
@@ -785,12 +800,13 @@ a branch in code Flux runs. They are of two kinds.
   direct by the user's list. Private address space is the user's list's to
   say (§11.2.3), and a name lookup ignores that list (§8.3);
 - the default network of that family is of a class `[capture]` turned off;
-- the socket is bound to a device. A lookup that names an output interface
-  only accepts routes through it (`net/ipv4/fib_trie.c:1412-1415`), and a
-  capture route goes through the anchor (**Measured** 2026-10-01, "socket bound
-  to the uplink device: untouched"). The floor names no device, so whether it
-  still answers such a lookup is not something this revision has measured;
-  either answer keeps the flow from being captured.
+- the socket is bound to a device (`SO_BINDTODEVICE`). A lookup that names an
+  output interface only accepts routes through it (`net/ipv4/fib_trie.c:1412-1415`),
+  and a capture route goes through the anchor (**Measured** 2026-10-01 and
+  netns 6.18, 2026-12-15). Since Linux 5.7 (commit `c427bfec18f2`), unprivileged
+  processes may call `SO_BINDTODEVICE` on interfaces in their namespace, so an
+  app explicitly binding its socket to the physical uplink bypasses Flux's
+  `local dev flux0` route (published boundary, §2.2.3).
 
 **Because no policy is in force**, in which case Flux has nothing in the
 kernel at all:
@@ -802,9 +818,13 @@ kernel at all:
 - the daemon has not started yet in this boot. `service.sh` runs at
   late_start; between boot and its first reconciliation nothing selects
   anything (§25);
-- there is no valid configuration to obey: `flux.toml` or `packages.list`
-  cannot be read or resolved at a cold start, and no earlier policy exists to
-  keep (§11.1). `status` says so with the token;
+- cold-start Capability/Bootstrap Gate is not yet met (C17, §23.1): `flux.toml`
+  or `packages.list` is unreadable or invalid, no non-empty engine candidate
+  exists yet (e.g. fresh install with `engine_config_unfilled`), the engine
+  binary is missing or incompatible with the host page size (§3.8), or the
+  isolated kernel/SELinux capability probe fails (`bpf_denied`, `steer_*`,
+  `anchor_unavailable`, `pidfd_getfd:*`). `status` reports the concrete error
+  token and `traffic = "direct"`;
 - the daemon is not in the network namespace the apps are in (§3.9).
 
 One case of each kind is narrower than it sounds. **Rules deleted from
@@ -880,12 +900,12 @@ When there is to be no other daemon, the user says so: `fluxd stop` and
 
 ### 2.2.3 Boundaries that cannot be removed, and are therefore published
 
-1. **Only flows this device originates.** A rule selects on the UID of the
-   socket asking for a route. A packet forwarded for a hotspot client asks
-   through the input path and has no such socket, so it is never selected.
-   Hotspot is a second identity, not an extension of this one; `[capture]
-   hotspot` is specified (§11.2) and not yet built, and setting it warns
-   `capture_hotspot_inert`.
+1. **Only flows this device originates (no hotspot / tethering).** A rule
+   selects on the UID of the socket asking for a route. A packet forwarded for
+   a hotspot client asks through the input path and has no such socket, and
+   Android's IPv6 tether offload (`offload.c:64-247`) bypasses routing entirely
+   on TC ingress. Hotspot is permanently out of scope (C17); `[capture]
+   hotspot` is a parse error (§11.2).
 2. **Late control packets.** A reset or a final ACK the stack sends after its
    socket is gone is routed with the namespace's root UID
    (`include/net/sock.h:2111-2114`, `net/ipv4/tcp_ipv4.c:814`), that is, by
@@ -917,8 +937,7 @@ When there is to be no other daemon, the user says so: `fluxd stop` and
    family's **default** network (§8.6): when the class is turned off, the
    family has no capture route and every selected flow in it is Direct. A
    socket an app bound to a different network through the Android API is not
-   told apart (§3.6). The table MUST NOT be a compatibility key and MUST NOT
-   move into `advanced.toml`.
+   told apart (§3.6). The table MUST NOT be a compatibility key.
 6. **Proxied traffic loses the app's DSCP marking, and every other per-app
    treatment at the physical interface.** The app's packets never reach a
    physical device, so egress classifiers there — AOSP's `dscpPolicy`
@@ -937,16 +956,18 @@ When there is to be no other daemon, the user says so: `fluxd stop` and
    (`netd.c:476`, `if (skb->ifindex == 1) enabledRules &= ~BACKGROUND_MATCH`).
    A selected app that Android would have cut off for being in the background
    still reaches the proxy. (**Inferred** from that line.)
-9. **Android's loopback access check looks at these flows.** Since the 25Q4
-   release train, netd's egress program looks up the receiving socket of each
-   new loopback flow and may refuse loopback traffic between profiles. For a
-   captured flow that lookup is steered like any other and finds the engine's
-   listener, which root owns, and the check exempts system UIDs
-   (`uids_have_loopback_permissions`, `android17-release`). **Measured** on
-   SM-S9180, 2026-10-01: the lookup happens, nothing is blocked, and each new
-   flow therefore runs the steering program twice (§6.1). That exemption
-   carries an upstream TODO to narrow it; it is the one external dependency to
-   watch.
+9. **Android's loopback access check looks at these flows (2027 reconsideration
+   trigger).** Since the 25Q4 release train, netd's egress program looks up the
+   receiving socket of each new loopback flow (`android17-qpr2-release/bpf/progs/netd.c:642-653, 806-807, 1023-1028`).
+   On Android 16 (SM-S9180, **Measured** 2026-10-01 and 2026-12-15),
+   `loopback_permission_enabled_map[0]` is `false`, nothing is blocked, and
+   each new flow runs `sk_lookup` twice (§6.1). Once a future Android 18
+   (`27Q2`) release flips that flag to `true`, netd will drop `lo` TCP
+   SYN/SYN-ACK and UDP for SDK-`27Q2+` apps without `USE_LOOPBACK_INTERFACE`
+   and cross-profile loopback traffic across **every** `lo`-based Android
+   TProxy architecture (including iptables TPROXY and veth). That flip is
+   registered as the explicit external reconsideration trigger for this
+   backbone (`../history/review-log.md` §0.6.88, C17).
 10. **A selected app cannot be reached from a destination its policy sends to
     the proxy.** A reply is routed like any other flow of that UID: by
     destination. When the peer's address is one the table delivers locally,
@@ -965,6 +986,13 @@ When there is to be no other daemon, the user says so: `fluxd stop` and
     while there is no engine, even if the engine's own rule for it is
     "direct". For a user who takes private space off the direct list, that
     includes the local network.
+12. **Unprivileged `SO_BINDTODEVICE` and `RTM_NEWADDR` arrival race.** Since
+    Linux 5.7 (`c427bfec18f2`), a non-root socket calling `SO_BINDTODEVICE` on
+    the uplink interface bypasses Flux's `local dev flux0` route (**Measured**
+    netns 6.18, 2026-12-15); Flux does not block that syscall. Likewise, in the
+    brief window between the kernel assigning a new IP (`RTM_NEWADDR`) and
+    `fluxd` inserting it into `flux_self4`/`flux_self6` (§1.6.4), a flow from
+    that brand-new address is temporarily unrecognised by `sk_lookup`.
 
 ### 2.2.4 What unselected traffic actually costs
 
@@ -1058,7 +1086,7 @@ the kernel's own path was observed to do.
 | Source address | the route's preferred source — the uplink's address — unless the socket bound one | **Measured**; **Verified** `net/ipv4/route.c:2812-2816` |
 | A second SYN on a 4-tuple still in `TIME_WAIT` | recycled by the kernel through the same lookup | **Measured** SM-S9180, 2026-10-01 |
 | The engine holds an unconnected UDP socket bound to the flow's destination (its write-back socket) | the listener still receives every later datagram: an unconnected exact match does not pre-empt the program | **Measured** on 5.15 and 6.18; **Verified** `net/ipv4/udp.c:517-522` |
-| IP fragments | reassembled by local delivery before the socket lookup, like any loopback traffic | **Inferred**; not measured |
+| IP fragments | reassembled by local delivery before the socket lookup, like any loopback traffic | **Measured** netns 6.18, 2026-12-15 (100% fragmented UDP4 and UDP6 reassembly delivered intact to `sk_lookup`) |
 | A socket bound to a device | not captured (§2.2.1) | **Measured** |
 | No listener in the slot, IPv4 | the SYN is dropped, not refused: the stack would have to answer from the foreign destination address, and only a transparent socket may send from an address this device does not hold (`net/ipv4/tcp_ipv4.c:798`, `net/ipv4/route.c:2729-2731`) | **Measured** SM-S9180, 2026-10-01 |
 | No listener in the slot, IPv6 | refused: IPv6 has no such source check | **Inferred** from source; the suites assert "no socket", not which of the two |
@@ -1147,19 +1175,11 @@ See `../history/review-log.md` §0.1(2) for the source review this rests on.
 
 ## 3.3 Retired: L2 layout of Wi-Fi, rmnet and CLAT
 
-Flux touches no packet at L2. A flow is captured at its route lookup, which is
-the same for Ethernet-framed Wi-Fi, raw-IP cellular and a CLAT tunnel, so the
-two capture entry points this section specified, and the header they pushed
-onto raw-IP packets, have nothing left to do.
+Retired: admission happens at route lookup, independent of L2 framing.
 
 ### 3.3.1 Retired: the mandatory L3 branch
 
-Retired with §3.3. The measurement recorded here remains true and is kept for
-whoever classifies interfaces next: **`operstate` is not usable as "is this
-interface up"**. `rmnet_data0` carried the default route and traffic while
-reading `unknown` (§16.9.5), because raw-IP devices report no carrier state.
-Flux does not look at `operstate`; whether a family has an uplink is the
-kernel's answer to a route query (§8.6).
+Retired with §3.3; `rmnet_data0` `operstate=unknown` (§16.9.5) remains why Flux uses `RTM_GETROUTE` (§8.6) rather than `operstate`.
 
 ## 3.4 CLAT464 needs nothing
 
@@ -1245,11 +1265,15 @@ a new route event (§29.4).
 
 Android's captive portal UI may bind itself to the network being authenticated.
 Capturing that app and replacing its connection with an engine outbound can
-change this identity as described above. When preserving the original Android
-network context is required, the user excludes that app from UID selection or
-lists the destination as direct. A sing-box `DIRECT` outbound still creates a
-new root-owned connection; it is not equivalent to leaving the original flow
-uncaptured.
+change this identity as described above, and C16's port-53 capture otherwise
+breaks portal-domain resolution before authentication. The shipped `flux.toml`
+therefore excludes `com.google.android.captiveportallogin` and
+`com.android.captiveportallogin` by default (C17; missing-package tolerance
+ensures both GMS and AOSP/LineageOS ROMs start cleanly). When preserving the
+original Android network context for another app is required, the user excludes
+that app from UID selection or lists the destination as direct. A sing-box
+`DIRECT` outbound still creates a new root-owned connection; it is not
+equivalent to leaving the original flow uncaptured.
 
 DNS and service routing remain the user's sing-box policy. A rule matching the
 original DNS server's destination can forward DNS before `hijack-dns`;
@@ -1272,40 +1296,44 @@ and root provider permissions are independent dimensions, none of which implies
 another. Flux **maintains no device catalogue** and never infers a capability
 from a string allowlist.
 
-Normal activation at startup *is* the capability admission: create the real
-maps, load the real program through the real verifier, create the real link,
-open the real anchor, write the real rules and routes. A step that fails costs
-the capture routes it would have allowed and never the floor (§8.7): the
-selected apps are held, with the **first concrete error** in `status`. Only a
-kernel that refuses the rules and routes themselves leaves nothing in force.
-Injecting broad sepolicy to widen device compatibility is forbidden.
+Normal activation runs an isolated capability probe first (creating the real
+maps, loading the real program through the real verifier, attaching a netns
+link inside an `unshare(CLONE_NEWNET)` thread, opening a probe TAP anchor, and
+verifying cross-process `pidfd_getfd` via `fork()`, §12). Under C17, a
+capability failure on cold start leaves **no policy in force** (fail-loud
+Direct, with the **first concrete error** in `status`); once a policy has been
+armed, subsequent runtime failures keep the floor in place (§8.7). Injecting
+broad sepolicy to widen device compatibility is forbidden.
 
 **Nothing here depends on the KMI.** Every kernel interface Flux uses is stable
-userspace ABI (§1.1). A kernel module's dependencies are whatever symbols one
-particular build happened to export, and that is the property that retired the
-module: it loaded on the measurement device's untrimmed third-party kernel and
-needed eight symbols a stock GKI build does not export
-(`../history/review-log.md` §0.6.74).
+userspace ABI (§1.1), enabled across AOSP stock GKI `5.15`, `6.1`, `6.6`,
+`6.12`, and `6.18` (`../history/review-log.md` §0.6.88). A kernel module's
+dependencies are whatever symbols one particular build happened to export, and
+that is the property that retired the module: it loaded on the measurement
+device's untrimmed third-party kernel and needed eight symbols a stock GKI
+build does not export (`../history/review-log.md` §0.6.74).
 
 ## 3.8 4 KiB and 16 KiB
 
-Android 15 allows a 16 KiB base-page kernel, and the API level does not imply
-the page size. All four `PT_LOAD` segments of the previously tested official
-sing-box 1.13.19 arm64 asset have `p_align == 0x1000`, which does not satisfy AOSP's 16 KiB ELF
-alignment requirement, and `zipalign` cannot modify a program header. Flux
-therefore supports `sysconf(_SC_PAGESIZE) == 4096` only. On any other page
-size the daemon starts no engine. It still obeys the configuration: the
-policy is put in force, the selected apps are held, and `status` says
-`unsupported_page_size` — the user is told at once, by the apps they picked
-going offline, that this device cannot proxy them.
+Android 15+ allows a 16 KiB base-page kernel, and the API level does not imply
+the page size. Official arm64 `sing-box` CLI assets (verified through `1.14.9`,
+2026-12-11) still carry `p_align == 0x1000` (with 3 of 4 `PT_LOAD` segments
+violating 16 KiB `(p_offset % page_size) == (p_vaddr % page_size)` congruence),
+and `zipalign` cannot modify ELF program headers. Rather than hardcoding
+`page_size == 4096`, Flux inspects `bin/sing-box` dynamically at runtime via
+`flux_core::elf::supports_page_size` against `sysconf(_SC_PAGESIZE)` — checking
+both `p_align >= page_size` and `(p_offset % page_size) == (p_vaddr % page_size)`
+(C17). As soon as an official upstream release ships 16 KiB-aligned arm64
+binaries, Flux activates on 16 KiB devices automatically without code changes
+while preserving C7 (never patching or rebuilding the official engine).
 
-This is the current device-support boundary, not a dependency version pin.
-Packaging measures the selected asset's actual load alignment. A newer engine
-with better alignment does not by itself establish device evidence for Flux.
+On an incompatible page size, cold start starts no engine, arms no policy
+(fail-loud Direct, C17), and reports `unsupported_page_size:<ps>` in `status`.
+Packaging measures the selected asset's actual load alignment and records it in
+`build-info.toml`.
 
-`fluxd` itself is still built 16 KiB aligned, for installation and diagnostic
-hygiene: on a device with another page size it can then produce a definite
-diagnosis instead of crashing.
+`fluxd` itself is always built 16 KiB aligned, for installation and diagnostic
+hygiene: on a 16 KiB device it runs cleanly to produce a definite diagnosis.
 
 ## 3.9 netns
 
@@ -1386,32 +1414,35 @@ Flux-rs/
 │   ├── flux-core/                 # pure logic: no libc, no syscalls, testable anywhere
 │   │   └── src/
 │   │       ├── lib.rs
-│   │       ├── config.rs          # flux.toml parse, canonicalise, hard ceilings
-│   │       ├── selector.rs        # "userId:package" parse, UID maths, appId range
+│   │       ├── config.rs          # unified flux.toml parse, canonicalise, hard ceilings
+│   │       ├── selector.rs        # multi-user package/UID range-subtraction, 2A tolerance
 │   │       ├── cidr.rs            # CIDR canonicalise, the reserved set, the private prefixes
 │   │       ├── admission.rs       # §8.3 plan: rules, routes and floors; §10.5 transition order
 │   │       ├── egress.rs          # §8.6 class of an uplink
+│   │       ├── elf.rs             # §3.8 pure ELF64 PT_LOAD alignment & congruence check
 │   │       ├── bpf.rs             # eBPF instruction encoding and a label-resolving assembler
 │   │       ├── steer.rs           # §7 the sk_lookup program and its map shapes
 │   │       ├── snapshot.rs        # TrustedSnapshot + Presence (incomplete ≠ absent)
-│   │       ├── engine_config.rs   # template validation and generated-config assembly
+│   │       ├── engine_config.rs   # template validation, empty-region prune/block, assembly
 │   │       ├── control_wire.rs    # control protocol request/response types
-│   │       ├── runtime.rs         # §26 Phase / Stimulus / step / CommittedView
+│   │       ├── runtime.rs         # §26 Phase / Stimulus / step / ArmGate / CommittedView
 │   │       ├── subscription.rs    # URI/JSON parse, refine, assemble_nodes
-│   │       ├── migration.rs       # install-time TOML reshape
+│   │       ├── migration.rs       # install-time TOML reshape (folds legacy advanced.toml)
 │   │       ├── ssid.rs            # [ssid] verdict, no SSID bytes on the wire
 │   │       └── version.rs         # SemVer to versionCode and artifact name
 │   └── fluxd/                     # the Linux/Android runtime: one product binary
 │       ├── src/
 │       │   ├── main.rs            # CLI dispatch
 │       │   ├── layout.rs          # directories, permissions, single-instance lock
+│       │   ├── epoll.rs           # epoll, signalfd, timerfd, non-blocking fd helpers
+│       │   ├── ssid.rs            # nl80211 SSID cache, 1-shot timer, pause verdict
 │       │   ├── control.rs         # SOCK_SEQPACKET server, client, session FSM
-│       │   ├── reactor.rs         # epoll adapter: Stimulus in, Commands out
-│       │   ├── watch.rs           # inotify WatchSet: parent dirs, rebuild on replace
-│       │   ├── packages.rs        # reads /data/system/packages.list
+│       │   ├── reactor.rs         # thin event-loop adapter: Stimulus in, Commands out
+│       │   ├── watch.rs           # inotify WatchSet: config/, packages.list, /data/user_de/
+│       │   ├── packages.rs        # reads /data/system/packages.list & /data/user_de/ users
 │       │   ├── netlink/           # rtnetlink, SOCK_DIAG, generic netlink; framing lives here only
 │       │   ├── bpf.rs             # raw bpf(2): maps, program load, netns link; nowhere else
-│       │   ├── dataplane.rs       # the anchor, the steering objects, and the one reconciliation
+│       │   ├── dataplane.rs       # isolated probe, anchor, steering objects, 3-step self_addr & reconcile
 │       │   ├── engine.rs          # config write-out, check, spawn, §9.4 transaction
 │       │   ├── subscription.rs    # fetch worker + schedule/pending coordinator
 │       │   ├── configuration.rs   # path I/O over flux-core parsers
@@ -1419,7 +1450,7 @@ Flux-rs/
 │       │   ├── supervisor.rs      # fork/restart policy; no Flux state
 │       │   ├── logger.rs          # write-time log retention
 │       │   ├── bugreport.rs       # the diagnostic archive and the shared redactor
-│       │   └── checks.rs          # fluxd check without mutating runtime
+│       │   └── checks.rs          # shared binary/policy/capability checks without mutating runtime
 │       └── tests/
 │           ├── plane.rs           # the data plane against a real kernel (netns or device)
 │           ├── daemon_device.rs   # the daemon with the official engine, on a device
@@ -1576,24 +1607,15 @@ reached, and the steering program refuses them by the self-address maps.
 
 ## 6.2 Retired: `flux_decision`
 
-There is no per-socket decision record. The decision a TCP flow got is the
-route its socket holds, and the kernel keeps it. Why the record existed — so
-that a retransmitted SYN could not flip between direct and proxied — is
-answered structurally: a socket asks for a route once per connection attempt,
-and an established flow is never asked again by Flux (§7.6).
+Retired: a TCP socket holds its route for its lifetime (§7.6); no per-socket decision map exists.
 
 ## 6.3 Retired: `flux_control`
 
-There is no control snapshot. What it carried is now three facts the kernel
-holds on its own: whether Flux is armed is whether the anchor exists (§8.1),
-which listener a flow goes to is the listener map (§6.1), and the policy is the
-rules and routes (§8.3).
+Retired: arming is the anchor (§8.1), listeners are the SOCKMAP (§6.1), and policy is the rules and routes (§8.3).
 
 ## 6.4 Retired: publishing a control snapshot atomically
 
-Nothing is published. The property this section protected — that no flow ever
-sees a mixture of an old and a new policy — is now a property of the order in
-which routes and rules are written, and is specified, with its proof, in §10.5.
+Retired: epoch atomicity is now the write ordering of routes and rules (§10.5).
 
 ## 6.5 generation
 
@@ -1689,19 +1711,11 @@ it: its source is not this device, whatever its destination looks like.
 
 ## 7.2 Retired: parse bounds
 
-Flux parses no packet. The addresses and the protocol the program reads are
-fields of the lookup context, filled in by the kernel after it has parsed and
-validated the headers itself. The bounds table this section carried, and the
-host test file that encoded it, are gone with the parser they constrained.
+Retired: Flux parses no packet headers; `sk_lookup` reads kernel-populated context fields (§7).
 
 ## 7.3 Retired: the egress algorithm
 
-The classification this section specified — E0 to E5 on TC egress, then
-H0 to H4 at `LOCAL_OUT` — is the admission algorithm at the head of this Part,
-executed by the kernel. What its ordering bought is kept by other means:
-a steady-state packet of a captured flow costs nothing (§2.1); a retransmitted
-SYN meets the same answer, because the socket already holds its route; and a
-flow that is direct stays direct for the same reason (§7.6).
+Retired: egress classification is now kernel policy routing (§8.3).
 
 ## 7.4 Listener liveness is the slot
 
@@ -1742,12 +1756,7 @@ the engine's defect and is reported as one (§24.4).
 
 ## 7.5 Retired: the ingress algorithm
 
-There is no Flux ingress. Delivery to the engine is the kernel's ordinary local
-receive path after the lookup of §7 selected the socket (§2.4). The invariant
-this section spent most of its length on — that an established segment must
-not be assigned a second time — holds without anybody enforcing it: the
-established-socket lookup comes first and never reaches the program
-(`include/net/inet_hashtables.h:357`).
+Retired: established sockets match before `sk_lookup` (`include/net/inet_hashtables.h:357`); local delivery is the kernel's loopback (§2.4).
 
 ## 7.5.0 A trap that lies past the verifier: arm64 5.15 has no fetching atomics
 
@@ -1916,8 +1925,7 @@ the one kind of device whose lifetime is a file descriptor's.
 
 ## 8.2 Retired: `pkt_type` on a veth
 
-There is no veth and no frame crosses a device of Flux's. A captured packet is
-delivered by loopback, which marks it as addressed to this host itself.
+Retired: there is no veth; loopback delivers captured flows directly to this host (§2.1).
 
 ## 8.3 The rules and the tables
 
@@ -2014,11 +2022,13 @@ What each choice is for:
 **The priorities and the table numbers are fixed, and that is what makes
 cleanup provable.**
 
-- netd's lowest rule priority is 10000 (`clone/aosp-netd/server/RouteController.h:34`).
-  The range 1–9999 is free of AOSP rules; 8999 and 9000 sit just below netd's
-  block, leaving the rest of the range to whatever more specific tool a user
-  runs. Flux replaces what Android's default routing would have answered, and
-  nothing more specific than that.
+- netd's lowest rule priority is 10000 (`clone/aosp-netd/server/RouteController.h:34`),
+  and explicit-network rules (`android_setsocknetwork()`, used by Chrome/Cronet
+  and WebRTC) sit at 16000. Priorities 8999 and 9000 sit just below netd's
+  block so explicit-network sockets cannot silently leak Direct (`../history/rejected-and-deferred.md` §19),
+  leaving 1–8998 free for more specific user tools. Flux replaces what
+  Android's default routing would have answered, and nothing more specific than
+  that.
 - netd's per-interface tables are `1000 + ifindex`
   (`RouteController.h:100`). 20260 and 20261 are far outside them.
 - Flux MUST NOT choose any of them dynamically: an object at an address chosen
@@ -2041,42 +2051,15 @@ the identity is shared across revisions and not changed with them.
 
 ## 8.4 Retired: `rp_filter` and the other sysctls
 
-**No sysctl affects the path, and Flux reads none.** The analysis this section
-carried was needed because the previous data planes made a packet *arrive* on a
-device with a source address the reverse-path check would not accept. A
-captured packet now never passes that check: loopback keeps the route the
-packet was sent with (`drivers/net/loopback.c:83`), so the receive side does no
-route lookup of its own (`net/ipv4/ip_input.c:362`) and
-`fib_validate_source()` is not called for it. `rp_filter`, `accept_local`,
-`route_localnet`, `src_valid_mark` and `ip_forward` are all irrelevant, at any
-value. **Measured** on SM-S9180 with the device's own settings untouched.
-
-Flux writes exactly one sysctl, on its own device (§8.9.6).
+Retired: loopback keeps the outbound dst (`drivers/net/loopback.c:83`), so `fib_validate_source()` never runs on captured flows; Flux reads no sysctl and writes only §8.9.6 on `flux0`.
 
 ### 8.4.1 Retired: external evidence for the sysctl analysis
 
-Retired with §8.4. The debugging advice it recorded outlives its subject:
-when a packet vanishes inside the stack, **`pwru` and the drop reason are how
-to find where**, not reasoning about which check might have fired.
+Retired with §8.4; use `pwru` and kernel drop reasons when diagnosing stack drops.
 
 ## 8.5 Retired: TC identity, preference and liveness
 
-Flux attaches nothing to TC. The five sub-sections were about attaching a
-classifier to somebody else's interface and proving it was reached; each
-problem they solved came from standing in a queue of programs Flux does not
-control, and the route lookup has no such queue.
-
-| Section | It specified | Now |
-|---|---|---|
-| §8.5 | the five-way ownership predicate for a filter | ownership is the protocol tag (§8.3) |
-| §8.5.0 | reachability rather than first place in the chain | nothing precedes a route lookup |
-| §8.5.1 | netd deleting `clsact` on every network change | netd flushing rules on restart (§3.1), repaired by the reconciliation |
-| §8.5.2 | the TC preferences AOSP occupies | netd's rule priorities (§3.1) |
-| §8.5.3 | a vendor holding egress preference 1 | no shared numbering to collide in: 1–9999 is free of AOSP rules, and a foreign rule there is left alone |
-| §8.5.4 | positive liveness verification | the route query of §8.6 asks the kernel what it would do; there is no "attached but not reached" state |
-
-The measurements those sections recorded about SM-S9180 — Samsung's egress
-programs, per-interface occupancy — are in `../history/phase0.md` §16.9.
+Retired: Flux attaches nothing to TC (§12.5.1); ownership is `proto 202` (§8.3) and uplink reachability is `RTM_GETROUTE` (§8.6). Historical SM-S9180 measurements remain in `../history/phase0.md` §16.9.
 
 ## 8.6 Network facts are asked of the kernel
 
@@ -2134,8 +2117,9 @@ what should exist, and apply the difference in the order of §10.5.
 ```
 enforce(policy)  /  a network event while a policy is in force:
     arm:    the steering program is attached, then the anchor is open     (§8.1)
-    facts:  addresses into the self maps, then the uplinks                (§8.6)
+    facts:  add new addresses into self maps, then query uplinks          (§1.6.4, §8.6)
     reconcile(anchor if there is one)
+    prune:  if reconcile succeeded, remove vanished addresses from self maps
 
 withdraw():
     reconcile against the empty plan, then let go of the anchor and the program
@@ -2159,13 +2143,12 @@ the one the kernel is held to, and `withdraw`, which takes Flux out of the
 kernel. Nothing that goes wrong calls `withdraw`. Between the two, every
 network event reconciles again, and whether an engine is running changes
 nothing here: the engine's listeners are entries in a map (§7.4), not objects
-of this reconciliation.
+of this reconciliation. On cold start (`!in_force`), if `arm()` itself fails,
+`enforce` drops any partial steering/anchor state and writes **no** floor so
+incapable devices fail loud Direct (C17); once `in_force` is true, every
+subsequent failure keeps the floor strictly in place:
 
-**Each step of `enforce` is attempted whatever became of the one before it,
-and what a failed step costs is the capture routes it would have allowed —
-never the floor:**
-
-| What fails | What is written anyway | What a selected flow gets |
+| What fails (once in force) | What is written anyway | What a selected flow gets |
 |---|---|---|
 | the steering program will not load or attach | rules, `throw` routes, floors. No anchor is opened: a `local` route with no program would hand a captured flow to whatever is bound to its port | no route |
 | the anchor cannot be opened | the same | no route |
@@ -2176,34 +2159,46 @@ never the floor:**
 In every row the first error is what `status` reports, and the next event or
 the retry of §10.5 reconciles again from what the kernel then holds.
 
-**Cold start**, in order:
+**Cold start (Capability/Bootstrap Gate + Boot/Runtime C15, C17)**, in order:
 
 1. Take the daemon lock. Check the network namespace (§3.9) and the state
    root. A failure here is terminal for this start: nothing is written.
-2. **Read the configuration.** Parse `flux.toml` and `packages.list`. If there
-   is no valid policy and none was in force before, nothing is put in force:
-   Flux stays out of the kernel and `status` says why (§2.2.1).
+2. **Validate the Capability/Bootstrap Gate (`flux_core::runtime::ArmGate`):**
+   - verify `bin/sing-box` exists and passes dynamic ELF page-size alignment
+     and congruence (`flux_core::elf`, §3.8);
+   - read and resolve `flux.toml` and `packages.list` across active Android
+     users (§11.2, §11.3);
+   - assemble a valid non-empty engine candidate from `template.json` plus
+     manual/cached nodes (§28.2) and pass `sing-box check -c`;
+   - pass the isolated kernel/SELinux capability probe (`Manager::ensure_capable`,
+     §12).
+   If any prerequisite fails while `!ever_armed`, nothing is written to the
+   kernel: Flux stays `Inactive`, traffic remains **Direct**, and `status`
+   reports the concrete error token (§2.2.1, §23.1). On a configured device
+   rebooting with cached or manual nodes, all prerequisites pass immediately
+   without waiting for the network.
 3. **Put the policy in force**: `enforce`. The steering program is attached,
-   the anchor is open, the rules, the `throw` routes, the capture routes and
-   their floors exist. **This is the commit point**, and it comes before any
-   engine: from here a selected flow the policy sends to the proxy is
-   delivered to this device or has no route.
-4. Check the page size (§3.8). Generate the engine configuration (§28.2), run
-   `sing-box check`, start the child, and wait for its four sockets to pass
-   SOCK_DIAG plus the PID and inode cross-check (§9.5). Until this succeeds
-   the selected apps are held, and `status` says `held` and why.
+   the anchor is open, new self addresses are inserted, the rules, the `throw`
+   routes, the capture routes and their floors are written, and vanished self
+   addresses are pruned. **This is the commit point**, and it comes **before**
+   spawning `sing-box run`: from here (`ever_armed = true`) a selected flow the
+   policy sends to the proxy is held or has no route across any subsequent
+   engine crash, reload error, or daemon `SIGKILL`.
+4. Spawn `sing-box run`, and wait for its four sockets to pass SOCK_DIAG plus
+   the PID and inode cross-check (§9.5). Until this succeeds the selected apps
+   are held, and `status` says `held` and why.
 5. **Register the listeners**: the four sockets go into their slots (§7.4).
    The generation is committed, and what was held is proxied.
 
 The order is the safety argument. The program is attached before the anchor
-exists, so no captured flow can be found by the ordinary socket tables. The
-addresses reach the self maps before any route names one as a source, so the
+exists, so no captured flow can be found by the ordinary socket tables. New
+addresses reach the self maps before any route names one as a source, and
+vanished addresses are pruned only after reconciliation succeeds, so the
 program never sees a flow of Flux's from an address it does not know. The
 capture route is written before its floor (§10.5), so a destination is never
-refused for an instant on its way to being captured. And nothing about the
-engine is on the path to step 3: a configuration the engine rejects, a
-subscription that has not arrived, an engine that crashes at start all leave
-the device in the state of step 3, which is held, not direct.
+refused for an instant on its way to being captured. And once the device is
+proven capable with a real non-empty candidate, step 3 arms C15 before the
+engine starts so no boot race or runtime crash leaks traffic Direct.
 
 **Afterwards, the network is followed immediately, not on a debounce.** A
 capture route names the source address of the uplink it was written for, and
@@ -2290,8 +2285,7 @@ most common way for one of these operations to fail silently.
 
 ### 8.9.1 Retired: creating the veth pair
 
-No link is created over netlink. The anchor is created with an `ioctl` on the
-TUN clone device (§8.1), which is what ties it to a descriptor.
+Retired: the TAP anchor is opened via TUN `ioctl` (§8.1), not netlink.
 
 ### 8.9.2 The routes in tables 20260 and 20261
 
@@ -2367,12 +2361,11 @@ range. Priority alone would delete somebody else's rule.
 
 ### 8.9.4 Retired: `clsact` qdisc
 
-No qdisc is created, inspected or relied on.
+Retired: no qdisc is created or used.
 
 ### 8.9.5 Retired: BPF filter
 
-No TC filter is attached. The steering program is attached with
-`BPF_LINK_CREATE` through `bpf(2)` (§12.5), not through rtnetlink.
+Retired: steering attaches via `BPF_LINK_CREATE` (§12.5), not TC.
 
 ### 8.9.6 The one sysctl
 
@@ -2916,9 +2909,8 @@ direct instead of held.
 | Path | What it is authoritative for | On failure |
 |---|---|---|
 | `/data/adb/modules/Flux-rs/disable` | The only persistent switch (C9, §27.1.1). **Present** means disabled; **absent** means enabled; **any other metadata failure** is Unreadable. Contents are never read. It lives in the **module** directory, owned by the manager, and is watched via the module directory so a toggle takes effect during the current boot | Unreadable MUST NOT be treated as enabled. Capture does not start. `status` reports that the switch could not be observed |
-| `config/flux.toml` and its referenced list files | app selection, destination policy, the `[capture]` roles, the SSID dimension, and node sources | invalid at cold start means there is no policy to put in force: Direct, with the reason (§2.2.1); invalid on reload keeps the current policy |
-| `config/advanced.toml` | optional fetch, refinement, grouping and log-retention policy (§11.2.4) | absent uses defaults; invalid rejects the whole candidate |
-| `config/template.json` | the user-owned engine template (§28.1) | invalid at cold start means no engine: the policy is in force and the selected apps are held (§2.2); invalid on reload keeps the current generation |
+| `config/flux.toml` and its referenced list files | single Flux configuration: app selection, destination policy, `[capture]`, `[ssid]`, node sources, and optional `[nodes.fetch]`, `[nodes.refine]`, `[nodes.groups]`, `[log]` (§11.2, §11.2.4, C17) | invalid at cold start means there is no policy to put in force: Direct, with the reason (§2.2.1); invalid on reload keeps the current policy |
+| `config/template.json` | the user-owned engine template (§28.1) | invalid or unfilled at cold start (before first arm) stays Direct under C17 (§23.1); invalid on reload (after arm) keeps the current generation |
 | `run/sing-box.<generation>.json` | the immutable generated artifact for one child; at most current plus candidate exist during a transaction | Not authoritative for anything. A daemon restart deletes them precisely and rebuilds from the template |
 | `run/daemon.lock`, `run/control.sock` | single-instance enforcement and IPC | — |
 
@@ -2938,15 +2930,21 @@ Permissions: the state root and its subdirectories are `root:root 0700`; user co
 ## 11.2 The `flux.toml` schema
 
 Traffic-selection dimensions share **one idiom**: a mode and a list. Each
-defaults to `blacklist` with an empty list. The shipped main file contains no
-fetch interval or refinement settings, and differs from an empty one in
-exactly one thing: its `[cidr]` list holds the private prefixes (§11.2.3).
+defaults to `blacklist` with an empty list. Optional `[nodes.fetch]`,
+`[nodes.refine]`, `[nodes.groups]`, and `[log]` tables live in the same
+`config/flux.toml` file (built-in defaults when omitted, §11.2.4, C17) — there
+is no separate `advanced.toml`. The shipped file sets two practical defaults:
+its `[apps]` list excludes Android's two captive-portal login packages (C17),
+and its `[cidr]` list holds the four private prefixes (§11.2.3).
 
 ```toml
 [apps]
 # whitelist = proxy only what is listed; blacklist = proxy everything except
 mode = "blacklist"
-list = []
+list = [
+  "com.google.android.captiveportallogin",
+  "com.android.captiveportallogin",
+]
 
 [cidr]
 # blacklist = listed destinations go direct (the ordinary use)
@@ -2959,20 +2957,20 @@ list = ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "fc00::/7", "@chnroute.
 A `[interfaces]` table MUST fail to parse, naming the table and stating that
 capture is by app UID (§2.2.3(5)). It is not a fourth dimension.
 
-`[capture]` is not a mode/list dimension. It is three role booleans
-(`wifi`, `cellular`, `hotspot`) whose absence is `true` / `true` / `false`.
-Unknown keys and non-boolean values MUST fail to parse, naming the key and
-the three legal roles. Names and ifindexes MUST NOT be representable here.
-`wifi` and `cellular` speak about the class of each family's default network
-(§8.6). `hotspot` is accepted and not yet acted on (§1.3).
+`[capture]` is not a mode/list dimension. It is two role booleans
+(`wifi`, `cellular`) whose absence is `true` / `true` (C17).
+Unknown keys, `hotspot` (permanently removed due to AOSP's IPv6 tether offload,
+§1.3), and non-boolean values MUST fail to parse, naming the key and the legal
+roles. Names and ifindexes MUST NOT be representable here. `wifi` and
+`cellular` speak about the class of each family's default network (§8.6).
 
 §29.1 adds `[ssid]` as a third traffic-selection dimension in the same shape.
 
 Node inputs use `[nodes] sources` (§28.2.2), without a mode: sources contribute
 nodes rather than matching traffic. Remote subscriptions, inline sharing URIs
-and local node files share this one entry point. The main file has no
-`[subscription]` table. Fetching and provider cleanup belong exclusively to the
-optional advanced file (§11.2.4).
+and local node files share this one entry point. There is no `[subscription]`
+table. Optional `[nodes.fetch]`, `[nodes.refine]`, `[nodes.groups]`, and
+`[log]` tables sit inside the same `flux.toml` (§11.2.4).
 
 A missing main file is a configuration error, not an empty configuration:
 changing the default app mode MUST NOT make deleting a file silently widen
@@ -3027,9 +3025,9 @@ into two knobs and gave the CIDR dimension a capability the others lacked.
 ### 11.2.3 Limits
 
 Each TOML file and each referenced list file is at most 256 KiB. At most 1024
-UIDs may be simultaneously selected, and each family's destination list holds
-at most 65 536 prefixes (§1.6.3). Package strings and CIDRs MUST be canonical
-and free of duplicates.
+canonical UID ranges (`MAX_UID_RANGES`) may be emitted, and each family's
+destination list holds at most 65 536 prefixes (§1.6.3). Package strings and
+CIDRs MUST be canonical and free of duplicates.
 
 Exceeding a limit is a plain configuration error. Flux **MUST NOT truncate and
 MUST NOT partially apply**: a silently truncated selection is a policy the user
@@ -3059,11 +3057,14 @@ An installation made before this revision has a `flux.toml` without the four ent
 
 ### 11.2.4 Optional advanced policy
 
-`config/advanced.toml` is optional and has a disjoint schema from `flux.toml`.
-There is no include chain, generic overlay, profile switch or precedence order.
-Both files are parsed into one immutable candidate, using the same pure parser
-from activation, reload and diagnostics. Existing configuration-directory
-inotify events cover both files and node lists.
+Optional `[nodes.fetch]`, `[nodes.refine]`, `[nodes.groups]`, and `[log]`
+tables live directly inside `config/flux.toml` (C17 — consolidated from the
+retired `config/advanced.toml` so users edit only two configuration files:
+`flux.toml` and `template.json`). Omitted tables and keys use built-in defaults.
+There is no include chain, generic overlay, profile switch or precedence order;
+`FluxConfig::parse_with_list_files` parses the single file into one immutable
+candidate. Existing configuration-directory inotify events cover `flux.toml`
+and referenced `@file` lists.
 
 | Table | Keys and defaults | Effect |
 |---|---|---|
@@ -3096,13 +3097,17 @@ Each line of `/data/system/packages.list` looks like:
 com.example.browser 10231 0 /data/user/0/com.example.browser default:targetSdkVersion=34 none 0
 ```
 
-The second column is the uid under user 0, and `app_id = uid % 100000`. The rules:
+The second column is the uid under user 0, and `app_id = uid % 100000`. Active
+Android user IDs (`0`, Work Profile `10`, Private Space `11+`, Dual Apps
+`95`/`999`) are discovered by scanning numeric directory names under
+`/data/user_de/` (and `/data/user/`), always including `0`, with zero Binder
+dependency (C17). The rules:
 
 1. Read the whole file, at most 8 MiB, and parse both directions: `package -> app_id` and `app_id -> [package]`.
-2. For each `userId:package` in the configuration, look up the `app_id`, refuse `app_id` 0 (§1.4), and compute `uid = userId * 100000 + app_id`. An `app_id` outside `[10000, 19999]` resolves, and is reported as a platform uid rather than an app.
-3. A package that does not exist fails the candidate configuration with an explicit error. **Silently ignoring it is forbidden**: the user asked for an app to be proxied and would otherwise believe it is.
-4. Other packages sharing the same `app_id` are listed in the shared-UID note in `status` (§1.4).
-5. inotify watches **the file itself**, not its directory. Android replaces the file by renaming a new one over it, and the replaced inode reports that as its own link count changing and then as its removal; any event on the watched file therefore re-arms the watch on the path first, and only then is the file read again, so a replacement landing in between belongs to the new watch. The parent directory is watched only while the file does not exist, which is how its arrival is seen. Event, debounce, reconverge.
+2. For each selector in `[apps]`: a bare `packageName` applies across **all active users** (`UserScope::AllActive`); an explicit `userId:packageName` applies only to `userId` (`UserScope::One(u)`). Refuse `app_id` 0 (§1.4), and compute `uid = userId * 100000 + app_id`. In `blacklist` mode, subtract excluded UIDs from `[u * 100000 + 10000 ..= u * 100000 + 19999]` for each active user `u` (§1.4). An `app_id` outside `[10000, 19999]` resolves and emits a platform-UID warning.
+3. **Mode-asymmetric missing-package tolerance (C17):** in `blacklist` mode, a package absent from `packages.list` emits a non-fatal `app_not_installed:<pkg>` warning and remaining exclusions apply. In `whitelist` mode, missing entries warn while valid entries stay active; only a non-empty whitelist resolving to zero installed UIDs fails the candidate (`selector_empty_after_resolve`).
+4. Other packages sharing the same `app_id` are listed in the shared-UID warning in `status` (§1.4).
+5. inotify watches **`packages.list` itself** (not `/data/system`), plus `/data/user_de/` (emitting a policy reload only when numeric user directories are created, deleted, or moved — zero idle wakeups). Android replaces `packages.list` by renaming a new one over it, and the replaced inode reports that as its own link count changing and then as its removal; any event on the watched file therefore re-arms the watch on the path first, and only then is the file read again, so a replacement landing in between belongs to the new watch. The parent directory `/data/system` is watched only while `packages.list` does not exist. Event, debounce, reconverge.
 
    Watching the directory instead is correct and wasteful. `/data/system` is not Flux's: Android keeps dozens of unrelated files there, and each write to one of them wakes whoever watches the directory. **Measured** on SM-S9180, 2026-10-02, with the directory watched: ten file events in 120 s, none of them `packages.list`, scheduled the reactor eight times while nothing else happened. With the file watched: twenty such events in 120 s, and the reactor was not scheduled once. On that device's f2fs, a file renamed over a watched one reports `IN_ATTRIB` and then `IN_IGNORED` on the replaced inode.
 6. If the file is unreadable or malformed, keep the current policy and report the error. **Do not poll for it to come back**; the inotify watch already covers its return.
@@ -3150,8 +3155,7 @@ the kernel.
 
 ## 12.3 Retired: the BTF blob
 
-No map requires BTF. The hand-built blob existed for one map type, the
-per-socket storage of the retired classifier, and went with it.
+Retired: no map requires BTF.
 
 ## 12.4 Program loading
 
@@ -3170,10 +3174,21 @@ device it is the only thing that makes the failure diagnosable at all.
 
 ## 12.5 Attaching: a link to the network namespace
 
-`BPF_LINK_CREATE` with the program, a descriptor of `/proc/self/ns/net` as
+`BPF_LINK_CREATE` with the program, a descriptor of `/proc/thread-self/ns/net` as
 target and `attach_type = BPF_SK_LOOKUP`. The attachment lasts as long as the
 returned descriptor: there is no detach call to forget and no attachment that
 can outlive the daemon.
+
+**Isolated capability probe (`Manager::probe` / `fluxd check`):** to prove the
+kernel and SELinux accept the entire data plane without perturbing the host
+network namespace, `fluxd` spawns a helper thread that calls
+`unshare(CLONE_NEWNET)` (using `/proc/thread-self/ns/net` so `BPF_LINK_CREATE`
+targets the isolated namespace), creates the four maps, loads and attaches
+`flux_steer`, opens a probe TAP anchor, and forks an async-signal-safe child
+holding a socket so the parent proves **cross-process** `pidfd_getfd(child_pidfd,
+fd, 0)` (note: `pidfd_getfd` against `self` short-circuits `ptrace_may_access`
+in `kernel/ptrace.c` and would skip LSM checks). Closing the thread tears down
+the isolated namespace with zero host residue.
 
 Several `sk_lookup` programs may be attached to one namespace, and all of them
 run (`include/linux/filter.h:1433-1464`). Flux's coexists with others by
@@ -3186,18 +3201,11 @@ not defended.
 
 ### 12.5.1 Retired: TCX
 
-TCX was the deferred answer to two problems of attaching a classifier to a
-physical interface (`../history/rejected-and-deferred.md` §22.2.1). Flux
-attaches nothing to an interface, so both problems are gone and the item is
-closed, not pending.
+Retired: Flux attaches nothing to physical interfaces; item closed (`../history/rejected-and-deferred.md` §22.2.2).
 
 ## 12.6 Retired: consuming the ring buffer
 
-There is no ring buffer. The only data the program produces is its twelve
-counters, read with `BPF_MAP_LOOKUP_ELEM` when `status` asks: one lookup
-returns one `u64` per possible CPU, summed in userspace. The number of
-possible CPUs is the highest id in `/sys/devices/system/cpu/possible` plus
-one, which is how the kernel sizes the value, not the number of CPUs online.
+Retired: no BPF ring buffer exists; `status` sums the twelve per-CPU lookup counters via `BPF_MAP_LOOKUP_ELEM` over `/sys/devices/system/cpu/possible`.
 
 ## 12.7 Loader hardening
 
@@ -3249,7 +3257,6 @@ webroot/index.html          # the redirect shell of §28.8, not a WebUI
 bin/fluxd
 bin/sing-box
 etc/default-flux.toml
-etc/default-advanced.toml   # optional policy reference; omitted keys use defaults
 etc/default-template.json
 build-info.toml             # generated evidence of this build's inputs
 LICENSE
@@ -3260,7 +3267,7 @@ licenses/{sing-box-LICENSE, DEPENDENCIES.md}
 **The list is an allowlist, and packaging is built from it rather than by
 excluding paths from the working tree.** An exclusion list fails open: a file
 added to the tree ships unless someone remembers to exclude it. `xtask` holds
-the sixteen names as a constant, and the archive is exactly that list: an
+the fifteen names as a constant, and the archive is exactly that list: an
 entry that is not on it fails the build. §13.4 makes two consecutive runs
 byte-identical so the property is checkable rather than asserted.
 
@@ -3441,8 +3448,9 @@ the payload, invokes that operation and sets permissions.
 An ordinary upgrade preserves explicit values and uses runtime defaults for
 new optional fields. It MUST NOT reformat or rewrite an already-current file
 merely to insert defaults. Structural migration moves old `nodes.list` and a
-non-empty `subscription.url` into `nodes.sources`; old interval/timeout/retries
-and nested or previously flat refinement settings move to `advanced.toml`.
+non-empty `subscription.url` into `nodes.sources`, and folds any legacy
+`config/advanced.toml` (`[nodes.fetch]`, `[nodes.refine]`, `[nodes.groups]`,
+`[log]`) directly into `config/flux.toml` before retiring `advanced.toml` (C17).
 Existing explicit app selection is preserved, including the old implicit
 whitelist default: migration materialises that mode before the new blacklist
 default could broaden selection.
@@ -3454,16 +3462,18 @@ legacy-default migration. It never guesses from the absence of an apps table.
 Writing `nodes.sources` completes that structural migration; retries recognise
 the completed main document. Current unmarked documents keep current semantics.
 
-Migration prepares and validates both output documents before publishing
-either. Existing destination values may be reused when equal; conflicting
-explicit values produce a field-specific error and leave both inputs intact.
-Preserve comments and unrelated content where the TOML editing representation
-permits it. Before changing either input, preserve its exact prior bytes under
-the private `run/migrations/` directory. Publish the advanced file first and the
-main file last, using same-directory atomic replacement. The main-file schema
-is the completion marker; no second persistent schema-version file is added.
-Retrying after interruption must reuse matching migrated values without
-duplicating sources or replacing the original backups.
+Migration prepares and validates the unified `flux.toml` before publishing it.
+Existing destination values may be reused when equal; conflicting explicit
+values produce a field-specific error and leave all inputs intact. Preserve
+comments and unrelated content where the TOML editing representation permits
+it. Before changing any input, preserve its exact prior bytes under the private
+`run/migrations/` directory (`flux.toml.original`, and `advanced.toml.original`
+when folding a legacy advanced file). Publish `flux.toml` using same-directory
+atomic replacement, and remove the retired `config/advanced.toml` only after
+`flux.toml` is published. The main-file schema is the completion marker; no
+second persistent schema-version file is added. Retrying after interruption
+must reuse matching migrated values without duplicating sources or replacing
+the original backups.
 
 Migration is an installation operation performed with this Flux-rs daemon
 stopped; manager staging remains the binary-installation mechanism. Stopped
@@ -3639,19 +3649,19 @@ The evidence is static path counts, algorithmic complexity, allocation lifetimes
 - `tools/phase0/device-suites.sh` runs both device suites and restores the installed daemon on every exit path (GOV-2.3).
 - CI and release share `.github/workflows/verify.yml` through `workflow_call`. A release is not a shorter subset of CI: it needs the Windows host-safe job, the Linux workspace job with the namespace run of the data-plane suite, `cargo-deny`, and shellcheck / `module_lifecycle_test.sh` before it packages. Development CI may follow current stables; a tagged release passes the freeze list's NDK revision into that same workflow (§13.5).
 - Shell: CI runs `shellcheck --shell=sh --severity=warning` over `module/*.sh`. **The target runtime is BusyBox `ash` and shellcheck is not `ash`**, so it checks portability rather than what the target interpreter accepts. Scripts under `tools/**` are outside that scope and are executed by hand on a development host or a device.
-- ELF checks: every `LOAD` segment of `fluxd` has `p_align >= 0x4000`; the official engine's measured alignment supports the product's page size and its asset digest matches the selected upstream release.
-- Clean staging from the allowlist, version consistency, and two packaging runs hashing identically.
+- ELF checks: every `PT_LOAD` segment of `fluxd` satisfies `p_align >= 0x4000` and `(p_offset % 0x4000) == (p_vaddr % 0x4000)` via `flux_core::elf`; the official engine's measured alignment and congruence support the product's page size and its asset digest matches the selected upstream release.
+- Clean staging from the 15-item allowlist, version consistency, and two packaging runs hashing identically.
 
 ## 15.2 Logic tests that MUST exist, all in `flux-core`
 
-1. Canonical `userId:package` parsing, `appId` range rejection, shared-UID enumeration, hard ceilings.
+1. Canonical `packageName` (all active users) / `userId:packageName` parsing, multi-user blacklist range subtraction, 2A missing-package asymmetry, `appId` 0 rejection, shared-UID warnings, and `MAX_UID_RANGES` / `MAX_CIDRS` ceilings.
 2. IPv4 and IPv6 CIDR canonicalisation and the reserved set.
-3. The template MUST NOT declare an inbound; the generated config injects exactly two tproxy inbounds and contains **none** of the removed or forbidden keys (§9.1).
-4. The shipped `etc/default-template.json` has the shape §27.2.3 requires — no inbound, no `clash_api` once parsed (the original's block ships commented out), a fakeip range clear of the reserved set — and **carries the `sniff` and `hijack-dns` route rules**; a missing `:53` handler produces a warning rather than an error. **The real `sing-box check` against that file is `cargo xtask template-check`, not this test**: a flux-core test cannot run the engine binary, and conflating the two overstates what the host suite proves.
+3. The template MUST NOT declare an inbound; the generated config injects exactly two tproxy inbounds, contains **none** of the removed or forbidden keys (§9.1), prunes empty regional groups from parent selectors or binds still-referenced empty groups to `flux-empty-group` (`block`, never `DIRECT`, §28.2).
+4. The shipped `etc/default-template.json` has the shape §27.2.3 requires — no inbound, no `clash_api` once parsed (the original's block ships commented out), official upstream SagerNet `.srs` rule-set URLs, a fakeip range clear of the reserved set — and **carries the `sniff` and `hijack-dns` route rules**; a missing `:53` handler produces a warning rather than an error. **The real `sing-box check` against that file (both full 5-region and single-region pruned fills) is `cargo xtask template-check`, not this test**: a flux-core test cannot run the engine binary, and conflating the two overstates what the host suite proves.
 5. **The admission plan**: contiguous UIDs share a rule; reserved destinations are `throw` in both modes and private ones only where listed; everything sent to the proxy has a floor under it, and nothing sent direct has one; a family with no uplink has a floor and no capture route, one with its class turned off has neither; a plan without the anchor differs from the one with it by the `local` routes alone, which is exactly what the kernel removes when the anchor goes; a name lookup enters the engine whatever the user's list says.
 6. **The transition order**: over random pairs of epochs, no single write gives any flow — traffic or name lookup — an outcome that is neither its old nor its new one, and a flow both epochs send to the proxy is never direct in between (§10.5). The test MUST have been seen to fail on the order it guards against (GOV-4.2).
-7. Control protocol request and response round-trip.
-8. SemVer to `versionCode`, `module.prop` and the artifact name.
+7. Control protocol request and response round-trip, and `ArmGate` / §26 state transitions (including `(Paused, EngineExited)`).
+8. SemVer to `versionCode`, `module.prop` and the artifact name, plus `flux_core::elf` 4 KiB / 16 KiB `PT_LOAD` alignment and congruence checks.
 9. **The steering program**, run by an interpreter that is as strict as the verifier about registers, pointers and socket references: every flow that is not Flux's passes untouched whatever the listener slots hold; a flow that is Flux's is steered by family and transport, or gets no socket (§7).
 
 Items 5, 6 and 9 replaced two tests of an ABI that no longer exists (a C header against its Rust mirror, and a hand-written BTF blob against the compiler's).
@@ -3708,10 +3718,11 @@ to meet it rather than to argue it is minor.
 3. The official sing-box asset is verified against the selected upstream
    release; `build-info.toml` describes the actual binary, source revision and
    tools, and measured ELF alignment supports the product's page size.
-4. The release notes and the runtime both state `base page == 4096` as a product
-   boundary; `fluxd`'s own LOAD segments are 16 KiB aligned; a device with any
-   other page size starts no engine and holds what its policy sends to the
-   proxy (§3.8).
+4. The runtime checks `bin/sing-box` `PT_LOAD` alignment and offset/vaddr
+   congruence dynamically against `sysconf(_SC_PAGESIZE)` via `flux_core::elf`;
+   `fluxd`'s own `PT_LOAD` segments are 16 KiB aligned and congruent; on an
+   incompatible page size cold start starts no engine and stays fail-loud
+   Direct with `unsupported_page_size:<ps>` (§3.8, C17).
 5. An unselected flow costs UID comparisons at its route lookup and nothing per
    packet, and never enters Flux's table, program or daemon (§2.2.4).
 6. Dual-stack TCP and UDP original destinations agree with what the official
@@ -3775,12 +3786,12 @@ to meet it rather than to argue it is minor.
 | Network not up yet | the route query finds no uplink in either family (§8.6) | Nothing to wait for: the policy is put in force with its floors, the engine is started, and the capture routes appear with the network (§8.7). A selected app meanwhile has no route, which is what it would have without Flux. **This is not an error**: `last_error` stays null |
 | `packages.list` not yet written | may be absent very early on a first boot | No policy can be resolved, so none is in force: `Inactive` and Direct with the reason recorded; inotify watches its **parent directory** until the file arrives, and the file itself from then on (§11.3) |
 | `sys.boot_completed` not set | irrelevant here — §11.3 removed the dependency on binder and `cmd package` | Nothing to wait for. **This is D8's principal benefit**, and it is why no retry state machine exists for startup ordering |
-| SELinux still moving permissive to enforcing | a BPF load may succeed then fail, or the reverse | No special handling. A failure means `Inactive` with its token and the selected apps held by the floor (§8.7), and the next rtnetlink or inotify event converges again |
-| The engine binary's `PT_LOAD` check | not performed at runtime; xtask verified it at packaging time | At runtime only the page size is checked |
+| SELinux still moving permissive to enforcing | a BPF load may succeed then fail, or the reverse | On cold start (before first arm), a probe refusal stays fail-loud Direct with its token; once armed, a runtime failure keeps the floor (`held`, §8.7), and the next rtnetlink or inotify event converges again |
+| The engine binary's `PT_LOAD` check | performed dynamically at runtime via `flux_core::elf` against `sysconf(_SC_PAGESIZE)` (§3.8) | Checks both `p_align >= page_size` and `(p_offset % page_size) == (p_vaddr % page_size)`; incompatible cold start stays Direct with `unsupported_page_size:<ps>` (C17) |
 | Clock not synchronised | affects log timestamps only | **No decision uses wall-clock time.** The generation is a monotonic counter, not a timestamp |
 | Repeated restarts, a crash loop — of the engine under the reactor, or of the reactor under its supervisor (§13.2.2) | backoff of 1/2/4/8/30 s, reset after the child is stable for 60 s; one schedule for both | **There is no "failed N times, locked out permanently".** Recovery continues at a low rate for as long as the switch is on, and `status` exposes `backoff_seconds` so a human can tell the difference between waiting and stuck |
 
-**The correct posture at cold start is to do what can be done and wait for events for the rest.** Only the netns check is terminal before anything is written, because nothing written from another namespace would mean anything; the page size is terminal for the engine and not for the policy (§3.8). Every other failure is merely the outcome of the current convergence round, and the next rtnetlink, inotify or timerfd event converges again. This is what makes the daemon level-triggered rather than a startup sequence with error handling bolted on.
+**The correct posture at cold start is the Capability/Bootstrap Gate (C17):** verify netns, engine ELF page compatibility, valid `flux.toml`/`packages.list`, a valid non-empty engine candidate, and isolated kernel/SELinux capability before arming anything — failing loud Direct on any missing prerequisite so an incompatible or unconfigured phone is never locked out. Once all prerequisites pass (including immediately on reboot with cached/manual nodes), arm the policy **before** starting `sing-box` and keep C15 strictly in force across runtime failures, converging level-triggered on every rtnetlink, inotify or timerfd event.
 
 ---
 
@@ -3803,7 +3814,7 @@ logs it and MUST NOT invent handling.
 | `status`, `check` | read-only | read-only | read-only |
 | inotify: `flux.toml`, `template.json`, a `@file` list or `packages.list` changed — once the burst has settled | re-read at the next enable | converge | converge, as for `reload`; only the domain whose input changed has anything to do |
 | nl80211: connect, roam or disconnect | ignore | re-read the SSID set (§29.2); if it now pauses, **withdraw the policy**; if it no longer pauses, converge | re-read the SSID set; if it now pauses, **withdraw the policy first**, stop the engine, go Inactive (§29.5); otherwise no action |
-| pidfd: engine exited | should not occur | record, restart with backoff | go Inactive, restart with backoff, new generation. **Nothing is withdrawn**: what the policy sends to the proxy is held until then (§2.2) |
+| pidfd: engine exited | should not occur | record, restart with backoff (if `Paused`, stay `Paused` with no restart) | go Inactive, restart with backoff, new generation. **Nothing is withdrawn**: what the policy sends to the proxy is held until then (§2.2) |
 | timerfd: backoff expired | — | converge | converge |
 | timerfd: readiness backoff | — | re-arm SOCK_DIAG ProbeReady | same |
 | rtnetlink: anything | **not in this table** | **not in this table** | **not in this table** |
@@ -3860,8 +3871,7 @@ changes.
 
 | Path | Owner | Notes |
 |---|---|---|
-| `config/flux.toml` | user | traffic-selection dimensions and node sources |
-| `config/advanced.toml` | user | optional fetch, refinement, group-matching and log-retention policy |
+| `config/flux.toml` | user | single Flux configuration: traffic-selection dimensions, node sources, and optional `[nodes.fetch]`, `[nodes.refine]`, `[nodes.groups]`, `[log]` |
 | `config/template.json` | user | sing-box config template: DNS, route rules, selector skeleton |
 | `config/*.txt` | user | list files referenced by `@` (§11.2) |
 | `run/cache/sources/<source-id>.raw` | machine | one accepted raw response per remote source; no separate URL marker |
@@ -3898,7 +3908,7 @@ nodes, and writes the runtime config. The user edits only the template.
 ## 28.2 Generation is a pure function
 
 ```
-template.json + ordered node sources + advanced policy + available raw responses
+template.json + flux.toml (ordered node sources + optional policy) + available raw responses
   → sing-box.<gen>.json
 ```
 
@@ -3927,21 +3937,24 @@ group outright** — `initialize outbound[N]: missing tags` at both `check` and
 `run`, measured against official 1.13.19, whether or not anything references
 the group.
 
-- **A group with no matching node becomes `DIRECT`.** An Asia-only plan leaves
-  the template's `US` empty, and shipping that to the engine would take the
-  whole configuration down over one unused group. `DIRECT` keeps it selectable
-  and visibly not a proxy.
+- **An empty regional group MUST NEVER fall back to `DIRECT` (C15, C17).** When
+  nodes exist overall but a regional group matches none (e.g. an Asia-only plan
+  leaving `US` empty), generation **prunes** that empty group's tag from parent
+  `selector` / `urltest` menus (and clears stale `"default"` references)
+  whenever at least one non-direct sibling remains, and drops unreferenced
+  empty groups from `outbounds`. If an empty group is still directly referenced
+  (e.g. by a route rule or as the sole member), generation fills it with an
+  internal fail-closed `block` outbound (`{"type":"block","tag":"flux-empty-group"}`)
+  — **never `DIRECT`** — so selecting a region with zero nodes cannot silently
+  leak traffic Direct. Every empty regional group emits a `region_empty:<tag>`
+  warning.
 - **With no nodes at all the candidate is refused**, naming the empty groups:
-  `engine_config_unfilled`. A template is not a configuration. The reference
-  implementation can leave its regional groups empty because `updater.sh` fills
-  them before the engine ever sees the file; Flux reaches the same place by
-  refusing to hand sing-box a file it will reject, and saying which groups are
-  waiting and that `nodes.sources` supplies the missing nodes.
-  Cold start therefore stays `Inactive`, with the reason stated, rather than
-  entering a crash-restart loop (§23.1). The policy is in force all the same
-  (§8.7), so what it sends to the proxy is held until there is a node: a
-  configuration that selects apps and gives them no proxy is obeyed like any
-  other (§2.2).
+  `engine_config_unfilled`. A template is not a configuration. On cold start
+  (before any policy has been armed), the Capability/Bootstrap Gate (C17) keeps
+  the daemon `Inactive` and traffic **Direct** with `engine_config_unfilled` so
+  a fresh install does not lock out the device before the user configures
+  `nodes.sources`; on a hot update after activation, the current generation
+  stays running (§23.1).
 
 **Nodes that no group selects are a warning, not an error** (`nodes_unreferenced`).
 The configuration is valid and the user may mean it, but every selected app
@@ -3959,7 +3972,7 @@ comment-stripped field, or normalises a number fails it. This test is required
 
 ### 28.2.1 Subscription parameters
 
-Fetch policy belongs to `advanced.toml`'s `nodes.fetch`; its schema and defaults
+Fetch policy belongs to `flux.toml`'s optional `[nodes.fetch]` table; its schema and defaults
 are defined once in §11.2.4. It applies to every remote source. No remote source
 means no fetch, no subscription timer and no remote-response cache. This is the
 shipped default. `interval = 0` disables scheduled refresh, while explicit
@@ -4065,7 +4078,7 @@ hand-rolled version of them is a source of defects.
 
 ## 28.4 Node refinement
 
-This pipeline handles provider output only, using `advanced.toml`'s `nodes.refine`.
+This pipeline handles provider output only, using `flux.toml`'s optional `[nodes.refine]` table.
 Manual nodes preserve their user-authored names (§28.2.2). Fixed order,
 matching `updater.sh` Phase A/B:
 

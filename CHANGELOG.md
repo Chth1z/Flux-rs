@@ -5,23 +5,72 @@ This project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Changed: B1+ hardened route-admission & C17 decisions (1.0.0-rc.7)
+
+- **Capability/Bootstrap Gate + Boot/Runtime C15 (C17):** Cold start now validates
+  the initial netns, `bin/sing-box` dynamic ELF page-size alignment/congruence,
+  `flux.toml`/`packages.list`, a valid non-empty engine candidate, and an isolated
+  `unshare(CLONE_NEWNET)` + cross-process `fork()` `pidfd_getfd` capability probe
+  before arming any policy. Unconfigured or incapable cold starts stay **Direct**
+  and fail loudly (no `· 选中的应用已断网` suffix); once capable with a valid
+  non-empty candidate (including reboots with cached/manual nodes), Flux arms C15
+  **before** starting `sing-box` and holds strictly fail-closed across engine
+  crashes, bad reloads, and daemon `SIGKILL` (`docs/spec/blueprint.md` §2.2, §8.7).
+- **Multi-user range subtraction & captive-portal defaults (C17):** Active Android
+  users (`0`, Work Profile, Private Space, Dual Apps) are discovered from
+  `/data/user_de/` without Binder. Bare `packageName` applies to all active users;
+  explicit `u:packageName` targets user `u`. Blacklist mode subtracts excluded
+  UIDs from each active user's `[10000, 19999]` range (~4–32 rules/family, no
+  1024-UID blacklist ceiling). Shipped `flux.toml` excludes
+  `com.google.android.captiveportallogin` and `com.android.captiveportallogin` by
+  default; missing blacklist entries emit a non-fatal `app_not_installed:<pkg>`
+  warning, while whitelist rejects only when a non-empty list resolves to 0 UIDs.
+- **Consolidated 2-file user configuration (C17):** Folded `config/advanced.toml`
+  into optional `[nodes.fetch]`, `[nodes.refine]`, `[nodes.groups]`, and `[log]`
+  tables inside `config/flux.toml` (cleanly two user files: `flux.toml` +
+  `template.json`; 15-item module ZIP allowlist). Upgrades migrate any existing
+  `advanced.toml` into `flux.toml`, back up originals in `run/migrations/`, and
+  retire `advanced.toml`.
+- **Permanent removal of `[capture] hotspot` (C17):** Android's IPv6 tether
+  offload (`offload.c:64-247`) bypasses routing before `LOCAL_IN`/`FORWARD`;
+  `[capture]` now accepts only `wifi` and `cellular`, and `hotspot` fails parsing
+  citing that boundary.
+- **Dynamic ELF page-size & congruence check (C17):** Added `flux_core::elf` to
+  check `PT_LOAD` `p_align >= page_size` and `(p_offset % page_size) == (p_vaddr
+  % page_size)` at runtime against `sysconf(_SC_PAGESIZE)` (and at packaging time
+  for `fluxd` and `sing-box`), unlocking 16 KiB automatically once upstream
+  publishes 16 KiB-aligned official `sing-box` assets while keeping C7 intact.
+- **Fail-closed empty regional groups & official `.srs` rule-sets:** Empty
+  regional groups are pruned from parent selectors (`PROXY`/`GLOBAL`/`AUTO`) when
+  populated siblings remain, or bound to an internal `flux-empty-group` `block`
+  outbound if directly referenced — never `DIRECT` — with a `region_empty:<tag>`
+  warning. Default `module/template.json` now uses official SagerNet upstream
+  `.srs` URLs instead of third-party mirrors.
+- **Dataplane & reactor hardening:** 3-step `self_addr` sync (`add -> reconcile ->
+  prune`), `bpf.rs` `/proc/thread-self/ns/net` support for isolated netns probes,
+  `fluxd` decomposed into `epoll.rs` and `ssid.rs`, fixed `(Paused, EngineExited)`
+  and `Command::RestartEngine` reactor handling, and fixed `tools/ci/setup-ndk.sh`
+  to locate `sdkmanager` under `$ANDROID_HOME/cmdline-tools` and reuse
+  preinstalled NDKs.
+
 ### Changed: what a failure means (1.0.0-rc.7)
 
-- **A selected app is proxied, or it is offline. It is no longer direct
-  because something failed.** While the switch is on and a valid `flux.toml`
-  has been read, what the configuration sends to the proxy is proxied or does
-  not leave the device: while the engine is starting, being replaced, crashed
-  or refusing its configuration, and after the daemon itself is killed.
-  Earlier candidates sent those connections to their real destination, which
-  is the one thing selecting an app asks not to happen. Direct is now only
-  what the configuration says is direct — an unselected app, a destination on
-  the direct list, a network class `[capture]` turned off — and the state in
-  which there is no valid configuration to obey
-  (`docs/spec/blueprint.md` §2.2).
-- **What this means on first use.** The shipped `[apps]` selects every
-  ordinary app. With no working node the engine cannot start and the whole
-  phone is offline until the configuration is fixed or the module is switched
-  off. Fill in a node source before enabling the module.
+- **A selected app is proxied, or it is offline once armed.** Under the
+  Capability/Bootstrap Gate + Boot/Runtime C15 (C17), cold start stays **Direct**
+  and fails loudly if the device is incapable, `flux.toml`/`packages.list` is
+  invalid, or no valid non-empty engine candidate exists yet (including
+  `engine_config_unfilled`, `engine_check_failed`, or `unsupported_page_size`).
+  Once capable and a valid non-empty candidate is verified (including on reboot
+  with cached/manual nodes), Flux arms C15 **before** starting `sing-box`; from
+  that point forward, while the switch is on, every flow the policy sends to
+  the proxy is proxied or does not leave the device across engine crashes,
+  reloads, bad updates, and daemon `SIGKILL` (`docs/spec/blueprint.md` §2.2, §8.7).
+- **What this means on first use.** The shipped `[apps]` selects ordinary apps
+  across all active Android users (excluding GMS/AOSP captive-portal login
+  packages by default). If enabled before adding a node source, cold start
+  reports `engine_config_unfilled` and stays **Direct** without locking out the
+  phone; once configured and armed, every subsequent reboot and runtime failure
+  holds fail-closed until fixed or switched off.
 - **The switch always lets everything out.** Turning the module off removes
   everything of Flux's from the kernel at once. When no daemon is running —
   it was killed and its supervisor with it — `fluxd disable` and `fluxd stop`
@@ -29,12 +78,13 @@ This project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `status` has a new line and JSON field, `traffic`: `proxied`, `held` or
   `direct`. `Inactive` alone no longer says what the selected apps are
   getting. The manager's module description ends a failure line with
-  `选中的应用已断网` when they are being held.
+  `选中的应用已断网` strictly when `traffic == held`.
 - An engine restart or configuration switch no longer takes Flux's rules,
   routes or network device out of the kernel and puts them back. A connection
   attempted during the gap waits for the next engine instead of going direct.
-- A device whose page size the engine does not support holds the selected
-  apps instead of leaving them direct.
+- A device whose page size `bin/sing-box`'s `PT_LOAD` alignment/congruence
+  does not support reports `unsupported_page_size:<ps>` and stays **Direct** on
+  cold start instead of arming an unserviceable floor.
 
 ### Changed: names and destinations (1.0.0-rc.7)
 
@@ -98,8 +148,8 @@ replaced. They are kept because they are what happened.
   per family at no per-packet cost. The refusal to run on kernels 6.6.0 to
   6.6.46 (`unsupported_lpm_trie_kernel`) is gone with the BPF trie it guarded.
 - `[capture] wifi` / `cellular` now follow the class of each address family's
-  default network rather than the interface of each packet. `[capture]
-  hotspot = true` is accepted and warns that it has no effect yet.
+  default network rather than the interface of each packet. `[capture] hotspot`
+  is permanently removed due to Android's IPv6 tether offload (`offload.c`).
 - A network handover no longer leaves `Active`: the capture route follows the
   default network, and a handover that interrupts a kernel dump is retried
   instead of being treated as a failure.

@@ -1403,3 +1403,24 @@ SM-S9180 / `5.15.211-Qkernel-g7a72da9438` / KernelSU 3.3.0。安装前生产为 
 另两条事实：netd 的共享规则在优先级 21000（`RouteController.h:52`），Flux 的规则在它之前；客户端的 DNS 发往手机自己的下游地址，由 dnsmasq 以 `AID_DNS_TETHER`（1052）代为上行（`TetherController.cpp:81`），所以客户端的名字查询是本机 UID 1052 的出向流，现有的名字查询规则加一个 UID 就能覆盖。
 
 **处置：** 所有者 2026-10-02 说热点「可以考虑在这一次任务中加上」；本轮没有加。理由：IPv6 这一半在不改动 Android 的 offload 表的前提下走不通，那张表属于 Tethering 模块，`plan/rc7.md` 第 1 节有「不为了造出 FORWARD 而关掉 tether offload」的所有者决定；只做 IPv4 的热点是一个需要所有者拍板的产品形状（客户端的 IPv6 流量直连，等于双栈客户端大半不走代理）；而且任何一半都必须有一台接入热点的客户端设备才能验证，本轮手机不在线。`plan/rc7.md` 3.1 按这次的结果重写，列出待决定的问题。`hotspot` 键的现状不变：接受、无效果、会警告。
+
+
+### 0.6.88 2026-12-15 终极技术架构多代理对抗审视与 B1+ 方案定稿（C17）
+
+**背景与方法。** 依据 `docs/philosophy.md` 与外部工程基准（同等证据门槛、零沉没成本豁免、区分事实/推论/建议、显式重评触发器、独立只读评审），组织多代理团队围绕「2026 年底 Android 5.15–6.18 透明分应用代理的最优最小技术主干」开展全栈调研、上游源码核对与 WSL2 6.18.58.1 实测。
+
+**关键事实核对（均来自一手工件与实测）：**
+
+1. **上游内核与平台（2026-12）：** 核对 AOSP Stock GKI `android13-5.15`、`android14-6.1`、`android15-6.6`、`android16-6.12`、`android17-6.18` 五代 `gki_defconfig`：`CONFIG_BPF_SYSCALL=y`、`CONFIG_IP_MULTIPLE_TABLES=y`、`CONFIG_IPV6_MULTIPLE_TABLES=y`、`CONFIG_TUN=y`、`CONFIG_INET_UDP_DIAG=y`、`CONFIG_INET_DIAG_DESTROY=y` 全线开启；`CONFIG_NF_TABLES`、`CONFIG_NFT_TPROXY`、`CONFIG_NETFILTER_XT_MATCH_ADDRTYPE` 五代全线关闭。`BPF_PROG_TYPE_NETFILTER`（6.18）不支持 `sk_assign` 与 socket UID helper。
+2. **数据面实测对比（WSL2 6.18.58.1 独立网络命名空间）：**
+   - **B1（现行 RouteAdmit `8999/9000` + TAP `flux0` 默认 MTU `1500` + `sk_lookup` + `SOCKMAP`/`pidfd_getfd`）**：TCP 吞吐 `9,092 MiB/s`（CPU `103.9 ms`，64 KiB GSO v4/v6，与裸 `127.0.0.1` 的 `8,922 MiB/s` 持平）；分片 UDP4 与 UDP6 100% 在本机交付前由内核重组并完整投递至 `sk_lookup`（将 §2.4 从推理升格为 netns 实测）；`SIOCSIFMTU=65536` 在 TAP 上被内核拒为 `EINVAL`（上限 `65521`），且默认 MTU `1500` 下 IPv6 已自动取 `lo` 的 `65536`。
+   - **B2（RouteAdmit + `iptables mangle PREROUTING -i lo TPROXY`）**：吞吐持平（`9,175 MiB/s`），但 `SIGKILL` 后若本机新增 IP，残留 `FLUX_LO` 规则会静默黑洞**未选中**应用的本机连接；且与 `netd` 竞争 `*mangle` 整表锁，在 `27Q2` 亦无免疫。否决。
+   - **B3（TUN）**：进入 gVisor 之前已慢 `2.4x–9.2x`，且在现行 AOSP `netd.c:891-948`（`ingress_should_discard` 等仅豁免 `lo`）上直接断裂。否决。
+   - **B4（veth + iif + `sk_lookup`）**：在 `all.rp_filter=1` 时失效，且 `27Q2` 下 `uid 0` 回包同样受限。否决。
+   - **数据规则降级至优先级 `17500`**：Chrome/Cronet 与 WebRTC 调用 `android_setsocknetwork()`（命中 `16000` 显式网络规则），会 100% 漏走代理。否决，优先级锁定 `8999/9000`。
+   - **未特权 `SO_BINDTODEVICE`（Linux 5.7+ commit `c427bfec18f2`）**：netns 6.18 实测证实普通 UID 绑定 `oif` 后绕过不带 `oif` 的路由表或直接走指定接口，记录为诚实公开边界。
+3. **2027 显式重评触发器（Android 18 / `27Q2`）：** `android17-qpr2-release/bpf/progs/netd.c:642-653, 806-807, 1023-1028` 已合入 `loopback_permission_enabled_map[0]` 门控（现行 Android 16 设备 SM-S9180 上为 `false`）；一旦未来系统开启，目标 SDK `27Q2+` 且无 `USE_LOOPBACK_INTERFACE` 权限的应用与跨用户 `lo` 流量将被拦截，影响**全部**基于 `lo` 的 Android TProxy 方案；跨 netns `SOCKMAP` 逃生舱在实测中亦被证伪（SYN-ACK 属于子 netns 的 ehash）。列为明确外部重评触发器。
+4. **SM-S9180 只读核实与上游 `sing-box 1.14.9`：** 手机存在多用户 `0` 与 `95`（Samsung Dual Messenger，`/data/user_de/` 可直接枚举，旧版仅扫描用户 0 漏掉了用户 95）；`com.google.android.captiveportallogin` UID 为 `10178`（落入 `[10000, 19999]`）；官方 `sing-box 1.14.9`（2026-12-11）仍为 `p_align = 0x1000`（4 个 `PT_LOAD` 中 3 个不满足 16 KiB 同余），而 `"type": "block"` 仍受支持且未废弃。
+5. **工程加固发现：** ① `pidfd_getfd(self)` 在 `kernel/ptrace.c` 会对同线程组短路跳过 LSM，隔离探针必须使用 `fork()` 跨进程 `pidfd_getfd` + `unshare(CLONE_NEWNET)`；② `self_addr` 同步必须采用「先加新地址 → reconcile → 后删旧地址」三步避免换网窗口误放；③ 蓝图 §1.3.5 残留与 C16 矛盾的旧段落、reactor 存在 `Command::RestartEngine` 遗漏与 `(Paused, EngineExited)` 误重启。
+
+**处置（C17，所有者 2026-12-15 批准 1A–6A 全部决定并授权执行）：** 冻结 **B1+（加固路由准入）** 为唯一技术主干，全面落地六项产品决定（1A 能力/引导门控 + 严格启动/运行期 C15、2A 默认排除两个认证门户包 + 黑/白名单缺失包非对称语义、3A 保持出厂 `[cidr]` 四段私网直连、4A 合并 `advanced.toml` 入 `flux.toml` + 裸包名跨全部活跃用户范围减法、5A 永久移除 `[capture] hotspot`、6A `flux_core::elf` 动态 ELF 页对齐与同余校验 + 保持官方未修改引擎）及六项架构加固（三步 `self_addr`、跨进程隔离探针、`reactor.rs` 按职责拆出 `epoll.rs`/`ssid.rs`、空地区组修剪或回落内部 `block` 绝不 `DIRECT`、官方上游 SagerNet `.srs` 规则集）。记录见 `rejected-and-deferred.md` C17。
