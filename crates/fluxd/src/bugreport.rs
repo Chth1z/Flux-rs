@@ -12,8 +12,8 @@
 //!   without quoting it.
 //!
 //! The zip writer is deliberately minimal (stored entries, one central
-//! directory, no compression): a bug report is small and a zip dependency is
-//! not worth a GOV-1.2 exception.
+//! directory, no compression): a bug report is small and does not justify
+//! adding an external zip dependency.
 
 use std::fs;
 use std::fs::OpenOptions;

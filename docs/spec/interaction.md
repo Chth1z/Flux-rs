@@ -1,8 +1,6 @@
 # Part 27: Interaction Contract
 
-> **Normative contract.** If the implementation disagrees with this document, the implementation is wrong. Reader-facing material lives in three places: [`../guide/introduction.md`](../guide/introduction.md) explains what this is and where its boundaries are (for users), [`../guide/architecture.md`](../guide/architecture.md) explains why it has this shape (for implementers), and [`../guide/how-to.md`](../guide/how-to.md) explains how to install and configure it and what to do when something goes wrong.
->
-> §27 opens a new part after the 0.9.0 numbering space. These clauses previously lived in `docs/ux.md` under that document's own §1–§8 numbering, which conflicted with the blueprint's §1–§8—`rg "§3"` returned two unrelated things, so every reference required a filename to disambiguate it. That violated the global stable-numbering rule of AUTH-1.1, so the split folded these clauses into the global numbering.
+> **Normative contract** (Part 27). If the implementation disagrees with this document, the implementation is wrong. Reader-facing material lives in [`../guide/introduction.md`](../guide/introduction.md), [`../guide/architecture.md`](../guide/architecture.md), and [`../guide/how-to.md`](../guide/how-to.md).
 
 ## 27.1 The switch is the manager's own module switch
 

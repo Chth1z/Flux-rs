@@ -190,7 +190,7 @@ impl Layout {
     /// rebuilds any other object it owns. What is refused is a symlink or a
     /// non-directory at one of the paths: that is somebody else's object where
     /// Flux's private directory has to be, and Flux never replaces or follows
-    /// an object it cannot prove is its own (§23.1, ENG-5).
+    /// an object it cannot prove is its own (§23.1, verify-now ownership).
     pub fn ensure(&self) -> Result<Vec<String>, RootError> {
         Self::ensure_directories([
             self.root.clone(),

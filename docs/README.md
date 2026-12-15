@@ -1,63 +1,54 @@
-# 文档导航
+# Flux-rs 文档导航与编写规范
 
-这里回答"我该读哪一份"。标识符、编号与真相源在 [`index.md`](index.md)；文档架构与语言规则在 [`authoring.md`](authoring.md) AUTH-0。
+本目录按一个问题分层：**这份文档和代码不一致时，谁错了？**
 
-## 目录即权威等级
+## 目录与权威
 
-每个目录回答同一个问题：**这份文档和代码不一致时，谁错了？**
-
-| 位置 | 层 | 不一致时 | 语言 |
+| 路径 | 身份 | 不一致时谁错 | 语言与语体 |
 |---|---|---|---|
-| `philosophy.md` | 产品哲学（最高指引） | 工程与合同都错（体验承诺高于一切实现） | 中文（零术语） |
-| `engineering.md` | 工程原则（`ENG-1`–`ENG-11`） | 合同错（服从产品哲学，约束蓝图与代码） | 中文 |
-| `governance.md`、`authoring.md` | 过程 | 过程错 | 中文 |
-| `spec/` | **合同** | **代码错** | 英文 |
-| `guide/` | 投影 | 文档错，改文档 | 中文 |
-| `history/` | 记录 | 都不错，它只记录当时发生了什么；只增不改 | 保持原样 |
-| `plan/` | 计划 | 描述还没发生的事；做完即清理 | 中文 |
+| [`philosophy.md`](philosophy.md) | **产品哲学**（最高指引） | 工程与合同错 | 中文日常散文，零代码/内核术语，不随版本漂移 |
+| [`engineering.md`](engineering.md) | **工程原则** | 合同错（服从产品哲学） | 中文 + 原样技术标识符，冷峻可证伪的工程戒律 |
+| [`spec/`](spec/) | **技术合同**（`blueprint.md`、`interaction.md`、`failures.md`） | **代码错** | 英文 RFC 2119 规范语体，零故事、零修辞 |
+| [`guide/`](guide/) | **用户与维护指南** | 文档错 | 中文，按用途分篇（概念说明 vs 操作步骤） |
+| [`roadmap.md`](roadmap.md) | **路线图** | 尚未发生的事 | 中文施工单，完工即移除，不冒充永久规范 |
+| [`decisions.md`](decisions.md) | **决策与边界档案** | 已核实事实与否决记录 | 中文纪实，保留影响后续决策的结论与实测锚点 |
 
-## 按你要做的事挑
+> **历史资料留在 Git。** 早期 0.9.x 增量蓝图、已淘汰的 TC+veth / `.ko` 阶段计划与历史会话交接已从工作树移除，完整原件永久保留在 Git 历史中（`git log -- docs/`）。
 
-| 你要做的事 | 读这个 |
+## 按任务查阅
+
+- **理解产品灵魂与体验红线**：[`philosophy.md`](philosophy.md)
+- **评审架构或动手改代码**：[`engineering.md`](engineering.md)
+- **查某模块的规范合同**：[`spec/blueprint.md`](spec/blueprint.md)（主蓝图）、[`spec/interaction.md`](spec/interaction.md)（§27 交互与 CLI）、[`spec/failures.md`](spec/failures.md)（§23–§24 失败矩阵与错误码）
+- **查已否决方案与真机平台锚点**：[`decisions.md`](decisions.md)
+- **查当前治理路线与 1.0.0 剩余门禁**：[`roadmap.md`](roadmap.md)
+- **面向用户的安装与排障**：[`guide/introduction.md`](guide/introduction.md) · [`guide/how-to.md`](guide/how-to.md) · [`guide/network-policy.md`](guide/network-policy.md)
+- **面向维护者的架构与开发机搭建**：[`guide/architecture.md`](guide/architecture.md) · [`guide/dev-setup.md`](guide/dev-setup.md) · [`../tools/phase0/README.md`](../tools/phase0/README.md)
+
+## 写作与语体纪律
+
+**一句话要承担什么责任，决定了它该怎样写。**
+
+- **不混语体**：不要把内核标识符写进 [`philosophy.md`](philosophy.md)；不要在 [`spec/`](spec/) 里写教学故事或模糊词（`gracefully`、`properly`）；不要在 [`guide/`](guide/) 里发明合同之外的隐含承诺。
+- **不维护译本**：每份文档只用最准确的单一语言编写，杜绝手工翻译带来的静默分叉。中文工程文档中，内核/AOSP/协议原词（如 `RTPROT_FLUX`、`RTN_UNREACHABLE`、`sk_lookup`、`pidfd_getfd`）保留英文原样，方便直接检索源码；面向用户的中文文案尽量不出现内部标识符。
+- **不写易腐数字**：不要在散文里手写“引用 1158 处”“共推翻 8 次”这类会随提交立刻过期的总数。
+- **标注证据等级**：涉及内核或平台事实时，严格区分 **Verified**（核对过一手源码/官方文档）、**Measured**（在命名设备/内核上实测且原始记录位于 `tools/phase0/results/`）与 **Inferred**（基于明示前提的推论，绝不冒充实测）。
+- **章节号稳定**：`spec/` 里的 `§N.M` 被数百处源码注释引用，就地改写内容而不重排或复用已发布章节号。
+
+## 决策权限与复核门
+
+- **需所有者拍板的红线**：更改全局系统语义（全局 sysctl、`settings put global`、篡改 `netd`）、放宽生效期 fail-closed、引入新运行时依赖、对真机执行破坏性安装或签署对外发布（`git push` / 签名 tag）。其余实现与重构可按 [`philosophy.md`](philosophy.md) 与 [`engineering.md`](engineering.md) 自主裁决。
+- **重大重构复核**：涉及数据面、状态机、安全边界或大范围删减的重构，完成实现后须经独立只读复核（只查不改、零未解 P0/P1），并跑通适用门禁（宿主单测、WSL2 Linux `clippy -D warnings` + `test` + `netns` 数据面套件、`cargo xtask doc-check`）。
+
+## 唯一真相源
+
+| 主题 | 唯一权威位置 |
 |---|---|
-| **我是用户，这东西是干什么的** | **`guide/introduction.md`**（不含术语） |
-| **理解 Flux 的产品灵魂与价值取舍** | **`philosophy.md`**（零术语，诚实、透明、流量主权与冲突裁决） |
-| **评审或提出一个架构/工程设计** | **`engineering.md`**（`ENG-1`–`ENG-11`，先过 `ENG-11` 评审清单） |
-| **动手重构或查看下一阶段代码路线** | **`plan/implementation.md`**（§17 当前状态、阶段 A–D 路线与退出门槛） |
-| **1.0.0-rc.7 边界与剩余外部硬件门** | **`plan/rc7.md`**（stock GKI 真机、Magisk/APatch smoke） |
-| 查阅 1.0.0-rc.6 架构收口 | `history/rc6.md`（批 0–6 已落地；它描述的 `.ko` 数据面已被 rc.7 取代） |
-| 查阅 1.0.0-rc.5 完善路径 | `history/rc5.md`（批 0–7 已落地） |
-| 查阅 1.0.0-rc.4 唯一数据面 | `history/rc4.md`（批 0–6b 已落地；批 7 命名未做） |
-| 查阅 1.0.0-rc.3 核心与架构升级 | `history/rc3.md`（批 0–7 已落地） |
-| 实现某个模块 | `spec/blueprint.md`，从头读到尾。它是完整合同，不需要再叠任何东西 |
-| 了解技术架构 | `guide/architecture.md` |
-| 怎么装、怎么配、出问题怎么办 | `guide/how-to.md` |
-| 校园网开 Flux 后不可用、参考配置如何适配 | [`guide/network-policy.md`](guide/network-policy.md) |
-| 新机器上把全部门禁跑起来 | `guide/dev-setup.md` |
-| 上机跑测试 | `../tools/phase0/README.md`（现行的两个设备套件）；当年十问的记录在 `history/phase0.md`，0.9.5 的整张回归表在 `history/device-regression-0.9.5.md` |
-| 查一个错误码的含义 | `spec/failures.md` |
-| 改用户看得见的东西 | `spec/interaction.md`（§27） |
-| 质疑某条断言的依据 | `history/review-log.md` |
-| 提议「为什么不做 X」 | `history/rejected-and-deferred.md`（大概已经评估过了） |
-| 对照 clone 里各项目的哲学与技术边界 | [`history/clone-philosophy-tech-tradeoffs-2026-09-17.md`](history/clone-philosophy-tech-tradeoffs-2026-09-17.md) |
-| 搞清楚什么该问所有者 | `governance.md` |
-| 写或改这些文档 | `authoring.md`；引用与编号看 `index.md` |
-| **引用某个 §、发一个新号** | **`index.md`** |
-
-## 合同只有一份
-
-[`spec/blueprint.md`](spec/blueprint.md)，从头读到尾就是全部合同，**不需要再叠任何东西**。
-
-它一度是三层：冻结的 0.9.0 基线加两份增量修订，读者要在脑子里叠"§8.5，经 R091-05 修订，再经 R092-11 修订"。0.9.5 把三层折成一份，两份增量移入 [`history/`](history/) 冻结为记录，增量机制废除（AUTH-7.2），`R09x-NN` 编号退役——代码里的引用已全部改写成 `§`，并由 `doc-check` 的 citations 检查守住。
-
-**章节号一个都没变。** 折叠动的是层次，不是编号：`§2.2.1` 折叠前后指同一件事，全仓引用无一断裂。
-
-## 为什么这么拆
-
-两条判据叠加，先后有序。
-
-**先按权威等级拆**，也就是上面那张表：合同、投影、记录、计划混在一个目录里，读者无法从文件名判断"违反它意味着什么"。目录名承载这个信息，放错位置就变得显眼——这是 ENG-2「不可构造优于事后校验」用在文档上。
-
-**再按读者拆**，不按篇幅拆：如果两块内容总是被同一个人在同一次工作中一起读，它们就该在同一个文件里。技术核心（§1–§15、§20、§25、§26）是一张互相引用的密网——§2.2 的失败语义靠 §7 的程序判决与 §8.1 的锚成立，§10.5 的转移顺序靠 §8.3 的对象形状成立——实现者会把它们一起读，所以不再往下拆。
-
-完整论证见 AUTH-0 与 AUTH-1。
+| 产品体验与价值次序 | [`philosophy.md`](philosophy.md) |
+| 系统工程戒律 | [`engineering.md`](engineering.md) |
+| 实现合同 | [`spec/blueprint.md`](spec/blueprint.md)、[`spec/interaction.md`](spec/interaction.md)、[`spec/failures.md`](spec/failures.md) |
+| 准入常量（优先级、表号、协议标、锚名） | `crates/flux-core/src/admission.rs` |
+| 导向程序与 BPF map 形状 | `crates/flux-core/src/steer.rs` |
+| ELF 页对齐与 Android 诊断解析 | `crates/flux-core/src/elf.rs`、`crates/flux-core/src/android.rs` |
+| 脱敏实测原始数据 | `tools/phase0/results/`（只增不改） |
+| 上游对照源码重建清单 | `tools/clone-manifest.md` + `tools/reclone.sh` |

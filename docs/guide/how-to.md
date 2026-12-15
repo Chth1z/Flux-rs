@@ -199,4 +199,4 @@ DNS、路由、TLS、出站和引擎日志直接使用 `template.json` 的原生
 
 开启后在校园网无法联网，或希望借鉴 Clash-Config 的 DNS、分流策略时，见 [`校园网排查与参考配置适配`](network-policy.md)。
 
-哪些能力现在还没有、计划在后续版本做，以 [`../history/rejected-and-deferred.md`](../history/rejected-and-deferred.md) §21.0 的状态登记为准。
+哪些能力现在还没有、为什么被否决以及下一步治理路线，见 [`../decisions.md`](../decisions.md) 与 [`../roadmap.md`](../roadmap.md)。

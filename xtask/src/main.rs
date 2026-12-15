@@ -1,8 +1,8 @@
 //! Build, packaging and release automation.
 //!
-//! Implements blueprint §13.1/§13.4 and §15.1, plus the doc checks of
-//! `docs/authoring.md` AUTH-7.3. Runs on the development host only and
-//! is never shipped.
+//! Implements blueprint §13.1/§13.4 and §15.1, plus mechanical documentation
+//! checks (`docs/README.md`). Runs on the development host only and is never
+//! shipped.
 //!
 //! Packaging rules that must not be relaxed:
 //!
@@ -43,9 +43,9 @@ pub const TASKS: [&str; 7] = [
 
 /// Tasks that existed once and were removed with what they checked.
 ///
-/// A record of what was true — `docs/history/`, the changelog — may go on
-/// naming them. A living document or a workflow that does is describing a
-/// command nobody can run.
+/// A record of what was true — `CHANGELOG.md` — may go on naming them. A
+/// living document or a workflow that does is describing a command nobody can
+/// run.
 pub const RETIRED_TASKS: [&str; 3] = ["abi-check", "btf-check", "fidelity"];
 
 fn usage() -> &'static str {
@@ -55,7 +55,7 @@ cargo xtask <TASK>
 TASKS:
     ci             fmt --check, clippy -D warnings, test, deny, doc-check
     template-check latest official sing-box validates the shipped default template
-    doc-check      the mechanical documentation checks (authoring.md AUTH-7.3)
+    doc-check      mechanical doc checks (links, spec §N.M, xtask cmds, SHA pins, AGENTS budget)
     package        build the module ZIP from the allowlist
     verify-package package twice from clean cross-build state, assert equal hashes
     freeze         record candidate identity under dist/freeze/

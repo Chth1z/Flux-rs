@@ -1,6 +1,6 @@
 # 从零搭一台能跑全部门禁的开发机
 
-> **投影，how-to。** 写给下一个接手的人（或下一台机器）：照着做能在一个下午内跑完 `AGENTS.md` 列的全部门禁、交叉构建模块包、在真机上做回归。规则与理由不在这里——门禁的分层在 `../spec/blueprint.md` §15.1，验证纪律在 `../governance.md` GOV-4。与它们冲突时，错的是本文。
+> **投影，how-to。** 写给下一个接手的人（或下一台机器）：照着做能在一个下午内跑完 `AGENTS.md` 列的全部门禁、交叉构建模块包、在真机上做回归。门禁分层见 `../spec/blueprint.md` §15.1，三地实证与复核纪律见 [`../engineering.md`](../engineering.md)。与它们冲突时，错的是本文。
 >
 > 本文描述的是**当前实际在用的**那套配置（Windows 11 + WSL2 Ubuntu），不是唯一可行的配置。纯 Linux 主机把 WSL 那一节直接当本机做即可。
 
@@ -89,9 +89,9 @@ cargo xtask verify-package   # 两次干净交叉构建，字节一致才算过�
 
 ## 真机
 
-- 设备须 root（Magisk / KernelSU / APatch），内核 ≥ 5.15，arm64。全部实测结论目前来自一台 SM-S9180 / 5.15.211 / KernelSU，而且那台机器跑的是第三方构建的内核；**一台 stock GKI 内核的设备是最缺的验证资源**（GOV-2.2，§20 第 15 条）。
+- 设备须 root（Magisk / KernelSU / APatch），内核 ≥ 5.15，arm64。全部实测结论目前来自一台 SM-S9180 / 5.15.211 / KernelSU，而且那台机器跑的是第三方构建的内核；**一台 stock GKI 内核的设备是最缺的验证资源**（§20 第 15 条，见 [`../roadmap.md`](../roadmap.md)）。
 - Windows 侧装 platform-tools，`adb devices` 能看到设备；shell 命令用 `adb shell su -c '...'`。
-- 装卸模块、重启、开关 VPN 都是改所有者日用机的持久状态，**先取得授权**（GOV-1.2）。
+- 装卸模块、重启、开关 VPN 都是改所有者日用机的持久状态，**先取得授权**（见 [`../README.md`](../README.md)）。
 - 两个设备套件的构建与运行：
 
   ```sh
@@ -108,7 +108,7 @@ cargo xtask verify-package   # 两次干净交叉构建，字节一致才算过�
   脚本的开头写明了它碰什么：只碰带 Flux 标记的规则、路由、锚与导向程序，只用一个没有任何包持有的探测 UID，目的地址只用文档保留前缀。产品 daemon 在运行时它会先 `fluxd stop`，结束或中断时原样拉起；它不改 `disable` 开关。`plane` 测内核里的每一条边界；`daemon_device` 用设备上已安装的官方 sing-box 走完整的 daemon 生命周期。全部通过时最后一行是 `DEVICE_SUITES_OK`，并且内核里没有任何 Flux 的对象残留。
 - 只读地看一台设备的现状（规则、表、netfilter、BPF 挂载点、sysctl）：`tools/phase0/observe.sh`。它不写任何东西，输出默认脱敏。
 - 量已安装的 daemon 本身：`tools/phase0/device-measure.sh`。空闲时有没有被唤醒、被什么唤醒（`idle`），inotify 挂在哪些 inode 上（`watches`），被代理的流量 Android 记在谁头上（`account`），当前网络的解析器是不是私网地址（`dns`），开关前后内核里剩什么（`switch`，唯一会改状态的子命令）。蓝图里这几条带数字的结论都能用它在下一台设备上复测。
-- 把结果存进仓库之前先按 GOV-4.3 审一遍：不留序列号、地址、SSID、包名之外的身份信息。
+- 把结果存进仓库之前必须脱敏审计：不留序列号、公网地址、SSID、包名之外的身份信息。
 
 ## `scratch/`
 

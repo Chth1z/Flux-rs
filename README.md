@@ -12,7 +12,7 @@ addresses or ports.
 > contract lives in `docs/spec/`; the workspace manifest is the version source.
 > A signed release tag is the only release channel. Development packages carry
 > their Git revision and are not formal releases. Current software evidence and
-> remaining device validation are tracked in `docs/plan/implementation.md`.
+> remaining device validation are tracked in `docs/roadmap.md`.
 
 ## What it does
 
@@ -99,7 +99,7 @@ works automatically without patching `sing-box`.
 
 All device measurements so far come from one phone, an SM-S9180 on a
 third-party 5.15 kernel under KernelSU. A stock GKI kernel, Magisk and APatch
-are not yet measured; `docs/plan/implementation.md` lists what is open.
+are not yet measured; `docs/roadmap.md` lists what is open.
 
 ## Per-app DNS boundaries
 

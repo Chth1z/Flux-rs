@@ -16,8 +16,8 @@ to check it against a kernel, never to state it.
 
 The harnesses of the two earlier data planes — the TC/veth probes `q1` to
 `q10` and the `LOCAL_OUT` module stages — were deleted with the code they
-measured. They are in `git show 19c526f:tools/phase0/`, and what they found is
-in `docs/history/phase0.md` and `docs/history/review-log.md`.
+measured. They are in `git show 19c526f:tools/phase0/`, and the platform facts
+that still govern the design are distilled in `docs/decisions.md`.
 
 ## The two device suites
 
@@ -129,8 +129,7 @@ is missing.
 
 `FLUX_PROBE_RAW=1` disables redaction. **Never commit unredacted output** — the
 previous repository shipped a device serial number into git history, and that
-mistake is why the filter exists. Audit a result before storing it
-(`docs/governance.md` GOV-4.3).
+mistake is why the filter exists. Always audit a result before storing it.
 
 ## Traps the tooling was bitten by
 
@@ -162,4 +161,4 @@ named `…-netns-…` comes from a network namespace on a development host: it
 says which kernel, and it is evidence about the kernel's tables and the
 planner, never about a device.
 
-Findings that changed the design are in `docs/history/review-log.md`.
+Findings that changed the design are distilled in `docs/decisions.md`.
