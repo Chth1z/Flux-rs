@@ -1,0 +1,108 @@
+########## 0. context
+what: Post-overhaul clean-SHA on-device regression of B1+ hardened
+  route-admission, sealed memfd delivery, SDK Sandbox and per-family [network],
+  packed netlink ACK slab, PlaneState::Orphaned adoption after SIGKILL, and
+  trimmed 16 KiB sing-box via tools/device/device-suites.sh (plane +
+  daemon_device).
+build:
+  commit:  2a3bb06eef40 (full 2a3bb06eef40ee84909ee7502d834c272bbe1181, clean)
+  tools:   rustc 1.97.0, Android NDK 27.3.13750724, build-android.sh flags
+  fluxd:   1,153,640 B stripped (text=1,120,544, data=30,128, bss=16,720;
+           4/4 PT_LOAD Align=0x4000, congruent mod 0x4000)
+  suites:  plane 790,520 B; daemon_device 526,288 B
+date: 2026-12-17
+device: SM-S9180
+kernel: 5.15.211-Qkernel-g7a72da9438 (third-party build)
+sdk: 36
+selinux: Enforcing
+manager: KernelSU 3.3.2 (lkm)
+engine: trimmed sing-box version 1.14.9 (42,539,752 B, 7 official build tags)
+uplink: single-stack Wi-Fi (wlan0, IPv4-only; v6 None). Absent-IPv6
+  RTN_UNREACHABLE floor verified ([2001:db8:ffff::9]:443: no route); live
+  5.15 tcp6/udp6 capture was not exercised during this run (see
+  2026-12-16-sm-s9180-b1plus-c17.txt for prior dual-stack 5.15 run and
+  device-measure.sh records; WSL2 6.18 netns covers post-overhaul dual-stack).
+doze: Android Light/Deep Doze paused via `cmd deviceidle disable` during the
+  run (FIREWALL_CHAIN_DOZABLE returns EPERM for probe UID 19990 when idle)
+  and restored via trap afterward (light=1 deep=1).
+redaction: zero device serials, zero real IP addresses (RFC 5737/3849
+  documentation prefixes only; own address masked as <own address>), zero MACs,
+  zero SSIDs, zero app package names, zero credentials or URLs.
+
+########## 1. tools/device/device-suites.sh (commit 2a3bb06eef40)
+doze_before: light=1 deep=1 state=IDLE/INACTIVE
+doze_paused_state: light=ACTIVE/ACTIVE
+product daemon stopped
+kernel: 5.15.211-Qkernel-g7a72da9438
+sdk: 36
+selinux: Enforcing
+fluxd: fluxd 1.0.0-rc.7 (commit 2a3bb06eef40)
+engine: sing-box version 1.14.9
+=== plane
+# isolated probe leaves host namespace clean
+# in force before any engine
+  uid 19990 tcp 203.0.113.9:443: held
+  uid 19990 tcp 203.0.113.200:443: direct
+  uid 19991 tcp 203.0.113.9:443: direct
+# capture and its boundaries
+  uplink: v4 Some(("wlan0", Wifi)), v6 None
+  uid 19990 tcp 203.0.113.9:443: captured
+  uid 19990 udp 203.0.113.9:443: captured x3
+  uid 19990 tcp 203.0.113.200:443: direct
+  uid 19991 tcp 203.0.113.9:443: direct
+  uid 0 tcp 203.0.113.9:443: direct
+  uid 19990 tcp+udp [2001:db8:ffff::9]:443: no route
+  uid 19990 udp 203.0.113.200:53: captured x2
+  uid 19990 tcp 203.0.113.200:53: captured
+  uid 19990 tcp 203.0.113.200:443: direct
+  uid 19991 tcp 203.0.113.200:53: direct
+  uid 19990 tcp <own address>:42567: local, not steered
+  counters: Counters { steered: SlotCounts { tcp4: 2, udp4: 5, tcp6: 0, udp6: 0 }, miss: SlotCounts { tcp4: 1, udp4: 0, tcp6: 0, udp6: 0 }, error: SlotCounts { tcp4: 0, udp4: 0, tcp6: 0, udp6: 0 } }
+# policy edits
+  uid 19990 tcp 203.0.113.9:443: captured
+  uid 19991 tcp 203.0.113.9:443: captured
+  uid 19990 tcp 203.0.113.9:443: direct
+  uid 19991 tcp 203.0.113.9:443: captured
+  uid 19990 tcp 203.0.113.200:443: captured
+  uid 19990 tcp 203.0.113.9:443: direct
+  uid 19991 tcp 203.0.113.200:443: direct
+  uid 19990 udp 203.0.113.9:53: captured x1
+  uid 19990 tcp 203.0.113.9:443: captured
+  uid 19990 tcp 203.0.113.200:443: direct
+# a large destination list
+  uid 19990 tcp 203.0.113.200:443: direct
+  uid 19990 tcp 203.0.113.9:443: captured
+  9,999 contiguous /24s aggregated to 13 total IPv4 TABLE throw routes
+  uid 19990 tcp 203.0.113.200:443: direct
+  uid 19990 tcp 203.0.113.9:443: captured
+  10000 non-adjacent prefixes: loaded in 319 ms, re-checked in 16 ms, dropped in 268 ms
+  uid 19990 tcp 203.0.113.9:443: captured
+  uid 19990 tcp 203.0.113.200:443: direct
+# the engine is replaced
+  before counters: Counters { steered: SlotCounts { tcp4: 10, udp4: 6, tcp6: 0, udp6: 0 }, miss: SlotCounts { tcp4: 1, udp4: 0, tcp6: 0, udp6: 0 }, error: SlotCounts { tcp4: 0, udp4: 0, tcp6: 0, udp6: 0 } }
+  uid 19990 tcp 203.0.113.9:443: held
+  uid 19990 v4, bystanders bound (tcp=39127 udp=60499): nothing delivered to them
+  counters: Counters { steered: SlotCounts { tcp4: 10, udp4: 6, tcp6: 0, udp6: 0 }, miss: SlotCounts { tcp4: 3, udp4: 1, tcp6: 0, udp6: 0 }, error: SlotCounts { tcp4: 0, udp4: 0, tcp6: 0, udp6: 0 } }
+  uid 19990 tcp 203.0.113.9:443: begun without an engine, carried by the next
+  uid 19990 tcp 203.0.113.9:443: captured
+  uid 19990 udp 203.0.113.9:443: captured x2
+  uid 19990 tcp 203.0.113.9:443: captured
+  uid 19990 udp 203.0.113.9:443: captured x1
+# the policy is withdrawn
+  uid 19990 tcp 203.0.113.9:443: direct
+# the daemon is killed with a policy in force
+  uid 19990 tcp+udp 203.0.113.9:443: no route
+  uid 19990 tcp+udp [2001:db8:ffff::9]:443: no route
+  uid 19990 tcp+udp 203.0.113.200:53: no route
+  uid 19990 tcp 203.0.113.200:443: direct
+  uid 19991 tcp 203.0.113.9:443: direct
+  uid 19990 tcp+udp 203.0.113.9:443: no route
+  uid 19990 tcp 203.0.113.9:443: direct
+PLANE_OK
+=== daemon_device
+engine SIGKILL: selected flows held and counted, none released, generation recovered
+DAEMON_DEVICE_OK (origdst via package attribution, stale-flow reset on reload, selected flows held across an engine SIGKILL, backoff recovery, clean teardown)
+DEVICE_SUITES_OK
+product daemon started again
+INNER_RC=0
+doze_after: light=1 deep=1

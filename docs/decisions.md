@@ -27,7 +27,7 @@
 - **多用户与出厂策略**：`[network]` 仅 `wifi` / `cellular` 两布尔；裸包名经 `/data/user_de/` 与 `/data/user/`（交叉核对 `/data/system/users/<id>.xml`）覆盖全部活跃 Android 用户，并对第三方应用 `app_id ∈ [10000, 19999]` 同步镜像 Android 13+ SDK Sandbox UID（`app_id + 10000`，即 `20000..=29999`，空黑名单合并为单条 `10000..=29999` 规则）；`[apps]` 出厂 `mode = "blacklist"`、`list = []`（两项系统认证门户包附于注释说明供自选）；默认保留四段私网直连（用户可删），`:53` 强制进表 `20261` 由引擎接管。
 - **密封 `memfd` 零落盘配置**：
   - 注入 `flux-in-v4`/`flux-in-v6` 与默认缓存路径后的生效配置全程经 `memfd_create`（优先 `MFD_NOEXEC_SEAL`，`EINVAL` 回退）加 `F_ADD_SEALS`（`F_SEAL_WRITE | F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_SEAL`）以 `-c /proc/self/fd/3` 传给 `sing-box check` 与 `sing-box run`。
-  - 不在 `run/` 落盘任何含节点凭据的生成文件（`fluxd check` 同样经内存 `run_check_bytes` 传入密封 `memfd`，即使 `run/` 缺失或只读也可校验；`memfd` 交付已在 `SM-S9180` `SELinux Enforcing` `u:r:ksu:s0` 实测，待本轮归档新真机日志）。
+  - 不在 `run/` 落盘任何含节点凭据的生成文件（`fluxd check` 同样经内存 `run_check_bytes` 传入密封 `memfd`，即使 `run/` 缺失或只读也可校验；`memfd` 交付已在 `SM-S9180` `SELinux Enforcing` 实测并通过，归档快照见第 3.2 节 `2a3bb06eef40`）。
 - **状态投影、WebUI 与目录职责**（规范见 [`spec/interaction.md`](spec/interaction.md)）：
   - `module.prop` 保留 `\n` 转义分隔符（KernelSU / APatch 经 `java_properties` 渲染为两行）并按去重应用数展示选择摘要。
   - `webroot/index.html` 在 `https://mui.kernelsu.org` 原域渲染只读状态卡片，并经 `fluxd open-ui`（`am start --user current`）拉起外部浏览器，不在特权 WebView 内跳转 `http://127.0.0.1` 或向 JS 暴露 `clash_api.secret`。
@@ -67,11 +67,13 @@
 
 ### 3.2 SM-S9180 真机实测（`Measured`, `5.15.211` / Android 16 / `SELinux Enforcing` / KernelSU `3.3.2`）
 
-- **基线与空载**：
-  - 历史基线快照见 [`tools/device/results/2026-12-16-sm-s9180-b1plus-c17.txt`](../tools/device/results/2026-12-16-sm-s9180-b1plus-c17.txt)（记录自重构前提交 `0aa6f3a`/`41e3aff` + 官方 `sing-box 1.14.1`）；另在 `183d0c9` + 官方 `sing-box 1.14.9`（同样早于 `498c836`/`66a4a3c`/`c9df190`，未单独入库原始日志）跑过 `device-suites.sh`（`DEVICE_SUITES_OK`）。以下数字为重构前历史参考，待本轮真机复测归档替换。
-  - 未选 UID 每条规则查找 `5.4–7.4 ns`、每包开销为零；`flux_steer` ARM64 JIT `1,028 B`（4 张 BPF map 共 `40 KiB`）；30 秒静默 `Δutime=Δstime=Δvcs=Δnvcs=0`（`VmRSS` `2.40 / 2.48 MiB`）；`loopback_permission_enabled_map`（`bpftool map dump`）实测为 `false`。
+- **最新真机回归与空载**：
+  - 最新干净提交快照见 [`tools/device/results/2026-12-17-sm-s9180-b1plus.txt`](../tools/device/results/2026-12-17-sm-s9180-b1plus.txt)（归档提交 `2a3bb06eef40`、`rustc 1.97.0`、NDK `27.3.13750724`、`fluxd` `1,153,640 B` 4/4 `PT_LOAD` `0x4000` 同余、裁剪 `sing-box 1.14.9` `42,539,752 B` 7 标签，运行期间暂停并恢复 Android Doze）：`device-suites.sh` 全部通过（`PLANE_OK` + `DAEMON_DEVICE_OK` → `DEVICE_SUITES_OK`，含 `SIGKILL` 后 `PlaneState::Orphaned` 孤儿地板接管与清扫）。本次实测上行为单栈 IPv4 `wlan0`（`v6 None`，已验证缺失 IPv6 上行时的 `RTN_UNREACHABLE` 地板 `[2001:db8:ffff::9]:443: no route`）；实时 `5.15` `tcp6`/`udp6` 捕获未在本次运行覆盖，仍以 WSL2 `6.18` `netns` 与重构前双栈快照 `0aa6f3a`（`2026-12-16`）为锚点；Stock GKI、Magisk/APatch 与 CLAT464 仍为**待验证**。
+  - 保留历史双栈快照 [`tools/device/results/2026-12-16-sm-s9180-b1plus-c17.txt`](../tools/device/results/2026-12-16-sm-s9180-b1plus-c17.txt)（重构前提交 `0aa6f3a`/`41e3aff` + 官方 `sing-box 1.14.1`）以供查阅此前双栈 IPv6 与 `device-measure.sh` 记录；另在 `183d0c9` + 官方 `sing-box 1.14.9`（早于 `498c836`/`66a4a3c`/`c9df190`，未单独入库原始日志）跑过 `device-suites.sh`（`DEVICE_SUITES_OK`）。下文未在 `2a3bb06eef40` 重跑的微基准与实网切网数字均属 `2026-12-16` 历史基线参考。
+  - 历史基线空载：未选 UID 每条规则查找 `5.4–7.4 ns`、每包开销为零；`flux_steer` ARM64 JIT `1,028 B`（4 张 BPF map 共 `40 KiB`）；30 秒静默 `Δutime=Δstime=Δvcs=Δnvcs=0`（`VmRSS` `2.40 / 2.48 MiB`）；`loopback_permission_enabled_map`（`bpftool map dump`）实测为 `false`。
 - **规模与耐久**：
-  - `9,999` 连续 `/24` 在重构前测得聚合为 `16` 条路由（现行加权双色 ORTC 在 Linux 6.18 `plane` 中为 `13` 条 `throw`）；`10,000` 非邻接 v4+v6 CIDR 加载 `637 ms` / no-op `65 ms`（`VmHWM 7.45 MiB`）；`20,000` 非邻接加载 `1,805 ms` / no-op `93 ms`（`VmHWM 9.90 MiB`）。（Linux 6.18 离线基准证实 `flux-core` 规划仅占 `< 0.3%` 且 netlink 严格线性，2.83× 增幅属设备 / 5.15 侧现象。）
+  - `2a3bb06eef40` 实测：`9,999` 连续 `/24` 聚合为 `13` 条 IPv4 `TABLE` `throw` 路由（与 Linux `6.18` 一致；重构前为 `16` 条）；`10,000` 非邻接 `/24`（打包 netlink slab）加载 **`319 ms`** / 复核 **`16 ms`** / 删除 **`268 ms`**（对比重构前 `0aa6f3a` `452 / 30 / 362 ms`）。
+  - 历史基线（`2026-12-16`）：`10,000` 非邻接 v4+v6 CIDR 加载 `637 ms` / no-op `65 ms`（`VmHWM 7.45 MiB`）；`20,000` 非邻接加载 `1,805 ms` / no-op `93 ms`（`VmHWM 9.90 MiB`）。（Linux 6.18 离线基准证实 `flux-core` 规划仅占 `< 0.3%` 且 netlink 严格线性，2.83× 增幅属设备 / 5.15 侧现象。）
   - 连续 50 次 `reload` 均值 `22 ms`、`ΔFD=0`、`VmRSS` 不涨反降；`512` 路跨 `user 0` 与双开 `user 95` TCP/UDP 并发 `SOCK_DESTROY` `110 ms` 全清（`0` 残留、`64/64` 旁观者 `0` 误杀）。
 - **吞吐、故障注入与实网切换**：
   - 同机隔离 `veth` 下未选直连 4 流 TCP `22.12 Gbps`；`sk_lookup + sing-box DIRECT` `7.70–14.53 Gbps`（TCP p50 `+0.79 ms`、UDP 64B `+0.11 ms`）；`SOCKS5` 4 流 `10.02 Gbps`（UDP `1200B` `0.00%` 丢包、`1000/1000` TProxy 源址写回）。

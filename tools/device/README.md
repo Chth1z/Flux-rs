@@ -109,4 +109,4 @@ adb shell 'su -c "FLUX_REDACTOR=/data/local/tmp/fluxd sh /data/local/tmp/observe
 
 ## 实测快照归档（`results/`）
 
-`results/` 保存经过脱敏与人工核对的真机基线实测记录，当前保留 [`results/2026-12-16-sm-s9180-b1plus-c17.txt`](results/2026-12-16-sm-s9180-b1plus-c17.txt)。`2026-12-16` 之前的旧阶段快照已从工作树移除并保留在 Git 历史中；所有影响架构取舍的真机结论均已提炼沉淀至 [`../../docs/decisions.md`](../../docs/decisions.md)。
+`results/` 保存经过脱敏与人工核对的真机基线实测记录，当前保留两份 SM-S9180 快照：[`results/2026-12-17-sm-s9180-b1plus.txt`](results/2026-12-17-sm-s9180-b1plus.txt)（重构后干净提交 `2a3bb06eef40`、裁剪 `sing-box 1.14.9`，单栈 IPv4 `wlan0` / `v6 None`）与 [`results/2026-12-16-sm-s9180-b1plus-c17.txt`](results/2026-12-16-sm-s9180-b1plus-c17.txt)（保留以供查阅此前 `0aa6f3a`/`41e3aff` 双栈 IPv6 捕获与 `device-measure.sh` 记录）。`2026-12-16` 之前的旧阶段快照已从工作树移除并保留在 Git 历史中；所有影响架构取舍的真机结论均已提炼沉淀至 [`../../docs/decisions.md`](../../docs/decisions.md)。

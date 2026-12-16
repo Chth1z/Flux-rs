@@ -7,7 +7,7 @@
 
 - **数据面概述**：准入由内核策略路由完成，交付经内核回环（`lo`）完成，单个 `sk_lookup` eBPF 程序将已准入流交给引擎透明监听器。Flux 不附带内核模块，不挂载 netfilter 或 TC 钩子，在已建立 TCP 流的后续数据包上不执行任何自有代码。
 - **核心产品不变量**：策略生效期间，凡被分配给代理的流，要么经代理出网，要么不能离开设备。直连（Direct）仅来自配置或策略未生效，绝非运行期故障的产物。
-- **引用约定**：未注明版本的内核源码引用均指向 `android13-5.15`（`5.15.202`）；历史基线真机实测记录位于 [`../../tools/device/results/2026-12-16-sm-s9180-b1plus-c17.txt`](../../tools/device/results/2026-12-16-sm-s9180-b1plus-c17.txt)（记录自重构前提交 `0aa6f3a`/`41e3aff` + 官方 `sing-box 1.14.1`，待本轮真机复测刷新）。
+- **引用约定**：未注明版本的内核源码引用均指向 `android13-5.15`（`5.15.202`）；最新真机实测记录位于 [`../../tools/device/results/2026-12-17-sm-s9180-b1plus.txt`](../../tools/device/results/2026-12-17-sm-s9180-b1plus.txt)（归档实证提交 `2a3bb06eef40`，裁剪 `sing-box 1.14.9`，SM-S9180 单栈 IPv4 `wlan0` / `v6 None`），并保留 [`../../tools/device/results/2026-12-16-sm-s9180-b1plus-c17.txt`](../../tools/device/results/2026-12-16-sm-s9180-b1plus-c17.txt)（重构前提交 `0aa6f3a`/`41e3aff`，官方 `sing-box 1.14.1`）作为此前双栈 IPv6 与 `device-measure.sh` 历史基线。
 
 ## 标识与范围
 
@@ -275,20 +275,20 @@ Flux **禁止**向 `config/sing-box.json` 自动注入 `route.rules`。但 `etc/
 
 ## 发布前验收
 
-打发布标签**必须**同时满足以下全部 15 项（**已验证** / **待复测** / **待验证** 按当前证据标注；注意仓库内 [`../../tools/device/results/2026-12-16-sm-s9180-b1plus-c17.txt`](../../tools/device/results/2026-12-16-sm-s9180-b1plus-c17.txt) 为重构前 `0aa6f3a`/`41e3aff` 基线，凡依赖该真机记录的条目均标注**待复测**直至归档本轮新日志）：
+打发布标签**必须**同时满足以下全部 15 项（**已验证** / **部分已验证** / **待验证** 按当前归档证据标注；最新 SM-S9180 快照 [`../../tools/device/results/2026-12-17-sm-s9180-b1plus.txt`](../../tools/device/results/2026-12-17-sm-s9180-b1plus.txt) 来自归档实证提交 `2a3bb06eef40`（`fluxd` `1,153,640 B` 4/4 `0x4000`、裁剪 `sing-box 1.14.9`、`DEVICE_SUITES_OK`、`9,999` 连续 `/24` → `13` 条 `throw`、`10,000` 非邻接 `/24` `319 / 16 / 268 ms`），为单栈 IPv4 `wlan0`（`v6 None`）；未在本次运行覆盖的双栈 IPv6 捕获与 `device-measure.sh` 记录保留于 [`../../tools/device/results/2026-12-16-sm-s9180-b1plus-c17.txt`](../../tools/device/results/2026-12-16-sm-s9180-b1plus-c17.txt)（`0aa6f3a`/`41e3aff`））：
 
-1. **待复测（基线 `0aa6f3a`）**：真机记录通过真实引擎观测到的原始目的地址证明核心接缝。
+1. **已验证（`2a3bb06eef40`，SM-S9180 单栈 IPv4）**：真机记录通过真实裁剪 `sing-box 1.14.9` 观测到的原始目的地址证明核心接缝（[`2026-12-17-sm-s9180-b1plus.txt`](../../tools/device/results/2026-12-17-sm-s9180-b1plus.txt)）。
 2. **已验证**：仓库布局符合 [`dataplane.md`](dataplane.md)，无遗留旧代码或杂项产物。
 3. **已验证**：官方 `sing-box` 提交源码包经校验并按 [`engine.md`](engine.md) 零补丁编译；`build-info.toml` 与产物、修订、标签、链接器参数及 Go 版本一致；宿主 `sing-box version` 匹配版本与标签集；Android `bin/sing-box` 通过 `0x4000` `PT_LOAD` 对齐与同余。
-4. **已验证**：运行期通过 `flux_core::elf` 按 `sysconf(_SC_PAGESIZE)` 校验 `bin/sing-box` `PT_LOAD`；`fluxd` 满足 16 KiB 对齐与同余；不兼容时冷启动显式报错直连（`unsupported_page_size:<ps>`）。
-5. **待复测（基线 `0aa6f3a`）**：未选流仅在路由查找时付出 UID 比较开销，零逐包开销，不进入 Flux 路由表或守护进程。
-6. **待复测（基线 `0aa6f3a`）**：双栈 TCP 与 UDP 原始目的地址与 `sing-box` 实际观测一致。
-7. **待复测（基线 `0aa6f3a`）**：真机实测武装后 fail-closed：缺监听返回无套接字（不直连、不落旁观者）；`SIGKILL` 后代理流返回 `EHOSTUNREACH`，直连与未选流仍直连（历史基线 SM-S9180，[`../../tools/device/results/2026-12-16-sm-s9180-b1plus-c17.txt`](../../tools/device/results/2026-12-16-sm-s9180-b1plus-c17.txt)）。
+4. **已验证**：运行期通过 `flux_core::elf` 按 `sysconf(_SC_PAGESIZE)` 校验 `bin/sing-box` `PT_LOAD`；`fluxd` 满足 16 KiB 对齐与同余（`2a3bb06eef40`：`1,153,640 B`，4/4 `PT_LOAD` `0x4000`）；不兼容时冷启动显式报错直连（`unsupported_page_size:<ps>`）。
+5. **已验证（`2a3bb06eef40` 行为；时延基线 `0aa6f3a`）**：未选流仅在路由查找时付出 UID 比较开销，零逐包开销，不进入 Flux 路由表或守护进程（[`2026-12-17-sm-s9180-b1plus.txt`](../../tools/device/results/2026-12-17-sm-s9180-b1plus.txt) 复验未选 UID/root 直连；单条 `5.4–7.4 ns` 历史基准见 [`../decisions.md`](../decisions.md)）。
+6. **部分已验证（IPv4 `2a3bb06eef40`；`5.15` IPv6 捕获待双栈复测，基线 `0aa6f3a`）**：双栈 TCP 与 UDP 原始目的地址与 `sing-box` 实际观测一致（`2a3bb06eef40` 已在 SM-S9180 复验 IPv4 TCP/UDP 及缺失 IPv6 上行时的 `RTN_UNREACHABLE` 地板 `[2001:db8:ffff::9]:443: no route`；实时 `5.15` `tcp6`/`udp6` 捕获仍以 WSL2 `6.18` `netns` 与重构前双栈快照 [`2026-12-16-sm-s9180-b1plus-c17.txt`](../../tools/device/results/2026-12-16-sm-s9180-b1plus-c17.txt) 为锚点）。
+7. **已验证（`2a3bb06eef40`，SM-S9180）**：真机实测武装后 fail-closed：缺监听返回无套接字（不直连、不落旁观者）；`SIGKILL` 后代理流返回 `EHOSTUNREACH` 且 `PlaneState::Orphaned` 孤儿地板接管生效，直连与未选流仍直连（[`2026-12-17-sm-s9180-b1plus.txt`](../../tools/device/results/2026-12-17-sm-s9180-b1plus.txt)）。
 8. **已验证**：不触碰 VPN TUN；不修改 `netd` 规则、fwmark 与系统 sysctl；新增对象严格限于 [`dataplane.md`](dataplane.md) 所列集合。
-9. **待复测（基线 `0aa6f3a`）**：无论守护进程是否存活，`stop` 与 `disable` 均清除全部带标记对象；`SIGKILL` 清除捕获路由并保留地板；重启后零残留。
-10. **待验证**：Magisk、KernelSU、APatch 三者各自完成一次 `install -> boot -> status -> disable -> uninstall/reboot` 冒烟（当前仅 KernelSU 已完成历史基线）。
+9. **部分已验证（`2a3bb06eef40` 套件清扫与孤儿地板；`disable`/重启基线 `41e3aff`）**：无论守护进程是否存活，`stop` 与 `disable` 均清除全部带标记对象；`SIGKILL` 清除捕获路由并保留地板；重启后零残留（`2a3bb06eef40` 已在 SM-S9180 复验 `SIGKILL` 孤儿地板、`Orphaned` 接管与清扫；`disable` 开关与重启真机冒烟随第 10 项在三管理器上复验）。
+10. **待验证**：Magisk、KernelSU、APatch 三者各自完成一次 `install -> boot -> status -> disable -> uninstall/reboot` 冒烟（当前仅 KernelSU 3.3.2 完成历史基线及 `2a3bb06eef40` `device-suites.sh`；Magisk 与 APatch 待验证）。
 11. **已验证**：模块 ZIP 与 `SHA256SUMS` 来自同一次 `xtask` 调用，且两次干净构建字节完全一致。
-12. **待复测（基线 `0aa6f3a`）**：在公网与私网解析器上均实测按应用 DNS 精度，含未选排除与链路本地 IPv6（`fe80::`）边界（[`../decisions.md`](../decisions.md)）。
+12. **部分已验证（`2a3bb06eef40` `:53` 捕获与排除；私网/`fe80::` 实网基线 `0aa6f3a`/`41e3aff`）**：在公网与私网解析器上均实测按应用 DNS 精度，含未选排除与链路本地 IPv6（`fe80::`）边界（`2a3bb06eef40` 已在 SM-S9180 复验 TCP/UDP `:53` 捕获与未选排除；私网 v4 Wi-Fi 解析器与 `fe80::` 边界见 [`../decisions.md`](../decisions.md)）。
 13. **已验证**：`docs/guide/` 完整说明非目标、五项残余 DNS 边界、`hijack-dns` 要求及“被选中的应用要么经代理出网，要么离线”；**禁止**出现“任何失败自动回落直连”或“兼容所有 Android”等表述。
 14. **待验证**：[`../roadmap.md`](../roadmap.md) 中全部未闭合硬件与发布门禁均已关闭。
 15. **待验证**：数据面已在原生 stock GKI 内核上实测（当前真机实测仅来自第三方编译内核）。
