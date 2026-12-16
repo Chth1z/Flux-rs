@@ -431,8 +431,7 @@ mod linux {
         assert_no_disk_effective_configs(&root);
         let active_desc = read_prop_description(&root);
         assert!(
-            active_desc.contains(" — 🥰 [RUNNING] proxied · whitelist (1 app)")
-                && !active_desc.contains("\\n"),
+            active_desc.contains("\\n🥰 [RUNNING] proxied · whitelist (1 app)"),
             "unexpected active module.prop description: {active_desc}"
         );
         for family in ["-4", "-6"] {
@@ -493,7 +492,7 @@ mod linux {
         assert_eq!(disabled.engine, EngineStatus::Stopped);
         let disabled_desc = read_prop_description(&root);
         assert!(
-            disabled_desc.contains(" — 😴 [DISABLED] direct · module disabled"),
+            disabled_desc.contains("\\n😴 [DISABLED] direct · module disabled"),
             "unexpected disabled module.prop description: {disabled_desc}"
         );
         assert_kernel_clean();

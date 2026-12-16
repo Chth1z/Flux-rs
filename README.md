@@ -185,9 +185,9 @@ The switch is your root manager's own module toggle (`/data/adb/modules/flux-rs/
 immediately instead of at the next boot, and there is no separate switch file,
 no `action.sh` and no second place to look. `fluxd enable` / `fluxd disable`
 write the same file. The manager's module description doubles as a live English
-status readout (`<emoji> [<STATE>] <traffic> · <detail>`), appended after `" — "`
-on a single line so every root manager renders it cleanly — for example
-`Seamlessly redirect your network Flux. — 🥰 [RUNNING] proxied · blacklist (all apps)`.
+status readout (`<emoji> [<STATE>] <traffic> · <detail>`), appended after the
+two-character `\n` escape on a second line in KernelSU/APatch — for example
+`Seamlessly redirect your network Flux.\n🥰 [RUNNING] proxied · blacklist (all apps)`.
 This reports local capture readiness, not Internet connectivity.
 
 Configuration lives in cleanly **two user files**:

@@ -43,10 +43,11 @@
 
 ## 看它有没有在工作
 
-不用开终端：管理器里这个模块的描述采用跨 Magisk / KernelSU / APatch 一致渲染的单行 `" — "` 分隔符与统一英文状态语法 `<emoji> [<STATE>] <traffic> · <detail>`（第一槽固定显示 `proxied` / `held` / `direct`）：
+不用开终端：管理器里这个模块的描述保留两行布局（`module.prop` 内以 `\n` 转义分隔，KernelSU / APatch 经 `java_properties` 渲染为两行）与统一英文状态语法 `<emoji> [<STATE>] <traffic> · <detail>`（第一槽固定显示 `proxied` / `held` / `direct`）：
 
 ```
-Seamlessly redirect your network Flux. — 🥰 [RUNNING] proxied · blacklist (all apps)
+Seamlessly redirect your network Flux.
+🥰 [RUNNING] proxied · blacklist (all apps)
 ```
 
 出问题时它会用可读原因说明情况，例如武装后引擎异常退出显示 `🤯 [ERROR] held · engine exited (apps offline)`，冷启动尚未填节点显示 `🥱 [IDLE] direct · no nodes configured`，飞行模式无上行显示 `🥱 [IDLE] held · no active uplink`，`[ssid]` 或 `[network]` 暂停显示 `😴 [PAUSED] direct · Wi-Fi excluded`（白名单未命中为 `Wi-Fi not in whitelist`），模块停用显示 `😴 [DISABLED] direct · module disabled`，守护进程显式停止显示 `😴 [STOPPED] direct · daemon stopped`。结尾的 `(apps offline)` 只在选中的应用确实被留住（`traffic == held`）时出现；没有它，说明当前未接管任何应用。

@@ -39,10 +39,10 @@ There is no `action.sh`—the switch is the manager's own switch, so there is no
 In exchange, `fluxd` writes the current state to `description=` in `module.prop`, turning the manager's module list into a status panel:
 
 ```text
-description=Seamlessly redirect your network Flux. — 🥰 [RUNNING] proxied · blacklist (all apps)
+description=Seamlessly redirect your network Flux.\n🥰 [RUNNING] proxied · blacklist (all apps)
 ```
 
-`" — "` (`DESCRIPTION_BREAK`) is a single-line separator between the original description and the live status: Magisk renders `module.prop` strictly as single-line without unescaping `\n` whereas `ksud` unescapes `\n` via `java_properties`, so `" — "` renders identically across Magisk, KernelSU, and APatch. That base sentence is written for the person reading a module list, not for a reviewer: it says what the module does for them and MUST NOT carry a positioning statement ("unmodified", "official", "eBPF") or overstate the failure semantics of §2.2.
+`\n` (`DESCRIPTION_BREAK`, two literal characters `\` and `n`) separates the original description from the live status on a single physical `module.prop` line: KernelSU (`ksud`) and APatch unescape `\n` via `java_properties` into a two-line card (Magisk displays it literally). That base sentence is written for the person reading a module list, not for a reviewer: it says what the module does for them and MUST NOT carry a positioning statement ("unmodified", "official", "eBPF") or overstate the failure semantics of §2.2.
 
 Every rendered status line strictly obeys one English invariant grammar:
 `<emoji> [<STATE>] <traffic> · <detail>` (plus an optional trailing ` · <note>` on `RUNNING`), where `<traffic>` is ALWAYS `"proxied"`, `"held"`, or `"direct"` in slot 1, and internal error tokens are humanized (`no nodes configured`, `invalid config`, `engine exited`, `subscription fetch failed`, etc. — never raw `snake_case` tokens or a PID):

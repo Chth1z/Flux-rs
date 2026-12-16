@@ -374,7 +374,7 @@ mod tests {
         wait_prop(
             env,
             if full {
-                " — 🥰 [RUNNING] proxied · whitelist (1 app)"
+                "\\n🥰 [RUNNING] proxied · whitelist (1 app)"
             } else {
                 "[ERROR]"
             },
@@ -491,7 +491,7 @@ mod tests {
             "disabled => engine stopped"
         );
         assert!(env.root.join("disable").exists(), "the C9 switch file");
-        wait_prop(env, " — 😴 [DISABLED] direct · module disabled");
+        wait_prop(env, "\\n😴 [DISABLED] direct · module disabled");
 
         let (code, _, stderr) = env.run(&["enable"]);
         assert_eq!(code, 0, "enable: {stderr}");
@@ -1027,7 +1027,7 @@ mod tests {
             Traffic::Direct,
             "empty [apps] whitelist must report Traffic::Direct"
         );
-        wait_prop(env, " — 🥱 [IDLE] direct · no apps selected");
+        wait_prop(env, "\\n🥱 [IDLE] direct · no apps selected");
 
         std::fs::write(
             env.root.join("config/flux.toml"),
@@ -1721,9 +1721,8 @@ mod tests {
             .find(|line| line.starts_with("description="))
             .expect("module.prop description=");
         assert!(
-            desc.contains(" — 😴 [STOPPED] direct · daemon stopped")
-                && !desc.contains("module disabled")
-                && !desc.contains("\\n"),
+            desc.contains("\\n😴 [STOPPED] direct · daemon stopped")
+                && !desc.contains("module disabled"),
             "clean `fluxd stop` without disable file must write STOPPED suffix: {desc}"
         );
 
@@ -1777,8 +1776,8 @@ mod tests {
                     "every other key is left alone: {prop}"
                 );
                 assert!(
-                    line.contains(" — ") && !line.contains("\\n"),
-                    "module.prop description= must use single-line ` — ` separator without literal `\\n`: {line}"
+                    line.contains("\\n") && !line.contains('\r'),
+                    "module.prop description= must use `\\n` separator on one physical line: {line}"
                 );
                 return line;
             }

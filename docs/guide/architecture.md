@@ -66,7 +66,7 @@
 
 | crate | 内容 | 约束 |
 |---|---|---|
-| `flux-core` | 统一配置解析、多用户范围减法 selector 与去重应用计数（`AppSelectionSummary`）、CIDR 最小前缀覆盖与保留集、**`FR_ACT_GOTO` 准入规划 + 加权双色 ORTC 最小路由覆盖 + 排序双指针归并 diff（`admission`）、107 槽导向程序与宿主解释器（`steer`、`bpf`）、动态 ELF 页校验（`elf`）、Android 诊断解析（`android`）**、出口分类、wire 类型、版本算术与单行 `module.prop` 投影、零依赖 RFC 3986 订阅解析与单遍地区精修（`subscription/{mod,uri,refine}`）、模板填充/统一 FakeIP 校验/空组修剪（`engine_config`）、SSID 判定、§26 目标模式/相位投影与冷启动门控（`runtime::DesiredMode`、`Phase::observe`、`ArmGate`） | 无 `libc`、无系统调用、`unsafe` 禁止。测试在任何主机上跑 |
+| `flux-core` | 统一配置解析、多用户范围减法 selector 与去重应用计数（`AppSelectionSummary`）、CIDR 最小前缀覆盖与保留集、**`FR_ACT_GOTO` 准入规划 + 加权双色 ORTC 最小路由覆盖 + 排序双指针归并 diff（`admission`）、107 槽导向程序与宿主解释器（`steer`、`bpf`）、动态 ELF 页校验（`elf`）、Android 诊断解析（`android`）**、出口分类、wire 类型、版本算术与 `module.prop` 投影、零依赖 RFC 3986 订阅解析与单遍地区精修（`subscription/{mod,uri,refine}`）、模板填充/统一 FakeIP 校验/空组修剪（`engine_config`）、SSID 判定、§26 目标模式/相位投影与冷启动门控（`runtime::DesiredMode`、`Phase::observe`、`ArmGate`） | 无 `libc`、无系统调用、`unsafe` 禁止。测试在任何主机上跑 |
 | `fluxd` | 水平触发对账 reactor + `converge`/`status_view`/`epoll`/`ssid`/`limits` 模块、流式零分配 netlink、`bpf(2)`、`pidfd_getfd` 监听核验（`listeners`）、stat 缓存的 `PackagesCache`/`PrivateDnsCache`、分模块的跨进程隔离探针与数据面唯一写入者（`dataplane/{mod,anchor,probe,steer}`，含 3 步 `self_addr` 同步）、密封匿名 `memfd_create` 零落盘配置交付与代数引擎状态机（`engine_process`/`engine_fsm`）、带 5 跳 SSRF 重定向核验的直接抓取（`subscription/`）、零分配诊断打包与脱敏（`bugreport/{mod,redact}`）、持 `supervisor.lock` 的监督进程 | 唯一碰内核的 crate |
 | `xtask` | 构建、打包、冻结清单、发布、文档机检 | 只在开发主机上跑，不发布 |
 
