@@ -21,7 +21,7 @@ use crate::ssid::SsidPolicy;
 pub(crate) struct PolicyCandidate {
     pub flux: FluxConfig,
     pub desired: crate::dataplane::Policy,
-    pub fallback_uid: Option<u32>,
+    pub fallback_uids: Vec<u32>,
     pub warnings: Vec<String>,
 }
 
@@ -204,7 +204,7 @@ pub(crate) fn read_policy_config(
     packages: &mut crate::packages::PackagesCache,
 ) -> Result<PolicyCandidate, (String, Option<String>)> {
     let flux = crate::configuration::load(layout)?;
-    let (uid_ranges, fallback_uid, mut warnings) =
+    let (uid_ranges, fallback_uids, mut warnings) =
         checks::resolve_app_policy_with_cache(&flux, packages)?;
     if !flux.capture.wifi && !flux.capture.cellular {
         warnings.push(
@@ -222,7 +222,7 @@ pub(crate) fn read_policy_config(
     Ok(PolicyCandidate {
         flux,
         desired,
-        fallback_uid,
+        fallback_uids,
         warnings,
     })
 }

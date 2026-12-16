@@ -237,6 +237,47 @@ impl SignalFd {
     }
 }
 
+/// Linux `close_range(2)` flag marking all fds in range `FD_CLOEXEC` (Linux 5.11+).
+const CLOSE_RANGE_CLOEXEC: libc::c_ulong = 1 << 2;
+
+/// Immediately closes all inherited file descriptors `>= 3` via `close_range(2)`.
+///
+/// Called at the very start of `supervisor::run()` and `reactor::run_daemon()`
+/// before opening any locks or daemon descriptors so non-`CLOEXEC` caller FDs
+/// leaked by `adbd` or root-manager shells cannot stay pinned across the
+/// daemon's lifetime. Best-effort: `ENOSYS` or kernel refusal is ignored cleanly.
+pub(crate) fn close_inherited_high_fds() {
+    // SAFETY: `SYS_close_range(3, u32::MAX, 0)` only closes descriptors >= 3
+    // before the daemon has opened any descriptors of its own.
+    unsafe {
+        libc::syscall(
+            libc::SYS_close_range,
+            3 as libc::c_ulong,
+            libc::c_uint::MAX as libc::c_ulong,
+            0 as libc::c_ulong,
+        );
+    }
+}
+
+/// Async-signal-safe post-fork helper marking every file descriptor `>= 3`
+/// `FD_CLOEXEC` via `close_range(2)` (`CLOSE_RANGE_CLOEXEC`).
+///
+/// Safe to invoke inside `pre_exec` or right before `execv`/`execveat`: keeps
+/// exec-error pipes and `exe_fd` open until `exec` succeeds, while guaranteeing
+/// the executed child inherits strictly stdio (`0`, `1`, `2`).
+pub(crate) unsafe fn mark_high_fds_cloexec() {
+    // SAFETY: raw `SYS_close_range` is async-signal-safe and mutates only
+    // `FD_CLOEXEC` flags on descriptors >= 3.
+    unsafe {
+        libc::syscall(
+            libc::SYS_close_range,
+            3 as libc::c_ulong,
+            libc::c_uint::MAX as libc::c_ulong,
+            CLOSE_RANGE_CLOEXEC,
+        );
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

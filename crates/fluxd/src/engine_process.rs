@@ -603,6 +603,7 @@ pub fn spawn_check(spec: &EngineSpec, config: &Path) -> Result<EngineCheck, Engi
             if libc::getppid() != parent_pid {
                 libc::_exit(124);
             }
+            crate::epoll::mark_high_fds_cloexec();
             Ok(())
         });
     }
@@ -811,7 +812,9 @@ pub fn spawn(
                 report_exec_failure(out_fd);
             }
 
-            // 7. execve. All our other fds (including `in_fd`/`out_fd`) are CLOEXEC.
+            // 7. Ensure no leaked non-CLOEXEC caller FDs >= 3 survive execv,
+            //    while keeping `out_fd` open until exec succeeds for error reporting.
+            crate::epoll::mark_high_fds_cloexec();
             libc::execv(binary.as_ptr(), argv.as_ptr());
             report_exec_failure(out_fd);
         }
@@ -1345,5 +1348,90 @@ mod tests {
         assert_eq!(ready_deadline_for(&abs, &spec), READY_DEADLINE);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn leaked_non_cloexec_high_fd_is_not_inherited_by_spawned_or_checked_children() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let mut dir = std::env::temp_dir();
+        // SAFETY: getpid has no preconditions and cannot fail.
+        dir.push(format!("flux-engine-highfd-{}", unsafe { libc::getpid() }));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let cfg = dir.join("effective.json");
+        fs::write(&cfg, "{}").unwrap();
+        let out_file = dir.join("result.txt");
+
+        // Isolate the leaked non-CLOEXEC pipe inside a helper child so parallel
+        // tests in this process never observe our extra descriptor.
+        // SAFETY: single-purpose helper creates a non-CLOEXEC pipe, exercises
+        // `spawn`, `run_check`, and `close_inherited_high_fds`, writes results, and exits.
+        let pid = unsafe { libc::fork() };
+        assert!(pid >= 0, "fork failed");
+        if pid == 0 {
+            let mut pipe_fds = [0i32; 2];
+            // SAFETY: valid 2-element array; `pipe(2)` deliberately omits O_CLOEXEC.
+            if unsafe { libc::pipe(pipe_fds.as_mut_ptr()) } != 0 {
+                // SAFETY: immediate exit in child.
+                unsafe { libc::_exit(2) };
+            }
+            let leak_fd = pipe_fds[0].max(pipe_fds[1]);
+            let script = dir.join("check-fd.sh");
+            let body = format!(
+                "#!/bin/sh\nif [ -e /proc/self/fd/{leak_fd} ]; then echo FD_INHERITED; exit 1; else echo FD_CLOSED; exit 0; fi\n"
+            );
+            let _ = fs::write(&script, body);
+            if let Ok(meta) = fs::metadata(&script) {
+                let mut perm = meta.permissions();
+                perm.set_mode(0o755);
+                let _ = fs::set_permissions(&script, perm);
+            }
+            let spec = EngineSpec::for_binary(script, dir.clone());
+            let params = EngineParams {
+                generation: 1,
+                port_v4: 50021,
+                port_v6: 50022,
+            };
+
+            let spawn_res = match spawn(&spec, &cfg, params) {
+                Ok(mut child) => {
+                    let _ = poll_readable(child.pidfd.as_raw_fd(), Duration::from_secs(5));
+                    let head = drain_output_head(&mut child);
+                    let _ = terminate(&child, Duration::from_secs(1));
+                    head
+                }
+                Err(err) => format!("SPAWN_ERR:{err:?}"),
+            };
+            let check_ok = run_check(&spec, &cfg).is_ok();
+
+            // Helper itself still owns `leak_fd` until `close_inherited_high_fds()`.
+            // SAFETY: valid fd query via fcntl(F_GETFD).
+            let before_close = unsafe { libc::fcntl(leak_fd, libc::F_GETFD) } >= 0;
+            crate::epoll::close_inherited_high_fds();
+            // SAFETY: verifying `leak_fd` is now closed (returns -1 / EBADF).
+            let after_close = unsafe { libc::fcntl(leak_fd, libc::F_GETFD) } < 0;
+
+            let summary = format!(
+                "spawn={spawn_res}|check_ok={check_ok}|before={before_close}|after={after_close}"
+            );
+            let _ = fs::write(&out_file, summary.as_bytes());
+            // SAFETY: immediate exit without running parent destructors.
+            unsafe { libc::_exit(0) };
+        }
+        let mut status = 0;
+        // SAFETY: waitpid on our own child.
+        assert_eq!(unsafe { libc::waitpid(pid, &mut status, 0) }, pid);
+
+        let summary = fs::read_to_string(&out_file).expect("helper output");
+        let _ = fs::remove_dir_all(&dir);
+        assert!(
+            summary.contains("spawn=FD_CLOSED")
+                && summary.contains("check_ok=true")
+                && summary.contains("before=true")
+                && summary.contains("after=true"),
+            "leaked non-CLOEXEC high fd must be closed on exec and by close_inherited_high_fds; got: {summary:?}"
+        );
     }
 }

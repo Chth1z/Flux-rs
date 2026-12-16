@@ -165,7 +165,7 @@ interval = 0       # 关闭定时刷新，仍可手动刷新或在网络恢复�
 timeout = 10
 retries = 2
 user_agent = ""    # 空值使用内置 UA
-proxy = "direct"   # direct（默认直连）或 auto（预留回退预算，直连失败且代理已就绪时以 AID_INET + 未安装选中 UID 经代理回退）
+proxy = "direct"   # direct（默认直连）或 auto（预留回退预算，直连失败且代理已就绪时以 AID_INET 权限的选中应用 UID 经代理回退）
 
 [nodes.refine]
 strip_emoji = false

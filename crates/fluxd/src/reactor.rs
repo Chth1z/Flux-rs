@@ -127,6 +127,7 @@ fn in_foreign_netns() -> bool {
 
 /// Foreground daemon body. The supervisor re-execs into this function.
 pub fn run_daemon() -> u8 {
+    crate::epoll::close_inherited_high_fds();
     // Re-executing via `execveat(AT_EMPTY_PATH)` / `/proc/self/exe` leaves
     // `/proc/<pid>/comm` as `"exe"` or `"3"`; set the real process name once.
     // SAFETY: `PR_SET_NAME` reads a NUL-terminated <=15-byte name string.
@@ -410,15 +411,16 @@ impl Reactor {
         self.dataplane.status().armed && self.engine.child().is_some_and(|child| child.registered)
     }
 
-    /// Selected non-root app UID available for `[nodes.fetch] proxy = "auto"`
-    /// when Flux is actively steering traffic to a registered engine.
-    fn subscription_fallback_uid(&self) -> Option<u32> {
+    /// Ordered non-root app UID candidates available for
+    /// `[nodes.fetch] proxy = "auto"` when Flux is actively steering traffic.
+    fn subscription_fallback_uids(&self) -> Vec<u32> {
         if !self.steering() {
-            return None;
+            return Vec::new();
         }
         self.current_policy
             .as_ref()
-            .and_then(|policy| policy.fallback_uid)
+            .map(|policy| policy.fallback_uids.clone())
+            .unwrap_or_default()
     }
 
     fn observation(&self) -> Observation {
@@ -1433,7 +1435,7 @@ impl Reactor {
         // so fresh installs with remote URLs stay Direct while downloading.
         // `checks::compile_engine_candidate` performs the single canonical
         // FakeIP/bypass validation against `engine_flux`.
-        let fallback_uid = self.subscription_fallback_uid();
+        let fallback_uids = self.subscription_fallback_uids();
         let candidate_generated = if want_engine {
             match engine_flux.as_ref() {
                 Some(flux) => {
@@ -1442,7 +1444,7 @@ impl Reactor {
                         &flux.nodes,
                         self.subscription_active(),
                         engine_busy,
-                        fallback_uid,
+                        &fallback_uids,
                         &mut self.dataplane,
                         &mut self.logger,
                     ) {
@@ -1659,12 +1661,12 @@ impl Reactor {
             ));
         }
         let flux = crate::configuration::load(&self.layout)?;
-        let fallback_uid = self.subscription_fallback_uid();
+        let fallback_uids = self.subscription_fallback_uids();
         self.subscription.start_fetch(
             &flux.nodes,
             false,
             self.engine.is_busy(),
-            fallback_uid,
+            &fallback_uids,
             "manual refresh",
             &mut self.dataplane,
             &mut self.logger,
@@ -1687,12 +1689,12 @@ impl Reactor {
         if config.remote_sources().next().is_none() {
             return;
         }
-        let fallback_uid = self.subscription_fallback_uid();
+        let fallback_uids = self.subscription_fallback_uids();
         if let Err((token, detail)) = self.subscription.start_fetch(
             &config,
             self.layout.disabled(),
             self.engine.is_busy(),
-            fallback_uid,
+            &fallback_uids,
             reason,
             &mut self.dataplane,
             &mut self.logger,
@@ -1704,13 +1706,13 @@ impl Reactor {
 
     fn handle_subscription_result(&mut self) {
         let authority = crate::configuration::load(&self.layout);
-        let fallback_uid = self.subscription_fallback_uid();
+        let fallback_uids = self.subscription_fallback_uids();
         match self.subscription.on_worker_result(
             &self.layout,
             authority,
             self.subscription_active(),
             self.engine.is_busy(),
-            fallback_uid,
+            &fallback_uids,
             &mut self.dataplane,
             &mut self.logger,
         ) {
@@ -1756,14 +1758,14 @@ impl Reactor {
         else {
             return;
         };
-        let fallback_uid = self.subscription_fallback_uid();
+        let fallback_uids = self.subscription_fallback_uids();
         let outcome = self.subscription.configure(
             &self.layout,
             &config,
             sources_changed,
             self.subscription_active(),
             self.engine.is_busy(),
-            fallback_uid,
+            &fallback_uids,
             &mut self.dataplane,
             &mut self.logger,
         );

@@ -759,6 +759,22 @@ a branch in code Flux runs. They are of two kinds.
   `IPV6_PKTINFO` are always unprivileged. Pure route-admission without cgroup
   or netfilter hooks cannot intercept explicit `oif`-bound sockets (published
   structural boundary, §2.2.3).
+- **Post-close TCP `TIME_WAIT` / non-full-socket bare `ACK` or `RST` (0 bytes,
+  metadata only).** When a selected client TCP socket closes and enters
+  `TCP_TIME_WAIT` (or is already gone), Linux replaces `struct sock` with
+  `struct inet_timewait_sock`, which carries no `tw_uid` (`sk_fullsock == false`).
+  If a late segment (such as a `FIN` or out-of-window packet) arrives from the
+  local engine, `tcp_v4_send_ack()` / `tcp_v4_send_reset()` and
+  `tcp_v6_send_response()` emit the reply via the per-netns control socket
+  (`sock_net_uid` → UID `0`), bypassing `uidrange` policy rules and sending a
+  bare 0-byte `ACK` or `RST` (`src:sport → dst:dport`, zero payload, zero
+  `SYN`, zero SNI) onto the physical uplink (**Measured** on `SM-S9180`
+  `5.15.211` `rmnet_data0` IPv6, 2026-12-16). On FakeIP flows the destination
+  is the local synthetic address (`198.18.0.0/15` / `2001:db8:f::/48`), not
+  the remote server; only literal-IP TCP flows expose the destination IP:port.
+  Classic `iptables -m owner` shares the same limitation without `CONNMARK`;
+  suppressing it would require `fwmark` / `CONNMARK` / per-uplink `tc` egress
+  BPF hooks, all prohibited by §3.1.
 
 **Because no policy is in force**, in which case Flux has nothing in the
 kernel at all:

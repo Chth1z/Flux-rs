@@ -94,6 +94,7 @@ fn decide_reactor_outcome(
 
 /// Runs the process supervisor and returns its process exit code.
 pub(crate) fn run() -> u8 {
+    crate::epoll::close_inherited_high_fds();
     let layout = Layout::product();
     if let Err(error) = layout.ensure() {
         log(format_args!("cannot prepare state root: {error}"));
@@ -312,6 +313,7 @@ fn spawn_reactor(self_exe: Option<&OwnedFd>) -> io::Result<libc::pid_t> {
             if libc::sigprocmask(libc::SIG_SETMASK, &empty, std::ptr::null_mut()) != 0 {
                 return Err(io::Error::last_os_error());
             }
+            crate::epoll::mark_high_fds_cloexec();
             Ok(())
         });
     }
@@ -362,6 +364,7 @@ fn spawn_from_fd(exe_fd: &OwnedFd, args: &[&std::ffi::CStr]) -> io::Result<libc:
             let mut empty: libc::sigset_t = std::mem::zeroed();
             libc::sigemptyset(&mut empty);
             libc::sigprocmask(libc::SIG_SETMASK, &empty, std::ptr::null_mut());
+            crate::epoll::mark_high_fds_cloexec();
             libc::syscall(
                 libc::SYS_execveat,
                 exe_fd.as_raw_fd() as libc::c_long,

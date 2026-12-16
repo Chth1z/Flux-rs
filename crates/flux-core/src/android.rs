@@ -287,6 +287,7 @@ fn decode_modified_utf8(raw: &[u8]) -> String {
 fn parse_abx_private_dns_mode(bytes: &[u8]) -> Option<PrivateDnsMode> {
     let mut reader = AbxReader::new(bytes);
     let mut saw_settings_root = false;
+    let mut in_settings = false;
     let mut saw_end_document = false;
     let mut depth: usize = 0;
     let mut found = PrivateDnsFindings::default();
@@ -315,21 +316,35 @@ fn parse_abx_private_dns_mode(bytes: &[u8]) -> Option<PrivateDnsMode> {
                 };
                 depth = depth.checked_add(1)?;
                 if depth == 1 {
-                    if saw_settings_root || tag != "settings" {
-                        return None;
+                    if !saw_settings_root {
+                        if tag != "settings" {
+                            return None;
+                        }
+                        saw_settings_root = true;
+                        in_settings = true;
+                    } else {
+                        // Android 14-16 `SettingsState.writeStatePersistLPr()` emits
+                        // trailing depth-1 sibling metadata blocks (such as
+                        // `<namespaceHashes>...</namespaceHashes>`) after `</settings>`.
+                        in_settings = false;
                     }
-                    saw_settings_root = true;
                 }
-                current.reset(saw_settings_root && depth == 2 && tag == "setting");
+                current.reset(in_settings && depth == 2 && tag == "setting");
             }
             TOKEN_END_TAG => {
                 current.finish(&mut found);
-                let _tag = match dtype {
+                let tag = match dtype {
                     TYPE_STRING_INTERNED => reader.read_interned_utf()?,
                     TYPE_STRING => reader.read_utf()?,
                     _ => return None,
                 };
                 depth = depth.checked_sub(1)?;
+                if depth == 0 {
+                    if in_settings && tag != "settings" {
+                        return None;
+                    }
+                    in_settings = false;
+                }
             }
             TOKEN_ATTRIBUTE => {
                 let attr_name = reader.read_interned_utf()?;
@@ -395,6 +410,7 @@ fn parse_text_xml_private_dns_mode(bytes: &[u8]) -> Option<PrivateDnsMode> {
     }
 
     let mut saw_settings_root = false;
+    let mut in_settings = false;
     let mut depth: usize = 0;
     let mut found = PrivateDnsFindings::default();
     let mut rest = trimmed;
@@ -420,8 +436,11 @@ fn parse_text_xml_private_dns_mode(bytes: &[u8]) -> Option<PrivateDnsMode> {
             let end = after_close.find('>')?;
             let close_name = after_close[..end].trim();
             depth = depth.checked_sub(1)?;
-            if depth == 0 && close_name != "settings" {
-                return None;
+            if depth == 0 {
+                if in_settings && close_name != "settings" {
+                    return None;
+                }
+                in_settings = false;
             }
             rest = &after_close[end + 1..];
             continue;
@@ -444,15 +463,26 @@ fn parse_text_xml_private_dns_mode(bytes: &[u8]) -> Option<PrivateDnsMode> {
         };
 
         if depth == 0 {
-            if saw_settings_root || tag_name != "settings" {
-                return None;
-            }
-            saw_settings_root = true;
-            if !self_closing {
-                depth = 1;
+            if !saw_settings_root {
+                if tag_name != "settings" {
+                    return None;
+                }
+                saw_settings_root = true;
+                if !self_closing {
+                    depth = 1;
+                    in_settings = true;
+                }
+            } else {
+                // Allow Android 14-16 trailing depth-1 sibling metadata blocks
+                // (e.g. `<namespaceHashes>...</namespaceHashes>`) while never
+                // capturing `<setting>` rows outside the primary `<settings>` root.
+                in_settings = false;
+                if !self_closing {
+                    depth = 1;
+                }
             }
         } else {
-            if saw_settings_root && depth == 1 && tag_name == "setting" {
+            if in_settings && depth == 1 && tag_name == "setting" {
                 let mut capture = SettingCapture::default();
                 capture.reset(true);
                 parse_xml_attributes(attrs, &mut capture)?;
@@ -976,6 +1006,67 @@ mod tests {
                 "{bad_val} must stay literal and never decode as valid numeric entity"
             );
         }
+    }
+
+    #[test]
+    fn android_14_to_16_trailing_namespace_hashes_sibling_is_accepted_and_decoys_ignored() {
+        // Real Android 14-16 ABX (`SM-S9180` SDK 36): `<settings version="231">...</settings><namespaceHashes>...</namespaceHashes>`.
+        let mut abx = AbxBuilder::new();
+        abx.start_tag("settings");
+        abx.attr_int("version", 231);
+        abx.start_tag("setting");
+        abx.attr_str("id", "42");
+        abx.attr_str("name", "private_dns_mode");
+        abx.attr_str("value", "opportunistic");
+        abx.end_tag("setting");
+        abx.end_tag("settings");
+        abx.start_tag("namespaceHashes");
+        abx.start_tag("namespaceHash");
+        abx.attr_str("namespace", "global");
+        abx.attr_str("hash", "deadbeef");
+        abx.end_tag("namespaceHash");
+        // Decoy `<setting>` inside sibling `<namespaceHashes>` MUST be ignored.
+        abx.start_tag("setting");
+        abx.attr_str("name", "private_dns_mode");
+        abx.attr_str("value", "off");
+        abx.end_tag("setting");
+        abx.end_tag("namespaceHashes");
+        let parsed_abx = parse_private_dns_mode(&abx.finish()).expect("valid Android 16 ABX");
+        assert_eq!(
+            parsed_abx,
+            PrivateDnsMode::Active("opportunistic".to_string())
+        );
+        assert_eq!(parsed_abx.warning(), Some(PRIVATE_DNS_WARNING));
+
+        // Same structure in plain-text XML (including empty self-closing `<namespaceHashes/>` and non-empty sibling with decoy).
+        let xml = br#"<?xml version='1.0' encoding='UTF-8' standalone='yes' ?>
+<settings version="231">
+  <setting id="42" name="private_dns_mode" value="opportunistic" />
+</settings>
+<namespaceHashes>
+  <namespaceHash namespace="global" hash="deadbeef" />
+  <setting name="private_dns_mode" value="off" />
+</namespaceHashes>"#;
+        let parsed_xml = parse_private_dns_mode(xml).expect("valid Android 16 text XML");
+        assert_eq!(
+            parsed_xml,
+            PrivateDnsMode::Active("opportunistic".to_string())
+        );
+        assert_eq!(parsed_xml.warning(), Some(PRIVATE_DNS_WARNING));
+
+        // Unbalanced `<namespaceHashes>` or non-`<settings>` first element must still fail.
+        assert_eq!(
+            parse_private_dns_mode(
+                br#"<settings version="231"><setting name="private_dns_mode" value="off"/></settings><namespaceHashes>"#
+            ),
+            None
+        );
+        assert_eq!(
+            parse_private_dns_mode(
+                br#"<namespaceHashes/><settings><setting name="private_dns_mode" value="off"/></settings>"#
+            ),
+            None
+        );
     }
 
     #[test]

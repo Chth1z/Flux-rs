@@ -261,10 +261,14 @@ fn check_kernel(report: &mut CheckReport) {
 /// Resolved UID ranges plus non-fatal warnings, or a `(token, detail)` error.
 pub type AppPolicyResolution = Result<(Vec<UidRange>, Vec<String>), (String, Option<String>)>;
 
-/// Resolved UID ranges, preferred `[nodes.fetch] proxy = "auto"` fallback UID,
-/// and non-fatal warnings, or a `(token, detail)` error.
+/// Maximum fallback UID candidates retained per policy candidate for
+/// `[nodes.fetch] proxy = "auto"`.
+const FALLBACK_UID_LIMIT: usize = 32;
+
+/// Resolved UID ranges, ordered `[nodes.fetch] proxy = "auto"` fallback UID
+/// candidates, and non-fatal warnings, or a `(token, detail)` error.
 pub type AppPolicyWithFallback =
-    Result<(Vec<UidRange>, Option<u32>, Vec<String>), (String, Option<String>)>;
+    Result<(Vec<UidRange>, Vec<u32>, Vec<String>), (String, Option<String>)>;
 
 /// Resolves `[apps]` into canonical kernel UID ranges and non-fatal warnings
 /// using `/data/system/packages.list` and active Android user IDs (Decisions
@@ -274,14 +278,14 @@ pub fn resolve_app_policy(flux: &FluxConfig) -> AppPolicyResolution {
     resolve_app_policy_with_fallback(flux).map(|(ranges, _, warnings)| (ranges, warnings))
 }
 
-/// Like [`resolve_app_policy`], also computing the preferred uninstalled-first
+/// Like [`resolve_app_policy`], also computing the preferred `AID_INET`-first
 /// fallback UID for `[nodes.fetch] proxy = "auto"` from the same parsed
 /// [`PackageIndex`] without re-reading `/data/system/packages.list`.
 pub fn resolve_app_policy_with_fallback(flux: &FluxConfig) -> AppPolicyWithFallback {
     if flux.apps_mode == ListMode::Whitelist && flux.apps.is_empty() {
         return Ok((
             Vec::new(),
-            None,
+            Vec::new(),
             vec!["flux.toml selects no apps: nothing will be proxied".to_string()],
         ));
     }
@@ -302,7 +306,7 @@ pub fn resolve_app_policy_with_cache(
     if flux.apps_mode == ListMode::Whitelist && flux.apps.is_empty() {
         return Ok((
             Vec::new(),
-            None,
+            Vec::new(),
             vec!["flux.toml selects no apps: nothing will be proxied".to_string()],
         ));
     }
@@ -332,7 +336,7 @@ fn resolve_app_policy_from_with_fallback(
     if flux.apps_mode == ListMode::Whitelist && flux.apps.is_empty() {
         return Ok((
             Vec::new(),
-            None,
+            Vec::new(),
             vec!["flux.toml selects no apps: nothing will be proxied".to_string()],
         ));
     }
@@ -348,7 +352,7 @@ fn resolve_app_policy_with_index(
     if flux.apps_mode == ListMode::Whitelist && flux.apps.is_empty() {
         return Ok((
             Vec::new(),
-            None,
+            Vec::new(),
             vec!["flux.toml selects no apps: nothing will be proxied".to_string()],
         ));
     }
@@ -360,7 +364,8 @@ fn resolve_app_policy_with_index(
         };
         (token.to_string(), Some(describe_flux_error(&error)))
     })?;
-    let fallback_uid = flux_core::selector::select_fallback_uid(&resolved.ranges, index);
+    let fallback_uids =
+        flux_core::selector::select_fallback_uids(&resolved.ranges, index, FALLBACK_UID_LIMIT);
     let effect = match flux.apps_mode {
         ListMode::Whitelist => "proxied together",
         ListMode::Blacklist => "excluded together",
@@ -370,7 +375,7 @@ fn resolve_app_policy_with_index(
         .iter()
         .map(|warning| warning.render(effect))
         .collect();
-    Ok((resolved.ranges, fallback_uid, warnings))
+    Ok((resolved.ranges, fallback_uids, warnings))
 }
 
 /// Output of [`compile_engine_candidate`], the single compilation path shared
@@ -1297,7 +1302,7 @@ com.example.beta 10200 0 /data/user/0/com.example.beta\n";
             b"[apps]\nmode = \"whitelist\"\nlist = [\"0:android\", \"0:com.android.shell\", \"0:com.example.alpha\", \"com.missing\"]\n",
         )
         .unwrap();
-        let (ranges, fallback_uid, warnings) =
+        let (ranges, fallback_uids, warnings) =
             resolve_app_policy_from_with_fallback(&wl_mixed, pkgs, &[0]).unwrap();
         assert_eq!(
             ranges,
@@ -1308,13 +1313,21 @@ com.example.beta 10200 0 /data/user/0/com.example.beta\n";
             ]
         );
         // Whitelist prefers ordinary app UID 10200 over platform UIDs 1000/2000.
-        assert_eq!(fallback_uid, Some(10_200));
+        assert_eq!(fallback_uids, vec![10_200, 1000, 2000]);
 
-        // Blacklist prefers an uninstalled app UID (19999) so netd uid_permission_map
-        // defaults to BPF_PERMISSION_INTERNET and no installed app is Doze-blocked or billed.
+        // Blacklist prefers an installed AID_INET (3003) app UID (Tier 1), then
+        // any installed app UID in [10000..=19999] (Tier 2 — here 10178 on this
+        // minimal 4-column fixture, or 10390 when an explicit `3003` app exists).
         let bl = FluxConfig::parse(b"[apps]\nmode = \"blacklist\"\nlist = []\n").unwrap();
         let (_, bl_fallback, _) = resolve_app_policy_from_with_fallback(&bl, pkgs, &[0]).unwrap();
-        assert_eq!(bl_fallback, Some(19_999));
+        assert_eq!(bl_fallback.first().copied(), Some(10_178));
+        assert_eq!(bl_fallback.len(), FALLBACK_UID_LIMIT);
+        let pkgs_with_inet = "\
+com.google.android.trichromelibrary 10411 0 /data/user/0/com.google.android.trichromelibrary default none 0 1 @null\n\
+org.telegram.messenger 10390 0 /data/user/0/org.telegram.messenger default 3002,3003 0 1 @null\n";
+        let (_, bl_inet_fallback, _) =
+            resolve_app_policy_from_with_fallback(&bl, pkgs_with_inet, &[0]).unwrap();
+        assert_eq!(bl_inet_fallback.first().copied(), Some(10_390));
         assert!(warnings.iter().any(|w| w.contains("no internet")));
         assert!(warnings
             .iter()

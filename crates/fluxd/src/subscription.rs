@@ -143,10 +143,11 @@ pub struct FetchRequest {
     /// Coordinator epoch; a late result with a different epoch is discarded.
     pub epoch: u64,
     /// When `policy.proxy == FetchProxy::Auto` and Flux is actively steering
-    /// traffic, a selected non-root app UID used on a one-shot fallback thread
-    /// via raw `SYS_setresuid` so retryable direct failures transparently ride
-    /// Flux's existing `sk_lookup` plane with zero extra ports or inbounds.
-    pub fallback_uid: Option<u32>,
+    /// traffic, ordered non-root app UID candidates used on short-lived
+    /// fallback threads via raw `SYS_setresgid(AID_INET)` + `SYS_setresuid`
+    /// so retryable direct failures transparently ride Flux's existing
+    /// `sk_lookup` plane with zero extra ports or inbounds.
+    pub fallback_uids: Vec<u32>,
 }
 
 /// One completed request, including the URL whose result it represents.
@@ -401,7 +402,7 @@ impl SubscriptionManager {
         config: &NodeConfig,
         disabled: bool,
         engine_busy: bool,
-        fallback_uid: Option<u32>,
+        fallback_uids: &[u32],
         reason: &str,
         dataplane: &mut crate::dataplane::Manager,
         logger: &mut Logger,
@@ -433,9 +434,11 @@ impl SubscriptionManager {
             sources: config.remote_sources().cloned().collect(),
             policy: config.fetch.clone(),
             epoch: self.state.fetch_epoch,
-            fallback_uid: (config.fetch.proxy == FetchProxy::Auto)
-                .then_some(fallback_uid)
-                .flatten(),
+            fallback_uids: if config.fetch.proxy == FetchProxy::Auto {
+                fallback_uids.to_vec()
+            } else {
+                Vec::new()
+            },
         };
         match self.worker.start(request) {
             Ok(true) => {
@@ -459,7 +462,7 @@ impl SubscriptionManager {
         config: &NodeConfig,
         active: bool,
         engine_busy: bool,
-        fallback_uid: Option<u32>,
+        fallback_uids: &[u32],
         dataplane: &mut crate::dataplane::Manager,
         logger: &mut Logger,
     ) -> Result<(), (String, Option<String>)> {
@@ -487,7 +490,7 @@ impl SubscriptionManager {
                     config,
                     !active,
                     engine_busy,
-                    fallback_uid,
+                    fallback_uids,
                     "new source configuration",
                     dataplane,
                     logger,
@@ -506,7 +509,7 @@ impl SubscriptionManager {
         sources_changed: bool,
         active: bool,
         engine_busy: bool,
-        fallback_uid: Option<u32>,
+        fallback_uids: &[u32],
         dataplane: &mut crate::dataplane::Manager,
         logger: &mut Logger,
     ) -> ConfigureOutcome {
@@ -523,7 +526,7 @@ impl SubscriptionManager {
                 config,
                 active,
                 engine_busy,
-                fallback_uid,
+                fallback_uids,
                 dataplane,
                 logger,
             )
@@ -555,7 +558,7 @@ impl SubscriptionManager {
         authority: Result<FluxConfig, (String, Option<String>)>,
         active: bool,
         engine_busy: bool,
-        fallback_uid: Option<u32>,
+        fallback_uids: &[u32],
         dataplane: &mut crate::dataplane::Manager,
         logger: &mut Logger,
     ) -> FetchCompletion {
@@ -580,7 +583,7 @@ impl SubscriptionManager {
             config,
             active,
             engine_busy,
-            fallback_uid,
+            fallback_uids,
             dataplane,
             logger,
         );
@@ -773,7 +776,7 @@ fn fetch(request: FetchRequest) -> FetchResult {
                     is_https,
                     remaining,
                     deadline,
-                    request.fallback_uid,
+                    &request.fallback_uids,
                 ),
                 Err(_) => fetch_source(
                     &request.policy,
@@ -782,7 +785,7 @@ fn fetch(request: FetchRequest) -> FetchResult {
                     false,
                     remaining,
                     deadline,
-                    request.fallback_uid,
+                    &request.fallback_uids,
                 ),
             };
             if let Ok(bytes) = &result {
@@ -825,6 +828,92 @@ fn fetch_agent(
 /// dropping UID to a selected app UID.
 const AID_INET: u32 = 3003;
 
+/// Maximum distinct fallback UID candidates tried when `[nodes.fetch] proxy = "auto"`
+/// recovers from a retryable direct fetch failure.
+const MAX_FALLBACK_UID_ATTEMPTS: usize = 4;
+
+/// Scans `/proc/<pid>` numeric entries via `stat(2)` only (zero file opens) to
+/// collect UIDs that currently own at least one live process. Invoked strictly
+/// when `proxy = "auto"` fallback actually executes (zero idle/startup cost).
+fn running_process_uids() -> BTreeSet<u32> {
+    use std::os::unix::fs::MetadataExt;
+    let mut uids = BTreeSet::new();
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return uids;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        if !name
+            .to_str()
+            .is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+        {
+            continue;
+        }
+        if let Ok(meta) = entry.metadata() {
+            uids.insert(meta.uid());
+        }
+    }
+    uids
+}
+
+/// Stably partitions `candidates` so UIDs with a currently live process appear
+/// first while preserving tier order within both groups.
+fn order_fallback_uids(candidates: &[u32], running: &BTreeSet<u32>) -> Vec<u32> {
+    let mut ordered = Vec::with_capacity(candidates.len());
+    for &uid in candidates {
+        if running.contains(&uid) && !ordered.contains(&uid) {
+            ordered.push(uid);
+        }
+    }
+    for &uid in candidates {
+        if !running.contains(&uid) && !ordered.contains(&uid) {
+            ordered.push(uid);
+        }
+    }
+    ordered
+}
+
+/// Whether a fallback-UID failure could be caused by local UID-level blocking
+/// (e.g. OEM app freezer / `semUidBPF` / `dnsproxyd` refusal) rather than the
+/// remote server or TLS verification.
+fn retryable_fallback_uid_error(reason: &str, detail: &str) -> bool {
+    retryable_fetch(reason, detail) && !matches!(reason, "tls" | "http" | "redirect" | "worker")
+}
+
+fn try_fallback_uids<F>(
+    ordered_uids: &[u32],
+    per_attempt_timeout: Duration,
+    deadline: std::time::Instant,
+    mut attempt_fn: F,
+) -> Option<Result<Vec<u8>, (&'static str, String)>>
+where
+    F: FnMut(u32, Duration) -> Result<Vec<u8>, (&'static str, String)>,
+{
+    let total = ordered_uids.len().min(MAX_FALLBACK_UID_ATTEMPTS);
+    let mut last_err: Option<(&'static str, String)> = None;
+    for (idx, uid) in ordered_uids.iter().copied().take(total).enumerate() {
+        let remaining_time = deadline.saturating_duration_since(std::time::Instant::now());
+        if remaining_time.is_zero() {
+            break;
+        }
+        let remaining_slots = (total - idx) as u32;
+        let slice = (remaining_time / remaining_slots)
+            .max(Duration::from_millis(250))
+            .min(remaining_time);
+        let timeout = per_attempt_timeout.min(slice);
+        match attempt_fn(uid, timeout) {
+            Ok(bytes) => return Some(Ok(bytes)),
+            Err((r, d)) if !retryable_fallback_uid_error(r, &d) => {
+                return Some(Err((r, format!("uid {uid}: {d}"))));
+            }
+            Err((r, d)) => {
+                last_err = Some((r, format!("uid {uid}: {d}")));
+            }
+        }
+    }
+    last_err.map(Err)
+}
+
 fn fetch_source(
     policy: &FetchConfig,
     certs: &Arc<Vec<Certificate<'static>>>,
@@ -832,13 +921,13 @@ fn fetch_source(
     is_https: bool,
     remaining_batch: usize,
     deadline: std::time::Instant,
-    fallback_uid: Option<u32>,
+    fallback_uids: &[u32],
 ) -> Result<Vec<u8>, FetchError> {
-    // When `[nodes.fetch] proxy = "auto"` has an active selected-UID fallback,
+    // When `[nodes.fetch] proxy = "auto"` has active selected-UID fallbacks,
     // probe direct transport once while reserving wall-clock budget for the
     // proxied retry instead of burning `retries + 1` direct timeouts and
     // starving `MAX_FETCH_BATCH`.
-    let use_proxy_fallback = policy.proxy == FetchProxy::Auto && fallback_uid.is_some();
+    let use_proxy_fallback = policy.proxy == FetchProxy::Auto && !fallback_uids.is_empty();
     let attempts = if use_proxy_fallback {
         1
     } else {
@@ -879,32 +968,34 @@ fn fetch_source(
     let (attempt, reason, detail) = last_failure.expect("at least one attempt ran");
 
     // Optional `[nodes.fetch] proxy = "auto"`: when direct transport failed
-    // with a retryable error while Flux is actively steering traffic, retry
-    // once from a short-lived thread whose thread-local GID/UID are switched
-    // via raw `SYS_setresgid(AID_INET)` + `SYS_setresuid(uid)` (zero extra
-    // ports/inbounds).
-    if policy.proxy == FetchProxy::Auto {
-        if let Some(uid) = fallback_uid {
-            let remaining_time = deadline.saturating_duration_since(std::time::Instant::now());
-            if !remaining_time.is_zero() {
-                match fetch_via_selected_uid(
-                    uid,
-                    policy.clone(),
-                    Arc::clone(certs),
-                    source.url().to_string(),
-                    is_https,
-                    remaining_batch,
-                    Duration::from_secs(policy.timeout).min(remaining_time),
-                ) {
-                    Ok(bytes) => return Ok(bytes),
-                    Err((proxy_reason, proxy_detail)) => {
-                        return Err(FetchError {
-                            token: format!("subscription_fetch_failed:{reason}"),
-                            detail: format!(
-                                "attempt {attempt}/{attempts}: {detail}; proxy fallback ({proxy_reason}): {proxy_detail}"
-                            ),
-                        });
-                    }
+    // with a retryable error while Flux is actively steering traffic, stably
+    // promote UIDs with a currently live process in `/proc` and try up to
+    // `MAX_FALLBACK_UID_ATTEMPTS` candidates via raw `SYS_setresgid(AID_INET)`
+    // + `SYS_setresuid(uid)` (zero extra ports/inbounds, zero idle cost).
+    if policy.proxy == FetchProxy::Auto && !fallback_uids.is_empty() {
+        let running = running_process_uids();
+        let ordered = order_fallback_uids(fallback_uids, &running);
+        let per_attempt = Duration::from_secs(policy.timeout);
+        if let Some(outcome) = try_fallback_uids(&ordered, per_attempt, deadline, |uid, timeout| {
+            fetch_via_selected_uid(
+                uid,
+                policy.clone(),
+                Arc::clone(certs),
+                source.url().to_string(),
+                is_https,
+                remaining_batch,
+                timeout,
+            )
+        }) {
+            match outcome {
+                Ok(bytes) => return Ok(bytes),
+                Err((proxy_reason, proxy_detail)) => {
+                    return Err(FetchError {
+                        token: format!("subscription_fetch_failed:{reason}"),
+                        detail: format!(
+                            "attempt {attempt}/{attempts}: {detail}; proxy fallback ({proxy_reason}): {proxy_detail}"
+                        ),
+                    });
                 }
             }
         }
@@ -1289,7 +1380,7 @@ mod tests {
             false,
             64,
             std::time::Instant::now() + std::time::Duration::from_secs(5),
-            None,
+            &[],
         )
         .unwrap_err();
         done.store(true, Ordering::SeqCst);
@@ -1351,7 +1442,7 @@ mod tests {
             false,
             1024,
             Instant::now() + Duration::from_millis(2500),
-            Some(caller_euid),
+            &[caller_euid],
         )
         .unwrap_err();
         done.store(true, Ordering::SeqCst);
@@ -1406,11 +1497,82 @@ mod tests {
             false,
             1024,
             Instant::now() + Duration::from_secs(5),
-            Some(caller_euid),
+            &[caller_euid],
         )
         .expect("proxy fallback must recover after direct 503");
         let _ = ok_server.join();
         assert_eq!(bytes, b"trojan://pw@example.com:443#OK\n");
+    }
+
+    #[test]
+    fn fallback_uids_stably_promote_running_processes_and_retry_local_uid_blocks() {
+        use std::collections::BTreeSet;
+        use std::time::{Duration, Instant};
+
+        let running = BTreeSet::from([10_047, 10_390]);
+        let candidates = [10_045, 10_047, 10_048, 10_390, 10_047, 10_411];
+        assert_eq!(
+            super::order_fallback_uids(&candidates, &running),
+            vec![10_047, 10_390, 10_045, 10_048, 10_411]
+        );
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        // Retries across local UID-block errors (`dns`, `io`, `timeout`) up to candidate #4.
+        let mut tried = Vec::new();
+        let ok = super::try_fallback_uids(
+            &[10_045, 10_048, 10_049, 10_047, 10_390],
+            Duration::from_secs(2),
+            deadline,
+            |uid, _| {
+                tried.push(uid);
+                match tried.len() {
+                    1 => Err(("dns", "dnsproxyd refused".into())),
+                    2 => Err(("io", "EPERM".into())),
+                    3 => Err(("timeout", "timed out".into())),
+                    _ => Ok(b"ok".to_vec()),
+                }
+            },
+        );
+        assert_eq!(tried, vec![10_045, 10_048, 10_049, 10_047]);
+        assert_eq!(ok.unwrap().unwrap(), b"ok");
+
+        // Caps at MAX_FALLBACK_UID_ATTEMPTS (4) even when 6 candidates are supplied.
+        let mut cap_tried = Vec::new();
+        let exhausted = super::try_fallback_uids(
+            &[1, 2, 3, 4, 5, 6],
+            Duration::from_secs(2),
+            deadline,
+            |uid, _| {
+                cap_tried.push(uid);
+                Err(("dns", "blocked".into()))
+            },
+        );
+        assert_eq!(cap_tried.len(), super::MAX_FALLBACK_UID_ATTEMPTS);
+        assert!(exhausted.unwrap().is_err());
+
+        // Stops immediately on non-UID errors (`tls`, `http` 404, `too_large`).
+        for (reason, detail) in [
+            ("tls", "cert invalid"),
+            ("http", "HTTP status 404"),
+            ("too_large", "body limit"),
+        ] {
+            let mut stop_tried = Vec::new();
+            let res = super::try_fallback_uids(
+                &[10_047, 10_390, 10_265],
+                Duration::from_secs(2),
+                deadline,
+                |uid, _| {
+                    stop_tried.push(uid);
+                    Err((reason, detail.into()))
+                },
+            );
+            assert_eq!(
+                stop_tried,
+                vec![10_047],
+                "{reason} must stop immediately without rotating UIDs"
+            );
+            assert!(res.unwrap().is_err());
+        }
     }
 
     #[test]

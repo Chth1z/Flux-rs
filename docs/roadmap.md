@@ -23,10 +23,11 @@
 |---|---|---|
 | **Wave 1 · 数据面、Netlink 与描述符边界** | **已完成** | `EventSocket` 批写中途自排空防溢出丢事件（保留 `pending_foreign_event`）、`SOCK_DESTROY` 活跃态掩码与变更清扫、`dataplane/` 拆分为 `{mod,anchor,probe,steer}.rs`、3 步 `self_addr` 同步与 `replace_listeners` 失败回滚标记 |
 | **Wave 2 · 状态机、控制面与监督进程硬化** | **已完成** | `SsidPaused` 先采纳有效策略再撤出且 `Disable` 关闭 `nl80211`（空闲零唤醒）；`ShutdownPhase::Draining` + `SHUTDOWN_INCOMPLETE_EXIT_CODE = 4` 防监督进程把超时停止误判崩溃重启；`engine_process` 修复闭 stdio `F_DUPFD_CLOEXEC`、原始 `SYS_setgroups` 与 `spawn_check` `pre_exec`；`control.rs` 保留 `SHUT_WR` 半关闭客户端与等待池配额防饥饿；`supervisor` 以 `execveat(AT_EMPTY_PATH)` + `/proc/self/exe` 回退抗原地升级并设 `prctl(PR_SET_NAME, "fluxd")`；`reactor.rs` 拆出 `converge.rs` 与 `status_view.rs` |
-| **Wave 3 · 订阅安全、`AID_INET` 回退与 $O(N)$ 脱敏** | **已完成** | 拒绝 HTML/Clash YAML/无认证远端 HTTP 并严防 VMess/HTTP/Trojan 明文降级；`flux-sub-proxy` 先 `SYS_setresgid(3003)` 再选未安装 UID 并为 `proxy = "auto"` 预留回退预算；FakeIP 兼查旧式 `dns.fakeip` 与 host-bit 掩码；单遍 $O(N)$ `bugreport` 脱敏（含 Go JSON `\u0026` 与前缀粘连防漏）；$O(K \log K)$ 标签去重；C15 严防省略/空 `route.final` 滑落 `DIRECT`；WS `?ed=<N>`、gRPC `path=`、XML 深度与数字实体修复 |
+| **Wave 3 · 订阅安全、`AID_INET` 回退与 $O(N)$ 脱敏** | **已完成** | 拒绝 HTML/Clash YAML/无认证远端 HTTP 并严防 VMess/HTTP/Trojan 明文降级；`flux-sub-proxy` 先 `SYS_setresgid(3003)` 再按 `packages.list` 优选带 `AID_INET` (`3003`) 权限的已安装选中应用 UID 并为 `proxy = "auto"` 预留回退预算；FakeIP 兼查旧式 `dns.fakeip` 与 host-bit 掩码；单遍 $O(N)$ `bugreport` 脱敏（含 Go JSON `\u0026` 与前缀粘连防漏）；$O(K \log K)$ 标签去重；C15 严防省略/空 `route.final` 滑落 `DIRECT`；WS `?ed=<N>`、gRPC `path=`、XML 深度与数字实体修复 |
 | **Phase 2 / Wave A · 零分配数据面与最小前缀覆盖** | **已完成** | `cidr::aggregate_v4/v6` $O(N\log N)$ 精确最小前缀覆盖（50k 连续前缀收敛至 39 条内核路由）；排序 `Vec<Route>` 双指针归并 diff + 流式 Netlink dump + slab 批写 + `flux0` 启动回显过滤（50k 非邻接 no-op 分配 283,432 → 142、峰值堆 -65%、`VmHWM` -37%、消灭冷启动 2× 重跑）；`has_possible_withdrawal` 跳过扩容无撤出场景；BPF `sk_lookup` 内联 `::`/`::1`/`fe80::/10` 快通 |
 | **Phase 2 / Wave B · 去 `url`/`icu4x`、11× 精修与确定性模糊测试** | **已完成** | 删除 `url` 与 25 个 `idna`/`icu4x` 传递依赖（arm64 stripped `fluxd` 减小 174.5 KiB，`.rodata` -104 KiB），拆分 `flux-core/src/subscription/{mod,uri,refine}.rs`（零依赖 RFC 3986 解析器 + 单遍零 NFA 地区匹配，5,000 节点精修提速 11.3×）；FakeIP 校验统一至 `flux-core::engine_config` 并按聚合前缀消除 `private_space_warning` 误报；拆分并零分配改造 `fluxd/src/bugreport/{mod,redact}.rs`（分配 -96%、提速 2.2×），以确定性步数界替代脆弱墙钟断言（§15.3）；新增 ABX/XML、订阅 URI/精修与脱敏金丝雀三套确定性模糊/性质测试 |
 | **Phase 2 / Wave C · 缓存、状态机性质测试与真实引擎 `netns` E2E** | **已完成** | `PackagesCache` 按 stat 缓存 `packages.list`、`ready_deadline_for` 对齐官方默认 `cache.db`、1,000 组确定性事件交错状态机性质测试（捕获并修复 `reactor.rs` 撤出未完成时过早清 `ever_armed` 的隐性缺陷）、全量文档同步，以及零外网真实官方 `sing-box` Linux `netns` 7 场景端到端套件（`singbox_netns`，接入 `verify.yml` CI） |
+| **SM-S9180 高强度真机压测与 Android 16 修复** | **已完成** | 在 `SM-S9180`（`5.15.211` / Android 16 / SELinux Enforcing）完成 30s 零唤醒、10k/20k CIDR（no-op 65/93 ms）、50 次 reload（22 ms 均值 / `ΔFD=0`）、512 路跨用户 `SOCK_DESTROY`（110 ms 全清）、C15 零泄漏风暴、ARM64 10 Gbps / +0.11 ms UDP A/B/C 压测、纯私网 v4 DNS、WPA3-SAE `[ssid]`、`execveat` 自愈、`bugreport` 0/7 泄漏与 Wi-Fi ↔ 双栈 5G 切换（765 ms / 1,731 ms）；现场捕获并修复 Android 14–16 `<namespaceHashes>` ABX 解析、高位继承 FD `SYS_close_range` 清理、Android 16 休眠/禁用 UID 封禁（`AID_INET` 4 级 + `/proc` 存活 UID 优先 + 4 候选重试），并在 `§2.2.1` 公开 TCP `TIME_WAIT` 0 字节 `ACK`/`RST` 边界 |
 
 ## 3. 正式 `1.0.0` 发布前剩余硬件与实网门（§20）
 
@@ -34,7 +35,7 @@
 |---|---|---|
 | Stock GKI 内核真机（§20 第 15 条） | 五代 Stock GKI（5.15–6.18）defconfig 已核对全线满足；全部真机实测目前仅来自一台 SM-S9180 第三方 5.15 构建 | 在一台 Stock GKI 设备上跑通 `tools/phase0/device-suites.sh` |
 | 三管理器 smoke（§20 第 10 条） | 仅 KernelSU 实测过新数据面 | Magisk 与 APatch 各一次安装/启停/`bpf(2)`/`pidfd_getfd` 实测 |
-| 纯私网 v4 DNS & CLAT 实网（§20 第 12 条 / §3.4） | 5.15 已测公网 DNS 与表 `20261` 私网 UDP `:53` 捕获；CLAT 已由宿主单测覆盖 | 遇到无 `fe80::` RDNSS 的纯私网 v4 Wi-Fi 与 CLAT 运营商网络时补测 |
+| 纯私网 v4 DNS & CLAT 实网（§20 第 12 条 / §3.4） | **纯私网 v4 Wi-Fi DNS（无 `fe80::` RDNSS）与双栈 5G 切换已在 SM-S9180 实测闭合**；CLAT 已由宿主单测覆盖 | 遇到纯 IPv6 + CLAT464 运营商网络时补测 |
 | 候选冻结与签署（§13.5 / §20） | 未签署 | 所有者审核后提升至 `1.0.0`、`cargo xtask freeze`、两次干净可复现打包并打签名 `v1.0.0` tag |
 
 ## 4. 外部重评触发器
