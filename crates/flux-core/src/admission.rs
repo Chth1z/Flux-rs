@@ -800,7 +800,7 @@ fn rule_matches(rule: &Rule, uid: u32, transport: u8, port: u16) -> bool {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Policy {
     /// Selected kernel UID ranges. Normalized and stripped of UID 0 before
-    /// rules are emitted (§2.3).
+    /// rules are emitted.
     pub uid_ranges: Vec<UidRange>,
     /// Human-facing app selection summary paired with [`Self::uid_ranges`].
     pub selection: AppSelectionSummary,
@@ -1425,7 +1425,7 @@ fn destinations_for_family(policy: &Policy, family: Family) -> (Vec<Prefix>, Vec
 
 /// Whether `[network]` turns `family` off on `network` (either this family's
 /// default uplink is excluded, or this family has no uplink and every present
-/// uplink is excluded; matches `Traffic::of` and §24.1).
+/// uplink is excluded; matches `Traffic::of`).
 fn family_excluded(family: Family, policy: &Policy, network: &Network) -> bool {
     let uplink = network.uplink(family);
     uplink.is_some_and(|(class, _)| !admits(policy.network, class))

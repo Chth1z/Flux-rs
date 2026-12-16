@@ -1,7 +1,7 @@
 //! Single-threaded level-triggered epoll reconciler over
 //! [`flux_core::runtime::DesiredMode`].
 //!
-//! Implements blueprint §10.1, §10.4 and §26: raw fd/timer/signal plumbing
+//! See `docs/spec/control.md`: raw fd/timer/signal plumbing
 //! lives in [`crate::epoll`], control peers in [`crate::control::ControlPool`],
 //! engine supervision in [`crate::engine_fsm::EngineSupervisor`], pure policy
 //! planning in [`crate::converge`], read-only status rendering in
@@ -113,7 +113,7 @@ struct Reactor {
     test_withdraw_calls: usize,
 }
 
-/// Whether this process and init are in different network namespaces (§3.9).
+/// Whether this process and init are in different network namespaces (`docs/spec/contract.md`).
 ///
 /// Debug builds honor `FLUX_TEST_ALLOW_FOREIGN_NETNS=1` so root `netns`
 /// integration tests (`daemon_netns.rs`) can exercise the full real daemon and
@@ -155,7 +155,7 @@ pub fn run_daemon() -> u8 {
         }
     };
 
-    // Single instance BEFORE anything else is touched (§10.3).
+    // Single instance BEFORE anything else is touched (`docs/spec/control.md`).
     let lock = match InstanceLock::acquire(&layout) {
         Ok(lock) => lock,
         Err(e @ LockError::Held(_)) => {
@@ -221,7 +221,7 @@ impl Reactor {
         let root_manager = status_view::root_manager_from_env();
 
         // Cold start: sweep any leftover effective/check or dead-PID atomic
-        // temp files from an earlier version or interrupted check (§11.1).
+        // temp files from an earlier version or interrupted check (`docs/spec/control.md`).
         match layout.clean_stale_effective() {
             Ok(removed) if !removed.is_empty() => logger.log(&format!(
                 "removed {} stale effective config(s)",
@@ -426,7 +426,7 @@ impl Reactor {
         }
     }
 
-    // --------------------------------------------------------- lifecycle / §26
+    // --------------------------------------------------------------- lifecycle
 
     fn desired_mode(&self) -> DesiredMode {
         DesiredMode::of(
@@ -1377,7 +1377,7 @@ impl Reactor {
             .engine
             .awaiting_commit()
             .then(|| self.state.dataplane.counters().unwrap_or_default());
-        // §9.4 hot switch is sequential (old sing-box exits before the new one
+        // Hot switch is sequential (`docs/spec/engine.md`: old sing-box exits before the new one
         // spawns so `cache/sing-box.db` never contends), so `register_listeners`
         // delegates to `replace_listeners(&listeners, None)`.
         let result = listeners_result
@@ -1469,7 +1469,7 @@ impl Reactor {
         }
         self.state.unconfigured_idle = false;
 
-        // Gate 1: initial network namespace (§3.9) and state root integrity.
+        // Gate 1: initial network namespace (`docs/spec/contract.md`) and state root integrity.
         if self.foreign_netns {
             self.state.diag.capability_error = Some((
                 "netns_mismatch".to_string(),
@@ -1549,7 +1549,7 @@ impl Reactor {
             );
         }
 
-        // Conditional `[ssid]` evaluation (§29.5) before engine work.
+        // Conditional `[ssid]` evaluation (`docs/spec/control.md`) before engine work.
         let was_ssid_paused = self.state.ssid.is_paused();
         let ssid_policy = converge::current_ssid_policy(
             candidate_policy.as_ref(),
@@ -1620,10 +1620,10 @@ impl Reactor {
                     .map(|policy| policy.flux.clone())
             });
 
-        // Gate 4: read and validate `config/sing-box.json` (incl. §9.0
+        // Gate 4: read and validate `config/sing-box.json` (incl.
         // FakeIP/bypass non-overlap against `engine_flux`). On a never-armed
         // cold start, an absent `sing-box.json` is clean unconfigured idle
-        // (`last_error: None`, `Direct`, §27.1.3 / §23.1); once armed or with
+        // (`last_error: None`, `Direct`, `docs/spec/interaction.md`); once armed or with
         // a running engine child, deleting `sing-box.json` fails closed.
         let candidate_user = if want_engine {
             match engine_flux.as_ref() {

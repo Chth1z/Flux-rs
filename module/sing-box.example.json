@@ -1,4 +1,4 @@
-// Flux-rs reference sing-box 1.14+ configuration (blueprint §9.6, §27.2.3).
+// Flux-rs reference sing-box 1.14+ configuration (docs/spec/engine.md, docs/spec/interaction.md).
 //
 // Fresh installs do NOT copy this file into /data/adb/flux-rs/config/ -- Flux
 // stays Direct until you place your own complete sing-box JSONC configuration
@@ -13,15 +13,15 @@
 //
 //   * no "inbounds": Flux injects its own two tproxy inbounds (flux-in-v4 and
 //     flux-in-v6) into an immutable per-generation copy; any user inbound is
-//     rejected so it cannot compete for the listener (blueprint §9.1);
+//     rejected so it cannot compete for the listener;
 //   * no active "experimental.clash_api": it ships commented out at the bottom
 //     because on Android 127.0.0.1 is reachable by every app holding INTERNET
-//     (§27.2.3, C10);
+//     (C10);
 //   * no "log.output": fluxd captures sing-box stdout and stderr into
-//     fluxd.log so output is not split across two files (§13.3);
+//     fluxd.log so output is not split across two files;
 //   * IPv6 fakeip uses 2001:db8:f::/48 instead of fc00::/18, because the
 //     default flux.toml leaves fc00::/7 (ULA) direct and `fluxd check` rejects
-//     any overlap between fakeip and the direct bypass set (D21, §9.0.1);
+//     any overlap between fakeip and the direct bypass set (D21);
 //   * explicit "http_clients" + "route.default_http_client" (required in
 //     sing-box 1.14+ to avoid the deprecated implicit HTTP client) and official
 //     upstream SagerNet rule-set URLs.

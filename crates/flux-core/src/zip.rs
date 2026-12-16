@@ -1,8 +1,8 @@
 //! Pure deterministic ZIP writer (STORE / optional DEFLATE), IEEE CRC-32,
 //! and DOS UTC timestamps.
 //!
-//! Shared by both `xtask` (reproducible module ZIPs, blueprint §13.4 step 6)
-//! and `fluxd` (`fluxd bugreport`, `docs/spec/interaction.md` §27.4).
+//! Shared by both `xtask` (reproducible module ZIPs, `docs/spec/engine.md`)
+//! and `fluxd` (`fluxd bugreport`, `docs/spec/interaction.md`).
 //!
 //! Entries are written strictly in caller order with no extra fields or data
 //! descriptors, so identical inputs always produce byte-identical archives.

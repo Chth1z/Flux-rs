@@ -28,6 +28,7 @@ env:
   FLUX_NDK_REVISION: ${{ inputs.ndk_revision }}
   FLUX_GO_VERSION: ${{ inputs.go_version }}
   FLUX_USE_FREEZE: ${{ inputs.use_freeze && '1' || '' }}
+  GOMODCACHE: ${{ runner.temp }}/gomodcache
 
 jobs:
   rust:
@@ -54,7 +55,7 @@ jobs:
       - name: Test
         run: cargo test --workspace
 
-      # The data plane against this runner's kernel (blueprint 15.1): the real
+      # The data plane against this runner's kernel: the real
       # steering program through the real verifier, real rules and routes,
       # real sockets, in a network namespace the suite creates for itself.
       # Nothing outside that namespace is touched. The runner's kernel is
@@ -83,9 +84,8 @@ jobs:
           sudo env FLUX_PLANE_TEST=netns RUST_BACKTRACE=1 "$bin" | tee daemon_netns.log
           grep -qx DAEMON_NETNS_OK daemon_netns.log
 
-      # Mechanical documentation checks (docs/README.md): relative links,
-      # spec §N.M cross-references, xtask commands, workflow SHA pins,
-      # AGENTS.md budget, and zero retired R09x identifiers in source.
+      # Documentation checks: relative links, live xtask commands, and workflow
+      # action SHA pins.
       - name: Doc check
         run: cargo xtask doc-check
 
@@ -114,7 +114,7 @@ jobs:
           sudo env FLUX_PLANE_TEST=netns FLUX_SING_BOX_BIN="$singbox" RUST_BACKTRACE=1 "$bin" | tee singbox_netns.log
           grep -qx SINGBOX_NETNS_OK singbox_netns.log
 
-  # The host-safe half of the §15.1 gate matrix. flux-core is contractually
+  # Host-safe half of the verification gate matrix. flux-core is contractually
   # pure logic: no I/O, no unsafe,
   # no async, no platform dependencies. The fluxd BIN target is also host-safe
   # because its Linux-only modules are cfg-gated; its integration tests are
@@ -164,7 +164,7 @@ jobs:
           cargo build --workspace --target aarch64-linux-android
           cargo clippy -p fluxd --target aarch64-linux-android --all-targets -- -D warnings
 
-      # Blueprint §13.4: two
+      # Two
       # clean packaging runs must produce byte-identical archives, with the
       # one resolved upstream release shared by both builds and their host check.
       - name: Reproducible package
@@ -210,4 +210,4 @@ jobs:
           shellcheck --shell=sh --severity=warning module/*.sh tools/ci/*.sh
 
       - name: Module lifecycle contract
-        run: sh tools/phase8/module_lifecycle_test.sh
+        run: sh tools/ci/module-lifecycle-test.sh

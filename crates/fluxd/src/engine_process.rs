@@ -3,7 +3,7 @@
 //! `/proc/<pid>/stat` + `/proc/<pid>/exe` identity verification, and reaping.
 //!
 //! The engine is a **zero-patch trimmed official sing-box**, recorded in
-//! `build-info.toml`; Flux never patches it (blueprint §9.7, D19).
+//! `build-info.toml`; Flux never patches it (`docs/spec/engine.md`, D19).
 //!
 //! Higher-level generation transitions and recovery live in [`crate::engine_fsm`].
 
@@ -26,10 +26,10 @@ use crate::limits::ENGINE_KILL_WAIT;
 use crate::limits::{ENGINE_POLL_INTERVAL, ENGINE_REAP_POLL};
 use crate::listeners::SocketExpectation;
 
-/// Grace period between `SIGTERM` and `SIGKILL` on a normal stop (§9.4 step 3).
+/// Grace period between `SIGTERM` and `SIGKILL` on a normal stop (`docs/spec/engine.md`).
 pub const TERMINATE_GRACE: Duration = Duration::from_secs(3);
 
-/// Total readiness deadline for the four listener sockets (§9.5).
+/// Total readiness deadline for the four listener sockets (`docs/spec/engine.md`).
 pub const READY_DEADLINE: Duration = Duration::from_secs(5);
 
 /// Cold-start readiness deadline when a config declares remote rule sets and
@@ -343,18 +343,18 @@ impl EngineSpec {
 pub struct EngineChild {
     pub pid: i32,
     /// Exact process identity; all signals go through `pidfd_send_signal`, so
-    /// pid reuse can never kill a stranger (§13.3).
+    /// pid reuse can never kill a stranger (`docs/spec/engine.md`).
     pub pidfd: OwnedFd,
     /// `starttime` from `/proc/<pid>/stat` field 22, the second half of the
-    /// `(pid, starttime)` composite identity (§13.3).
+    /// `(pid, starttime)` composite identity.
     pub start_time: u64,
     /// Becomes true only after `/proc/<pid>/exe` resolves to the configured
     /// engine binary. Spawn returns before exec completes, so readiness owns
     /// this final identity check.
     pub identity_verified: bool,
     pub params: EngineParams,
-    /// Non-blocking read end of the child's merged stdout+stderr (§13.3
-    /// requires capturing it; the reactor drains it into the log).
+    /// Non-blocking read end of the child's merged stdout+stderr (the reactor
+    /// drains it into the daemon log).
     pub output: OwnedFd,
     /// When the child was spawned; used only for the crash-backoff reset.
     pub spawned_at: Instant,
@@ -369,8 +369,8 @@ pub struct EngineChild {
     pub registered: bool,
 }
 
-/// Why an engine operation failed. `token()` yields the stable §24.2
-/// identifier; free-text detail belongs in `warnings`.
+/// Why an engine operation failed. `token()` yields the stable error
+/// identifier (`docs/spec/failures.md`); free-text detail belongs in `warnings`.
 #[derive(Debug)]
 pub enum EngineError {
     BinaryMissing(PathBuf),
@@ -385,7 +385,7 @@ pub enum EngineError {
 }
 
 impl EngineError {
-    /// The stable error token (§23.1, §24.2).
+    /// The stable error token (`docs/spec/failures.md`).
     pub fn token(&self) -> String {
         match self {
             EngineError::BinaryMissing(path) => {
@@ -431,12 +431,11 @@ pub fn describe_config_error(e: &EngineConfigError) -> String {
     match e {
         EngineConfigError::NotAnObject => "sing-box.json is not a JSON object".to_string(),
         EngineConfigError::UserSuppliedInbound => {
-            "sing-box.json declares its own inbounds; Flux injects the only two (blueprint §9.1)"
-                .to_string()
+            "sing-box.json declares its own inbounds; Flux injects the only two".to_string()
         }
         EngineConfigError::InboundsNotArray => "`inbounds` is not an array".to_string(),
         EngineConfigError::ReservedTag(tag) => {
-            format!("tag `{tag}` is the tag of an inbound Flux injects; rename it (blueprint §9.6)")
+            format!("tag `{tag}` is the tag of an inbound Flux injects; rename it")
         }
         EngineConfigError::OutboundsNotArray => {
             "sing-box.json `outbounds` is absent or not an array".to_string()
@@ -447,8 +446,8 @@ pub fn describe_config_error(e: &EngineConfigError) -> String {
     }
 }
 
-/// Two distinct random listener ports from the §9.1 range, above Android's
-/// ephemeral range. Ports are collision avoidance, never identity.
+/// Two distinct random listener ports above Android's ephemeral range
+/// (`docs/spec/engine.md`). Ports are collision avoidance, never identity.
 ///
 /// Keep a TCP and UDP wildcard reservation for each family while choosing the
 /// pair. The sockets are dropped before sing-box starts, so this cannot remove
@@ -629,7 +628,7 @@ pub fn create_sealed_config_memfd(bytes: &[u8]) -> io::Result<OwnedFd> {
     Ok(fd)
 }
 
-/// Starts §9.4 step 1's `sing-box check -c /proc/self/fd/3` subprocess backed
+/// Starts `sing-box check -c /proc/self/fd/3` subprocess backed
 /// by a sealed anonymous memfd (no disk file), with a pidfd and one
 /// non-blocking merged output pipe. The child uses the same working directory
 /// as [`spawn`], resets the daemon's blocked signal mask, and binds its
@@ -868,7 +867,7 @@ fn fork_exec_with_config(
     Ok((pid, pidfd, out_read))
 }
 
-/// §9.4 step 4: fork/exec the candidate in the fixed §13.3 order — restore
+/// Fork/exec the candidate in the fixed child-setup order (`docs/spec/engine.md`) — restore
 /// signal dispositions, `setsid()`, clear supplementary groups,
 /// `PR_SET_PDEATHSIG(SIGKILL)`, re-check the parent pid, prepare fds (with the
 /// sealed config memfd on fd 3), `execv`.
@@ -877,7 +876,7 @@ fn fork_exec_with_config(
 /// nobody is left to run a graceful deadline, and the engine owns no kernel
 /// state that needs cleanup. Its listeners vanish at once; the capture routes
 /// went with the daemon's anchor, and what the policy sent to the proxy meets
-/// the floor (§8.8).
+/// the floor (`docs/spec/dataplane.md`).
 pub fn spawn(
     spec: &EngineSpec,
     config_bytes: &[u8],
@@ -944,7 +943,7 @@ fn reap_and_ignore(pid: i32) {
     }
 }
 
-/// pidfd_open(2). Available since 5.3; the kernel floor is 5.15 (§1.1).
+/// pidfd_open(2). Available since 5.3; the kernel floor is 5.15 (`docs/spec/contract.md`).
 fn pidfd_open(pid: i32) -> io::Result<OwnedFd> {
     // SAFETY: raw syscall with valid arguments; the fd is immediately owned.
     let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0u32) };
@@ -956,7 +955,7 @@ fn pidfd_open(pid: i32) -> io::Result<OwnedFd> {
 }
 
 /// pidfd_send_signal(2): signals the exact process the fd refers to, so pid
-/// reuse can never make us kill a stranger (§13.3).
+/// reuse can never make us kill a stranger (`docs/spec/engine.md`).
 fn pidfd_kill(pidfd: &OwnedFd, signal: i32) -> io::Result<()> {
     // SAFETY: raw syscall; null siginfo means the kernel builds SI_USER info.
     let rc = unsafe {
@@ -1020,7 +1019,7 @@ fn poll_readable(fd: RawFd, timeout: Duration) -> bool {
 }
 
 /// `starttime` (field 22) from `/proc/<pid>/stat`, located from the LAST `)`
-/// because comm may itself contain parentheses (§13.3). `Z`/`X` states are
+/// because comm may itself contain parentheses. `Z`/`X` states are
 /// rejected: a zombie is not a usable identity.
 pub fn proc_start_time(pid: i32) -> Option<u64> {
     let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
@@ -1146,7 +1145,7 @@ fn reap(child: &EngineChild) -> String {
 }
 
 /// Normal termination: `SIGTERM` → grace deadline → `SIGKILL`, exit confirmed
-/// via pidfd, child reaped (§9.4 step 3). Returns the exit description.
+/// via pidfd, child reaped (`docs/spec/engine.md`). Returns the exit description.
 #[cfg(test)]
 pub fn terminate(child: &EngineChild, grace: Duration) -> io::Result<String> {
     if !has_exited(&child.pidfd) {

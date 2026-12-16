@@ -1,11 +1,11 @@
 //! Runtime directory layout, permissions and the single-instance lock.
 //!
-//! Implements blueprint §11.1 and §10.3. The lock is `flock(LOCK_EX|LOCK_NB)`
+//! See `docs/spec/control.md`. The lock is `flock(LOCK_EX|LOCK_NB)`
 //! on a file the daemon holds open for its whole life, so it is released by the
 //! kernel even on `SIGKILL` — there is no stale-lock recovery path to get wrong.
 //!
 //! The on/off switch is the presence of `disable` in the root manager's own
-//! module directory (owner decision C9, `docs/spec/interaction.md` §27.1):
+//! module directory (owner decision C9, `docs/spec/interaction.md`):
 //! present = disabled, absent = enabled, any other metadata failure =
 //! [`Presence::Unreadable`]. Unreadable MUST NOT be treated as enabled.
 
@@ -31,7 +31,7 @@ pub(crate) fn read_capped(path: &Path, cap: usize) -> io::Result<Vec<u8>> {
     Ok(buf)
 }
 
-/// Root of all runtime state (blueprint §1.1).
+/// Root of all runtime state (`docs/spec/control.md`).
 pub const RUNTIME_ROOT: &str = "/data/adb/flux-rs";
 
 /// The root manager's module directory: where the `disable` switch and
@@ -118,14 +118,14 @@ impl Layout {
         self.root.join("config")
     }
 
-    /// The switch file: present = disabled (C9, `docs/spec/interaction.md` §27.1). This is the
+    /// The switch file: present = disabled (C9, `docs/spec/interaction.md`). This is the
     /// manager's own module toggle, so the manager UI and `fluxd enable` /
     /// `fluxd disable` drive one file rather than two.
     pub fn disable_file(&self) -> PathBuf {
         self.module_dir.join("disable")
     }
 
-    /// Single-instance reactor lock (blueprint §10.3).
+    /// Single-instance reactor lock (`docs/spec/control.md`).
     pub fn lock_path(&self) -> PathBuf {
         self.run_dir().join("daemon.lock")
     }
@@ -250,7 +250,7 @@ impl Layout {
         let _ = self.wait_locks_released(budget);
     }
 
-    /// Control socket (blueprint §10.3).
+    /// Control socket (`docs/spec/control.md`).
     pub fn control_socket(&self) -> PathBuf {
         self.run_dir().join("control.sock")
     }
@@ -274,7 +274,7 @@ impl Layout {
     }
 
     /// The daemon's own log. Appended by the daemon and the engine's captured
-    /// stdout/stderr (blueprint §13.3); included in `bugreport`.
+    /// stdout/stderr (`docs/spec/engine.md`); included in `bugreport`.
     pub fn log_file(&self) -> PathBuf {
         self.run_dir().join("fluxd.log")
     }
@@ -284,7 +284,7 @@ impl Layout {
         self.run_dir().join("service.log")
     }
 
-    /// The legacy per-generation engine config path (blueprint §11.1).
+    /// The legacy per-generation engine config path (`docs/spec/control.md`).
     #[allow(dead_code)]
     pub fn effective_path(&self, generation: u64) -> PathBuf {
         self.run_dir().join(format!("sing-box.{generation}.json"))
@@ -294,12 +294,12 @@ impl Layout {
     /// uid with mode 0700, and returns one line per repair it had to make so
     /// the caller can log it.
     ///
-    /// The three directories are Flux's own (§11.1), so a drifted mode or owner
+    /// The three directories are Flux's own (`docs/spec/control.md`), so a drifted mode or owner
     /// is restored rather than reported as a fault — the same way the daemon
     /// rebuilds any other object it owns. What is refused is a symlink or a
     /// non-directory at one of the paths: that is somebody else's object where
     /// Flux's private directory has to be, and Flux never replaces or follows
-    /// an object it cannot prove is its own (§23.1, verify-now ownership).
+    /// an object it cannot prove is its own (`docs/spec/failures.md`, verify-now ownership).
     pub fn ensure(&self) -> Result<Vec<String>, RootError> {
         Self::ensure_directories([
             self.root.clone(),
@@ -370,7 +370,7 @@ impl Layout {
     /// Whether capture must not be requested from the switch.
     ///
     /// True for both a present `disable` file and an unreadable path. Only
-    /// [`Presence::Absent`] permits capture (blueprint §11.1).
+    /// [`Presence::Absent`] permits capture (`docs/spec/control.md`).
     pub fn disabled(&self) -> bool {
         !self.disable_presence().capture_permitted()
     }
@@ -401,7 +401,7 @@ impl Layout {
 
     /// Deletes stale `run/sing-box.<u64>.json` files. Only called at
     /// cold start, after the daemon has confirmed it has no live child of its
-    /// own (blueprint §11.1): the daemon just started, so any such file is a
+    /// own (`docs/spec/control.md`): the daemon just started, so any such file is a
     /// leftover from a previous instance. Strict match only — anything else in
     /// `run/` is not ours to delete.
     pub fn clean_stale_effective(&self) -> io::Result<Vec<PathBuf>> {
@@ -472,7 +472,7 @@ impl Layout {
     }
 
     /// The engine binary: the module ships `sing-box` next to `fluxd`
-    /// (blueprint §13.1); tests override via [`ENGINE_BIN_ENV`].
+    /// (`docs/spec/engine.md`); tests override via [`ENGINE_BIN_ENV`].
     pub fn engine_binary(&self) -> PathBuf {
         if let Some(bin) = std::env::var_os(ENGINE_BIN_ENV) {
             if !bin.is_empty() {
@@ -539,7 +539,7 @@ fn is_effective_name(name: &OsStr) -> bool {
         && middle.parse::<u64>().is_ok()
 }
 
-/// Why the state root cannot be used at all (§23.1). Both variants are
+/// Why the state root cannot be used at all (`docs/spec/failures.md`). Both variants are
 /// terminal for this convergence round; neither is repaired.
 #[derive(Debug)]
 pub enum RootError {
@@ -551,7 +551,7 @@ pub enum RootError {
 }
 
 impl RootError {
-    /// The stable `last_error` token of §24.2.
+    /// The stable `last_error` token (`docs/spec/failures.md`).
     pub fn token(&self) -> String {
         match self {
             RootError::NotADirectory(path) => {
@@ -624,7 +624,7 @@ pub struct InstanceLock {
 impl InstanceLock {
     /// Takes `flock(LOCK_EX|LOCK_NB)` on `run/daemon.lock`. On contention the
     /// second instance must exit immediately without touching anything — no
-    /// socket unlink, no object cleanup (blueprint §10.3, §23.1).
+    /// socket unlink, no object cleanup (`docs/spec/control.md`, `docs/spec/failures.md`).
     pub fn acquire(layout: &Layout) -> Result<Self, LockError> {
         Self::acquire_at(&layout.lock_path())
     }

@@ -1,4 +1,4 @@
-//! Conditional `[ssid]` Wi-Fi monitor over `nl80211` generic netlink (§29.5).
+//! Conditional `[ssid]` Wi-Fi monitor over `nl80211` generic netlink (`docs/spec/control.md`).
 //!
 //! Zero overhead when `[ssid]` is empty: no `NETLINK_GENERIC` socket is opened
 //! until a non-empty `[ssid]` list is configured, and removing the list closes
@@ -187,7 +187,7 @@ impl SsidMonitor {
                 return false;
             }
         };
-        // The §26 Disabled row ignores Wi-Fi changes. The socket is still
+        // The Disabled state ignores Wi-Fi changes. The socket is still
         // drained so a subscribed descriptor can never spin epoll.
         if changed && !disabled {
             self.wifi_changed = true;

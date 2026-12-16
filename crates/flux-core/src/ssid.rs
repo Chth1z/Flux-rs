@@ -1,4 +1,4 @@
-//! Pure SSID matching for the conditional-activation dimension (blueprint §29.1).
+//! Pure SSID matching for the conditional-activation dimension (`docs/spec/control.md`).
 
 use crate::config::ListMode;
 

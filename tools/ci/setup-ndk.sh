@@ -1,6 +1,6 @@
 #!/bin/sh
 # Resolve an NDK installation. A freeze list may name the revision; otherwise
-# follow the current stable SDK channel (development service, blueprint §13.5).
+# follow the current stable SDK channel.
 set -eu
 
 sdk=${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}

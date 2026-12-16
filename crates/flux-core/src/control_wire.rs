@@ -1,9 +1,8 @@
-//! Control-protocol wire types.
+//! Control-protocol wire types (`docs/spec/control.md`, `docs/spec/interaction.md`).
 //!
-//! Implements the blueprint §10.3 and §24. The
-//! transport is `SOCK_SEQPACKET` with a root-only peer check and one single-line
-//! JSON message per packet; this module owns only the encoding, so it is fully
-//! testable on any host (0.9.0 §15.2 test 7).
+//! The transport is `SOCK_SEQPACKET` with a root-only peer check and one
+//! single-line JSON message per packet; this module owns only the encoding, so
+//! it is fully testable on any host.
 //!
 //! The CLI is currently the only real adapter. The JSON shape stays stable to
 //! avoid gratuitous breakage, but 0.9.1 does not pretend that an independent
@@ -18,7 +17,7 @@ use crate::steer::{Outcome, Slot};
 /// Maximum accepted request size. Larger requests close the connection.
 pub const MAX_REQUEST_BYTES: usize = 64 * 1024;
 
-/// Top-level daemon state (blueprint §10.1, §24.1).
+/// Top-level daemon state (`docs/spec/control.md`, `docs/spec/interaction.md`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum State {
     /// The `disable` file is present; nothing of Flux is in the kernel and
@@ -33,7 +32,7 @@ pub enum State {
     Active,
 }
 
-/// What becomes of the selected apps' traffic right now (blueprint §24.1).
+/// What becomes of the selected apps' traffic right now (`docs/spec/interaction.md`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Traffic {
@@ -80,7 +79,7 @@ impl Traffic {
 
 /// A command from a client to the daemon.
 ///
-/// All six commands are idempotent by construction (blueprint §10.3), so the
+/// All six commands are idempotent by construction (`docs/spec/control.md`), so the
 /// protocol needs no request-id de-duplication. New commands must preserve that
 /// property.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -101,7 +100,7 @@ pub enum Request {
     Stop,
 }
 
-/// The engine child's status (blueprint §24.1).
+/// The engine child's status (`docs/spec/interaction.md`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(tag = "state", rename_all = "lowercase")]
 pub enum EngineStatus {
@@ -113,18 +112,18 @@ pub enum EngineStatus {
         /// The child pid.
         pid: u32,
         /// How many of the four expected listener sockets were verified; fewer than
-        /// four means readiness did not close (blueprint §9.5).
+        /// four means readiness did not close (`docs/spec/engine.md`).
         sockets_verified: u8,
     },
 }
 
-/// Policy population counts (blueprint §24.1).
+/// Policy population counts (`docs/spec/interaction.md`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PolicyCounts {
-    /// Resolved app selection mode, distinct app count, and UID-slot count (§27.2.2).
+    /// Resolved app selection mode, distinct app count, and UID-slot count.
     pub selection: AppSelectionSummary,
-    /// Destination CIDR list direction currently in force (§27.2.2).
+    /// Destination CIDR list direction currently in force.
     pub cidr_mode: ListMode,
     /// Number of canonical kernel UID ranges (`uidrange` rules per transport/question).
     pub uid_ranges: u32,
@@ -150,7 +149,7 @@ impl Default for PolicyCounts {
 }
 
 impl PolicyCounts {
-    /// App list direction currently in force (§27.2.2).
+    /// App list direction currently in force.
     pub const fn apps_mode(self) -> ListMode {
         self.selection.mode()
     }
@@ -161,7 +160,7 @@ impl PolicyCounts {
     }
 }
 
-/// Root-module manager identity exported by `service.sh` (blueprint §13.2.0).
+/// Root-module manager identity exported by `service.sh` (`docs/spec/engine.md`).
 ///
 /// Keeping this structured avoids burying the first support question in a
 /// free-text warning.
@@ -186,7 +185,7 @@ impl Default for RootManagerStatus {
     }
 }
 
-/// Privacy-preserving status for the conditional `[ssid]` dimension (§24.1).
+/// Privacy-preserving status for the conditional `[ssid]` dimension (`docs/spec/interaction.md`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SsidStatus {
     /// Whether at least one station interface is associated. `None` means the
@@ -257,7 +256,7 @@ impl SlotCounts {
     }
 }
 
-/// The steering program's counters, summed over CPUs (blueprint §24.1).
+/// The steering program's counters, summed over CPUs (`docs/spec/interaction.md`).
 ///
 /// They count socket lookups, not flows: every UDP datagram is a lookup, and
 /// Android's own loopback accounting looks a new flow up a second time. They
@@ -306,7 +305,7 @@ impl Counters {
     }
 }
 
-/// One sentence per counter class (blueprint §24.4).
+/// One sentence per counter class (`docs/spec/interaction.md`).
 /// Combinations of counters MUST NOT be used to infer a second cause.
 pub fn counter_hints(traffic: Traffic, counters: &Counters) -> Vec<String> {
     let mut hints = Vec::new();
@@ -331,7 +330,7 @@ pub fn counter_hints(traffic: Traffic, counters: &Counters) -> Vec<String> {
     hints
 }
 
-/// The daemon's reply to a [`Request`] (blueprint §24.1).
+/// The daemon's reply to a [`Request`] (`docs/spec/interaction.md`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Response {
     /// Whether the request succeeded.
@@ -346,10 +345,10 @@ pub struct Response {
     /// Current generation, 0 before the first activation.
     pub generation: u64,
     /// Whole seconds remaining before the next crash-recovery attempt; zero
-    /// when no one-shot backoff is armed (blueprint §25).
+    /// when no one-shot backoff is armed (`docs/spec/control.md`).
     #[serde(default)]
     pub backoff_seconds: u64,
-    /// Root manager and, for KernelSU, its runtime mode (§13.2.0).
+    /// Root manager and, for KernelSU, its runtime mode.
     #[serde(default)]
     pub root_manager: RootManagerStatus,
     /// Engine child status.
@@ -367,11 +366,11 @@ pub struct Response {
     pub uplinks: Vec<UplinkStatus>,
     /// Summed steering counters.
     pub counters: Counters,
-    /// Free-text warnings (blueprint §24.3).
+    /// Free-text warnings (`docs/spec/interaction.md`).
     pub warnings: Vec<String>,
-    /// One sentence per counter class (§24.4).
+    /// One sentence per counter class.
     pub hints: Vec<String>,
-    /// A stable error token, or null when there is no error (blueprint §24.2).
+    /// A stable error token, or null when there is no error (`docs/spec/failures.md`).
     pub last_error: Option<String>,
 }
 
@@ -389,7 +388,7 @@ pub fn from_line<T: for<'de> Deserialize<'de>>(line: &str) -> Result<T, serde_js
 mod tests {
     use super::*;
 
-    // Blueprint §15.2 test 7: control-protocol request/response round-trip.
+    // Control-protocol request/response round-trip.
 
     #[test]
     fn request_round_trips_over_the_op_tag() {
@@ -405,7 +404,7 @@ mod tests {
             let back: Request = from_line(&line).expect("deserialise");
             assert_eq!(request, back);
         }
-        // The wire form uses the "op" tag exactly as blueprint §10.3 shows.
+        // The wire form uses the "op" tag defined in `docs/spec/control.md`.
         assert_eq!(to_line(&Request::Status).unwrap(), r#"{"op":"status"}"#);
     }
 
@@ -516,8 +515,7 @@ mod tests {
                 Traffic::of(state, false, 3, &[uplink(true)]),
                 Traffic::Direct
             );
-            // A policy that selects nobody has nothing to proxy or to hold
-            // (§27.5).
+            // A policy that selects nobody has nothing to proxy or to hold.
             assert_eq!(
                 Traffic::of(state, true, 0, &[uplink(true)]),
                 Traffic::Direct

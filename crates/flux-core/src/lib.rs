@@ -4,19 +4,18 @@
 //! app selector resolution, CIDR canonicalisation, the admission planner and
 //! its transition order, the steering program and the assembler that builds
 //! it, uplink classification, dump completeness, the control-protocol wire
-//! types, the §26 desired-mode lifecycle (`runtime::DesiredMode`, `Phase::observe`), and version arithmetic.
+//! types, the desired-mode lifecycle (`runtime::DesiredMode`, `Phase::observe`), and version arithmetic.
 //! It therefore compiles and tests on any host, including Windows.
 //!
-//! Boundaries that must not erode (blueprint §5):
+//! Boundaries that must not erode (`docs/spec/dataplane.md`):
 //!
 //! * `flux-core` depends on no other workspace crate. `fluxd` and `xtask`
 //!   depend on it, never the reverse.
 //! * No `libc`, no `unsafe`, no I/O. `unsafe_code` is `forbid`den above.
 //! * No trait abstraction layers for a single implementation.
 //!
-//! The design contract is `docs/spec/blueprint.md`. Section references in these
-//! modules point at it and are load-bearing: do not implement a module without
-//! reading the section it cites.
+//! The design contract lives under `docs/spec/`. Do not modify a module
+//! without checking the specification file it implements.
 
 pub mod admission;
 pub mod android;

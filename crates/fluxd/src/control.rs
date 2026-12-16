@@ -1,15 +1,15 @@
 //! `SOCK_SEQPACKET` control server and client.
 //!
-//! Implements blueprint §10.3: one single-line JSON message per SEQPACKET
+//! See `docs/spec/control.md`: one single-line JSON message per SEQPACKET
 //! frame (the transport preserves message boundaries, so there is no length
 //! prefix), 64 KiB request cap, and a root-only peer gate via `SO_PEERCRED`.
 //!
 //! Peer gate detail: the daemon accepts uid 0 or its own euid. On the device
-//! the daemon runs as root, so the two are the same check the blueprint
-//! specifies; on a development host it lets the test daemon talk to its own
+//! the daemon runs as root, so the two are the same check the specification
+//! requires; on a development host it lets the test daemon talk to its own
 //! test client without weakening anything the product ships.
 //!
-//! Only the flock owner ever unlinks a stale socket (blueprint §10.3): the
+//! Only the flock owner ever unlinks a stale socket (`docs/spec/control.md`): the
 //! daemon calls [`ControlServer::bind`] strictly after taking the instance
 //! lock, and a rejected second instance exits without touching the path.
 
@@ -219,7 +219,7 @@ impl ControlConn {
     }
 
     /// Reads one request frame. Oversize or malformed frames are protocol
-    /// violations answered by closing the connection (blueprint §23.2).
+    /// violations answered by closing the connection (`docs/spec/failures.md`).
     #[cfg(test)]
     pub fn recv_request(&self) -> io::Result<Request> {
         let mut buf = vec![0u8; MAX_REQUEST_BYTES + 1];
@@ -417,7 +417,7 @@ impl ControlPool {
             };
             if !conn.peer_allowed() {
                 // Closing without a reply IS the protocol answer to an
-                // unauthorised peer (§10.3).
+                // unauthorised peer (`docs/spec/control.md`).
                 continue;
             }
             if self.conns.len() >= MAX_CONTROL_CONNECTIONS {

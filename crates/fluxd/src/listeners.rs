@@ -1,4 +1,4 @@
-//! Direct kernel verification of the engine's four listener sockets (§9.5).
+//! Direct kernel verification of the engine's four listener sockets (`docs/spec/engine.md`).
 //!
 //! Instead of dumping every socket in the kernel through `NETLINK_SOCK_DIAG`
 //! and cross-checking inodes after the fact, we inspect only `/proc/<pid>/fd`

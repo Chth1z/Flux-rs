@@ -648,7 +648,11 @@ fn api_json(url: &str) -> Result<Value, String> {
         "-H",
         "Accept: application/vnd.github+json",
     ]);
-    if let Ok(token) = std::env::var("GH_TOKEN") {
+    if let Some(token) = std::env::var("GH_TOKEN")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+    {
         command
             .arg("-H")
             .arg(format!("Authorization: Bearer {token}"));

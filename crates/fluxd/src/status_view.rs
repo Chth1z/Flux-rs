@@ -1,4 +1,4 @@
-//! Strictly read-only status projection and `module.prop` rendering (§24.1, §27.1.3).
+//! Strictly read-only status projection and `module.prop` rendering (`docs/spec/interaction.md`).
 //!
 //! Separated from [`crate::reactor`] so status formatting, root-manager
 //! metadata sanitization, and atomic `module.prop` updates stay isolated from
@@ -107,7 +107,7 @@ pub(crate) fn active_warning_count(
         + usize::from(private_dns_warning)
 }
 
-/// Renders the §27.1.3 `module.prop` `description=` live status suffix.
+/// Renders the `module.prop` `description=` live status suffix (`docs/spec/interaction.md`).
 ///
 /// Strict invariant grammar on every state:
 /// `<emoji> [<STATE>] <traffic> · <detail>` (plus optional trailing
@@ -228,7 +228,7 @@ pub(crate) fn module_prop_line(
 }
 
 /// Atomically mirrors `status` into `module.prop`'s `description=` line when
-/// it changed since the last write (§27.1.3).
+/// it changed since the last write (`docs/spec/interaction.md`).
 pub(crate) fn sync_module_prop(layout: &Layout, cache: &mut Option<String>, status: String) {
     if cache.as_deref() == Some(status.as_str()) {
         return;
@@ -244,7 +244,7 @@ pub(crate) fn sync_module_prop(layout: &Layout, cache: &mut Option<String>, stat
     *cache = Some(status);
 }
 
-/// Builds the §24.1 status response from committed runtime facts.
+/// Builds the structured status response from committed runtime facts (`docs/spec/interaction.md`).
 pub(crate) fn build_status(
     inputs: StatusInputs<'_>,
     private_dns: &mut PrivateDnsCache,

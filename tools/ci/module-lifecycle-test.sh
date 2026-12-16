@@ -253,7 +253,7 @@ env FLUX_RUNTIME_ROOT="$UNINST_RT" FLUX_SERVICE_D="$SERVICE_D" sh "$UNINST_MOD/u
 [ ! -e "$SERVICE_D/flux-rs.sh" ] || fail 'uninstall left service.d/flux-rs.sh behind'
 [ ! -e "$UNINST_RT" ] || fail 'uninstall left runtime root behind'
 
-# Product scripts keep the narrow lifecycle boundaries from blueprint §13.
+# Product scripts keep narrow lifecycle boundaries (docs/spec/engine.md).
 body=$(sed '/^[[:space:]]*#/d' "$ROOT/module/uninstall.sh")
 printf '%s\n' "$body" | grep -q 'rm -rf "$RUNTIME_ROOT"' || fail 'uninstall root changed'
 printf '%s\n' "$body" | grep -Eq '(^|[[:space:]])(ip|tc|bpftool)([[:space:]]|$)' && \

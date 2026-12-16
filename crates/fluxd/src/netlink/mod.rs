@@ -1,8 +1,8 @@
 //! Typed rtnetlink, sock_diag and generic-netlink boundaries.
 //!
 //! Raw message construction, sequence/ACK handling and TLV parsing stay in
-//! this module. Callers work with typed facts and writes only. See blueprint
-//! §8.6, §8.9 and §10.4.
+//! this module. Callers work with typed facts and writes only. See
+//! `docs/spec/dataplane.md` and `docs/spec/control.md`.
 
 #![cfg_attr(not(any(target_os = "linux", target_os = "android")), allow(dead_code))]
 

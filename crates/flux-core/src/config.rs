@@ -1,15 +1,15 @@
 //! `flux.toml` parsing, canonicalisation, multi-user app resolution and hard limits.
 //!
-//! Implements blueprint §10.2, §11.2, and Decisions 2A, 4A, 5A:
+//! See `docs/spec/control.md` (Decisions 2A, 4A, 5A):
 //!
 //! * Single Flux configuration file (`config/flux.toml`): every optional key
 //!   uses a documented built-in default when omitted.
 //! * Every selectable dimension uses the same two modes (`whitelist`/`blacklist`)
 //!   and one list. Entries beginning with `@` are expanded by a caller-supplied
-//!   reader, keeping this crate free of filesystem access (§11.2.2).
+//!   reader, keeping this crate free of filesystem access.
 //! * `[network]` holds cleanly two role booleans (`wifi`, `cellular`).
 //! * Unknown keys, non-canonical values, duplicates and capacity overruns reject
-//!   the whole candidate; nothing is truncated or partially applied (§11.2.3).
+//!   the whole candidate; nothing is truncated or partially applied.
 
 use std::collections::BTreeSet;
 
@@ -22,7 +22,7 @@ use crate::selector::{
     SelectionWarning, SelectorError, UidRange, UserScope, APP_ID_MAX, APP_ID_MIN, USER_ID_MAX,
 };
 
-/// Largest accepted `flux.toml` or referenced list file, in bytes (§11.2.3).
+/// Largest accepted `flux.toml` or referenced list file, in bytes.
 pub const MAX_CONFIG_BYTES: usize = 256 * 1024;
 
 /// Known GMS and AOSP/LineageOS captive-portal login packages (Decision 2A).
@@ -38,7 +38,7 @@ const NETWORK_KEYS: &[&str] = &["wifi", "cellular"];
 const DIMENSION_KEYS: &[&str] = &["mode", "list"];
 const LOG_KEYS: &[&str] = &["level"];
 
-/// The two directions shared by every list dimension (§11.2).
+/// The two directions shared by every list dimension.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ListMode {
@@ -106,14 +106,14 @@ impl LogLevel {
     }
 }
 
-/// Daemon log configuration, owned and applied by the logger (§11.2.4).
+/// Daemon log configuration, owned and applied by the logger.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct LogConfig {
     /// Maximum severity recorded to `run/fluxd.log`.
     pub level: LogLevel,
 }
 
-/// Role booleans for the `[network]` table (Decision 5A, §27.2).
+/// Role booleans for the `[network]` table (Decision 5A).
 ///
 /// Table absence uses these defaults (`wifi = true`, `cellular = true`).
 /// Interface names, ifindexes and `hotspot` are not representable here.
@@ -218,7 +218,7 @@ impl From<CidrError> for ConfigError {
 /// A validated `flux.toml`.
 ///
 /// Lists are expanded, canonical and de-duplicated. CIDR vectors contain only
-/// user policy; fixed safety entries remain separate (§11.2.3).
+/// user policy; fixed safety entries remain separate.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FluxConfig {
     /// Direction of the app list.
@@ -231,9 +231,9 @@ pub struct FluxConfig {
     pub bypass_v4: Vec<Ipv4Cidr>,
     /// User IPv6 policy prefixes, excluding the fixed safety set.
     pub bypass_v6: Vec<Ipv6Cidr>,
-    /// Direction of the conditional-activation SSID list (§29.1).
+    /// Direction of the conditional-activation SSID list.
     pub ssid_mode: ListMode,
-    /// Exact SSIDs compared byte-for-byte by the daemon (§29.1).
+    /// Exact SSIDs compared byte-for-byte by the daemon.
     pub ssids: Vec<String>,
     /// Two `[network]` role booleans (`wifi`, `cellular`). Absent table = on/on.
     pub network: NetworkPolicy,
@@ -268,7 +268,7 @@ impl FluxConfig {
     /// Parses `flux.toml` and expands every `@file` through `read_file`.
     ///
     /// `path` has already been proven to be one direct child name. Referenced
-    /// files cannot recurse and use the same byte limit as `flux.toml` (§11.2.2).
+    /// files cannot recurse and use the same byte limit as `flux.toml`.
     pub fn parse_with_list_files(
         bytes: &[u8],
         mut read_file: impl FnMut(&str) -> Result<Vec<u8>, String>,
@@ -312,7 +312,7 @@ impl FluxConfig {
     ///   packages and selects the remaining valid entries, failing with
     ///   [`ConfigError::NoSelectableApps`] only when a non-empty whitelist
     ///   resolves to zero UIDs.
-    /// * `appId == 0` is always refused (§2.3).
+    /// * `appId == 0` is always refused.
     pub fn resolve_apps(
         &self,
         packages: &PackageIndex,
@@ -453,7 +453,7 @@ impl FluxConfig {
         })
     }
 
-    /// The reserved destinations, never proxied (blueprint §11.2.3, D21).
+    /// The reserved destinations, never proxied (D21).
     pub fn reserved() -> (&'static [Ipv4Cidr], &'static [Ipv6Cidr]) {
         (reserved_v4(), reserved_v6())
     }

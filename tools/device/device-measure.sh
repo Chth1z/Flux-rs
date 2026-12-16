@@ -1,28 +1,27 @@
 #!/system/bin/sh
 # Flux-rs measurements on a device that runs the installed daemon.
 #
-# Each subcommand answers one question the blueprint makes a claim about,
-# so that the claim can be checked again on another device:
+# Each subcommand checks one runtime claim of the specification (docs/spec/),
+# so that the claim can be verified again on another device:
 #
 #   idle [SECONDS]      is the daemon ever scheduled while nothing happens,
-#                       and if so, by what?            (blueprint 14.2, 11.3)
+#                       and if so, by what?
 #   watches             which inodes does its inotify instance watch, and
 #                       what does this filesystem report when a file is
-#                       renamed over a watched one?           (11.3 rule 5)
+#                       renamed over a watched one?
 #   account UID         netd's own accounting rows for an app UID and for
 #                       root. Run it before and after a transfer of a few
-#                       hundred kilobytes by that UID.          (2.2.3(4))
+#                       hundred kilobytes by that UID.
 #   dns                 the class of each network's resolver addresses.
-#                                                               (1.3.3)
 #   switch              CHANGES STATE. Disables and enables through the
 #                       module switch and lists Flux's kernel objects at
-#                       each step.                              (8.7)
+#                       each step.
 #   hold                CHANGES STATE. Kills the engine and follows what the
 #                       kernel holds and what a selected flow is answered
-#                       until the next generation is up.        (2.2.2, 9.4)
+#                       until the next generation is up.
 #   orphan              CHANGES STATE. Kills the daemon's reactor and shows
 #                       what it leaves in force until its supervisor has
-#                       started another.                        (2.2.2, 8.7)
+#                       started another.
 #
 # Blast radius:
 #   * `switch` stops and restarts the proxy for a few seconds and leaves the
@@ -32,7 +31,7 @@
 #     Both refuse to run unless the daemon is Active.
 #   * `watches` creates and removes two scratch files next to this script.
 #   * Everything else only reads. `dns` asks ConnectivityService through
-#     `dumpsys`; the daemon itself never does (blueprint 29.2).
+#     `dumpsys`; the daemon itself never does.
 #
 # Output carries no address. Resolver addresses are reduced to a class; file
 # names of /data/system are printed, file contents never; no line of the
@@ -40,7 +39,7 @@
 # the first selected one. The device serial is never read.
 #
 # Usage:
-#   adb push tools/phase0/device-measure.sh /data/local/tmp/flux-suites/
+#   adb push tools/device/device-measure.sh /data/local/tmp/flux-suites/
 #   adb shell su -c 'sh /data/local/tmp/flux-suites/device-measure.sh idle 300'
 
 DIR=${0%/*}

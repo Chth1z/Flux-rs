@@ -1,4 +1,4 @@
-//! Inotify watches (blueprint §11.1, §11.3, audit R04).
+//! Inotify watches (`docs/spec/control.md`, audit R04).
 //!
 //! Flux's own directories are watched as directories: the module directory
 //! for the switch, `config/` for everything the user edits. `MOVE_SELF` /

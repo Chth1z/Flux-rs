@@ -1,5 +1,5 @@
 //! Daemon log ownership: append, accounting and retention happen at the write
-//! boundary, so a long-lived process needs no rotation timer (§11.2.4).
+//! boundary, so a long-lived process needs no rotation timer (`docs/spec/control.md`).
 //!
 //! Log lines go ONLY to `run/fluxd.log` (with stderr fallback only if the file
 //! write itself fails) so `service.sh`'s `>>service.log` redirect never grows

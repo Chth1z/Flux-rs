@@ -1,7 +1,7 @@
 # Device tooling
 
 What it takes to learn what a device is like, and to prove the data plane on
-it. **For any design claim, read `docs/spec/blueprint.md`**; these tools exist
+it. **For any design claim, read `docs/spec/`**; these tools exist
 to check it against a kernel, never to state it.
 
 | Tool | What it does | Changes state |
@@ -39,7 +39,7 @@ They are the same two test binaries a Linux host runs, built for Android
 
 ```bash
 # WSL or Linux, with an NDK
-sh tools/phase0/build-android.sh
+bash tools/device/build-android.sh
 ```
 
 ```bash
@@ -47,7 +47,7 @@ adb shell mkdir -p /data/local/tmp/flux-suites
 ```
 
 ```bash
-adb push scratch/device/fluxd scratch/device/plane scratch/device/daemon_device tools/phase0/device-suites.sh /data/local/tmp/flux-suites/
+adb push scratch/device/fluxd scratch/device/plane scratch/device/daemon_device tools/device/device-suites.sh /data/local/tmp/flux-suites/
 ```
 
 ```bash
@@ -62,27 +62,27 @@ On a Linux host both `plane` and `daemon_netns` run in network namespaces of
 their own and touch nothing outside them (`FLUX_PLANE_TEST=netns`, as root).
 That is the run CI does. It proves the logic and the real daemon end-to-end
 against a real kernel; it does not prove the 5.15 verifier, Android's netd or
-SELinux, which is why the device run is not optional (blueprint §15.1).
+SELinux, which is why the device run is not optional (`docs/spec/contract.md`).
 
 ## `device-measure.sh`
 
 The suites prove behaviour with objects of their own. This measures the
 daemon that is actually installed, and each subcommand exists because the
-blueprint states a number or a boundary that should be checkable on the next
+spec states a number or a boundary that should be checkable on the next
 device:
 
 | Subcommand | The claim it checks |
 |---|---|
-| `idle [SECONDS]` | §14.2 — an idle daemon is never scheduled. Counts the reactor's context switches, rtnetlink events and log lines, and lists what was written into `/data/system` meanwhile, which is what woke it before §11.3 rule 5 |
-| `watches` | §11.3 — the inotify instance watches `packages.list` itself, and this filesystem reports a rename over a watched file on the replaced inode |
-| `account UID` | §2.2.3(4) — run before and after a transfer of a few hundred kilobytes by a selected UID: the bytes land on (uid 0, uplink) and (the UID, `lo`). A larger transfer makes Android poll and clear these maps mid-measurement |
-| `dns` | §1.3.3 — the class of each network's resolvers. Only a link-local or loopback resolver is out of reach now; a private one marks the networks on which a selected app's lookups used to be direct and should now return the engine's answers |
-| `switch` | §8.7 — **changes state**: disables and enables through the module switch, listing Flux's rules, routes, anchor, link and engine at each step |
-| `hold` | §2.2.2, §9.4 — **changes state**: kills the engine and follows the kernel's objects and what a selected flow is answered until the next generation is up. Nothing of Flux's may move, and the flow must not leave |
-| `orphan` | §8.8 — **changes state**: kills the reactor and shows what it leaves in force until its supervisor has started another: the floor, and no route for a selected flow |
+| `idle [SECONDS]` | `dataplane.md` — an idle daemon is never scheduled. Counts the reactor's context switches, rtnetlink events and log lines, and lists what was written into `/data/system` meanwhile |
+| `watches` | `control.md` — the inotify instance watches `packages.list` itself, and this filesystem reports a rename over a watched file on the replaced inode |
+| `account UID` | `contract.md` — run before and after a transfer of a few hundred kilobytes by a selected UID: the bytes land on (uid 0, uplink) and (the UID, `lo`). A larger transfer makes Android poll and clear these maps mid-measurement |
+| `dns` | `contract.md` — the class of each network's resolvers. Only a link-local or loopback resolver is out of reach now; a private one marks the networks on which a selected app's lookups used to be direct and should now return the engine's answers |
+| `switch` | `dataplane.md` — **changes state**: disables and enables through the module switch, listing Flux's rules, routes, anchor, link and engine at each step |
+| `hold` | `contract.md`, `engine.md` — **changes state**: kills the engine and follows the kernel's objects and what a selected flow is answered until the next generation is up. Nothing of Flux's may move, and the flow must not leave |
+| `orphan` | `dataplane.md` — **changes state**: kills the reactor and shows what it leaves in force until its supervisor has started another: the floor, and no route for a selected flow |
 
 ```bash
-adb push tools/phase0/device-measure.sh /data/local/tmp/flux-suites/
+adb push tools/device/device-measure.sh /data/local/tmp/flux-suites/
 ```
 
 ```bash
@@ -96,7 +96,7 @@ command either reads a file or asks the kernel to describe existing state. Safe
 to run on a daily driver.
 
 ```bash
-adb push tools/phase0/observe.sh scratch/device/fluxd /data/local/tmp/
+adb push tools/device/observe.sh scratch/device/fluxd /data/local/tmp/
 ```
 
 ```bash
@@ -108,16 +108,16 @@ current — a probe whose findings cannot be traced to a claim is just noise.
 
 | Section | Checks |
 |---|---|
-| 1 | §4 — the kernel options the data plane needs, and the TUN clone device |
-| 2 | §3.1, §8.3 — the rule priorities below netd's are free; priorities 8990..8996 and tables 20260/20261 are unused or Flux's |
-| 3 | §3.1 — which fwmark bits Android uses (Flux uses none) |
-| 4 | §2.1 — netfilter rules on the loopback hop a captured flow takes |
-| 5 | §8.6 — what an uplink can be on this device, and what the kernel answers uid 0 |
-| 6 | §3.2, §2.2.3 — BPF already on the path: netns links, cgroup programs, netd's loopback maps |
-| 7 | sysctls a reader will ask about. Flux writes one, on its own anchor (§8.9.6) |
-| 8 | §1.3 — DNS posture |
-| 9 | §11.3 — `packages.list` shape |
-| 10 | §3.5, §8.1 — other proxies, a system VPN, a foreign `flux0` |
+| 1 | `contract.md` — the kernel options the data plane needs, and the TUN clone device |
+| 2 | `dataplane.md` — the rule priorities below netd's are free; priorities 8990..8996 and tables 20260/20261 are unused or Flux's |
+| 3 | `contract.md` — which fwmark bits Android uses (Flux uses none) |
+| 4 | `contract.md` — netfilter rules on the loopback hop a captured flow takes |
+| 5 | `dataplane.md` — what an uplink can be on this device, and what the kernel answers uid 0 |
+| 6 | `contract.md` — BPF already on the path: netns links, cgroup programs, netd's loopback maps |
+| 7 | `dataplane.md` — sysctls a reader will ask about. Flux writes one, on its own anchor |
+| 8 | `contract.md` — DNS posture |
+| 9 | `control.md` — `packages.list` shape |
+| 10 | `contract.md`, `dataplane.md` — other proxies, a system VPN, a foreign `flux0` |
 | 11 | memlock and descriptor limits |
 
 ### Redaction
@@ -149,17 +149,11 @@ Worth knowing before writing the next probe:
    separately. Do not infer occupancy from load time.
 5. **A device counter counts what it counts.** The steering counters count
    socket lookups, and netd's loopback check performs one more per new flow
-   (blueprint §2.2.3): five flows are not five lookups.
+   (`docs/spec/contract.md`): five flows are not five lookups.
 
 ## Results
 
 `results/` holds redacted, analysed snapshots, one file per device and
-question. They are the raw evidence behind every "Measured" in the blueprint,
-kept so that a later claim can be checked against what was actually observed
-rather than what was remembered. Files older than 2026-10-01 describe a data
-plane that no longer exists; they stay because the history cites them. A file
-named `…-netns-…` comes from a network namespace on a development host: it
-says which kernel, and it is evidence about the kernel's tables and the
-planner, never about a device.
-
-Findings that changed the design are distilled in `docs/decisions.md`.
+question (currently `2026-12-16-sm-s9180-b1plus-c17.txt`). Earlier pre-`2026-12-16`
+snapshots were removed from the tree and remain in git history; findings that
+changed the design are distilled in `docs/decisions.md`.

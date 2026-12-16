@@ -8,18 +8,18 @@
 # supervisor.lock guarantees a single live instance and caps the log size.
 #
 # service.sh / service.d is the ONLY boot stage that runs on all three managers
-# (docs/spec/blueprint.md §13.2.0):
+# (docs/spec/engine.md):
 #   - post-fs-data.sh is skipped entirely by KernelSU in late-load mode
 #   - boot-completed.sh does not exist on Magisk
 #
 # We never depend on sys.boot_completed: fluxd is event-driven and converges
-# when rtnetlink tells it the network exists (§11.3, §25).
+# when rtnetlink tells it the network exists.
 
 MODDIR=${0%/*}
 
 # Manager detection. MAGISK_VER_CODE is NOT usable for this: KernelSU reports
 # 25200 and APatch reports 27000, and KernelSU's own documentation says not to
-# use it. Use the positive markers instead (§13.2.0).
+# use it. Use the positive markers instead.
 if [ "$KSU" = "true" ]; then
 	MANAGER=kernelsu
 	MANAGER_VER="${KSU_VER:-unknown}"
@@ -49,7 +49,7 @@ RUN_DIR="$RUNTIME_ROOT/run"
 LOG="$RUN_DIR/service.log"
 
 # The state root and its mode belong to fluxd, which restores root:0700 on
-# every start (§23.1). The script only needs run/ to exist so it can append
+# every start. The script only needs run/ to exist so it can append
 # this boot's header before the daemon takes over.
 [ -d "$RUNTIME_ROOT" ] || mkdir -m 0700 "$RUNTIME_ROOT"
 [ -d "$RUN_DIR" ] || mkdir -m 0700 "$RUN_DIR"

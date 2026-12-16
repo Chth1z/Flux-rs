@@ -1,6 +1,6 @@
 //! `fluxd bugreport`: one self-contained diagnostic zip.
 //!
-//! Rules from `docs/spec/interaction.md` §27.4:
+//! Rules from `docs/spec/interaction.md`:
 //!
 //! * Default output is REDACTED: IPv4 addresses keep only their first octet;
 //!   IPv6-looking strings, MAC addresses and quoted cookie tokens are masked.
@@ -39,11 +39,11 @@ const CAPTURE_DEADLINE: Duration = Duration::from_secs(10);
 /// Options parsed from the CLI.
 #[derive(Debug, Default)]
 pub struct BugreportOptions {
-    /// Include filtered logcat output (opt-in, `docs/spec/interaction.md` §27.4).
+    /// Include filtered logcat output (opt-in, `docs/spec/interaction.md`).
     pub with_logcat: bool,
     /// Disable redaction.
     pub raw: bool,
-    /// Output directory; `run/` when `None` (§27.4).
+    /// Output directory; `run/` when `None`.
     pub output_dir: Option<PathBuf>,
 }
 
@@ -86,7 +86,7 @@ pub fn run(layout: &Layout, options: &BugreportOptions) -> io::Result<PathBuf> {
         maybe_redact(&check_text, redact_on).into_bytes(),
     ));
 
-    // Daemon log tail. The engine's captured output lives here too (§13.3).
+    // Daemon log tail. The engine's captured output lives here too.
     let log_tail = match tail_file(&layout.log_file(), LOG_TAIL_BYTES) {
         Ok(text) => text,
         Err(e) if e.kind() == io::ErrorKind::NotFound => "(absent)\n".to_string(),

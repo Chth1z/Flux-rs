@@ -1,12 +1,12 @@
-//! Process-only supervision for the daemon reactor (blueprint §13.2.2).
+//! Process-only supervision for the daemon reactor (`docs/spec/engine.md`).
 //!
 //! The supervisor deliberately owns no Flux state. Its complete interface to
 //! the reactor is spawning `/proc/self/exe`, waiting for it, and forwarding
 //! signals.
 //!
 //! That includes what a reactor leaves in the kernel when it has to be
-//! killed: its rules and its floor stay in force on purpose (blueprint
-//! §8.8), the next reactor reconciles from them, and when there is to be no
+//! killed: its rules and its floor stay in force on purpose
+//! (`docs/spec/dataplane.md`), the next reactor reconciles from them, and when there is to be no
 //! next reactor it is `fluxd stop` that removes them, not this process.
 
 use std::ffi::CString;
@@ -193,7 +193,7 @@ pub(crate) fn run() -> u8 {
             Ok(result) => result,
             Err(error) => {
                 // Leaving the reactor alive is the conservative failure mode:
-                // §13.2.2 explicitly permits a working, unsupervised reactor.
+                // The supervision contract explicitly permits a working, unsupervised reactor.
                 log(format_args!(
                     "cannot supervise reactor {reactor_pid}: {error}"
                 ));

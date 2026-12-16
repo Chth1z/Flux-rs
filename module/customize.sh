@@ -3,16 +3,16 @@
 #
 # Refuses obviously unsupported devices at install time rather than failing
 # mysteriously at boot. Anything that needs a live kernel probe is deliberately
-# NOT checked here — capability verification happens at activation by actually
+# NOT checked here -- capability verification happens at activation by actually
 # performing the operation, never by parsing version strings
-# (docs/spec/blueprint.md §4, §12.7).
+# (docs/spec/contract.md, docs/spec/dataplane.md).
 
 # Read by the manager's installer after it sources this script, not by us.
 # shellcheck disable=SC2034
 SKIPUNZIP=1
 
 # No system/ overlay, so skip the mount entirely. Belt and braces with the
-# skip_mount file the ZIP ships (blueprint §13.1).
+# skip_mount file the ZIP ships (docs/spec/engine.md).
 # shellcheck disable=SC2034
 SKIPMOUNT=true
 
@@ -30,10 +30,10 @@ if [ "$ARCH" != "arm64" ]; then
 fi
 
 # Report the running kernel string only; real kernel capability verification
-# happens at activation by actually performing the operations (blueprint §4).
+# happens at activation by actually performing the operations.
 ui_print "- Kernel $(uname -r)"
 
-# Manager. MAGISK_VER_CODE is not trustworthy here (§13.2.0).
+# Manager. MAGISK_VER_CODE is not trustworthy here.
 if [ "$KSU" = "true" ]; then
 	ui_print "- Manager: KernelSU ${KSU_VER:-} (${KSU_RUNTIME_MODE:-unknown})"
 elif [ "$APATCH" = "true" ]; then

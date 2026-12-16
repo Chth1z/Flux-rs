@@ -1,8 +1,8 @@
 //! Build, packaging and release automation.
 //!
-//! Implements blueprint §13.1/§13.4 and §15.1, plus mechanical documentation
-//! checks (`docs/README.md`). Runs on the development host only and is never
-//! shipped.
+//! Implements packaging, verification, release automation, and documentation
+//! checks (`docs/spec/engine.md`). Runs on the development host only and is
+//! never shipped.
 //!
 //! Packaging rules that must not be relaxed:
 //!
@@ -23,10 +23,8 @@ use std::process::{Command, ExitCode};
 
 /// Every dispatchable task name.
 ///
-/// Exists so that `doc-check` can reject a `cargo xtask <sub>` cited in a
-/// document or a workflow that no longer resolves — blueprint §15.4 rule 3
-/// orders that check, after an audit found CI invoking a task that had been
-/// deleted and documents listing retired ones.
+/// Exists so `doc-check` can reject any `cargo xtask <sub>` cited in a
+/// document or workflow that no longer resolves.
 pub const TASKS: [&str; 7] = [
     "ci",
     "engine-check",
@@ -37,13 +35,6 @@ pub const TASKS: [&str; 7] = [
     "release",
 ];
 
-/// Tasks that existed once and were removed with what they checked.
-///
-/// A record of what was true — `CHANGELOG.md` — may go on naming them. A
-/// living document or a workflow that does is describing a command nobody can
-/// run.
-pub const RETIRED_TASKS: [&str; 4] = ["abi-check", "btf-check", "fidelity", "template-check"];
-
 fn usage() -> &'static str {
     "\
 cargo xtask <TASK>
@@ -51,7 +42,7 @@ cargo xtask <TASK>
 TASKS:
     ci             fmt --check, clippy -D warnings, test, deny, doc-check
     engine-check   build trimmed host sing-box and validate the shipped example config
-    doc-check      mechanical doc checks (links, spec §N.M, xtask cmds, SHA pins, AGENTS budget)
+    doc-check      doc checks (relative links, live xtask commands, workflow SHA pins)
     package        build the module ZIP from the allowlist
     verify-package package twice from clean cross-build state, assert equal hashes
     freeze         record candidate identity under dist/freeze/
@@ -139,7 +130,7 @@ fn main() -> ExitCode {
 
 #[cfg(test)]
 mod tests {
-    use super::{usage, RETIRED_TASKS, TASKS};
+    use super::{usage, TASKS};
 
     #[test]
     fn every_task_is_documented_in_usage() {
@@ -149,13 +140,6 @@ mod tests {
                 text.contains(task),
                 "`{task}` is dispatchable but absent from usage()"
             );
-        }
-    }
-
-    #[test]
-    fn a_retired_task_is_not_also_a_task() {
-        for task in RETIRED_TASKS {
-            assert!(!TASKS.contains(&task), "`{task}` is both retired and live");
         }
     }
 }

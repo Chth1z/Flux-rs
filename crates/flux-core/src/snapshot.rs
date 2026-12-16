@@ -1,4 +1,4 @@
-//! Completeness evidence for kernel dumps (blueprint §8.9.8, §10.5).
+//! Completeness evidence for kernel dumps (`docs/spec/dataplane.md`, `docs/spec/control.md`).
 //!
 //! An incomplete dump cannot become a [`TrustedSnapshot`]. "Not seen" is not
 //! "absent": two incomplete-but-equal views are not a deletion permit.
@@ -69,7 +69,7 @@ impl<T> TrustedSnapshot<T> {
     }
 }
 
-/// Switch-file observation. Unknown is a distinct state (blueprint §11.1).
+/// Switch-file observation. Unknown is a distinct state (`docs/spec/control.md`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Presence {
     /// The path exists (follow the symlink_metadata success).

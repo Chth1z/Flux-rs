@@ -1,6 +1,6 @@
 //! Validation and inbound injection for the user's `sing-box.json`.
 //!
-//! Implements blueprint §9.0, §9.1 and §9.6. Three invariants the builder
+//! See `docs/spec/engine.md`. Three invariants the builder
 //! enforces:
 //!
 //! * The user config may not declare any `inbound`, and must declare a
@@ -8,15 +8,15 @@
 //!   (one per family) and owns their addresses and ports.
 //! * The injected inbounds carry ONLY `type`, `tag`, `listen`, `listen_port`.
 //!   No `sniff*`, `domain_strategy`, `udp_disable_domain_unmapping`,
-//!   `bind_interface`, `routing_mark` or `reuse_addr` (blueprint §9.1–§9.3).
+//!   `bind_interface`, `routing_mark` or `reuse_addr`.
 //! * Inbound injection never touches `dns` / `outbounds` / `route` / `log` /
 //!   `experimental`, and nothing else in the config may carry one of the two
-//!   injected inbound tags (§9.6). Only those exact tags are reserved: the
+//!   injected inbound tags. Only those exact tags are reserved: the
 //!   mechanism needs its two inbounds to be unambiguous, and nothing wider.
 //!
 //! Everything here is a pure function of a parsed [`serde_json::Value`], so it
-//! is fully testable on any host. Running `sing-box check` is the daemon's job
-//! (blueprint §9.4); this module produces the JSON that check then validates.
+//! is fully testable on any host. Running `sing-box check` is the daemon's
+//! job; this module produces the JSON that check then validates.
 
 use serde_json::json;
 /// Re-exported because [`parse_jsonc`] returns it: without this a caller
@@ -32,7 +32,7 @@ use std::net::{Ipv4Addr, Ipv6Addr};
 /// device or its network can reach by naming it: not a local address, so no
 /// app can connect to the inbound directly and make the engine proxy to
 /// itself. It is deliberately clear of `198.18.0.0/15`, which sing-box
-/// conventionally uses for fakeip (blueprint D21, §9.0).
+/// conventionally uses for fakeip (D21, `docs/spec/engine.md`).
 pub const LISTEN_V4: Ipv4Addr = Ipv4Addr::new(198, 51, 100, 1);
 /// RFC 3849 documentation address the IPv6 tproxy inbound binds. See
 /// [`LISTEN_V4`].
@@ -43,7 +43,7 @@ pub const LISTEN_PORT_MIN: u16 = 61_000;
 /// Inclusive upper bound of the listener port draw.
 pub const LISTEN_PORT_MAX: u16 = 65_535;
 
-/// Largest accepted user `sing-box.json`, in bytes (blueprint §9.6).
+/// Largest accepted user `sing-box.json`, in bytes (`docs/spec/engine.md`).
 pub const MAX_ENGINE_CONFIG_BYTES: usize = 8 * 1024 * 1024;
 
 /// Tag of the injected IPv4 tproxy inbound.
@@ -55,10 +55,10 @@ pub const INBOUND_TAG_V6: &str = "flux-in-v6";
 /// user outbound named `flux-hk` invalidate the entire config.
 pub const RESERVED_TAGS: [&str; 2] = [INBOUND_TAG_V4, INBOUND_TAG_V6];
 
-/// Parameters that vary per engine generation (blueprint §9.1, §9.4).
+/// Parameters that vary per engine generation (`docs/spec/engine.md`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EngineParams {
-    /// Monotonic within a boot, never reused (blueprint §6.5).
+    /// Monotonic within a boot, never reused.
     pub generation: u64,
     /// Randomly drawn IPv4 listener port for this generation.
     pub port_v4: u16,
@@ -108,7 +108,7 @@ pub fn count_insecure_tls_outbounds(value: &Value) -> usize {
 /// Deep-copies the user config, asserts it declares no inbound, provides a
 /// non-empty `outbounds` array, and carries no reserved tag, then writes
 /// exactly the two tproxy inbounds. Nothing else is altered: routing and DNS
-/// are the user's authority (blueprint §9.6).
+/// are the user's authority (`docs/spec/engine.md`).
 pub fn build_effective(user: &Value, params: &EngineParams) -> Result<Value, EngineConfigError> {
     let user_obj = user.as_object().ok_or(EngineConfigError::NotAnObject)?;
 
@@ -137,7 +137,7 @@ pub fn build_effective(user: &Value, params: &EngineParams) -> Result<Value, Eng
 }
 
 /// Supplies the engine's default cache destination only when enabled and not
-/// explicitly set (§9.6). All native explicit paths retain their meaning.
+/// explicitly set. All native explicit paths retain their meaning.
 pub fn complete_cache_path(config: &mut Value, path: &str) {
     let Some(cache) = config
         .pointer_mut("/experimental/cache_file")
@@ -189,10 +189,10 @@ fn first_reserved_tag(value: &Value) -> Option<String> {
 }
 
 /// Whether the config already handles captured :53 traffic with a `hijack-dns`
-/// route action (blueprint §1.3.4, §9.6).
+/// route action (`docs/spec/contract.md`, `docs/spec/engine.md`).
 ///
 /// A false result means `fluxd check` must WARN, not reject: the user may
-/// deliberately want DNS forwarded verbatim (§9.6).
+/// deliberately want DNS forwarded verbatim.
 pub fn has_dns_hijack_rule(config: &Value) -> bool {
     route_rules(config)
         .is_some_and(|rules| rules.iter().any(|rule| rule_action_is(rule, "hijack-dns")))
@@ -217,7 +217,7 @@ pub fn has_private_rule(config: &Value) -> bool {
 }
 
 /// Whether the config has a `sniff` route action, which the shipped example
-/// config must carry (blueprint §1.3.4, §9.6).
+/// config must carry (`docs/spec/engine.md`).
 pub fn has_sniff_rule(config: &Value) -> bool {
     route_rules(config).is_some_and(|rules| rules.iter().any(|rule| rule_action_is(rule, "sniff")))
 }
@@ -247,7 +247,7 @@ fn rule_action_is(rule: &Value, action: &str) -> bool {
 
 /// Masks JSONC comments with whitespace, preserving token boundaries and error
 /// positions. String contents are untouched; an unterminated block comment is
-/// left for the JSON parser to reject (§9.6). Trailing commas are not accepted.
+/// left for the JSON parser to reject. Trailing commas are not accepted.
 pub fn strip_jsonc_comments(input: &str) -> String {
     let bytes = input.as_bytes();
     let mut out = bytes.to_vec();
@@ -387,7 +387,7 @@ pub fn collect_fakeip_ranges(user: &Value, mode: FakeIpMode) -> Result<FakeIpRan
 }
 
 /// Validates that no FakeIP range in `user` overlaps any prefix in `direct_v4`
-/// or `direct_v6` (§9.0).
+/// or `direct_v6` (`docs/spec/engine.md`).
 pub fn validate_fakeip_no_overlap(
     user: &Value,
     direct_v4: &[crate::cidr::Ipv4Cidr],
@@ -486,7 +486,7 @@ fn injected_keys_are_minimal(inbound: &serde_json::Map<String, Value>) -> bool {
 }
 
 /// The sing-box example config shipped with the module, embedded at build time
-/// so the §15.2 test 4 assertion travels with the crate.
+/// so the shipped-config structural assertion travels with the crate.
 pub const EXAMPLE_CONFIG_JSONC: &str = include_str!("../../../module/sing-box.example.json");
 
 #[cfg(test)]
@@ -552,8 +552,8 @@ mod tests {
         }
     }
 
-    // Blueprint §15.2 test 3: user JSON forbids its own inbound; effective JSON
-    // injects exactly two tproxy inbounds without any forbidden key.
+    // User JSON forbids its own inbound; effective JSON injects exactly two
+    // tproxy inbounds without any forbidden key.
 
     #[test]
     fn injects_exactly_two_tproxy_inbounds() {
@@ -697,9 +697,9 @@ mod tests {
         );
     }
 
-    // Blueprint §15.2 test 4: the shipped example sing-box config parses, has
-    // no inbound, carries both the sniff and hijack-dns route rules, and a
-    // config missing :53 handling warns rather than errors.
+    // The shipped example sing-box config parses, has no inbound, carries both
+    // the sniff and hijack-dns route rules, and a config missing :53 handling
+    // warns rather than errors.
 
     #[test]
     fn example_config_is_valid_with_sniff_and_hijack_dns() {
@@ -713,14 +713,14 @@ mod tests {
         );
         assert!(build_effective(&config, &params()).is_ok());
 
-        // Both route rules remain present (blueprint §1.3.4).
+        // Both route rules remain present.
         assert!(has_sniff_rule(&config), "example config lacks a sniff rule");
         assert!(
             has_dns_hijack_rule(&config),
             "example config lacks a hijack-dns rule"
         );
 
-        // A shipped example must never open a control port (§27.2.3, C10).
+        // A shipped example must never open a control port (C10).
         assert!(
             config.pointer("/experimental/clash_api").is_none(),
             "the example config must not ship a clash_api listener"
@@ -798,7 +798,7 @@ mod tests {
     #[test]
     fn missing_dns_handling_is_a_warning_not_an_error() {
         // A config with no hijack-dns rule is still valid to build; the caller
-        // (fluxd check) only warns (blueprint §9.6).
+        // (fluxd check) only warns.
         let user = json!({
             "outbounds": [{ "type": "direct", "tag": "direct" }],
             "route": { "rules": [{ "action": "sniff" }] }

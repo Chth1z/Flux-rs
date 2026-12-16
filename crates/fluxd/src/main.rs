@@ -1,6 +1,6 @@
 //! The Flux-rs daemon and its CLI.
 //!
-//! Module dependency direction (blueprint §5), which must not be violated:
+//! Module dependency direction (`docs/spec/dataplane.md`), which must not be violated:
 //!
 //! ```text
 //! main -> {supervisor, reactor}
@@ -14,7 +14,7 @@
 //! its child pid and crash count, and there are no mutable globals.
 //!
 //! Two encapsulation boundaries inherited from the old repository's
-//! over-design review (blueprint §5, final paragraph):
+//! over-design review (`docs/spec/dataplane.md`):
 //!
 //! * Raw netlink message construction, sequence numbers, ACK and timeout
 //!   handling appear ONLY inside `netlink`.
@@ -75,7 +75,7 @@ mod watch;
 
 use std::process::ExitCode;
 
-/// `stop` after a socket or protocol failure (`docs/spec/interaction.md` §27.3.4).
+/// `stop` after a socket or protocol failure (`docs/spec/interaction.md`).
 /// Success requires proof the daemon is gone — `daemon.lock` is not held —
 /// and that nothing it left in the kernel is still there.
 fn stop_unreachable_exit(lock_held: bool, swept: bool) -> u8 {
@@ -116,7 +116,7 @@ COMMANDS:
     bugreport  Write a diagnostic zip (--with-logcat, --raw, -o <dir>)
     version    Print version and commit
 
-The design contract is docs/spec/blueprint.md.
+The design contract lives under docs/spec/.
 "
 }
 
@@ -357,7 +357,7 @@ fn dispatch(command: &str, rest: &[String]) -> ExitCode {
             }
         }
 
-        // Foreground daemon mode — service.sh owns backgrounding (blueprint §10.6).
+        // Foreground daemon mode — service.sh owns backgrounding (`docs/spec/control.md`).
         "daemon" => {
             if std::env::var_os("FLUX_SUPERVISOR").is_some() {
                 ExitCode::from(reactor::run_daemon())
@@ -514,7 +514,7 @@ fn dispatch(command: &str, rest: &[String]) -> ExitCode {
         }
 
         // enable/disable are thin front-ends over the C9 disable file — the
-        // ONLY switch truth (docs/spec/interaction.md §27.1.3). The daemon notices via inotify;
+        // ONLY switch truth (docs/spec/interaction.md). The daemon notices via inotify;
         // when it is running we also ask over the socket for synchronous
         // feedback, but the file operation alone is already complete.
         "enable" => {
@@ -525,7 +525,7 @@ fn dispatch(command: &str, rest: &[String]) -> ExitCode {
             match ask(&layout, Request::Enable) {
                 Ok(response) => {
                     print_status(&response);
-                    // §27.3.4: `enable` exits 0 once the C9 switch file was
+                    // `enable` exits 0 once the C9 switch file was
                     // updated even when `response.ok` honestly reports an
                     // immediate config/capability failure.
                     let file_ok = !layout.disabled()
@@ -567,7 +567,7 @@ fn dispatch(command: &str, rest: &[String]) -> ExitCode {
                         );
                         return ExitCode::FAILURE;
                     }
-                    // §27.3.4: once teardown did not leave traffic Held, `disable`
+                    // Once teardown did not leave traffic Held, `disable`
                     // exit status follows whether the C9 switch file persisted.
                     let file_ok = layout.disabled()
                         && !response

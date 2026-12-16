@@ -295,7 +295,7 @@ mod platform {
 
     impl Manager {
         /// Opens the event socket before anything is read, so no change can
-        /// fall between the first dump and the subscription (§10.4.1).
+        /// fall between the first dump and the subscription (`docs/spec/control.md`).
         pub fn open() -> io::Result<Self> {
             let events = EventSocket::open()?;
             let rtnl = Rtnl::open()?;
@@ -320,7 +320,7 @@ mod platform {
         }
 
         /// Proves this kernel accepts the full data plane without mutating the
-        /// host network namespace (Decisions 1A & B1+, blueprint §12 / §15).
+        /// host network namespace (Decisions 1A & B1+, `docs/spec/dataplane.md`).
         pub fn probe() -> Result<ProbeReport, DataplaneError> {
             let mut report = probe_in_isolated_netns()?;
             probe_pidfd_getfd_cross_process()?;

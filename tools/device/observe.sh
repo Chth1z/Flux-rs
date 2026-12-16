@@ -6,7 +6,7 @@
 # command either reads a file or asks the kernel to describe existing state.
 #
 # Usage:
-#   adb push tools/phase0/observe.sh scratch/device/fluxd /data/local/tmp/
+#   adb push tools/device/observe.sh scratch/device/fluxd /data/local/tmp/
 #   adb shell 'su -c "FLUX_REDACTOR=/data/local/tmp/fluxd sh /data/local/tmp/observe.sh"' > result.txt
 #
 # Output is REDACTED by default: host portions of addresses, MAC addresses and
@@ -14,9 +14,9 @@
 # address exists and what scope it has, never in its value. Set
 # FLUX_PROBE_RAW=1 to disable redaction; never commit unredacted output.
 #
-# Each section names the blueprint section it exists to verify. Keep that
-# mapping current: a probe whose findings cannot be traced to a design claim is
-# just noise.
+# Each section inspects one concrete platform assumption from docs/spec/. Keep
+# that mapping current: a probe whose findings cannot be traced to a design
+# claim is just noise.
 
 sec() { echo; echo "########## $1"; }
 have() { command -v "$1" >/dev/null 2>&1; }
@@ -63,8 +63,8 @@ main() {
 	fi
 	echo "root_manager: $root_manager"
 
-	# ------------------------------------------------- blueprint section 4
-	sec "1. kernel config and device nodes (blueprint section 4)"
+	# ------------------------------------------------------- kernel config
+	sec "1. kernel config and device nodes"
 	CFG=""
 	if [ -f /proc/config.gz ]; then
 		CFG=$(zcat /proc/config.gz 2>/dev/null)
@@ -92,7 +92,7 @@ main() {
 		[ -c "$node" ] && echo "  present: $node" || echo "  absent:  $node"
 	done
 
-	# ------------------------------------------- blueprint sections 3.1, 8.3
+	# ------------------------------------------------------ policy routing
 	sec "2. policy routing -- is the window below netd free?"
 	echo "--- lowest non-zero priority, v4 and v6"
 	ip -4 rule show 2>/dev/null | grep -vE "^0:" | head -1
@@ -113,13 +113,13 @@ main() {
 	echo "--- full v4 ladder (for the record)"
 	ip -4 rule show 2>/dev/null | sed 's/^/  /'
 
-	# ------------------------------------------------- blueprint section 3.1
+	# -------------------------------------------------------------- fwmark
 	sec "3. fwmark bits actually in use"
 	echo "--- distinct masks in iptables mangle"
 	{ iptables -t mangle -S 2>/dev/null; ip6tables -t mangle -S 2>/dev/null; } |
 		grep -oE "0x[0-9a-f]+/0x[0-9a-f]+" | sort -u | sed 's/^/  /'
 
-	# ------------------------------------------------- blueprint section 2.1
+	# ----------------------------------------------------------- netfilter
 	sec "4. netfilter on the loopback hop a captured flow takes"
 	echo "--- filter OUTPUT and INPUT, top level (v4)"
 	iptables -t filter -S OUTPUT 2>/dev/null | sed 's/^/  /'
@@ -131,7 +131,7 @@ main() {
 	{ iptables-save 2>/dev/null; ip6tables-save 2>/dev/null; } |
 		grep -E -- "-[io] lo( |$)" | sort | uniq -c | sed 's/^/  /' | head -40
 
-	# ------------------------------------------------- blueprint section 8.6
+	# --------------------------------------------------------------- links
 	sec "5. links -- what an uplink can be on this device"
 	printf "  %-16s %-20s %-8s %s\n" NAME TYPE FLAGS MTU
 	for i in /sys/class/net/*/; do
@@ -148,11 +148,11 @@ main() {
 	done
 	echo "--- interfaces carrying a global address"
 	ip -o addr show scope global 2>/dev/null | awk '{print "  "$2"  "$4}'
-	echo "--- what uid 0 would egress on (the question the daemon asks, section 8.6)"
+	echo "--- what uid 0 would egress on (the question the daemon asks)"
 	ip -4 route get 192.0.2.1 uid 0 2>&1 | sed 's/^/  /'
 	ip -6 route get 2001:db8:ffff::1 uid 0 2>&1 | sed 's/^/  /'
 
-	# ---------------------------------------- blueprint sections 3.2, 2.2.3
+	# ----------------------------------------------------------------- BPF
 	sec "6. BPF already on the path"
 	if have bpftool; then
 		echo "--- loaded programs by type (loaded is not the same as attached)"
@@ -196,12 +196,12 @@ main() {
 		[ -r "$f" ] && echo "  $f = $(cat "$f" 2>/dev/null)" || echo "  $f = UNREADABLE"
 	done
 
-	# ------------------------------------------------- blueprint section 1.3
+	# --------------------------------------------------------- DNS posture
 	sec "8. DNS posture"
 	echo "private_dns_mode: $(settings get global private_dns_mode 2>/dev/null)"
 	echo "private_dns_specifier: $(settings get global private_dns_specifier 2>/dev/null)"
 
-	# ------------------------------------------------ blueprint section 11.3
+	# ------------------------------------------------------- packages.list
 	sec "9. packages.list shape"
 	if [ -r /data/system/packages.list ]; then
 		echo "readable, lines=$(wc -l </data/system/packages.list)"
@@ -221,7 +221,7 @@ main() {
 	ls /data/adb/modules/ 2>/dev/null | sed 's/^/  /'
 	echo "--- other proxies running?"
 	ps -A -o NAME 2>/dev/null | grep -iE "sing|clash|xray|v2ray|tun2socks|hysteria" | sort -u | sed 's/^/  /'
-	echo "--- a system VPN up? (a selected app does not ride it, section 3.5)"
+	echo "--- a system VPN up? (a selected app does not ride it)"
 	ip -o link show 2>/dev/null | grep -E "tun[0-9]+|ppp[0-9]+|wg[0-9]+" | awk '{print "  "$2}'
 	echo "--- the anchor's name"
 	ip link show flux0 >/dev/null 2>&1 && echo "  PRESENT: flux0" || echo "  free: flux0"

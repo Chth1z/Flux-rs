@@ -9,7 +9,7 @@
 //!   unconnected sockets never consume dump bandwidth or datagram budgets.
 //! * An incomplete dump (`NLMSG_DONE` missing, `NLM_F_DUMP_INTR` after
 //!   retries, truncated) destroys nothing: leak live flows rather than reset a
-//!   socket we did not fully identify. Raw netlink bytes stay inside `netlink/` (§5).
+//!   socket we did not fully identify. Raw netlink bytes stay inside `netlink/`.
 
 use std::collections::HashSet;
 use std::io;

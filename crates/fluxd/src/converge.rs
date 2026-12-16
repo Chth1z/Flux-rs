@@ -243,7 +243,7 @@ pub(crate) fn compile_engine_config(
 
 /// Single canonical FakeIP/bypass cross-domain guard against the active engine
 /// configuration (preventing a policy-only reload from silently routing the
-/// running engine's FakeIP range Direct, §10.5).
+/// running engine's FakeIP range Direct, `docs/spec/control.md`).
 pub(crate) fn guard_policy_against_active_engine(
     candidate_policy: &mut Option<PolicyCandidate>,
     active_engine_user: Option<&serde_json::Value>,

@@ -1,4 +1,4 @@
-//! Event-driven §9.4 engine supervision FSM built as one algebraic state enum.
+//! Event-driven engine supervision FSM built as one algebraic state enum (`docs/spec/engine.md`).
 //!
 //! Every combination of running child, in-flight `sing-box check -c`,
 //! cold-start arming pause, graceful stop, readiness wait, and listener
@@ -348,7 +348,7 @@ impl EngineSupervisor {
         Some(EngineEvent::None)
     }
 
-    /// Starts §9.4 step 1 (in-memory serialize + async `sing-box check -c` via
+    /// Starts step 1 of engine activation (in-memory serialize + async `sing-box check -c` via
     /// sealed memfd). Must only be called when [`is_busy`](Self::is_busy) is `false`.
     #[allow(clippy::too_many_arguments)]
     pub fn start_generation(

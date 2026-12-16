@@ -1,7 +1,7 @@
 //! Reads `/data/system/packages.list` and feeds
 //! [`flux_core::selector`].
 //!
-//! Implements blueprint D8. Deliberately a plain file read plus inotify: going
+//! Implements Binder-free package reading (D8). Deliberately a plain file read plus inotify: going
 //! through binder (`cmd package`) would make activation depend on
 //! `system_server` readiness during late boot.
 //!
@@ -20,7 +20,7 @@ use flux_core::selector::USER_ID_MAX;
 pub const PACKAGES_LIST_PATH: &str = "/data/system/packages.list";
 
 /// Android Global settings store (ABX on Android 12+, XML on older ROMs),
-/// read directly without Binder for §1.3.3 ① / §24.3 Private DNS detection.
+/// read directly without Binder for Private DNS detection (`docs/spec/contract.md`, `docs/spec/interaction.md`).
 pub const SETTINGS_GLOBAL_PATH: &str = "/data/system/users/0/settings_global.xml";
 
 /// Cap on `settings_global.xml` reads so a corrupted file cannot allocate
@@ -143,7 +143,7 @@ pub fn path() -> PathBuf {
     PathBuf::from(PACKAGES_LIST_PATH)
 }
 
-/// Largest accepted package database (blueprint §11.3).
+/// Largest accepted package database (`docs/spec/control.md`).
 pub const MAX_PACKAGES_BYTES: usize = 8 * 1024 * 1024;
 
 /// Reads the package database without ever allocating past its contract cap.
@@ -336,9 +336,9 @@ pub fn settings_global_path() -> PathBuf {
     PathBuf::from(SETTINGS_GLOBAL_PATH)
 }
 
-/// Best-effort, Binder-free Private DNS check (blueprint §1.3.3 ①, §24.3).
+/// Best-effort, Binder-free Private DNS check (`docs/spec/contract.md`, `docs/spec/interaction.md`).
 ///
-/// Returns the §24.3 warning when `/data/system/users/0/settings_global.xml`
+/// Returns the advisory warning when `/data/system/users/0/settings_global.xml`
 /// parses as a valid Android `<settings>` document and `private_dns_mode` is
 /// not `off`. Degrades silently to `None` when the file is absent, unreadable,
 /// oversize, or malformed (e.g. on Linux development hosts or unprivileged
@@ -395,7 +395,7 @@ pub(crate) fn private_dns_warning_from(path: &Path) -> Option<String> {
 }
 
 /// Hard deadline per Android user for the advisory `cmd package` query in
-/// `fluxd check` (blueprint §11.3: best-effort, never blocks or fails a gate).
+/// `fluxd check` (`docs/spec/control.md`: best-effort, never blocks or fails a gate).
 #[cfg(any(target_os = "linux", target_os = "android"))]
 const VPN_QUERY_PER_USER_DEADLINE: std::time::Duration = std::time::Duration::from_secs(2);
 
@@ -409,8 +409,8 @@ const VPN_QUERY_TOTAL_BUDGET: std::time::Duration = std::time::Duration::from_se
 const MAX_VPN_QUERY_BYTES: usize = 512 * 1024;
 
 /// Best-effort advisory query for installed packages declaring a service with
-/// `android.permission.BIND_VPN_SERVICE` across all `users` (blueprint §11.3,
-/// §24.3, Decision 4A).
+/// `android.permission.BIND_VPN_SERVICE` across all `users` (`docs/spec/interaction.md`,
+/// Decision 4A).
 ///
 /// CLI `fluxd check` only — the daemon reactor never calls this. Runs at most
 /// one bounded `cmd package query-services --user <id>` per active user under

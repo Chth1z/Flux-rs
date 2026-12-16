@@ -1,6 +1,6 @@
 //! App selector resolution: `"packageName"` / `"userId:packageName"` -> kernel UID ranges.
 //!
-//! Implements blueprint §1.1, §11.3, D8/D9, and Decisions 2A/4A:
+//! See `docs/spec/control.md` (D8/D9, Decisions 2A/4A):
 //!
 //! * **Multi-user semantics (Decision 4A):** A bare `"packageName"` carries
 //!   [`UserScope::AllActive`] and applies to every active Android user (`0`,
@@ -13,7 +13,7 @@
 //!   directly instead of enumerating installed UIDs. That keeps kernel policy
 //!   rules minimal (`~4-32` per family), covers newly installed apps with zero
 //!   rule churn, and never sweeps system UIDs in.
-//! * **Root is unrepresentable (§2.3, D9):** `appId` 0 is always rejected.
+//! * **Root is unrepresentable (D9):** `appId` 0 is always rejected.
 //! * **No Binder dependency (D8):** The caller hands in `/data/system/packages.list`
 //!   text and the active user IDs read from `/data/user_de/`.
 
@@ -394,7 +394,7 @@ impl AppSelector {
 
 /// Composes an Android UID from a user id and an app id.
 ///
-/// Refuses `appId` 0 (the engine's own uid, §2.3) and any `appId` at or beyond
+/// Refuses `appId` 0 (the engine's own uid) and any `appId` at or beyond
 /// one user's stride.
 pub fn compose_uid(user_id: u32, app_id: u32) -> Result<u32, SelectorError> {
     if user_id > USER_ID_MAX {
@@ -417,7 +417,7 @@ pub fn decompose_uid(uid: u32) -> (u32, u32) {
     (uid / USER_ID_STRIDE, uid % USER_ID_STRIDE)
 }
 
-/// A parsed view of `/data/system/packages.list` (blueprint §11.3).
+/// A parsed view of `/data/system/packages.list` (`docs/spec/control.md`).
 #[derive(Debug, Clone, Default)]
 pub struct PackageIndex {
     by_package: BTreeMap<String, u32>,
@@ -425,7 +425,7 @@ pub struct PackageIndex {
 }
 
 impl PackageIndex {
-    /// Parses the package database infallibly (blueprint §10.2).
+    /// Parses the package database infallibly.
     pub fn parse(text: &str) -> Self {
         let mut by_package = BTreeMap::new();
         let mut by_app_id: BTreeMap<u32, Vec<String>> = BTreeMap::new();

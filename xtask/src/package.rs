@@ -1,4 +1,4 @@
-//! `cargo xtask package` / `verify-package` — blueprint §13.4.
+//! `cargo xtask package` / `verify-package` (see `docs/spec/engine.md`).
 //!
 //! `package` is the only packaging entry point, local and CI alike:
 //!
@@ -8,26 +8,25 @@
 //!    archive unchanged (zero Go source patches), build a trimmed host
 //!    `sing-box`, and validate `module/sing-box.example.json` against it.
 //!    Everyday `package` / `verify-package` resolve `/releases/latest`.
-//!    `release` consumes `dist/freeze/` instead (§13.5).
+//!    `release` consumes `dist/freeze/` instead.
 //! 3. Cross-build both `fluxd` (`aarch64-linux-android`) and trimmed `sing-box`
 //!    (`GOOS=android GOARCH=arm64`) with 16 KiB max-page-size link flags and
 //!    require 16 KiB `PT_LOAD` alignment and `p_offset ≡ p_vaddr (mod 0x4000)`
 //!    congruence. The daemon is the whole data plane: there is no kernel object
 //!    and no BPF object to ship.
-//! 4. Stage the §13.1 allowlist — never "everything except" — with LF line
+//! 4. Stage the explicit allowlist — never "everything except" — with LF line
 //!    endings and fixed modes.
 //! 5. Write a deterministic DEFLATE/STORE ZIP in allowlist order plus `SHA256SUMS`.
 //!
 //! `verify-package` runs the whole pipeline twice from clean cross-build
-//! state and asserts the two archives hash identically (§17.4 exit
-//! criterion 4).
+//! state and asserts the two archives hash identically.
 
 use crate::{engine_release, freeze, util};
 use flux_core::{elf, sha256, zip};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-/// §13.1: every file of the ZIP, in archive order.
+/// Every file of the ZIP, in archive order.
 const ALLOWLIST: [&str; 16] = [
     "module.prop",
     "skip_mount",
@@ -180,7 +179,7 @@ fn package_once(target: &Path, inputs: &Inputs) -> Result<(PathBuf, [u8; 32]), S
     // 1. Single version source.
     let version = workspace_version(&root)?;
     let module_prop = flux_core::version::module_prop(&version)
-        .ok_or_else(|| format!("workspace version `{version}` is not representable (§13.4)"))?;
+        .ok_or_else(|| format!("workspace version `{version}` is not representable"))?;
     let zip_name = if inputs.release_name {
         flux_core::version::artifact_name(&version)
     } else {
@@ -197,8 +196,7 @@ fn package_once(target: &Path, inputs: &Inputs) -> Result<(PathBuf, [u8; 32]), S
     if root.join("module/module.prop").exists() {
         return Err(
             "module/module.prop exists in the tree; module.prop is generated from the \
-             workspace version and a checked-in copy is exactly the second version file \
-             blueprint §13.4 forbids"
+             workspace version, so a checked-in copy is forbidden as a duplicate version file"
                 .into(),
         );
     }
@@ -250,7 +248,7 @@ fn package_once(target: &Path, inputs: &Inputs) -> Result<(PathBuf, [u8; 32]), S
     )?;
     debug_assert!(
         names_follow_allowlist(&entries),
-        "ZIP names must be exactly the §13.1 allowlist, in order"
+        "ZIP names must be exactly the allowlist, in order"
     );
 
     let stage = target.join("xtask/stage");
@@ -450,7 +448,7 @@ fn build_fluxd(root: &Path, target: &Path, clang: &Path) -> Result<PathBuf, Stri
         .env("FLUX_COMMIT", &provenance)
         // RUSTFLAGS replaces the [target.aarch64-linux-android] rustflags from
         // .cargo/config.toml. crt-static is intentionally absent: a fully
-        // static binary cannot reach netd's resolver (blueprint §13.4).
+        // static binary cannot reach netd's resolver.
         .env(
             "RUSTFLAGS",
             format!(
@@ -482,7 +480,7 @@ fn build_fluxd(root: &Path, target: &Path, clang: &Path) -> Result<PathBuf, Stri
             return Err(format!(
                 "fluxd PT_LOAD[{index}] (offset={:#x}, vaddr={:#x}, align={:#x}) fails 16 KiB \
                  page-size alignment/congruence: the module would break on 16 KiB base-page \
-                 devices (blueprint §13.4 step 2)",
+                 devices",
                 segment.offset, segment.vaddr, segment.align
             ));
         }
@@ -571,7 +569,7 @@ fn ndk_bin_dir() -> Option<PathBuf> {
 
 // ----------------------------------------------------------------- staging
 
-/// §13.1/§28.8: the manager button gets one redirect shell, never a bundled
+/// The manager button gets one redirect shell, never a bundled
 /// Flux WebUI. Reject any second entry before the expensive packaging work.
 fn validate_webroot_shape(root: &Path) -> Result<(), String> {
     let webroot = root.join("module/webroot");
@@ -636,7 +634,7 @@ fn collect_entries(
 
     push("module.prop", 0o644, module_prop.as_bytes().to_vec());
     // Empty by definition: its existence tells the manager not to mount a
-    // system overlay (§13.1).
+    // system overlay.
     push("skip_mount", 0o644, Vec::new());
     push("customize.sh", 0o755, text("module/customize.sh")?);
     push("service.sh", 0o755, text("module/service.sh")?);
@@ -737,8 +735,7 @@ fn validate_example_config_shape(example: &str) -> Result<(), String> {
     }
     if user.pointer("/experimental/clash_api").is_some() {
         return Err(
-            "module/sing-box.example.json must not ship active experimental.clash_api (§27.2.3, C10)"
-                .into(),
+            "module/sing-box.example.json must not ship active experimental.clash_api (C10)".into(),
         );
     }
 
@@ -803,7 +800,7 @@ fn validate_example_config_shape(example: &str) -> Result<(), String> {
         .and_then(|value| value.as_str())
         != Some("sniff")
     {
-        return Err("module/sing-box.example.json must begin with the blueprint sniff rule".into());
+        return Err("module/sing-box.example.json must begin with the sniff rule".into());
     }
     if !flux_core::engine_config::has_dns_hijack_rule(&user) {
         return Err("module/sing-box.example.json has no hijack-dns route rule".into());

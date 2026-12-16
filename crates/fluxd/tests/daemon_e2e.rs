@@ -6,7 +6,7 @@
 //!
 //! 1. Cold start through `fluxd daemon`: engine spawned, `status --json`
 //!    reports Active, engine running, 4/4 sockets, and — because this run has
-//!    no data plane — a warning that says so (§17.5 exit criteria 1 and 4).
+//!    no data plane — a warning that says so.
 //! 2. A second `fluxd daemon` is rejected by the flock with a readable
 //!    reason naming the holder pid (exit criterion 3).
 //! 3. `fluxd disable` / `enable`: the state flips Disabled ⇄ Active, the
@@ -179,7 +179,7 @@ mod tests {
         let mut root = std::env::temp_dir();
         root.push(format!("flux-e2e-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
-        // 0700 like production: the daemon refuses looser modes (§23.1).
+        // 0700 like production: the daemon refuses looser modes (`docs/spec/failures.md`).
         for dir in [root.clone(), root.join("run"), root.join("config")] {
             std::fs::create_dir_all(&dir).expect("dirs");
             std::fs::set_permissions(&dir, std::os::unix::fs::PermissionsExt::from_mode(0o700))
@@ -312,7 +312,7 @@ mod tests {
                 .warnings
                 .iter()
                 .any(|w| w.contains("no data plane")),
-            "a run without a data plane must say so (§17.5 criterion 4): {:?}",
+            "a run without a data plane must say so: {:?}",
             response.warnings
         );
         // The policy was valid, so it is in force either way: proxied with an
@@ -803,7 +803,7 @@ mod tests {
         let old_generation = before.generation;
         let old_pid = engine_pid(before.engine);
 
-        // §28.6: an unchanged template must not rotate. Restarting the engine
+        // An unchanged config must not rotate: restarting the engine
         // for identical bytes would drop live connections to prove nothing.
         let (code, stdout, stderr) = env.run(&["reload"]);
         assert_eq!(code, 0, "reload failed: {stdout} {stderr}");
@@ -1066,7 +1066,7 @@ mod tests {
     fn scenario_queued_reload_waits_for_convergence(env: &Env) {
         let before = env.status();
 
-        // The template must actually differ, or §28.6 skips the rotation and
+        // The config must actually differ, or reload skips the rotation and
         // there is no switch window for this scenario to observe.
         std::fs::write(
             env.root.join("config/sing-box.json"),
@@ -1337,7 +1337,7 @@ mod tests {
         }
         assert!(
             !contains("logcat.txt"),
-            "logcat MUST NOT be included by default (docs/spec/interaction.md §27.4)"
+            "logcat MUST NOT be included by default (docs/spec/interaction.md)"
         );
         assert!(
             !contains(CONFIG_SENTINEL),
@@ -1388,7 +1388,7 @@ mod tests {
 
         // Idempotent stop; readable status refusal.
         let (code, stdout, _) = env.run(&["stop"]);
-        assert_eq!(code, 0, "stop is idempotent (§10.3)");
+        assert_eq!(code, 0, "stop is idempotent");
         assert!(stdout.contains("not running"));
         let (code, _, stderr) = env.run(&["status"]);
         assert_eq!(code, 1, "status without a daemon fails clearly");

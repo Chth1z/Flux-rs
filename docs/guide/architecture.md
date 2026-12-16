@@ -1,6 +1,6 @@
 # 架构
 
-> **投影。** 给实现者的一页定向图：系统为什么长这个样子，而不是怎么操作它。合同是 [`../spec/blueprint.md`](../spec/blueprint.md)，已否决路线与平台实测锚点在 [`../decisions.md`](../decisions.md)；本文与合同冲突时，错的是本文。
+> **投影。** 给实现者的一页定向图：系统为什么长这个样子，而不是怎么操作它。技术合同在 [`../spec/contract.md`](../spec/contract.md)（及其余 `docs/spec/` 规范文件），已否决路线与平台实测锚点在 [`../decisions.md`](../decisions.md)；本文与合同冲突时，错的是本文。
 
 ## 形状
 
@@ -58,7 +58,7 @@
 
 把这三条放在一起，问题就变成：**内核自己有没有一个地方，已经在按「谁、去哪」做决定，而且允许 root 往里写？** 有，就是策略路由：规则能按 UID 段和传输协议选流，`local` 路由能把任意目的地判给本机，loopback 原样送达，`sk_lookup` 能在 socket 查找时指定接收者。这些全是稳定的用户态接口（rtnetlink 与 `bpf(2)`），不依赖任何内核符号。
 
-这个组合查过同类项目，没有先例：`clone/` 里没有任何项目挂 `sk_lookup` 程序，`uidrange` 规则和 `throw` 路由只在 AOSP netd 自己手里出现。没有先例意味着风险自担，所以每一条边界都有实测（§2.2.3、§7.5.1）。
+这个组合查过同类项目，没有先例：已调研的同类 Android 代理项目里没有任何一个挂 `sk_lookup` 程序，`uidrange` 规则和 `throw` 路由只在 AOSP netd 自己手里出现。没有先例意味着风险自担，所以每一条边界都有实测（见 [`../spec/contract.md`](../spec/contract.md) 与 [`../spec/dataplane.md`](../spec/dataplane.md)）。
 
 之前的两代数据面——TC egress → veth → `bpf_sk_assign`，以及 `LOCAL_OUT` 模块——为什么各自被换掉，见 [`../decisions.md`](../decisions.md)。
 
@@ -66,7 +66,7 @@
 
 | crate | 内容 | 约束 |
 |---|---|---|
-| `flux-core` | 统一配置解析（5 张扁平表）、多用户范围减法 selector 与去重应用计数（`AppSelectionSummary`）、CIDR 最小前缀覆盖与保留集、**`FR_ACT_GOTO` 准入规划 + 加权双色 ORTC 最小路由覆盖 + 排序双指针归并 diff（`admission`）、107 槽导向程序与宿主解释器（`steer`、`bpf`）、动态 ELF 页校验（`elf`）、Android 诊断解析（`android`）**、出口分类、wire 类型、版本算术与 `module.prop` 投影、JSONC 解析/入站注入/统一 FakeIP 与 `outbounds` 校验（`engine_config`）、SSID 判定、§26 目标模式/相位投影与冷启动门控（`runtime::DesiredMode`、`Phase::observe`、`ArmGate`） | 无 `libc`、无系统调用、`unsafe` 禁止。测试在任何主机上跑 |
+| `flux-core` | 统一配置解析（5 张扁平表）、多用户范围减法 selector 与去重应用计数（`AppSelectionSummary`）、CIDR 最小前缀覆盖与保留集、**`FR_ACT_GOTO` 准入规划 + 加权双色 ORTC 最小路由覆盖 + 排序双指针归并 diff（`admission`）、107 槽导向程序与宿主解释器（`steer`、`bpf`）、动态 ELF 页校验（`elf`）、Android 诊断解析（`android`）**、出口分类、wire 类型、版本算术与 `module.prop` 投影、JSONC 解析/入站注入/统一 FakeIP 与 `outbounds` 校验（`engine_config`）、SSID 判定、目标模式/相位投影与冷启动门控（`runtime::DesiredMode`、`Phase::observe`、`ArmGate`） | 无 `libc`、无系统调用、`unsafe` 禁止。测试在任何主机上跑 |
 | `fluxd` | 水平触发对账 reactor + `converge`/`status_view`/`epoll`/`ssid`/`limits` 模块、流式零分配 netlink、`bpf(2)`、`pidfd_getfd` 监听核验（`listeners`）、stat 缓存的 `PackagesCache`/`PrivateDnsCache`、分模块的跨进程隔离探针与数据面唯一写入者（`dataplane/{mod,anchor,probe,steer}`，含 3 步 `self_addr` 同步）、密封匿名 `memfd_create` 零落盘配置交付与代数引擎状态机（`engine_process`/`engine_fsm`）、零分配诊断打包与脱敏（`bugreport/{mod,redact}`）、持 `supervisor.lock` 的监督进程 | 唯一碰内核的 crate；无 HTTP/TLS 客户端或 C/asm 加密依赖 |
 | `xtask` | 构建、打包、冻结清单、发布、文档机检 | 只在开发主机上跑，不发布 |
 
@@ -74,7 +74,7 @@
 
 **纯逻辑与内核之间的那条线是承重的。** 「应该存在哪些规则和路由」（`admission::plan`）与「按什么顺序写才不会让任何一条流得到第三种判决」（`admission::transition`）是纯函数，在宿主上用性质测试检查；导向程序的每一条指令由 `steer::program` 生成，宿主上的解释器对寄存器、指针和 socket 引用的要求与 verifier 一样严。`fluxd` 只负责把计划变成 netlink 报文和 `bpf(2)` 调用：原始 netlink 报文的构造只在 `fluxd/src/netlink/`，原始 `bpf(2)` 只在 `fluxd/src/bpf.rs`。
 
-**数据面只有一个写入者，也只有一个函数。** `dataplane::Manager::reconcile` 读出内核里带 Flux 标记的全部对象，算出应该存在的，写入差异。冷启动、改策略、换网络、让策略生效、撤回、被别人 flush 之后的修复，都是这同一个函数——没有第二条需要保持正确的拆除路径（§8.7）。它对外只有两个动作：`enforce`（让一份策略生效）和 `withdraw`（把 Flux 从内核里拿出来）。出错不会触发后者。
+**数据面只有一个写入者，也只有一个函数。** `dataplane::Manager::reconcile` 读出内核里带 Flux 标记的全部对象，算出应该存在的，写入差异。冷启动、改策略、换网络、让策略生效、撤回、被别人 flush 之后的修复，都是这同一个函数——没有第二条需要保持正确的拆除路径（见 [`../spec/dataplane.md`](../spec/dataplane.md)）。它对外只有两个动作：`enforce`（让一份策略生效）和 `withdraw`（把 Flux 从内核里拿出来）。出错不会触发后者。
 
 ## 配置边界与生效注入
 
@@ -92,17 +92,17 @@ flowchart LR
 
 `cache/` 与 `run/` 跨重启保留，分别存放持久化引擎缓存（`cache/sing-box.db` 与 rule-set 缓存，无 `cache/sources/`）与运行期锁/日志/IPC。生效配置全程在内存组装后通过密封匿名内存描述符 `memfd_create`（优先 `MFD_NOEXEC_SEAL`，`EINVAL` 回退；`-c /proc/self/fd/3`）交给 `sing-box check` 与 `sing-box run`，**绝不在磁盘写出含节点凭据的生成文件**（调试可用 `fluxd check --dump` 在 stdout 查看；冷启动仅清扫旧版升级遗留的 `sing-box.<u64>.json`）。`webroot/index.html` 驻留管理器原域展示实时状态卡片并通过 `fluxd open-ui` 拉起外部浏览器，绝不在特权 WebView 内跳转明文 `http://` 或读取凭据。sing-box 的工作目录仍是数据根；`check` 与 `run` 共用这份 cwd，只为未明确指定的已启用缓存补全 `cache/sing-box.db`，避免改变用户原有相对路径的意义。
 
-CLI 退出码把三件事拆开（`docs/spec/interaction.md` §27.3.4）：请求未送达、权威开关文件已写、运行态已达目标。`stop` 仅在 `daemon.lock` 未持有时把通信失败当成幂等成功，并在那时自己清掉被杀的 daemon 留在内核里的规则与路由。
+CLI 退出码把三件事拆开（见 [`../spec/interaction.md`](../spec/interaction.md)）：请求未送达、权威开关文件已写、运行态已达目标。`stop` 仅在 `daemon.lock` 未持有时把通信失败当成幂等成功，并在那时自己清掉被杀的 daemon 留在内核里的规则与路由。
 
-开发打包解析当前官方 `sing-box` 稳定版源码 tarball 并以白名单标签零补丁重编（§9.7）；候选/发行先 `cargo xtask freeze`（锁定 `source_sha256`、`go-version`、NDK 与 `Cargo.lock`）再构建，`release` 不在 job 里选 latest（§13.5）。
+开发打包解析当前官方 `sing-box` 稳定版源码 tarball 并以白名单标签零补丁重编；候选/发行先 `cargo xtask freeze`（锁定 `source_sha256`、`go-version`、NDK 与 `Cargo.lock`）再构建，`release` 不在 job 里选 latest（见 [`../spec/engine.md`](../spec/engine.md)）。
 
 ## 两个进程
 
-`/data/adb/service.d/flux-rs.sh` 薄启动器委托调用 `/data/adb/modules/flux-rs/service.sh`（模块关闭开机时 `fluxd` 同样在 `Disabled` 下静默监听 `disable` 开关），`service.sh` 把 stderr 指向 `run/service.log` 并只启动一个进程就退场。那个进程是**监督进程**：它全程持有 `run/supervisor.lock`（覆盖退避睡眠窗口，确保 `fluxd stop`/升级/卸载绝不与退避复活竞态），持锁后若 `run/service.log` 超过 64 KiB 则安全截断，在启动时打开自身二进制 inode（`O_RDONLY | O_CLOEXEC`）并通过 `execveat(AT_EMPTY_PATH)`（若被 OEM SELinux/seccomp 拒绝则回退 `execve("/proc/self/exe")`）重新执行为 **reactor**（原地升级替换二进制后仍可正常崩溃恢复），然后只做两件事——等它退出、转发信号。reactor 启动时调用 `prctl(PR_SET_NAME, "fluxd")` 保持 `/proc/<pid>/comm` 一致，持 `run/daemon.lock`、开控制 socket、拥有全部内核对象、跑水平触发对账循环。reactor 崩了，监督进程按 1/2/4/8/30 s 退避重启它；reactor 以 `0` 退出（`fluxd stop` 干净完成），监督进程跟着退出 `0`；reactor 以 `3` 退出（锁已被别的实例持有）或以 `4` 退出（`SHUTDOWN_INCOMPLETE_EXIT_CODE`，显式停止排空超时仍留待撤出策略），监督进程均**不重启**（后者以 `1` 退出并释放 `supervisor.lock`）。杀掉监督进程不影响代理——reactor 拥有一切，它就是那个实例（§13.2.2）。reactor 不在的那段时间，选中的应用面对的是它留下的地板，所以退避的第一档是一秒这件事对用户有意义。
+`/data/adb/service.d/flux-rs.sh` 薄启动器委托调用 `/data/adb/modules/flux-rs/service.sh`（模块关闭开机时 `fluxd` 同样在 `Disabled` 下静默监听 `disable` 开关），`service.sh` 把 stderr 指向 `run/service.log` 并只启动一个进程就退场。那个进程是**监督进程**：它全程持有 `run/supervisor.lock`（覆盖退避睡眠窗口，确保 `fluxd stop`/升级/卸载绝不与退避复活竞态），持锁后若 `run/service.log` 超过 64 KiB 则安全截断，在启动时打开自身二进制 inode（`O_RDONLY | O_CLOEXEC`）并通过 `execveat(AT_EMPTY_PATH)`（若被 OEM SELinux/seccomp 拒绝则回退 `execve("/proc/self/exe")`）重新执行为 **reactor**（原地升级替换二进制后仍可正常崩溃恢复），然后只做两件事——等它退出、转发信号。reactor 启动时调用 `prctl(PR_SET_NAME, "fluxd")` 保持 `/proc/<pid>/comm` 一致，持 `run/daemon.lock`、开控制 socket、拥有全部内核对象、跑水平触发对账循环。reactor 崩了，监督进程按 1/2/4/8/30 s 退避重启它；reactor 以 `0` 退出（`fluxd stop` 干净完成），监督进程跟着退出 `0`；reactor 以 `3` 退出（锁已被别的实例持有）或以 `4` 退出（`SHUTDOWN_INCOMPLETE_EXIT_CODE`，显式停止排空超时仍留待撤出策略），监督进程均**不重启**（后者以 `1` 退出并释放 `supervisor.lock`）。杀掉监督进程不影响代理——reactor 拥有一切，它就是那个实例（见 [`../spec/control.md`](../spec/control.md)）。reactor 不在的那段时间，选中的应用面对的是它留下的地板，所以退避的第一档是一秒这件事对用户有意义。
 
 ## 失败语义
 
-整个系统最重要的一条规则（§2.2、C15、C17）：**冷启动能力/引导门控直连，武装之后严格持闭——配置送往代理的流要么被代理，要么不出本机。**
+整个系统最重要的一条规则（见 [`../spec/contract.md`](../spec/contract.md) 与 [`../spec/failures.md`](../spec/failures.md)，C15/C17）：**冷启动能力/引导门控直连，武装之后严格持闭——配置送往代理的流要么被代理，要么不出本机。**
 
 冷启动时先过 `ArmGate`：初始 netns、`bin/sing-box` 动态 ELF 页对齐与同余校验（`flux_core::elf`）、有效 `flux.toml` 与多用户 `packages.list`、存在且有效的 `config/sing-box.json`（含通过 `sing-box check`）、以及独立 `unshare(CLONE_NEWNET)` + `fork()` 跨进程 `pidfd_getfd` 能力探针。任一项未满足时保持不写入内核（直连；`sing-box.json` 尚未放置时为干净的未配置 `Inactive`，`last_error: None`），不把不兼容或未配置的手机锁断网；一旦全部满足，Flux **先武装策略与地板，再启动 `sing-box`**，此后除非开关关闭、`stop` 或 `[ssid]` 暂停，否则任何引擎崩溃、热更新失败、删除 `sing-box.json` 或进程被杀都严格持闭。
 
@@ -119,16 +119,16 @@ CLI 退出码把三件事拆开（`docs/spec/interaction.md` §27.3.4）：请�
 
 - **daemon 被杀，捕获跟着消失，地板留下。** 锚随 fd 一起被内核收走，挂在它上面的 `local` 路由一并消失；每条 `local` 下面那条 metric 更差的 `unreachable` 不挂在任何设备上，于是轮到它作答。配置说直连的仍然直连，配置说走代理的无路由。监督进程重启 reactor 后，同一次收敛把捕获路由写回去。
 - **引擎的生死不碰内核里的任何对象。** 引擎的监听 socket 只是 map 里的四个条目，关闭时自己离开；规则、路由、锚都不动。所以换代期间发起的连接被留住，由下一代接住，而不是趁机直连。
-- **任何一次写入之后，每条流要么是旧结局要么是新结局。** 转移顺序是先收窄规则、再改表（按最长前缀优先放路由：同前缀长度先 `throw`、再 `local`、再地板；再按最短前缀优先删陈旧路由：同前缀长度先删地板、再删 `local`、再删 `throw`）、最后按「先跳转目标后 `goto`」的顺序放宽规则（§10.5）。直觉上的「先加后删」或把地板当成 `throw` 排都会在中间制造第三种结局，两次都是性质测试找出来的。
-- **一条流不会中途换路。** 任何会把捕获从活着的 TCP 或已连接 UDP（QUIC）连接脚下撤走的写入之前，先用 `SOCK_DESTROY` 重置这些连接，让应用立刻重连，而不是挂在一条半截的路径上（§7.6）。
+- **任何一次写入之后，每条流要么是旧结局要么是新结局。** 转移顺序是先收窄规则、再改表（按最长前缀优先放路由：同前缀长度先 `throw`、再 `local`、再地板；再按最短前缀优先删陈旧路由：同前缀长度先删地板、再删 `local`、再删 `throw`）、最后按「先跳转目标后 `goto`」的顺序放宽规则（见 [`../spec/control.md`](../spec/control.md) 与 [`../spec/dataplane.md`](../spec/dataplane.md)）。直觉上的「先加后删」或把地板当成 `throw` 排都会在中间制造第三种结局，两次都是性质测试找出来的。
+- **一条流不会中途换路。** 任何会把捕获从活着的 TCP 或已连接 UDP（QUIC）连接脚下撤走的写入之前，先用 `SOCK_DESTROY` 重置这些连接，让应用立刻重连，而不是挂在一条半截的路径上（见 [`../spec/dataplane.md`](../spec/dataplane.md)）。
 
 ## 状态
 
-reactor 是单线程 epoll，没有周期性轮询，也没有后台订阅工作线程。事件源：rtnetlink、inotify、pidfd、signalfd、控制 socket、timerfd（防抖、独立 `withdraw_timer`、就绪/崩溃退避、SSID 重试），以及 `[ssid]` 非空时的 nl80211 generic netlink（§10.4）。空闲时没有任何唤醒。
+reactor 是单线程 epoll，没有周期性轮询，也没有后台订阅工作线程。事件源：rtnetlink、inotify、pidfd、signalfd、控制 socket、timerfd（防抖、独立 `withdraw_timer`、就绪/崩溃退避、SSID 重试），以及 `[ssid]` 非空时的 nl80211 generic netlink。空闲时没有任何唤醒。
 
-三个对外状态：`Disabled`、`Inactive`、`Active`。策略先生效——导向程序挂上、锚建立、规则与路由写好——然后才轮到引擎；进入 `Active` 的唯一途径是一代引擎的四个监听 socket 经过 `pidfd_getfd` 身份核对、登记进 slot（§10.1）。`Inactive` 因此有两种读法，`status` 的 `traffic` 字段把它们分开：`held`（策略生效、没有引擎，选中的应用被留住）与 `direct`（没有策略生效）。内部不存在平行的影子状态：reactor 依据三项权威输入派生出唯一的 `DesiredMode`（`Shutdown > Disabled > SsidPaused > Run`），引擎生命周期由单一的代数枚举 `EngineState` 表达，对外状态与 `module.prop` 统一经 `Phase::observe` 从已提交事实实时投影（§26）——只要仍有引擎退场或未验证清零的策略撤回（`withdraw_pending`），绝不谎报 `Disabled` 或 `Paused`。撤回策略只允许发生在 `Shutdown`、`Disabled` 与 `SsidPaused` 三种目标模式下，引擎崩溃或热切换绝不撤回。
+三个对外状态：`Disabled`、`Inactive`、`Active`。策略先生效——导向程序挂上、锚建立、规则与路由写好——然后才轮到引擎；进入 `Active` 的唯一途径是一代引擎的四个监听 socket 经过 `pidfd_getfd` 身份核对、登记进 slot。`Inactive` 因此有两种读法，`status` 的 `traffic` 字段把它们分开：`held`（策略生效、没有引擎，选中的应用被留住）与 `direct`（没有策略生效）。内部不存在平行的影子状态：reactor 依据三项权威输入派生出唯一的 `DesiredMode`（`Shutdown > Disabled > SsidPaused > Run`），引擎生命周期由单一的代数枚举 `EngineState` 表达，对外状态与 `module.prop` 统一经 `Phase::observe` 从已提交事实实时投影（见 [`../spec/control.md`](../spec/control.md)）——只要仍有引擎退场或未验证清零的策略撤回（`withdraw_pending`），绝不谎报 `Disabled` 或 `Paused`。撤回策略只允许发生在 `Shutdown`、`Disabled` 与 `SsidPaused` 三种目标模式下，引擎崩溃或热切换绝不撤回。
 
-**网络变化不是状态机的刺激。** 换网、断网、地址变化只让 `reconcile` 重新读一次事实并写入差异；`Active` 不因此离开。一个地址族没有上行，就没有它的捕获路由，地板作答——和没装 Flux 时应用在那个地址族上没有路由是同一件事。连着 `[ssid]` 列出的 Wi-Fi 时，Flux 走的是开关关掉时那一次转移，只是状态报 `Inactive` 并说明原因（§29.5）。
+**网络变化不是状态机的刺激。** 换网、断网、地址变化只让 `reconcile` 重新读一次事实并写入差异；`Active` 不因此离开。一个地址族没有上行，就没有它的捕获路由，地板作答——和没装 Flux 时应用在那个地址族上没有路由是同一件事。连着 `[ssid]` 列出的 Wi-Fi 时，Flux 走的是开关关掉时那一次转移，只是状态报 `Inactive` 并说明原因。
 
 `[network]` 的 `wifi` / `cellular` 按该地址族**默认网络**的类别判定：默认网络是蜂窝而 `cellular = false`，这个地址族既不挂捕获路由也不放地板，选中的应用在那里直连，`status` 会写明。热点代理因 AOSP IPv6 tether offload 的永久边界已移出产品范围（`hotspot` 键解析拒绝，C17）。`self_addr` 同步严格按「先加新地址 → reconcile → 成功后删旧地址」三步执行，避免换网窗口误放。
 

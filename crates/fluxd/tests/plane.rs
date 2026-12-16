@@ -73,7 +73,7 @@ const DST_V6: &str = "[2001:db8:ffff::9]:443";
 /// A resolver inside the prefix the suite's policy lists as direct.
 const RESOLVER_V4_BYPASSED: &str = "203.0.113.200:53";
 
-/// Roughly the size of the `chnroute` IPv4 list (§1.6.1).
+/// Roughly the size of the `chnroute` IPv4 list.
 const LARGE_LIST: usize = 10_000;
 
 const IP_TRANSPARENT: libc::c_int = 19;

@@ -12,14 +12,14 @@
 //!   `defaultValueBase64`, old-encoding `"null"`).
 //! * `PackageManagerShellCommand.java` / `ResolveInfo.java` / `ServiceInfo.java`
 //!   for `cmd package query-services --user 0 -a android.net.VpnService`
-//!   (`BIND_VPN_SERVICE` advisory detection, blueprint §11.3, §24.3).
+//!   (`BIND_VPN_SERVICE` advisory detection, `docs/spec/interaction.md`).
 
 use std::collections::BTreeSet;
 
 use crate::admission::UidRange;
 use crate::selector::{compose_uid, PackageIndex};
 
-/// Exact §24.3 warning emitted when Android Private DNS is not `off`.
+/// Exact warning emitted when Android Private DNS is not `off`.
 pub const PRIVATE_DNS_WARNING: &str = "system private DNS is on; name resolution bypasses Flux";
 
 /// Magic header for Android Binary XML version 0 (`PROTOCOL_MAGIC_VERSION_0`).
@@ -75,7 +75,7 @@ impl PrivateDnsMode {
         matches!(self, Self::Off)
     }
 
-    /// The §24.3 warning when Private DNS is not `off`.
+    /// The warning emitted when Private DNS is not `off`.
     pub fn warning(&self) -> Option<&'static str> {
         if self.is_off() {
             None
@@ -87,7 +87,7 @@ impl PrivateDnsMode {
 
 /// Parses Android's `settings_global.xml` (ABX `ABX\0` or plain UTF-8 XML) and
 /// extracts the effective `private_dns_mode` state without calling Binder
-/// (blueprint §1.3.3 ①, §24.3).
+/// (`docs/spec/contract.md`, `docs/spec/interaction.md`).
 ///
 /// Returns `None` when `bytes` is empty, malformed, truncated, or does not
 /// represent an Android `<settings>` document so callers degrade cleanly to
@@ -676,7 +676,7 @@ pub fn parse_vpn_service_packages(output: &str) -> BTreeSet<String> {
     packages
 }
 
-/// Emits §24.3 warnings for every `(user_id, package)` declaring
+/// Emits advisory warnings for every `(user_id, package)` declaring
 /// `BIND_VPN_SERVICE` whose resolved kernel UID is currently selected by
 /// `ranges`.
 pub fn vpn_provider_warnings(

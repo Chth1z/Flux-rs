@@ -98,9 +98,8 @@ pub fn write_bytes(path: &Path, data: &[u8]) -> Result<(), String> {
     std::fs::write(path, data).map_err(|e| format!("write {}: {e}", path.display()))
 }
 
-/// CRLF -> LF. Packaged text files are LF regardless of the checkout
-/// (blueprint §13.4 step 5); `module.prop` in particular must be LF
-/// (blueprint §13.2.0).
+/// CRLF -> LF. Packaged text files are LF regardless of the checkout;
+/// `module.prop` in particular must be LF for the Magisk parser.
 pub fn normalize_lf(text: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(text.len());
     let mut iter = text.iter().peekable();

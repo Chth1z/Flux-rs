@@ -1474,7 +1474,7 @@ fn wait_fd_until(fd: RawFd, events: libc::c_short, deadline: Instant) -> io::Res
 /// extra `MSG_PEEK | MSG_TRUNC` syscall on every ACK and normal dump page).
 /// If a datagram ever overflows `buf` (`MSG_TRUNC`), grows `buf` up to
 /// [`MAX_DATAGRAM`] for subsequent reads and reports `truncated = true`
-/// fail-closed (blueprint §8.9.8).
+/// fail-closed (`docs/spec/dataplane.md`).
 #[cfg(any(target_os = "linux", target_os = "android"))]
 fn recv_datagram_into(fd: RawFd, buf: &mut Vec<u8>) -> io::Result<(usize, bool)> {
     let (read, truncated) = recv_datagram(fd, buf)?;
@@ -1485,7 +1485,7 @@ fn recv_datagram_into(fd: RawFd, buf: &mut Vec<u8>) -> io::Result<(usize, bool)>
     Ok((read, truncated))
 }
 
-/// One datagram via `recvmsg` so `MSG_TRUNC` is visible (blueprint §8.9.8).
+/// One datagram via `recvmsg` so `MSG_TRUNC` is visible (`docs/spec/dataplane.md`).
 #[cfg(any(target_os = "linux", target_os = "android"))]
 fn recv_datagram(fd: RawFd, bytes: &mut [u8]) -> io::Result<(usize, bool)> {
     loop {
@@ -1591,7 +1591,7 @@ pub(crate) struct DumpAcc {
 }
 
 /// Incremental dump assembly. A datagram without `NLMSG_DONE` is not a
-/// successful empty dump: "not seen" is not "absent" (blueprint §8.9.8).
+/// successful empty dump: "not seen" is not "absent" (`docs/spec/dataplane.md`).
 #[cfg(test)]
 #[derive(Debug)]
 pub(crate) enum DumpFeed {

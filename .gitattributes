@@ -1,10 +1,9 @@
-# Auto detect text files and perform LF normalization. Check out as LF too:
-# AGENTS.md promises "files are LF", and that promise should be kept by the
-# repository, not by every machine's core.autocrlf.
+# Auto detect text files and perform LF normalization. Check out as LF too so
+# line endings stay consistent regardless of each machine's core.autocrlf.
 * text=auto eol=lf
 
-# Everything deployed to Android must be LF. module.prop in particular:
-# the Magisk parser requires LF line endings (docs/spec/blueprint.md §13.2.0).
+# Everything deployed to Android must be LF. Magisk requires LF line endings in
+# module.prop.
 *.sh text eol=lf
 *.prop text eol=lf
 module/** text eol=lf

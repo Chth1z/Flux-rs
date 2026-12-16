@@ -1,8 +1,9 @@
 //! CIDR canonicalisation and the reserved destination set.
 //!
-//! Implements blueprint §8.3 and §11.2. The reserved set below is not a
-//! convenience default: every entry names something that cannot be delivered
-//! to a proxy at all. What merely should not be — the local network — is the
+//! See `docs/spec/dataplane.md` and `docs/spec/control.md`. The reserved set
+//! below is not a convenience default: every entry names something that cannot
+//! be delivered to a proxy at all. What merely should not be — the local
+//! network — is the
 //! configuration's to say, and [`PRIVATE_PREFIXES`] is what a fresh
 //! installation says.
 //!
@@ -23,14 +24,14 @@ use crate::engine_config::{LISTEN_V4, LISTEN_V6};
 /// * The listener's own address is reserved because sing-box's TProxy UDP
 ///   write-back binds the original destination with `IP_TRANSPARENT`; if a
 ///   selected app could target the listener, the write-back would collide
-///   with the listener itself (blueprint D7, D16, upstream issue #3646). It
+///   with the listener itself (D7, D16, upstream issue #3646). It
 ///   is the exact address, never its prefix: reserving a whole prefix
 ///   collided with sing-box's conventional fakeip range and made fakeip fail
-///   silently and completely (blueprint D21, §9.0).
+///   silently and completely (D21, `docs/spec/engine.md`).
 ///
 /// Private address space is deliberately absent. Nothing about `10/8` makes
 /// it undeliverable; whether the local network is direct is a decision, and
-/// decisions are the configuration's (§11.2.3).
+/// decisions are the configuration's.
 const RESERVED_V4_PREFIXES: &[&str] = &[
     "0.0.0.0/8",
     "127.0.0.0/8",
@@ -117,7 +118,7 @@ impl Ipv4Cidr {
     /// Rejects a missing prefix, a prefix above 32, a non-canonical address
     /// (Rust's parser already refuses leading zeros), and any host bits set
     /// below the prefix. It never silently masks: a non-canonical prefix is a
-    /// configuration error, not something to fix up (blueprint §11.2).
+    /// configuration error, not something to fix up.
     pub fn parse(text: &str) -> Result<Self, CidrError> {
         let (addr_str, prefix_len) = split_prefix(text)?;
         if prefix_len > 32 {
@@ -410,8 +411,8 @@ pub fn reserved_v6() -> &'static [Ipv6Cidr] {
 mod tests {
     use super::*;
 
-    // Blueprint §15.2 test 2: IPv4/IPv6 CIDR canonicalise, fixed bypass
-    // injection, LPM key encoding, capacity ceiling.
+    // IPv4/IPv6 CIDR canonicalisation, fixed bypass injection, LPM key
+    // encoding, capacity ceiling.
 
     #[test]
     fn parses_canonical_v4_prefixes() {
@@ -510,7 +511,7 @@ mod tests {
     fn the_reserved_set_is_canonical_and_has_no_fakeip_collision() {
         assert_eq!(reserved_v4().len(), RESERVED_V4_PREFIXES.len() + 1);
         assert_eq!(reserved_v6().len(), RESERVED_V6_PREFIXES.len() + 1);
-        // The old fakeip-colliding /15 must NOT be present (blueprint §9.0).
+        // The old fakeip-colliding /15 must NOT be present (`docs/spec/engine.md`).
         assert!(!reserved_v4().iter().any(|cidr| cidr.prefix_len == 15));
         assert!(!reserved_v4()
             .iter()
@@ -542,7 +543,7 @@ mod tests {
 
     #[test]
     fn the_listener_is_reserved_as_an_exact_address() {
-        // A /32 and a /128, never a wider prefix (blueprint D21).
+        // A /32 and a /128, never a wider prefix (D21).
         let v4 = Ipv4Cidr {
             addr: LISTEN_V4,
             prefix_len: 32,

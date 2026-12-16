@@ -1,10 +1,10 @@
 //! Zero-allocation-fast-path, strictly `O(N)` privacy redaction engine for
-//! `fluxd bugreport` (`docs/spec/interaction.md` §27.4).
+//! `fluxd bugreport` (`docs/spec/interaction.md`).
 //!
 //! Each per-line pass operates over `Cow<'a, str>` with lazy allocation on
 //! first actual modification, stack-only token classifiers, and deterministic
 //! byte-visit accounting so algorithmic complexity can be proven without
-//! wall-clock timing flakes (`docs/spec/blueprint.md` §15.3).
+//! wall-clock timing flakes (`docs/spec/contract.md`).
 
 use std::borrow::Cow;
 
@@ -1073,8 +1073,8 @@ mod tests {
         );
 
         // 6. `"http://a;" * k` must NOT collapse the line, and 256 KiB `"ss://a;" * k + "@"`
-        // must execute within a deterministic linear byte-visit bound (blueprint §15.3 —
-        // zero wall-clock VM flake while mathematically rejecting any O(N^2) regression).
+        // must execute within a deterministic linear byte-visit bound (zero
+        // wall-clock VM flake while mathematically rejecting any O(N^2) regression).
         let repeated_http = "http://1.2.3.4/secret;".repeat(2_000);
         let out_http = redact(&repeated_http);
         assert_eq!(

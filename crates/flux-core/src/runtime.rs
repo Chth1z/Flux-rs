@@ -1,5 +1,5 @@
-//! Pure §26 lifecycle: desired operating mode, observed phases, arming gate,
-//! and the shared status projection.
+//! Pure control-plane lifecycle: desired operating mode, observed phases,
+//! arming gate, and the shared status projection.
 //!
 //! The daemon's epoll loop is a level-triggered reconciler over [`DesiredMode`]:
 //! every external change (disable switch, signal, config/package edit, Wi-Fi
@@ -7,11 +7,11 @@
 //! should be in and drives the data plane and engine toward it. Illegal
 //! combinations of switch / engine / capture flags are not representable as a
 //! [`Phase`]. The JSON `State` and the `module.prop` line are both projections
-//! of one [`CommittedView`] (blueprint §10.1, §26, §27.1.3).
+//! of one [`CommittedView`] (`docs/spec/control.md`, `docs/spec/interaction.md`).
 //!
 //! The network is not in this lifecycle. A route, an address or a link changing
 //! never changes the desired mode: the data plane reconciles itself against the
-//! kernel on every such event (§8.7).
+//! kernel on every such event (`docs/spec/dataplane.md`).
 //!
 //! Neither is the engine's health a reason to let a policy go. From the
 //! first valid configuration until the switch, `stop` or `[ssid]` says
@@ -21,7 +21,7 @@
 use crate::control_wire::State;
 
 /// Level-triggered desired operating mode derived solely from the three
-/// authoritative deactivation/activation inputs (§26):
+/// authoritative deactivation/activation inputs (`docs/spec/control.md`):
 /// `shutdown > disable_present > ssid_paused > Run`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DesiredMode {
@@ -29,7 +29,7 @@ pub enum DesiredMode {
     Shutdown,
     /// Manager `disable` file is present or unreadable (fail-closed off).
     Disabled,
-    /// Enabled, but `[ssid]` keeps Flux out of the kernel (§29.5).
+    /// Enabled, but `[ssid]` keeps Flux out of the kernel.
     SsidPaused,
     /// Enabled and eligible to hold policy and supervise an engine.
     Run,
@@ -51,8 +51,8 @@ impl DesiredMode {
     }
 
     /// Whether this mode requires withdrawing kernel policy and stopping any
-    /// supervised engine (§26 invariant 1: only `disable`, `stop`, and `[ssid]`
-    /// ever withdraw policy).
+    /// supervised engine (only `disable`, `stop`, and `[ssid]` ever withdraw
+    /// policy).
     pub const fn withdraws_policy(self) -> bool {
         !matches!(self, Self::Run)
     }
@@ -68,7 +68,7 @@ pub enum Phase {
     /// Disable, shutdown, or `[ssid]` pause is withdrawing policy or stopping
     /// the engine (or a cancellation stop has not yet reaped the old child).
     Stopping,
-    /// Enabled, `[ssid]` keeps Flux out of the kernel cleanly (§29.5).
+    /// Enabled, `[ssid]` keeps Flux out of the kernel cleanly.
     Paused,
     /// Enabled, no committed generation, no in-flight activation. A policy
     /// that is in force holds what it would have proxied.
@@ -155,7 +155,7 @@ impl Phase {
 /// Manager-list glyph. Strings stay in the daemon so this crate stays English.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DisplayKind {
-    /// §27.1.3 Active / RUNNING.
+    /// Active / RUNNING.
     Running,
     /// Enabled, concrete error.
     Failed,
@@ -174,9 +174,9 @@ pub enum DisplayKind {
 /// Shared projection for the JSON `state` and the `module.prop` line.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CommittedView {
-    /// Wire state (§10.1 / §24.1).
+    /// Wire state (`docs/spec/interaction.md`).
     pub state: State,
-    /// Which §27.1.3 template to render.
+    /// Which `module.prop` status template to render.
     pub display: DisplayKind,
     /// Whether `engine.running` is reported. Only a committed generation.
     pub engine_running: bool,
@@ -222,7 +222,7 @@ pub fn project(phase: Phase, error: Option<&str>) -> CommittedView {
     }
 }
 
-/// Monotonic engine generation owner (§6.5). `committed == 0` before the
+/// Monotonic engine generation owner. `committed == 0` before the
 /// first generation is registered.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Generations {

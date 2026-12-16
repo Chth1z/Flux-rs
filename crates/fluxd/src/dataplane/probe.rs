@@ -1,4 +1,4 @@
-//! Isolated kernel capability probe (Decision 1A & B1+, blueprint §12 / §15).
+//! Isolated kernel capability probe (Decision 1A & B1+, `docs/spec/dataplane.md`).
 //!
 //! 1. Runs BPF map/program/link, TAP anchor creation and rtnetlink rule/route
 //!    writes inside a disposable thread network namespace (`unshare(CLONE_NEWNET)`)

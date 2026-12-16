@@ -1,7 +1,7 @@
 //! Pure-Rust ELF64 `PT_LOAD` alignment and page-size compatibility inspection.
 //!
 //! Shared by both `xtask` (packaging evidence) and `fluxd` (runtime check
-//! against `bin/sing-box`, Decision 6A / blueprint §3.8). Checks BOTH
+//! against `bin/sing-box`, Decision 6A / `docs/spec/contract.md`). Checks BOTH
 //! `p_align >= page_size` AND `(p_offset % page_size) == (p_vaddr % page_size)`
 //! congruence so a 16 KiB kernel cannot be handed a binary `execve()` will
 //! reject with `EINVAL`.

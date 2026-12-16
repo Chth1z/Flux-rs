@@ -1,4 +1,4 @@
-//! Generic-netlink transport for the nl80211 SSID activation input (§29.2).
+//! Generic-netlink transport for the nl80211 SSID activation input (`docs/spec/control.md`).
 //!
 //! Events are only invalidation triggers. The SSID bytes used for a decision
 //! always come from a fresh `GET_INTERFACE` dump and are never formatted.

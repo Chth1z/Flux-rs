@@ -1,4 +1,4 @@
-//! One-shot installation with the daemon stopped (blueprint §13.2.3).
+//! One-shot installation with the daemon stopped (`docs/spec/engine.md`).
 
 use std::fs;
 use std::io;
@@ -13,7 +13,7 @@ use crate::layout::{read_capped, write_private_replace, InstanceLock, Layout, Lo
 /// Stops this runtime's daemon, holds its lock, sweeps any leftover kernel
 /// state, validates any existing `flux.toml`, and seeds a missing default
 /// `flux.toml` without ever overwriting existing user files. `sing-box.json`
-/// is intentionally never seeded on install (blueprint §13.2.3).
+/// is intentionally never seeded on install (`docs/spec/engine.md`).
 pub fn run(layout: &Layout, defaults: &Path) -> Result<(), String> {
     layout.ensure().map_err(|error| error.to_string())?;
     let _lock = stop_and_lock(layout)?;

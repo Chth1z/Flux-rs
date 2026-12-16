@@ -49,7 +49,7 @@ impl CheckReport {
 
 /// The full check: everything [`quick_check`] covers plus a real
 /// `sing-box check -c` subprocess run against a throwaway effective config
-/// and the best-effort `BIND_VPN_SERVICE` advisory query (§11.3, §24.3).
+/// and the best-effort `BIND_VPN_SERVICE` advisory query.
 /// CLI-only; the daemon must use [`quick_check`].
 pub fn full_check(layout: &Layout, spec: &EngineSpec) -> CheckReport {
     full_check_with_dump(layout, spec).0
@@ -68,10 +68,10 @@ pub fn full_check_with_dump(
 }
 
 /// The bounded-time check: `flux.toml`, `packages.list` resolution,
-/// `sing-box.json` validation and §9 constraints, clash_api hardening
-/// (`docs/spec/interaction.md` §27.2.4), Binder-free Private DNS detection
-/// (§1.3.3 ①, §24.3), engine binary presence, and whether this kernel accepts
-/// the data plane. No subprocesses.
+/// `sing-box.json` validation and structural constraints, clash_api hardening
+/// (`docs/spec/interaction.md`), Binder-free Private DNS detection, engine
+/// binary presence, and whether this kernel accepts the data plane. No
+/// subprocesses.
 pub fn quick_check(layout: &Layout, spec: &EngineSpec) -> CheckReport {
     quick_check_inner(layout, spec).0
 }
@@ -99,7 +99,7 @@ fn quick_check_inner(
 }
 
 /// Best-effort advisory check for selected packages declaring
-/// `BIND_VPN_SERVICE` (blueprint §11.3, §24.3). Runs at most one bounded
+/// `BIND_VPN_SERVICE` (`docs/spec/interaction.md`). Runs at most one bounded
 /// `cmd package` subprocess and degrades silently to nothing on any error.
 fn check_vpn_providers(flux: Option<&FluxConfig>, report: &mut CheckReport) {
     let Some(flux) = flux else {
@@ -135,7 +135,7 @@ fn check_vpn_providers(flux: Option<&FluxConfig>, report: &mut CheckReport) {
 /// Verifies the engine binary exists and, when it is an ELF image, that every
 /// `PT_LOAD` segment satisfies both `p_align >= page_size` and
 /// `(p_offset % page_size) == (p_vaddr % page_size)` for the running kernel's
-/// `sysconf(_SC_PAGESIZE)` (Decision 6A, blueprint §3.8).
+/// `sysconf(_SC_PAGESIZE)` (Decision 6A, `docs/spec/contract.md`).
 pub fn check_engine_binary(binary: &Path) -> Result<(), (String, String)> {
     const INITIAL_READ: usize = 64 * 1024;
     const MAX_HEADER_READ: usize = 4 * 1024 * 1024;
@@ -364,8 +364,8 @@ fn resolve_app_policy_with_index(
 }
 
 /// Reads and validates `config/sing-box.json`, verifying UTF-8, JSONC,
-/// `cache_file.path` completion, §9.1/§9.6 `build_effective` invariants, and
-/// §9.0 `fakeip`/bypass non-overlap.
+/// `cache_file.path` completion, `build_effective` structural invariants, and
+/// `fakeip`/bypass non-overlap (`docs/spec/engine.md`).
 ///
 /// Shared by both `fluxd check` and `reactor::reconcile` so `ArmGate` and CLI
 /// checks can never disagree on whether a candidate is legal.
@@ -418,7 +418,7 @@ pub(crate) fn compile_engine_candidate(
 
     engine_config::complete_cache_path(&mut user, &layout.engine_cache().to_string_lossy());
 
-    // Enforce §9.1/§9.6 structural constraints (no user-supplied inbounds,
+    // Enforce structural constraints (no user-supplied inbounds,
     // non-empty outbounds, no reserved inbound tags) BEFORE ArmGate or
     // `sing-box check -c`.
     let dummy_params = EngineParams {
@@ -471,7 +471,7 @@ fn check_sing_box_json(
 
 /// Warnings required on both `check` and the normal status surface. These are
 /// consequences the user may intentionally accept, so they never invalidate a
-/// candidate (§9.6).
+/// candidate (`docs/spec/engine.md`).
 pub fn sing_box_warnings(user: &serde_json::Value) -> Vec<String> {
     let mut found_mark = false;
     let mut found_bind = false;
@@ -537,7 +537,7 @@ pub fn sing_box_warnings(user: &serde_json::Value) -> Vec<String> {
 /// an engine that has no rule about it.
 ///
 /// Private space is direct only where `[cidr]` lists it, as the shipped
-/// default does (§11.2.3). Off that list it is a destination like any other
+/// default does (`docs/spec/control.md`). Off that list it is a destination like any other
 /// and the engine's rules decide; the shipped example sends it direct. A
 /// config that never mentions it sends it wherever `route.final` points,
 /// which is a consequence the user may want and should be told of.
@@ -566,7 +566,7 @@ pub fn private_space_warning(flux: &FluxConfig, user: &serde_json::Value) -> Opt
     )
 }
 
-/// Cross-file constraint from §9.0. A fakeip address is meaningful only if
+/// Cross-file FakeIP/bypass constraint (`docs/spec/engine.md`). A fakeip address is meaningful only if
 /// Flux captures it; placing its range in the reserved set or a user bypass
 /// silently turns every fakeip connection into a failed direct connection.
 pub fn validate_fakeip_bypass(flux: &FluxConfig, user: &serde_json::Value) -> Result<(), String> {

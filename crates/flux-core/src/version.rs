@@ -1,17 +1,17 @@
 //! SemVer arithmetic and packaging metadata for the module.
 //!
-//! Implements blueprint §13.1 and §13.4. There is a single version source, the
+//! See `docs/spec/engine.md`. There is a single version source, the
 //! workspace manifest; everything a release needs — `versionCode`, the
 //! `module.prop` body, the artifact name — is derived from it here so no second
-//! version file can drift out of sync (blueprint §15.4(3)).
+//! version file can drift out of sync.
 
-/// The root module id and installation directory name (blueprint §13.1).
+/// The root module id and installation directory name (`docs/spec/engine.md`).
 pub const MODULE_ID: &str = "flux-rs";
 /// Human-readable module name.
 pub const MODULE_NAME: &str = "Flux-rs";
 /// Module author, as it should appear in `module.prop`.
 pub const MODULE_AUTHOR: &str = "Flux-rs contributors";
-/// Base description, before the daemon appends its live status (§13.1).
+/// Base description, before the daemon appends its live status.
 pub const MODULE_DESCRIPTION: &str = "Seamlessly redirect your network Flux.";
 /// Root-manager auto-update manifest URL emitted as `updateJson=` in `module.prop`.
 pub const UPDATE_JSON_URL: &str =
@@ -54,7 +54,7 @@ impl Version {
     /// reserve disjoint ranges for every patch, minor and major. Major releases
     /// through 213 fit completely; 214 fits only up to the integer limit.
     /// The new 0.9.0 code 900999 exceeds its historical code 9000. VCS provenance
-    /// never affects this ordering (blueprint §13.4).
+    /// never affects this ordering.
     pub fn version_code(self) -> Option<u32> {
         if self.minor > 99 || self.patch > 99 || self.release_candidate.is_some_and(|n| n > 998) {
             return None;
@@ -111,12 +111,12 @@ pub fn parse_triple(text: &str) -> Option<(u32, u32, u32)> {
         .then_some((version.major, version.minor, version.patch))
 }
 
-/// The git-tag form of a version, e.g. `v0.9.0` (blueprint §1.1, §13.4).
+/// The git-tag form of a version, e.g. `v0.9.0`.
 pub fn version_tag(version: &str) -> String {
     format!("v{version}")
 }
 
-/// The release artifact name, e.g. `flux-rs-v0.9.0-arm64.zip` (blueprint §13.4).
+/// The release artifact name, e.g. `flux-rs-v0.9.0-arm64.zip`.
 pub fn artifact_name(version: &str) -> String {
     format!("{MODULE_ID}-{}-arm64.zip", version_tag(version))
 }
@@ -140,11 +140,11 @@ pub fn development_artifact_name(version: &str, revision: &str, dirty: bool) -> 
     ))
 }
 
-/// Renders `module.prop` for a version (blueprint §13.1, §13.4).
+/// Renders `module.prop` for a version (`docs/spec/engine.md`).
 ///
 /// LF line endings, one trailing newline, and `updateJson` pointing at
 /// [`UPDATE_JSON_URL`]. The id matches `^[a-zA-Z][a-zA-Z0-9._-]+$` as the
-/// Magisk parser requires (blueprint §13.2.0).
+/// Magisk parser requires.
 pub fn module_prop(version: &str) -> Option<String> {
     let code = parse_version(version)?.version_code()?;
     Some(format!(
@@ -290,8 +290,7 @@ mod tests {
         }
     }
 
-    // Blueprint §15.2 test 8: SemVer -> versionCode / module.prop / artifact
-    // name.
+    // SemVer -> versionCode / module.prop / artifact name.
 
     #[test]
     fn artifact_name_matches_the_blueprint() {

@@ -9,10 +9,10 @@ set -euo pipefail
 ROOT="${1:-$(cd "$(dirname "$0")/../.." && pwd)}"
 export ANDROID_NDK_HOME="${ANDROID_NDK_HOME:-$HOME/Android/Sdk/ndk/27.3.13750724}"
 NDK_BIN="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
-# Not target/: that one belongs to the Windows host (AGENTS.md).
+# Not target/: keep cross-build artifacts out of the host target/ directory.
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-/tmp/flux-android}"
 export PATH="$HOME/.cargo/bin:$NDK_BIN:$PATH"
-# The link flags packaging uses (blueprint 13.4): 16 KiB LOAD alignment.
+# The link flags packaging uses: 16 KiB LOAD alignment.
 export RUSTFLAGS="-C link-arg=-Wl,-z,max-page-size=16384 -C link-arg=-Wl,-z,common-page-size=16384"
 
 cd "$ROOT"

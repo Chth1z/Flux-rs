@@ -1,4 +1,4 @@
-//! `cargo xtask freeze` — candidate identity for a later rebuild (blueprint §13.5).
+//! `cargo xtask freeze` — candidate identity for a later rebuild (see `docs/spec/engine.md`).
 //!
 //! Development packaging still resolves the current official engine. A release
 //! consumes only this list and never `/releases/latest`.
@@ -363,8 +363,9 @@ fn probe_ndk() -> Result<Ndk, String> {
     Ok(Ndk { revision, path })
 }
 
-/// The one C compiler a build depends on: the NDK's, as linker and for the
-/// C parts of Rust dependencies. Flux compiles no C of its own.
+/// The one C compiler a build depends on: the NDK's, as linker for `fluxd` and
+/// CGo compiler/linker for the trimmed `sing-box` build. Flux compiles no C of
+/// its own.
 struct Clang {
     android_version: String,
 }

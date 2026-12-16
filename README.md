@@ -157,7 +157,7 @@ captured traffic is routed.
 - **2027 external horizon (Android 18 / `27Q2`):** `android17-qpr2-release`
   merged `loopback_permission_enabled_map` (currently `false` on Android 16).
   If a future Android release enables it globally, every `lo`-based Android
-  TProxy design (including Flux-rs) must be re-evaluated (`docs/spec/blueprint.md` §2.2.3(9)).
+  TProxy design (including Flux-rs) must be re-evaluated (`docs/spec/contract.md`).
 - `[network] wifi` / `cellular` follow the class of the device's default
   network, not the interface an individual packet would have left on.
 - A peer cannot connect *into* a selected app from an address the
@@ -303,10 +303,36 @@ sing-box source archive for the same resolved upstream revision.
 
 ## Documentation and license
 
-The implementation contract is `docs/spec/blueprint.md`, one document, complete
-on its own; **where it and the code disagree, the code is wrong.**
-`docs/guide/architecture.md` is the short engineering orientation. There is no
-private kernel ABI: what Flux writes to the kernel is planned in
+The normative implementation contract lives under `docs/spec/` (six topic-based
+RFC 2119 specifications; **where the spec and the code disagree, the code is
+wrong**):
+
+- [`docs/spec/contract.md`](docs/spec/contract.md) — scope, goals, boundaries,
+  kernel floor, verification matrix, and pre-release acceptance
+- [`docs/spec/dataplane.md`](docs/spec/dataplane.md) — policy routing, ORTC
+  tables, `sk_lookup`, `flux0` anchor, `SOCK_DESTROY`, and reconciliation
+- [`docs/spec/engine.md`](docs/spec/engine.md) — inbound injection, `memfd`
+  delivery, zero-patch trimmed `sing-box` build, packaging, and release freeze
+- [`docs/spec/control.md`](docs/spec/control.md) — reactor state machine,
+  `flux.toml`, multi-user discovery, `webroot` redirect, and SSID activation
+- [`docs/spec/interaction.md`](docs/spec/interaction.md) — CLI, control socket,
+  `status`, `module.prop`, exit codes, and `bugreport`
+- [`docs/spec/failures.md`](docs/spec/failures.md) — failure matrix, error and
+  warning tokens, and recovery semantics
+
+Supporting documentation (Chinese):
+
+- [`docs/philosophy.md`](docs/philosophy.md),
+  [`docs/engineering.md`](docs/engineering.md),
+  [`docs/decisions.md`](docs/decisions.md), and
+  [`docs/roadmap.md`](docs/roadmap.md)
+- Guides: [`introduction.md`](docs/guide/introduction.md),
+  [`how-to.md`](docs/guide/how-to.md),
+  [`architecture.md`](docs/guide/architecture.md),
+  [`network-policy.md`](docs/guide/network-policy.md), and
+  [`dev-setup.md`](docs/guide/dev-setup.md)
+
+There is no private kernel ABI: what Flux writes to the kernel is planned in
 `flux-core::admission` and `flux-core::steer`.
 
 Flux-rs is GPL-3.0-only. The zero-patch trimmed `sing-box` binary is compiled
