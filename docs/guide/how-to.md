@@ -1,160 +1,192 @@
-# 怎么装、怎么配、出问题怎么办
+# 使用指南
 
-> **投影。** 本文只讲怎么做，不讲为什么这么设计——那些在 [`introduction.md`](introduction.md)（对用户）和 [`architecture.md`](architecture.md)（对实现者）。
->
-> 确切条款——开关语义、配置 schema、命令集、`status` 的最低信息、诊断包的隐私约定——在 [`../spec/interaction.md`](../spec/interaction.md)。与它冲突时，错的是本文。
+本指南介绍 Flux-rs 的安装、配置、状态查看、控制面板与故障恢复。
 
-## 装之前确认三件事
+## 1. 安装与首次启动
 
-- 手机已 root：Magisk、KernelSU 或 APatch 三者之一
-- 内核 5.15 或更新
-- arm64 处理器
+### 环境要求
 
-版本号只是入场券。装上之后 Flux 会**实际做一遍**所需的每项内核操作，做不到就明确告诉你是哪一项——不是查版本号了事。Flux 不带内核模块，不需要特定厂商的内核：它用的是内核自带的策略路由和 `bpf(2)`。
+- Root 管理器：Magisk、KernelSU 或 APatch
+- 架构：`arm64-v8a`（`aarch64`）
+- 内核：Linux 5.15 及以上
 
-## 装完之后
+启动时模块会先通过隔离探针检测当前设备是否具备所需内核能力，如果缺少某项能力会直接提示原因并保持直连。
 
-**刷入后只需重启一次，无需手动二次重启。** 安装脚本会在校验 `arm64` 后解压文件、把许可证以及只读示例 `/data/adb/modules/flux-rs/etc/sing-box.example.json` 和可选参考脚本 `/data/adb/modules/flux-rs/etc/update-subscription.sh` 释放到模块目录，并在 `/data/adb/service.d/flux-rs.sh` 安装薄启动器转发至 `/data/adb/modules/flux-rs/service.sh`——因此即便模块处于关闭状态开机，`fluxd` 也会在后台以 `Disabled` 静默监听 `disable` 开关，日后重新打开无需二次重启。新安装**不会**预写 `config/sing-box.json`；在放入该文件前，冷启动门控会自动停留在干净的未配置 `Inactive` 态（`last_error: null`）并**保持全部流量直连**，同时持续监听配置目录；放入有效的 `config/sing-box.json` 后几秒内自动验证并生效。
+### 安装步骤
 
-### 1. 填好两份配置文件
+1. 从 Releases 下载 `flux-rs-v<version>-arm64.zip`，在管理器中刷入。
+2. **重启一次手机**。之后切换开关或修改配置均即时生效，无需再次重启。
+3. 首次安装不会自动生成 `sing-box.json`。在放入该文件前，模块处于空闲直连状态（`IDLE`），手机可正常联网。
+4. 准备 `/data/adb/flux-rs/config/sing-box.json`（见下文），在管理器中打开模块开关。配置校验通过后会自动生效。
 
-都在 `/data/adb/flux-rs/config/`（只有这两份用户文件，英文注释列出全部合法键，零隐藏配置）：
+> 一旦有效配置生效并启动代理，后续重启或运行期间都会进入故障隔离模式（Fail-closed）：引擎崩溃、配置被删除或热更新出错时，选中应用会保持隔离而不回落直连，直到修复配置或关闭开关。
 
-| 文件 | 干什么 |
-|---|---|
-| `flux.toml` | 仅 5 张扁平表：选哪些应用（`[apps]`，支持全部活跃用户）、哪些目的地址保持直连（`[cidr]`）、在哪些 Wi-Fi 上暂停（`[ssid]`）、代理哪一类网络（`[network]`）和日志级别（`[log]`）。不含 `[nodes]` |
-| `sing-box.json` | 完整的 `sing-box` JSONC 配置（**不含 `inbounds`**，`outbounds` 非空）：节点、DNS、路由规则、规则集与分组。新装不预写，可从 `/data/adb/modules/flux-rs/etc/sing-box.example.json` 复制起步 |
+## 2. 目录与配置文件
 
-**提示：** 如果忘了先放 `sing-box.json` 就打开开关，冷启动引导门控会保持干净的直连未配置态，不会把手机锁断网；但一旦放入有效配置并成功武装，此后每次重启和运行期间（包括删掉或改坏 `sing-box.json`）都会严格遵守「要么代理，要么断网」，不会悄悄回落直连。
+用户数据全部保存在 `/data/adb/flux-rs/`：
 
-**你编辑 `sing-box.json`，Flux 绝不改写它，也不把生效 JSON 落盘。** Flux 校验你的配置并在内存中注入两个 TProxy 入站（`flux-in-v4` / `flux-in-v6`）及默认缓存路径，通过密封的匿名内存描述符（`memfd_create`，`-c /proc/self/fd/3`）直接交给 `sing-box check` 与 `sing-box run`，**全程不把含节点密钥的生效配置写入磁盘**。运行中的 daemon 只读取 `config/`；持久化引擎缓存在 `cache/`（`sing-box.db` 与 rule-set 缓存），锁、控制 socket、日志（`run/fluxd.log`、`run/service.log`）与默认诊断包在 `run/`，两者均跨重启保留；不要删除运行中 daemon 的锁和 socket。
+| 路径 | 说明 |
+| --- | --- |
+| `config/flux.toml` | 分流策略配置（应用、网段、Wi-Fi、网络类型、日志级别） |
+| `config/sing-box.json` | 完整的 `sing-box` JSONC 配置（不含 `inbounds`） |
+| `cache/` | `sing-box` 持久化缓存（默认 `sing-box.db` 与规则集缓存） |
+| `run/` | 运行时锁文件、控制套接字、日志（`fluxd.log`、`service.log`）与诊断包 |
 
-### 2. 在管理器里打开它
+模块自身目录 `/data/adb/modules/flux-rs/` 内附带两份参考文件：
 
-**开关就是你 root 管理器里那个模块开关**，Flux 不另做一个。管理器拨动开关时会写一个文件，Flux 直接盯着它，所以**关掉当场生效，不用重启**。管理器原本"下次启动不加载"的意思照旧成立，只是现在它同时也立刻停。
+- `etc/sing-box.example.json`：可直接复制修改的示例配置。
+- `etc/update-subscription.sh`：可选的独立订阅拉取脚本（需手动运行）。
 
-因此没有额外的 Action 按钮要点。命令行 `fluxd enable` / `fluxd disable` 改的是同一个文件，不会出现命令行和管理器界面各说各话。
+### 2.1 分流策略（`flux.toml`）
 
-> 刷入模块后重启一次，让 `fluxd` 启动并开始监听配置目录；之后改配置或拨动开关均当场生效，无需再重启。
+`flux.toml` 包含五张扁平表，完整默认模板如下（支持未知键严格校验，保存后自动热重载）：
 
-首次启动会先校验设备能力（隔离网络命名空间探针与 `sing-box` 动态 ELF 页对齐检查），再读取 `config/sing-box.json`、注入两个 TProxy 入站并交给 `sing-box check` 校验。如果设备不兼容或尚未放置 `sing-box.json`，Flux 停在 `Inactive` 并**保持直连**；一旦具备能力且 `sing-box.json` 有效（包括之后每次重启），Flux 会**先武装策略与地板，再启动引擎**，其间及之后任何引擎崩溃或热更新错误都会保持选中的应用断网而不直连。
+```toml
+[apps]
+# whitelist：仅代理列表中的应用；blacklist：除列表外全部代理
+# 裸包名匹配全部活跃用户；"用户ID:包名" 仅匹配指定用户（如 "10:com.example.app"）
+# 支持 "@文件名" 引用 config/ 下的同名文本文件（每行一项，"#" 开头为注释）
+mode = "blacklist"
+list = [
+  # 公共 Wi-Fi 登录页卡住时，可取消以下两行注释：
+  # "com.google.android.captiveportallogin",
+  # "com.android.captiveportallogin",
+]
 
-## 看它有没有在工作
+[cidr]
+# blacklist：列表内网段直连；whitelist：仅代理列表内网段
+# 须使用规范 CIDR，支持 "@文件名"
+mode = "blacklist"
+list = ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "fc00::/7"]
 
-不用开终端：管理器里这个模块的描述保留两行布局（`module.prop` 内以 `\n` 转义分隔，KernelSU / APatch 经 `java_properties` 渲染为两行）与统一英文状态语法 `<emoji> [<STATE>] <traffic> · <detail>`（第一槽固定显示 `proxied` / `held` / `direct`）：
+[ssid]
+# 精确匹配 Wi-Fi 名称，支持 "@文件名"；非 Wi-Fi 时忽略
+# blacklist：连入列表中的 Wi-Fi 时暂停；whitelist：仅在列表中的 Wi-Fi 运行
+mode = "blacklist"
+list = []
 
+[network]
+# 按当前默认网络类型开关（省略则均为 true）
+wifi = true
+cellular = true
+
+[log]
+# 可选：off | error | warn | info | debug（单文件 4 MiB 自动轮转，保留 1 份）
+level = "info"
 ```
+
+使用要点：
+
+- **多用户**：自动覆盖主用户、工作资料、私密空间与双开。黑名单中出现未安装的包名只会发出告警；白名单中仅当非空列表未匹配到任何已安装应用时才报错。
+- **局域网与 DNS**：默认四段私有地址让选中应用可直接访问局域网（投屏、打印机、路由器后台），也允许局域网设备回连；删除它们后，局域网流量会交给 `sing-box.json` 处理。无论 `[cidr]` 如何设置，选中应用的明文 DNS 查询（端口 53）都会交给 `sing-box`。
+- **配置文件缺失**：删除 `flux.toml` 会被视为配置错误，不会扩大接管范围。
+- **网络类型**：`[network]` 仅支持 `wifi` 与 `cellular`。
+
+### 2.2 代理引擎（`sing-box.json`）
+
+Flux-rs 不改写你的 `sing-box.json`，也不在磁盘保存含节点密钥的生成文件。启动时会在内存中自动注入双栈透明代理入站（`flux-in-v4`、`flux-in-v6`）和默认缓存路径，因此你的配置只需满足：
+
+- 合法的 `sing-box` JSONC 对象；
+- 不声明 `inbounds`（也不使用保留标签 `flux-in-v4` / `flux-in-v6`）；
+- 包含非空的 `outbounds`。
+
+常见准备方式：
+
+**方式一：从示例复制编辑（推荐）**
+
+```sh
+cp /data/adb/modules/flux-rs/etc/sing-box.example.json /data/adb/flux-rs/config/sing-box.json
+chmod 600 /data/adb/flux-rs/config/sing-box.json
+```
+
+将示例中的占位节点（`192.0.2.1:1080`）替换为你的真实节点，或直接粘贴由 `sub-store` 等工具导出的 `sing-box` 配置并删除 `inbounds`。
+
+**方式二：手动运行可选订阅脚本**
+
+如果订阅源直接提供 `sing-box` JSON，可在终端（需 `curl`，可选 `jq`）手动执行：
+
+```sh
+sh /data/adb/modules/flux-rs/etc/update-subscription.sh "https://provider.example.invalid/sing-box.json"
+```
+
+脚本会限制单次下载不超过 8 MiB，存在 `jq` 时自动移除顶层 `inbounds`，通过 `sing-box check` 校验后备份旧文件为 `sing-box.json.bak` 并原子替换（传入 `--reload` 可主动触发重载）。
+
+## 3. 启停与状态查看
+
+### 开关
+
+直接使用 Magisk、KernelSU 或 APatch 自带的模块开关启停，保存配置与切换开关均即时生效，无需重启。命令行 `fluxd enable` / `fluxd disable` 操作的是同一个开关。
+
+### 管理器状态行
+
+管理器中的模块描述会实时显示当前状态，格式为：
+
+```text
 Seamlessly redirect your network Flux.
 🥰 [RUNNING] proxied · blacklist (all apps)
 ```
 
-出问题时它会用可读原因说明情况，例如武装后引擎异常退出显示 `🤯 [ERROR] held · engine exited (apps offline)`，冷启动尚未放置 `sing-box.json` 显示 `🥱 [IDLE] direct · <未配置提示>`（`last_error: null`），飞行模式无上行显示 `🥱 [IDLE] held · no active uplink`，`[ssid]` 或 `[network]` 暂停显示 `😴 [PAUSED] direct · Wi-Fi excluded`（白名单未命中为 `Wi-Fi not in whitelist`），模块停用显示 `😴 [DISABLED] direct · module disabled`，守护进程显式停止显示 `😴 [STOPPED] direct · daemon stopped`。结尾的 `(apps offline)` 只在选中的应用确实被留住（`traffic == held`）时出现；没有它，说明当前未接管任何应用。
+常见状态说明：
 
-`RUNNING` 表示本地接管已就绪，不证明节点或互联网可达。配置更新被拒绝时，正在运行的旧代可继续显示 `RUNNING` 并附上 ` · reload failed: <reason>`（或有告警时附上 ` · N warning(s)`）。
+| 状态 | 含义 |
+| --- | --- |
+| `🥰 [RUNNING] proxied · ...` | 代理已就绪并接管选中应用（仅表示本地路径就绪，不代表远端节点一定连通） |
+| `🥱 [IDLE] direct · ...` | 未放置 `sing-box.json` 或尚未接管任何应用，当前保持直连 |
+| `🥱 [IDLE] held · no active uplink` | 当前无可用上行网络（如飞行模式），选中应用保持隔离 |
+| `😴 [PAUSED] direct · ...` | 被 `[ssid]` 或 `[network]` 规则暂停，当前保持直连 |
+| `😴 [DISABLED] direct · module disabled` | 模块开关已关闭 |
+| `😴 [STOPPED] direct · daemon stopped` | 守护进程已手动停止 |
+| `🤯 [ERROR] held · ... (apps offline)` | 发生异常，选中应用处于隔离状态；按提示修复配置或关闭开关即可 |
 
-要更细的就跑 `fluxd status`。第二行 `traffic` 直接回答选中的应用现在是走代理（`proxied`）、被留住（`held`）还是直连（`direct`）；下面按地址族列出当前被代理的上行网络，以及某一类网络为什么没被代理——完整示例与怎么读见 [`introduction.md`](introduction.md#状态会直接列出覆盖面)。
+热更新被拒绝时，旧配置会继续运行，并在状态行末尾附带 `reload failed: <原因>`；存在非致命提示时会附带 `N warning(s)`。
 
-需要诊断配置和设备能力时运行 `fluxd check`（纯只读、不联网）。如需查看注入入站并补全缓存路径后的完整生效配置，可运行 `fluxd check --dump`（诊断写入 stderr，完整 JSON 输出到 stdout 且含节点凭据，磁盘不留文件）。启用前无需先跑 `check`，启动过程会验证完整配置。
+### 常用命令
 
-## 出问题怎么自救
+以下命令需在 root 终端执行：
 
-**选中的应用上不了网，先看管理器里那行状态。** 写着 `ERROR] held · … (apps offline)`，就是代理用不了、Flux 按你的配置把它们留住了：修好它说的那一项，或者走下面第 1 条。
-
-三条路从轻到重，**任何一条都不需要电脑**：
-
-1. **在管理器里关掉这个模块。** 当场生效，不用重启：正在被代理的连接被重置（应用会立刻重连，走原路），Flux 的规则、路由和程序全部从内核里撤走，引擎停止。关掉之后内核里没有任何 Flux 的东西，所有应用直连。等价命令是 `fluxd disable`。
-2. **卸载模块。** 脚本先移除 `/data/adb/service.d/flux-rs.sh` 并同步尽力执行 `fluxd stop`——和上一条撤得一样干净——随后删除 `/data/adb/flux-rs` 状态根（避免管理器删掉模块目录后在磁盘上残留含凭据的配置），然后按管理器要求重启。
-3. **管理器安全模式 / 关闭全部模块。** 这条**必定恢复**，是最终保证。你应该在装之前就知道它存在。
-
-第 1 条现在只需拨一下管理器里的开关——这是把开关合并进管理器那个文件之后最直接的收益：手机上没有终端也能立刻停用。
-
-**daemon 被强杀时，选中的应用断网，而不是直连。** 代理路径挂在一个只在 daemon 活着时存在的设备上；进程一死，内核自己把它收走，留下的规则和"此路不通"的路由继续拦着选中的应用，没选中的应用不受影响。监督进程一秒后就会把 daemon 拉起来，它启动后做的第一件事是服从开关：开着就恢复代理，关着就把留下的东西清干净。
-
-如果连监督进程也没了（两个进程都被杀），管理器里的开关就没有人响应。这时在 root 终端里运行 `fluxd disable` 或 `fluxd stop`：发现没有 daemon 可问，它们会自己把留下的规则和路由清掉；重启手机同样会清掉。Flux 只碰带自己标记的对象，从不 flush 系统的规则或路由。
-
-## 代理本身怎么配
-
-Flux 只负责"挑出哪些应用的流量"。挑出来之后怎么走——用哪个服务器、按什么规则——由 [sing-box](https://github.com/SagerNet/sing-box) 负责，Flux 以**零 Go 源码补丁**的方式从官方源码裁剪编译并做 16 KiB 页对齐。
-
-### 准备 `config/sing-box.json`（可选外部订阅脚本）
-
-Flux **不**内置订阅拉取、URI 转换或模板空组填充。请将一份完整的 `sing-box` JSONC 配置（**不要写 `inbounds`**，`outbounds` 非空）放到 `/data/adb/flux-rs/config/sing-box.json`。两种常见做法：
-
-1. **手工编辑 / 外部生成（推荐）：** 复制模块附带的 `sing-box 1.14` 零弃用示例，把示例占位节点（`192.0.2.1:1080`）换成你的真实节点（或直接放入 `sub-store` 等工具导出的配置并删去 `inbounds`）：
-
-   ```sh
-   cp /data/adb/modules/flux-rs/etc/sing-box.example.json /data/adb/flux-rs/config/sing-box.json
-   chmod 600 /data/adb/flux-rs/config/sing-box.json
-   ```
-
-2. **可选的独立参考脚本：** 若服务商或 `sub-store` 直接提供 `sing-box` JSON 订阅链接，可按需复制并运行 `/data/adb/modules/flux-rs/etc/update-subscription.sh`（**不由 `fluxd` 运行或调度**；需 `curl` 与可选 `jq`，支持在 Termux 或桌面端使用）：
-
-   ```sh
-   sh /data/adb/modules/flux-rs/etc/update-subscription.sh "https://provider.example.invalid/sing-box.json"
-   ```
-
-   脚本在私有临时文件（`umask 077`）中下载并拒绝超过 8 MiB 的响应，若存在 `jq` 则自动移除顶层 `inbounds`，调用 `/data/adb/modules/flux-rs/bin/sing-box check -c` 校验通过后备份旧文件为 `sing-box.json.bak` 并原子替换 `config/sing-box.json`（`fluxd` 会通过 `inotify` 自动热重载，或传入 `--reload` 主动触发）。
-
-### 常用选择与可选进阶表（全部在 `flux.toml` 内）
-
-三个选择维度——`[apps]`、`[cidr]`、`[ssid]`——都采用 `mode` + `list` 写法（均支持 `@文件`）。`[apps]` 默认采用**跨全部活跃 Android 用户**（主用户 `0`、工作资料、私密空间、双开应用）的范围减法黑名单，出厂 `list = []`，并在注释中附上 Android 两个认证门户包（`com.google.android.captiveportallogin` 与 `com.android.captiveportallogin`）及说明供需要登录公共门户 Wi-Fi 的用户取消注释：
-
-- 写裸包名（如 `"com.example.bank"`）匹配全部活跃用户；写 `"10:com.example.bank"` 仅匹配指定用户 `10`。
-- 黑名单里写了未安装的包名只会发出 `app_not_installed:<包名>` 警告，不会阻断启动；白名单里只有当非空清单解析出 0 个已安装 UID 时才报错。
-
-需要只选少量应用时，显式填写白名单：
-
-```toml
-[apps]
-mode = "whitelist"
-list = ["com.example.browser"]   # 或 "0:com.example.browser" 仅限主用户
+```sh
+FLUXD=/data/adb/modules/flux-rs/bin/fluxd
 ```
 
-缺失 `flux.toml` 是配置错误；删除文件不会让默认黑名单扩大接管。
+| 命令 | 说明 |
+| --- | --- |
+| `$FLUXD status` | 查看详细状态（`traffic`、当前上行网络、计数与最近错误）；加 `--json` 输出 JSON |
+| `$FLUXD check` | 只读校验配置与设备能力（不联网） |
+| `$FLUXD check --dump` | 在 `stdout` 输出注入入站后的完整生效 JSON（含节点凭据，不落盘） |
+| `$FLUXD reload` | 手动重载配置（通常保存文件后会自动触发） |
+| `$FLUXD enable` / `disable` | 打开或关闭模块开关 |
+| `$FLUXD stop` | 停止守护进程并清理模块规则 |
+| `$FLUXD bugreport` | 生成默认脱敏的诊断 ZIP（不含原始配置；加 `--with-logcat` 附带系统日志） |
+| `$FLUXD ui-url` / `open-ui` | 输出或通过外部浏览器打开 Clash 面板地址 |
 
-`[network]` 决定代理哪一类网络，只有两个布尔，不写网卡名：
+## 4. 控制面板（Clash UI）
 
-```toml
-[network]
-wifi = true        # 默认网络是 Wi-Fi 时代理
-cellular = true    # 默认网络是蜂窝时代理
-```
+如需使用图形化控制面板，在 `sing-box.json` 的 `experimental` 中启用 `clash_api` 与 `external_ui`（建议监听回环地址 `127.0.0.1` 并设置非空 `secret`）。
 
-整张表可以省略，省略即上面的默认值。写入 `hotspot` 或网卡名会被解析拒绝（热点因 Android IPv6 tether offload 的永久边界不在范围内）。判断依据是**当前默认网络**的类别：比如 `cellular = false` 时，手机走蜂窝的这段时间里选中的应用直连，`status` 会写明原因；连回 Wi-Fi 后自动恢复代理。它和 `[ssid]` 是两件事——`[ssid]` 是在指定名字的 Wi-Fi 上整体暂停。
+在管理器中点击模块的 WebUI 入口，会打开只读状态页；引擎运行且配置了面板时，点击 `Open Clash UI` 即可在外部浏览器中打开控制面板。
 
-`[cidr]` 出厂时列着四个私有地址段：
+## 5. 校园网、认证门户与 DNS
 
-```toml
-[cidr]
-mode = "blacklist"
-list = ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "fc00::/7"]
-```
+需要网页登录的公共 Wi-Fi（校园网、酒店、机场）在认证完成前无法连通代理。遇到登录页打不开时，可选以下任一做法：
 
-意思是选中的应用访问局域网不经过代理，局域网里的设备也连得进这些应用。这四行是配置，不是内建规则：删掉它们，局域网地址就和别的地址一样进代理，由 `sing-box.json` 里的规则决定去向（示例配置的规则是直连）。代价是两条——局域网设备连不进选中的应用；代理用不了时局域网同样不通——`fluxd check` 会在配置没有对应规则时提醒你。
+- **临时关闭开关**：登录完成后再打开，最适合一次性网络。
+- **放行认证应用**：取消 `flux.toml` 中 `captiveportallogin` 两行注释（或补充你的 ROM 所用认证应用包名）。
+- **按 Wi-Fi 暂停**：将该 Wi-Fi 名称加入 `flux.toml` 的 `[ssid]` 黑名单。
 
-不管名单怎么写，选中应用的 DNS 查询（53 端口）总是进代理：名单决定"流量去哪"，不决定"名字问谁"。
+系统设置中的「私人 DNS」（DoT）归属系统解析服务，由 Android 原生处理，不受 Flux-rs 接管。若在校园网遇到复杂 DNS 或规则集问题，请参阅 [校园网排查与配置适配](network-policy.md)。
 
-`[cidr]` 清单可以很大：每一条都是内核路由表里的一条路由，查找不随条目数变慢。上万条的直连名单（例如按国家划分的地址表）可以直接放进 `@文件`。
+## 6. 升级与故障恢复
 
-以下 `[log]` 表可直接写在 `flux.toml` 末尾（省略项使用内置默认值）：
+### 升级
 
-```toml
-[log]
-level = "info"     # off | error | warn | info | debug（轮转固定 4 MiB / 保留 1 份；off 不创建或写入 run/fluxd.log）
-```
+在管理器中直接刷入新版本 ZIP 即可。安装器会保留原有的开关状态、`flux.toml` 与 `sing-box.json`，按提示重启一次完成升级。
 
-日志在实际写入时按 4 MiB 阈值自动轮转并保留 1 份历史文件，`level = "off"` 时不落盘任何日志。
+### 故障恢复
 
-DNS、路由、TLS、出站和引擎日志直接使用 `sing-box.json` 的原生字段；不在 `flux.toml` 里重复包装。
+若选中应用无法联网，先查看管理器中的状态行提示。三种恢复方式从轻到重，均无需电脑：
 
-### 升级与运行文件
+1. **关闭模块开关**：当场移除全部规则与路由、停止引擎并重置旧连接，所有应用立即恢复直连（等价于 `fluxd disable`）。
+2. **卸载模块**：移除启动器、停止服务并删除 `/data/adb/flux-rs/`，随后按管理器提示重启。
+3. **管理器安全模式 / 禁用全部模块**：兜底恢复方式。
 
-安装器先停止运行中的旧守护进程并清理内核标记对象（提示重启后新守护进程生效），确保 `config/`、`run/`、`cache/` 目录存在，仅在缺失时写入默认 `flux.toml`（**不**预写 `sing-box.json`，从不覆盖或改写用户已有文件），并直接校验现有 `flux.toml`。保存 `sing-box.json` 修改后（或运行 `fluxd reload`），若注入后的生效结果与当前代相同则不重启引擎，候选检查不通过则保留当前代。
-
-模块 ID 为 `flux-rs`（显示名 `Flux-rs`，`module.prop` 内置 `updateJson`），命令位于 `/data/adb/modules/flux-rs/bin/fluxd`。许可证文件、`etc/sing-box.example.json` 与 `etc/update-subscription.sh` 在安装时一并释放至模块目录；运行日志是 `run/fluxd.log`，监督进程事件日志是 `run/service.log`（启动时超过 64 KiB 自动截断，并经脱敏纳入 `fluxd bugreport`），默认引擎缓存是 `cache/sing-box.db`。`sing-box.json` 里显式指定的非空缓存路径及其它相对路径保持原有含义。
-
-要用外部控制面板，就在 `sing-box.json` 里启用 `clash_api`（含 `external_ui`）。建议控制器监听回环且 secret 非空；Flux 会对不符合这两项的配置给出告警。管理器里的 WebUI 按钮打开 `webroot/index.html`，页面始终驻留管理器原域渲染只读的实时运行状态卡片（含 `Refresh`），并在引擎运行且配置了 `clash_api` + `external_ui` 时显示 `Open Clash UI` 按钮，调用 `fluxd open-ui` 拉起系统外部浏览器打开面板（命令行也可用 `fluxd ui-url` 输出编码后的面板链接；特权 WebView 绝不跳转明文 `http://`，也不读取生效配置或 `clash_api.secret`，secret 同样绝不进入 `status --json` 或 `bugreport`）。
-
-开启后在校园网无法联网，或希望借鉴 Clash-Config 的 DNS、分流策略时，见 [`校园网排查与参考配置适配`](network-policy.md)。
-
-哪些能力现在还没有、为什么被否决以及下一步治理路线，见 [`../decisions.md`](../decisions.md) 与 [`../roadmap.md`](../roadmap.md)。
+若守护进程与监督进程同时被强杀，可在 root 终端运行 `fluxd disable` 或 `fluxd stop` 直接清理残留规则，或重启手机。

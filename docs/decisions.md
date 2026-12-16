@@ -9,14 +9,14 @@
 - **7 级 `FR_ACT_GOTO` 规则分发器（`8990..=8996`）**：按活跃 Android 用户范围减法在 `8990` 生成 `R` 条 `uidrange -> goto 8992` 入口规则；未选应用命中 `8991 -> goto 8996` 一步跳过 4 条协议/端口规则，每族合计 `R + 6` 条规则（`R = 1024` 时较 `4R` 平铺缩减 `4×`）。
 - **加权双色 ORTC 路由表（`20260` 流量 / `20261` DNS）**：
   - 按 `w(Direct) = 1, w(Proxied) = 2` 计算最小 FIB 覆盖，`::/128 + ::1/128 -> ::/127` 保留聚合，空 UID 或被 `[network]` 排除族发 `0` 条路由。
-  - 表内由 `throw`、`RTN_LOCAL dev flux0 src <uplink>`（`metric 1`）与 `RTN_UNREACHABLE` 持闭地板（`metric 2`）构成。
+  - 表内由 `throw`、`RTN_LOCAL dev flux0 src <uplink>`（`metric 1`）与 `RTN_UNREACHABLE` fail-closed 地板（`metric 2`）构成。
 - **单段 `sk_lookup` Loopback 转向**：数据包经 `lo` 原样本机交付至运行期生成的版本无关 `107` 槽 / `16 B` 栈 `sk_lookup` BPF 程序（`flux_steer`），转向零补丁裁剪官方 `sing-box` 的 4 个透明监听 socket（规范见 [`spec/dataplane.md`](spec/dataplane.md)）。
 - **零侵入边界**：`fluxd` 零 C/TLS 依赖、零 `.ko` 内核模块、零 netfilter/TC 钩子、零 VPN 槽位占用、零未选应用每包触碰。
 
-### 1.2 生效期严格持闭与冷启动门控
+### 1.2 生效期严格 fail-closed 与冷启动门控
 
 - **冷启动能力与未配置门控**：硬件或 SELinux 不兼容、或冷启动未放置 `config/sing-box.json`（`!armed` 且缺失时为干净的 `Inactive` / `direct`、`last_error: null`）时保持直连，避免首装锁死设备。
-- **武装后全程持闭**：一旦具备内核能力且 `config/sing-box.json` 有效（含已配置设备的重启），先装入策略路由与 `RTN_UNREACHABLE` 地板再启引擎；此后全程持闭（包括运行期删掉或改坏 `sing-box.json`），直至模块开关关闭、`fluxd stop` 或 `[ssid]` 条件暂停。
+- **武装后全程 fail-closed**：一旦具备内核能力且 `config/sing-box.json` 有效（含已配置设备的重启），先装入策略路由与 `RTN_UNREACHABLE` 地板再启引擎；此后全程 fail-closed（包括运行期删掉或改坏 `sing-box.json`），直至模块开关关闭、`fluxd stop` 或 `[ssid]` 条件暂停。
 - **无守护进程兜底清场**：守护进程未运行时，`fluxd stop` 与 `fluxd disable` 直接按 `RTPROT_FLUX`（`202`）标记扫清内核残留规则与路由（规范见 [`spec/control.md`](spec/control.md)、[`spec/failures.md`](spec/failures.md)）。
 
 ### 1.3 配置、密封 `memfd` 交付与多用户隔离

@@ -2,7 +2,7 @@
 
 > 版本唯一真相源为根目录 [`Cargo.toml`](../Cargo.toml) 的 `[workspace.package].version`（模块 `version`、`versionCode` 与产物名均由其派生）。唯一数据面为 **B1+ 加固路由准入**（`FR_ACT_GOTO` `8990..=8996` → 双色 ORTC 表 `20260`/`20261` → `flux0` 锚 → `sk_lookup` → 零补丁裁剪 `sing-box`）。
 >
-> **已实现并已验证基线**：纯软件合同（[`spec/`](spec/)）已全部闭环——5 表 `flux.toml` + `sing-box.json`、密封 `memfd` 零落盘交付、生效期持闭与冷启动引导门控、多用户 UID 范围减法、无 Binder Private DNS / `VpnService` 诊断、零补丁裁剪 16 KiB `sing-box` 可复现打包、SM-S9180 真机回归与托管 CI 全绿。历轮决策与实测档案见 [`decisions.md`](decisions.md)。
+> **已实现并已验证基线**：纯软件合同（[`spec/`](spec/)）已全部闭环——5 表 `flux.toml` + `sing-box.json`、密封 `memfd` 零落盘交付、生效期 fail-closed 与冷启动引导门控、多用户 UID 范围减法、无 Binder Private DNS / `VpnService` 诊断、零补丁裁剪 16 KiB `sing-box` 可复现打包、SM-S9180 真机回归与托管 CI 全绿。历轮决策与实测档案见 [`decisions.md`](decisions.md)。
 
 ## 1. 正式 `1.0.0` 发布前剩余硬件与实网门禁
 
@@ -11,7 +11,7 @@
 | **Stock GKI 内核真机** | **待验证**（五代 Stock GKI `5.15–6.18` defconfig 已核对全线满足；现行真机实测均来自 SM-S9180 第三方 `5.15` 构建） | 在至少一台原生 Stock GKI 设备上跑通 `tools/device/device-suites.sh`（`DEVICE_SUITES_OK`，验收矩阵见 [`spec/contract.md`](spec/contract.md)） |
 | **三管理器真机 smoke** | **部分已验证**（KernelSU 已实测闭合；Magisk 与 APatch **待验证**） | 在 Magisk 与 APatch 真机环境各完成一次安装、启停、`bpf(2)` 与跨进程 `pidfd_getfd` 实测 |
 | **纯私网 v4 DNS 与 CLAT464 实网** | **部分已验证**（纯私网 v4 Wi-Fi DNS 与双栈 5G 切换已在 SM-S9180 实测闭合；CLAT 已由宿主单测覆盖，纯 IPv6 + CLAT464 实网**待验证**） | 在纯 IPv6 + CLAT464（`v4-rmnet*`）蜂窝网络下完成一次实网回归 |
-| **候选冻结与签名发布** | **待执行** | 所有者审核通过后将 [`Cargo.toml`](../Cargo.toml) 提升至正式版，执行 `cargo xtask freeze`（锁定 `sing-box` `source_sha256`、`go-version`、NDK、GitHub Actions commit SHA 与 `Cargo.lock`），通过两次干净可复现打包并推送签名 `v1.0.0` Git tag（见 [`spec/engine.md`](spec/engine.md)） |
+| **候选冻结与签名发布** | **待执行** | 审核通过后将 [`Cargo.toml`](../Cargo.toml) 提升至正式版，执行 `cargo xtask freeze`（锁定 `sing-box` `source_sha256`、`go-version`、NDK、GitHub Actions commit SHA 与 `Cargo.lock`），通过两次干净可复现打包并推送签名 `v1.0.0` Git tag（见 [`spec/engine.md`](spec/engine.md)） |
 
 ## 2. 外部重评触发器
 

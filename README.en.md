@@ -4,39 +4,39 @@
 
 Seamlessly redirect your network Flux.
 
-Flux-rs is a transparent per-app proxy module for rooted Android. You choose which apps use the proxy while all other apps, the system VPN, and LAN traffic keep Android's native routing. Turning the switch off removes all rules added by the module.
+Flux-rs is a transparent per-app proxy module for rooted Android. Traffic splitting happens inside the Linux kernel: selected apps and their plaintext DNS go through policy routing to a bundled [sing-box](https://github.com/SagerNet/sing-box), while unselected apps and direct prefixes stay on Android's native network with the system VPN slot left free.
+
+Once active, selected apps always follow your configuration. During an engine restart or unexpected exit, kernel routes keep them isolated until recovery; turning the switch off removes every rule on the spot.
 
 ## Features
 
-- **Per-App Routing**: Supports whitelist and blacklist modes across active users (primary, Work Profile, Private Space, Dual Apps), covering plaintext DNS queries (port 53) for selected apps.
-- **Fail-Closed**: While active, traffic from selected apps goes through your configured proxy; during engine restarts or config errors, connections remain isolated and the module description shows the current state.
-- **Address Transparency**: Preserves original source and destination addresses and ports, coexisting with Android's VPN slot and LAN traffic.
-- **Separate Configs**: Configure policy in `flux.toml` by app, CIDR, Wi-Fi SSID, and network type; manage proxy routing and outbounds directly in `sing-box.json`, optionally using external subscription tools or the bundled `update-subscription.sh`.
-- **Manager Integration**: Uses the built-in module switch in Magisk, KernelSU, or APatch, applying saved config changes immediately; includes a read-only status page and opens external Clash dashboards in the browser when `clash_api` is enabled.
+- **Per-App Proxy**: Whitelist and blacklist modes across active users (primary, Work Profile, Private Space, Dual Apps), including plaintext DNS queries (port 53) for selected apps.
+- **True Direct & VPN Coexistence**: Unselected apps, listed prefixes, and default private LAN ranges go straight through Android's native network, coexisting with corporate VPNs.
+- **Fail-Closed Isolation**: While active, selected apps stay isolated across engine restarts, config errors, or daemon exits, with live status shown in the root manager's module description.
+- **Two Clean Configs**: `flux.toml` controls apps, CIDR ranges, Wi-Fi SSIDs, and network type (Wi-Fi / cellular); `sing-box.json` holds your own `sing-box` routing and outbounds, paired with external subscription tools or the bundled `update-subscription.sh`.
+- **Native Manager Integration**: Toggle directly with Magisk, KernelSU, or APatch's built-in module switch; includes a read-only status page and opens external Clash dashboards in the browser when `clash_api` is enabled.
 
-## Technology
+## How It Works
 
-- `fluxd` is written in Rust and uses Linux policy routing with `sk_lookup` eBPF to direct selected apps' connections to transparent proxy listeners.
-- The proxy engine is a trimmed build of official [sing-box](https://github.com/SagerNet/sing-box) source with zero patches.
-- Transparent inbounds are injected in memory at startup and delivered to the engine via `memfd`.
-- Network and config changes are handled through `rtnetlink`, `nl80211`, `inotify`, and `pidfd`, resetting existing connections when capture is withdrawn.
+- **Kernel-Level Splitting**: Splitting happens at route-lookup time directly in kernel routing tables (`[cidr]` lists are compressed with ORTC), with zero per-packet overhead for established flows. Selected traffic is handed to `sing-box` transparent listeners via `sk_lookup` eBPF with original addresses and ports intact.
+- **Kernel-Owned Isolation & Cleanup**: Capture routes attach to an ephemeral `flux0` device that lives only while `fluxd` runs, layered over an `unreachable` floor route. Even if `fluxd` is killed, the kernel immediately reclaims `flux0` and drops selected apps onto the floor while unselected apps stay online. Every rule and route carries Flux's own tag so teardown removes only its own objects.
+- **In-Memory Config & Smooth Reload**: Transparent inbounds are injected in memory at startup and passed to `sing-box` through a read-only `memfd`, leaving credentials solely in your original config file. Routes stay in place across reloads and restarts; once new listeners are verified, `SOCKMAP` swaps atomically, and leaving connections are reset on withdrawal.
+- **Lean & Event-Driven**: The `fluxd` daemon is written in Rust, calls stock Linux kernel interfaces directly, and wakes only on kernel events. The bundled `sing-box` is compiled from unmodified official source with only the tags needed for transparent proxying.
 
 ## Requirements
 
-- Root manager: Magisk, KernelSU, or APatch
-- Architecture: `arm64-v8a` (`aarch64`)
-- Kernel: Linux 5.15+
-- Page size: 4 KiB and 16 KiB
+- Magisk, KernelSU, or APatch
+- `arm64-v8a` (`aarch64`)
+- Linux 5.15+
 
-## Quick Start
+## Usage
 
-1. Download `flux-rs-v<version>-arm64.zip` from [Releases](https://github.com/Chth1z/Flux-rs/releases) and flash it in your root manager.
-2. Reboot once.
-3. Save your `sing-box` configuration (routing and outbounds; inbounds are injected automatically) to `/data/adb/flux-rs/config/sing-box.json`, using `/data/adb/modules/flux-rs/etc/sing-box.example.json` as a starting point if needed.
-4. Enable the module switch in your root manager and edit `/data/adb/flux-rs/config/flux.toml` as needed.
+1. Download `flux-rs-v<version>-arm64.zip` from [Releases](https://github.com/Chth1z/Flux-rs/releases), flash it in your root manager, and reboot once (stays idle and direct until a config is placed).
+2. Save your `sing-box` configuration (routing and outbounds; inbounds are injected automatically) to `/data/adb/flux-rs/config/sing-box.json`, starting from `/data/adb/modules/flux-rs/etc/sing-box.example.json` if needed.
+3. Enable the module switch in your root manager and adjust `/data/adb/flux-rs/config/flux.toml` as needed.
 
-See the [User Guide](docs/guide/how-to.md) (Chinese) for detailed configuration and troubleshooting.
+**Both module toggles and saved config edits take effect immediately.** See the [User Guide](docs/guide/how-to.md) (Chinese) for full examples and troubleshooting.
 
 ## License
 
-Flux-rs is licensed under [GPL-3.0-only](LICENSE). The bundled `sing-box` binary is built with zero patches from official `GPL-3.0-or-later` source; see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+Flux-rs is licensed under [GPL-3.0-only](LICENSE). The bundled `sing-box` is built with zero patches from official `GPL-3.0-or-later` source; see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).

@@ -1,6 +1,6 @@
-# 从零搭一台能跑全部门禁的开发机
+# 开发环境与门禁
 
-> **投影，how-to。** 写给下一个接手的人（或下一台机器）：照着做能在一个下午内跑完全部门禁、交叉构建模块包、在真机上做回归。门禁分层见 [`../spec/contract.md`](../spec/contract.md)，三地实证与复核纪律见 [`../engineering.md`](../engineering.md)。与它们冲突时，错的是本文。
+> 开发机搭建指南（非权威说明）：照着做即可跑完全部门禁、交叉构建模块包并在真机上做回归。门禁分层见 [`../spec/contract.md`](../spec/contract.md)，三地实证与复核纪律见 [`../engineering.md`](../engineering.md)；与它们冲突时，以合同和原则为准。
 >
 > 本文描述的是**当前实际在用的**那套配置（Windows 11 + WSL2 Ubuntu），不是唯一可行的配置。纯 Linux 主机把 WSL 那一节直接当本机做即可。
 
@@ -107,7 +107,7 @@ cargo xtask verify-package   # 两次干净交叉构建（fluxd + 16 KiB sing-bo
   bash tools/device/build-android.sh
   ```
 
-  ```
+  ```sh
   adb shell mkdir -p /data/local/tmp/flux-suites
   adb push scratch/device/fluxd scratch/device/plane scratch/device/daemon_device tools/device/device-suites.sh /data/local/tmp/flux-suites/
   adb shell su -c 'sh /data/local/tmp/flux-suites/device-suites.sh'
@@ -120,7 +120,7 @@ cargo xtask verify-package   # 两次干净交叉构建（fluxd + 16 KiB sing-bo
 
 ## `scratch/`
 
-仓库根下的 `scratch/` 被 gitignore：存机场订阅链接、含凭据的设备配置、一次性脚本、交叉构建出的设备二进制。**永远不要 `git add` 它，不要把它的内容引进任何文档。**
+仓库根下的 `scratch/` 被 gitignore：存订阅链接、含凭据的设备配置、一次性脚本、交叉构建出的设备二进制。**永远不要 `git add` 它，不要把它的内容引进任何文档。**
 
 ## 发布
 

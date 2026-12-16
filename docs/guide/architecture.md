@@ -1,6 +1,6 @@
 # 架构
 
-> **投影。** 给实现者的一页定向图：系统为什么长这个样子，而不是怎么操作它。技术合同在 [`../spec/contract.md`](../spec/contract.md)（及其余 `docs/spec/` 规范文件），已否决路线与平台实测锚点在 [`../decisions.md`](../decisions.md)；本文与合同冲突时，错的是本文。
+> 给实现者的架构概览（非权威说明）：说明系统为什么这样设计，而非具体操作步骤。技术合同在 [`../spec/contract.md`](../spec/contract.md)（及其余 `docs/spec/` 规范文件），已否决路线与平台实测锚点在 [`../decisions.md`](../decisions.md)；本文与合同冲突时，以合同为准。
 
 ## 形状
 
@@ -110,9 +110,11 @@ CLI 退出码把三件事拆开（见 [`../spec/interaction.md`](../spec/interac
 
 ## 失败语义
 
-整个系统最重要的一条规则（见 [`../spec/contract.md`](../spec/contract.md) 与 [`../spec/failures.md`](../spec/failures.md)，C15/C17）：**冷启动能力/引导门控直连，武装之后严格持闭——配置送往代理的流要么被代理，要么不出本机。**
+整个系统最重要的一条规则（见 [`../spec/contract.md`](../spec/contract.md) 与 [`../spec/failures.md`](../spec/failures.md)，C15/C17）：**冷启动能力/引导门控直连，武装之后严格 fail-closed——配置送往代理的流要么被代理，要么不出本机。**
 
-冷启动时先过 `ArmGate`：初始 netns、`bin/sing-box` 动态 ELF 页对齐与同余校验（`flux_core::elf`）、有效 `flux.toml` 与多用户 `packages.list`、存在且有效的 `config/sing-box.json`（含通过 `sing-box check`）、以及独立 `unshare(CLONE_NEWNET)` + `fork()` 跨进程 `pidfd_getfd` 能力探针。任一项未满足时保持不写入内核（直连；`sing-box.json` 尚未放置时为干净的未配置 `Inactive`，`last_error: None`），不把不兼容或未配置的手机锁断网；一旦全部满足，Flux **先武装策略与地板，再启动 `sing-box`**，此后除非开关关闭、`stop` 或 `[ssid]` 暂停，否则任何引擎崩溃、热更新失败、删除 `sing-box.json` 或进程被杀都严格持闭。
+冷启动时先过 `ArmGate`：初始 netns、`bin/sing-box` 动态 ELF 页对齐与同余校验（`flux_core::elf`）、有效 `flux.toml` 与多用户 `packages.list`、存在且有效的 `config/sing-box.json`（含通过 `sing-box check`），以及独立 `unshare(CLONE_NEWNET)` + `fork()` 跨进程 `pidfd_getfd` 能力探针。任一项未满足时保持不写入内核（直连；`sing-box.json` 尚未放置时为干净的未配置 `Inactive`，`last_error: None`），不把不兼容或未配置的手机锁断网。
+
+一旦全部满足，Flux **先武装策略与地板，再启动 `sing-box`**。此后除非开关关闭、`stop` 或 `[ssid]` 暂停，否则任何引擎崩溃、热更新失败、删除 `sing-box.json` 或进程被杀都严格 fail-closed。
 
 | 配置对这条流怎么说 | 它的结局 |
 |---|---|

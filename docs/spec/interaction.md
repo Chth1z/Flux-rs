@@ -25,7 +25,7 @@ unreadable  = 视为未启用：禁止武装或保留任何内核策略，`statu
   - `disable` 消失：重读权威配置并执行收敛。
 - `fluxd enable` 与 `fluxd disable` 读写同一文件，命令行与管理器界面始终一致。
 
-“立即禁用”**必须**意味着彻底退场：被代理的活动流被重置，所有带 Flux 协议标与表号的规则和路由（含持闭地板）全部删除，`flux0` 锚设备释放，`sk_lookup` 引导程序解绑，引擎进程终止（见 [`dataplane.md`](dataplane.md)）。禁用态的 Flux 在内核中不留任何对象；清理**必须**仅凭内核回报的 Flux 自有标记精确匹配，**禁止**按固定位置或接口名称误删外部对象（见 [`dataplane.md`](dataplane.md)）。
+“立即禁用”**必须**意味着彻底退场：被代理的活动流被重置，所有带 Flux 协议标与表号的规则和路由（含 fail-closed 地板）全部删除，`flux0` 锚设备释放，`sk_lookup` 引导程序解绑，引擎进程终止（见 [`dataplane.md`](dataplane.md)）。禁用态的 Flux 在内核中不留任何对象；清理**必须**仅凭内核回报的 Flux 自有标记精确匹配，**禁止**按固定位置或接口名称误删外部对象（见 [`dataplane.md`](dataplane.md)）。
 
 模块开关是释放已武装策略下被选应用的唯一用户入口：
 
@@ -104,7 +104,7 @@ description=Seamlessly redirect your network Flux.\n🥰 [RUNNING] proxied · bl
 `/data/adb/flux-rs/` 下不存在 `disable`，且不预建 `backups/`。`config/` 下的一切归用户所有；`cache/` 与 `run/` 归守护进程管理：
 
 - `config/flux.toml`：仅包含 5 张扁平表——`[apps]`、`[cidr]`、`[ssid]`、`[network]`（`wifi`、`cellular`）与 `[log]`（`level`，见 [`control.md`](control.md)）。**无 `[nodes]` 表**；未知键（含已退役的 `[nodes]`、`[interfaces]`、`[capture]` 或 `hotspot`，见 [`contract.md`](contract.md)）及 `[network]` 下的非布尔值**必须**拒绝解析。
-- `config/sing-box.json`：**不含 `inbounds`** 且 `outbounds` 非空的完整用户 `sing-box` JSONC 配置。**新装不预写**：在用户放入前，冷启动保持干净的未配置 `Inactive` / `Direct` 状态（`last_error: null`）；一旦武装生效，删除 `config/sing-box.json` **必须**严格持闭（见 [`failures.md`](failures.md)）。
+- `config/sing-box.json`：**不含 `inbounds`** 且 `outbounds` 非空的完整用户 `sing-box` JSONC 配置。**新装不预写**：在用户放入前，冷启动保持干净的未配置 `Inactive` / `Direct` 状态（`last_error: null`）；一旦武装生效，删除 `config/sing-box.json` **必须**严格 fail-closed（见 [`failures.md`](failures.md)）。
 - 密封匿名 `memfd`（`-c /proc/self/fd/3`）：在内存中向 `config/sing-box.json` 注入 `flux-in-v4` / `flux-in-v6` 与默认缓存路径后生成的生效配置，通过不可变密封 `memfd_create` 描述符（`F_SEAL_WRITE | F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_SEAL`，优先 `MFD_NOEXEC_SEAL`，遇 `EINVAL` 回退）直接传给 `sing-box check` 与 `sing-box run`，校验、激活与回滚全程**禁止**在磁盘落盘（见 [`engine.md`](engine.md)；冷启动仍清理早期版本遗留的 `run/sing-box.<u64>.json`）。
 
 运行中的守护进程**禁止**写入 `config/` 下的任何文件。安装流程仅在 `config/flux.toml` 缺失时种子化默认 `flux.toml`（**禁止**预写 `sing-box.json`，**禁止**覆盖已有用户文件），并直接校验既有 `flux.toml`，不设 TOML 迁移层（见 [`engine.md`](engine.md)）。`flux.toml` 缺失属于配置错误（不同于显式留空的合法文件）；首次武装前 `sing-box.json` 缺失属于正常未配置态而非错误。
@@ -259,7 +259,7 @@ CLI 退出码不等同于 `Response.ok`，三类结果严格区分：
 1. `customize.sh` 确保 `config/`、`run/`、`cache/`（`0700`）存在，安装 `/data/adb/service.d/flux-rs.sh`（`0755`），向 `/data/adb/modules/flux-rs/etc/` 释放 `etc/sing-box.example.json` 与 `etc/update-subscription.sh`（`0644`），并仅在 `config/flux.toml` 缺失时种子化默认配置（**不**预写 `config/sing-box.json`，种子化后移除 `$MODPATH/etc/default-flux.toml`）。
 2. 覆盖升级会先停止旧守护进程直至重启，同时完整保留用户已有的 `disable` 开关与 `config/` 下全部文件。开机时 `/data/adb/service.d/flux-rs.sh` 即使在 `disable` 存在时也会被动拉起 `fluxd`（处于 `Disabled` 并以 `inotify` 监听 `disable`）；启用状态下若 `config/sing-box.json` 尚未放置，能力与引导门控（见 [`failures.md`](failures.md)）保持干净的未配置 `Inactive` / **Direct** 状态（`last_error: null`，`🥱 [IDLE] direct · not configured`）并监听 `config/`。
 3. 刷入模块并完成**唯一一次**重启后，用户将不含 `inbounds` 的完整 `sing-box` JSONC 放入 `/data/adb/flux-rs/config/sing-box.json`（例如复制 `/data/adb/modules/flux-rs/etc/sing-box.example.json` 填入真实节点，或运行可选脚本 `etc/update-subscription.sh`）；`fluxd` 经 `inotify` 自动感知并收敛，无需第二次重启。
-4. 武装前，`fluxd` 先核验内核能力并用 `sing-box check` 校验合成后的生效配置（见 [`engine.md`](engine.md)）。冷启动期间若 `sing-box.json` 缺失、非法或设备内核不兼容，Flux 保持 `Inactive` 且流量维持 **Direct**（缺失时 `last_error: null`，其余填具体错误码）。一旦设备能力与配置校验通过（含此后每次开机重启），Flux **必须**在拉起 `sing-box` **之前**先武装内核策略与持闭地板，并在引擎崩溃、热重载失败、`sing-box.json` 被删及反应堆崩溃期间全程维持持闭，直至开关关闭、`stop` 或命中 `[ssid]` 暂停（见 [`contract.md`](contract.md)）。
+4. 武装前，`fluxd` 先核验内核能力并用 `sing-box check` 校验合成后的生效配置（见 [`engine.md`](engine.md)）。冷启动期间若 `sing-box.json` 缺失、非法或设备内核不兼容，Flux 保持 `Inactive` 且流量维持 **Direct**（缺失时 `last_error: null`，其余填具体错误码）。一旦设备能力与配置校验通过（含此后每次开机重启），Flux **必须**在拉起 `sing-box` **之前**先武装内核策略与 fail-closed 地板，并在引擎崩溃、热重载失败、`sing-box.json` 被删及反应堆崩溃期间全程维持 fail-closed，直至开关关闭、`stop` 或命中 `[ssid]` 暂停（见 [`contract.md`](contract.md)）。
 5. 用户可通过 `fluxd status`、管理器 `module.prop` 状态行或原域 Webroot 卡片确认引擎与各地址族上行状态，并用 `fluxd check`（或 `fluxd check --dump`）执行零网络 I/O 的只读预检。
 
 ```sh

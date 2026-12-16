@@ -36,11 +36,11 @@ Hysteria2 使用 QUIC/UDP；校园网限制 UDP 是一个需要现场比较的�
 
 ## DNS 应在正确的层处理
 
-**不要把 `type: local` 等同于 Android 系统 DNS。** 本次核对的 1.13.19 与 1.14.1 普通 bare CLI 路径读取 `/etc/resolv.conf`；它没有图形客户端提供的 Android DNS bridge，也不从 Android 当前网络的 LinkProperties 取得服务器。具体源码范围见研究记录末尾的 1.14.1 补充。
+**不要把 `type: local` 等同于 Android 系统 DNS。** `sing-box` 命令行版读取 `/etc/resolv.conf`，没有图形客户端提供的 Android DNS bridge，也不会从 Android 当前网络的 `LinkProperties` 读取 DNS 服务器。
 
-**选中应用的 DNS 查询总是进代理，不管解析器在哪。** 很多校园网和家用路由器下发的 DNS 服务器是 `10.x`、`192.168.x` 这样的地址。更早的版本里私有地址永不捕获，发往它们的查询因此直连到校园解析器（2026-10-02 在一个解析器位于私网地址的家用 Wi-Fi 上实测如此：选中应用解析到的是真实地址而不是 fakeip）。现在不是了：选中应用发往 53 端口的查询按端口选中，不看目的地址，也不看 `[cidr]` 名单（见 [`contract.md`](../spec/contract.md) 与 [`dataplane.md`](../spec/dataplane.md)），由 `sing-box.json` 里的 `hijack-dns` 交给 sing-box 的 DNS 模块，fakeip 和域名规则在这类网络上与在蜂窝上表现一致。
+**选中应用的 DNS 查询总是进代理，不管解析器在哪。** 很多校园网和家用路由器下发的 DNS 服务器是 `10.x`、`192.168.x` 这样的私有地址。在 Flux 中，选中应用发往 53 端口的查询按端口选中，不受目的地址和 `[cidr]` 名单影响（见 [`contract.md`](../spec/contract.md) 与 [`dataplane.md`](../spec/dataplane.md)）。
 
-这一机制已在 Linux 6.18 网络命名空间与 SM-S9180（5.15.211，2026-12-16，见 [`../decisions.md`](../decisions.md) 与 `tools/device/results/2026-12-16-sm-s9180-b1plus-c17.txt`）实测验证，涵盖纯私网 v4、无 `fe80::` RDNSS 的路由器经 `dnsproxyd` 返回 FakeIP，以及 `fe80::` 链路本地解析器边界。
+这类查询会由 `sing-box.json` 中的 `hijack-dns` 交给 `sing-box` 的 DNS 模块处理，使 FakeIP 与域名规则在 Wi-Fi 和蜂窝网络下保持一致（链路本地 `fe80::` 与回环解析器除外，详见 [`../decisions.md`](../decisions.md)）。
 
 随之而来的是「开了 Flux 之后解析不到校园域名」现在**会**发生：只有校园解析器认识的名字，代理的 DNS 答不出来，除非你在 `sing-box.json` 里告诉它去问谁（下表第二行）。校园网本身仍未实测。
 
@@ -57,7 +57,7 @@ Hysteria2 使用 QUIC/UDP；校园网限制 UDP 是一个需要现场比较的�
 
 ## Clash-Config 可以怎样应用
 
-[Niklaus88/Clash-Config](https://github.com/Niklaus88/Clash-Config) 已经提供 sing-box 配置。研究时的配置声明需要 1.14.0+；当日最新稳定版是 1.14.1，其中 `http_clients` 和 `route.default_http_client` 已可表达。Flux 每次构建解析官方最新稳定版，兼容性由实际引擎和行为断言验证。
+[Niklaus88/Clash-Config](https://github.com/Niklaus88/Clash-Config) 提供 `sing-box` 1.14+ 语法的配置（包含 `http_clients` 和 `route.default_http_client`）。Flux 随构建使用官方最新稳定版 `sing-box`，可直接参考其中的 DNS 与路由写法。
 
 **可应用的是 DNS 与路由策略；原有 outbound 菜单保持不变。** 具体取舍如下：
 
@@ -79,4 +79,4 @@ Hysteria2 使用 QUIC/UDP；校园网限制 UDP 是一个需要现场比较的�
 
 远端 rule-set 也是启动依赖。若校园环境无法获取它，可以用 sing-box 原生的本地 rule-set 文件；这不需要 Flux 再维护一套规则下载器或备用状态。
 
-本次只做来源核对和适配设计，没有把上游整份配置写入示例配置。完整上游对照研究原件保留在 Git 历史（`git show 8be517c:docs/history/network-reference-research-2026-09-15.md`）。
+*(早期上游对照记录保留在 Git 历史中：`git show 8be517c:docs/history/network-reference-research-2026-09-15.md`。)*

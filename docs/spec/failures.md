@@ -14,7 +14,7 @@
 当 Flux 不处于 `Active` 时，被选应用的流量去向取决于**内核策略是否已挂入生效**（见 [`contract.md`](contract.md)）：
 
 - **首次武装前（能力与未配置引导门控）**：冷启动在证实设备具备完整内核能力、`flux.toml` 与 `packages.list` 合法、`bin/sing-box` 满足宿主内存页对齐且 `config/sing-box.json` 存在并通过 `sing-box check` 之前，**禁止**向内核挂入任何策略，被选应用保持 **Direct**（直连）。
-- **武装生效后（全程持闭）**：一旦上述条件满足（含已放置合法 `config/sing-box.json` 的设备开机重启），Flux **必须**在启动 `sing-box` **之前**先向内核写入规则与 `RTN_UNREACHABLE` 地板；此后任何故障均将被选流量锁定为 **held**（`status.traffic = "held"`，报文不出本机）。表中写明“保留现行策略/代次”的行均维持当时已在位的策略与活跃代次不变。
+- **武装生效后（全程 fail-closed）**：一旦上述条件满足（含已放置合法 `config/sing-box.json` 的设备开机重启），Flux **必须**在启动 `sing-box` **之前**先向内核写入规则与 `RTN_UNREACHABLE` 地板；此后任何故障均将被选流量锁定为 **held**（`status.traffic = "held"`，报文不出本机）。表中写明“保留现行策略/代次”的行均维持当时已在位的策略与活跃代次不变。
 
 | 故障点 | 检测方式 | 处置动作 | 用户可见结果 |
 |---|---|---|---|
@@ -34,7 +34,7 @@
 | 本机地址或链路 Netlink dump 失败或持续被中断 | 同上 | 沿用上一次核实的网络事实（首次读取前视为“无网络”），保留地板与上次已知上行捕获路由，排入一次重试 | `"address_dump:<errno>"` / `"link_dump:<errno>"` |
 | 上行路由查询返回非“无路由”错误 | `RTM_GETROUTE` 返回 errno | 同上 | `"route_query:<errno>"` |
 | 本机地址数量超出自身地址 BPF map 容量 | 更新 map 返回 `E2BIG` | 同上；**禁止在截断的自身地址集上推进网络事实** | `"self_addresses:E2BIG"` |
-| 规则或路由写入被 Netlink 拒绝 | Netlink ACK 返回 errno | 在失败处中止本次对账，使每条流要么命中旧状态要么命中新状态（见 [`control.md`](control.md)）。**唯一例外**：捕获路由写入被拒时记录错误并继续后续写入，确保其下的持闭地板与选择规则生效（见 [`dataplane.md`](dataplane.md)）。排入一次重试 | `"rule_add:<errno>"` / `"rule_del:<errno>"` / `"route_put:<errno>"` / `"route_del:<errno>"` |
+| 规则或路由写入被 Netlink 拒绝 | Netlink ACK 返回 errno | 在失败处中止本次对账，使每条流要么命中旧状态要么命中新状态（见 [`control.md`](control.md)）。**唯一例外**：捕获路由写入被拒时记录错误并继续后续写入，确保其下的 fail-closed 地板与选择规则生效（见 [`dataplane.md`](dataplane.md)）。排入一次重试 | `"rule_add:<errno>"` / `"rule_del:<errno>"` / `"route_put:<errno>"` / `"route_del:<errno>"` |
 | 规范化/范围减法后 UID 区间数超过 `1024` | 解析后区间数超出 `MAX_UID_RANGES` | 拒绝候选并保留现行策略；冷启动保持 **Direct** | `"flux_config_invalid"`（详情含区间数） |
 | 单地址族用户 CIDR 前缀数超过 `65536` | 前缀计数超出上限 | 拒绝候选，**禁止**静默截断条目；冷启动保持 **Direct** | `"flux_config_invalid"`（详情含条目数） |
 | `flux.toml` 不可读或解析失败（含 `[nodes]`、`[interfaces]`、`[capture]`、`hotspot` 等未知键） | 有界读取 errno 或 `FluxConfig::parse_with_list_files` 失败 | 拒绝候选并保留现行策略；冷启动保持 `Inactive`、**Direct**（见 [`control.md`](control.md)） | `"flux_config_unreadable"` / `"flux_config_invalid"`（详情含文件与原因） |
@@ -44,7 +44,7 @@
 | 配置的包解析为 `[10000, 19999]` 之外的系统平台 UID | 选择器合成发现系统 UID | **仅告警并照常应用。** 在 `check` 与 `status` 指明条目与代价（例如代理 `uid 1000` 会在代理断连时破坏 Android 系统网络连通性校验） | 点名该包与 UID 的告警 |
 | 引擎 FakeIP 网段与直连目的前缀（机制保留前缀或 `[cidr]` 直连前缀）重叠 | 对照策略交叉校验 `sing-box.json` 的 FakeIP 前缀（见 [`engine.md`](engine.md)） | 拒绝引入重叠的候选并保留现行在位状态；冷启动成对拒绝并保持 **Direct** | `"fakeip_bypass_overlap"`（详情列出冲突前缀对） |
 | 引擎二进制缺失、不可读或非合法 ELF64 可执行文件 | `checks::check_engine_binary` 检查失败 | 冷启动（未武装）：保持 `Inactive`、**Direct**。已武装：保留现行策略、**held** | `"engine_binary_missing:<path>"` / `"engine_binary_unreadable"` / `"engine_binary_invalid"` |
-| `config/sing-box.json` 缺失（`ENOENT`） | `open` 返回 `ENOENT` | 冷启动（未武装且无运行中引擎子进程）：进入干净未配置态 `Inactive`、**Direct**，并取消任何残留退避计时器（见 [`control.md`](control.md)）。已武装（运行中删除）：**严格持闭**——保留现行策略与存活代次（无存活代次则维持 **held**） | 冷启动：`last_error = null`（`🥱 [IDLE] direct · not configured`）；已武装：`"engine_config_missing"` |
+| `config/sing-box.json` 缺失（`ENOENT`） | `open` 返回 `ENOENT` | 冷启动（未武装且无运行中引擎子进程）：进入干净未配置态 `Inactive`、**Direct**，并取消任何残留退避计时器（见 [`control.md`](control.md)）。已武装（运行中删除）：**严格 fail-closed**——保留现行策略与存活代次（无存活代次则维持 **held**） | 冷启动：`last_error = null`（`🥱 [IDLE] direct · not configured`）；已武装：`"engine_config_missing"` |
 | `config/sing-box.json` 不可读（非 `ENOENT` 或超出体积上限） | `open` / 有界读取报错 | 冷启动（未武装）：`Inactive`、**Direct**；已武装：保留现行策略与代次 | `"engine_config_unreadable:<errno>"` / `"engine_config_too_large"` |
 | `config/sing-box.json` 非合法 UTF-8 或 JSONC 语法错误 | `parse_jsonc` 失败 | 冷启动（未武装）：`Inactive`、**Direct**；热更新：保留现行代次 | `"engine_config_invalid"` + 解析原因 |
 | `config/sing-box.json` 违反结构边界（声明 `inbounds`、占用保留标签 `flux-in-v4`/`flux-in-v6`、`outbounds` 缺失或为空、顶层非对象） | `flux-core` 中 `build_effective` 失败（见 [`engine.md`](engine.md)） | 冷启动（未武装）：`Inactive`、**Direct**；热更新：保留现行代次 | `"engine_config_invalid"` + 具体原因 |
@@ -82,11 +82,11 @@
 | 场景 | 行为 | 内核 / 磁盘残留 |
 |---|---|---|
 | `fluxd stop` | 撤出策略（`SOCK_DESTROY` + 删除全部 `RTPROT_FLUX` 规则与路由）、关闭 `flux0`、释放 BPF 链接与 map、`SIGTERM` 引擎 → 短截止期 → `SIGKILL` → 经 `pidfd` 确认退出 → 正常退出 `0` | **无残留**（监督进程见退出码 `0` 正常结束） |
-| 无守护进程持锁时执行 `fluxd stop` 或 `fluxd disable` | CLI 确认 `run/daemon.lock` 未被持有后，自行清扫全部 `RTPROT_FLUX` 规则与路由（见 [`control.md`](control.md)）；若锁仍被无响应守护进程持有则拒绝动内核 | **无残留**（无需重启即可清除被杀守护进程留下的持闭地板） |
+| 无守护进程持锁时执行 `fluxd stop` 或 `fluxd disable` | CLI 确认 `run/daemon.lock` 未被持有后，自行清扫全部 `RTPROT_FLUX` 规则与路由（见 [`control.md`](control.md)）；若锁仍被无响应守护进程持有则拒绝动内核 | **无残留**（无需重启即可清除被杀守护进程留下的 fail-closed 地板） |
 | 在管理器中关闭模块开关 | 管理器创建 `/data/adb/modules/flux-rs/disable`；`inotify` 唤醒 `fluxd` 撤出策略并停引擎，守护进程留在事件循环待命 | **无残留**（无需重启） |
 | `fluxd disable` | 创建同一 `disable` 文件，撤出策略并停引擎，守护进程继续待命 | **无残留** |
 | 反应堆收到 `SIGTERM` / `SIGINT` | 执行与 `fluxd stop` 相同的有界优雅退场 | **无残留** |
-| 反应堆收到 `SIGKILL` | 内核自动注销 `flux0`（连带删除全部 `RTN_LOCAL dev flux0` 捕获路由）、释放 `sk_lookup` 链接/程序/map，并由 `PDEATHSIG=SIGKILL` 同步杀死 `sing-box` | 保留 `RTPROT_FLUX` 规则、`throw` 路由与 `RTN_UNREACHABLE` 地板：**被选应用无路由（持闭不漏），未选应用保持 Direct**（见 [`dataplane.md`](dataplane.md)） |
+| 反应堆收到 `SIGKILL` | 内核自动注销 `flux0`（连带删除全部 `RTN_LOCAL dev flux0` 捕获路由）、释放 `sk_lookup` 链接/程序/map，并由 `PDEATHSIG=SIGKILL` 同步杀死 `sing-box` | 保留 `RTPROT_FLUX` 规则、`throw` 路由与 `RTN_UNREACHABLE` 地板：**被选应用无路由（fail-closed 不漏），未选应用保持 Direct**（见 [`dataplane.md`](dataplane.md)） |
 | 监督进程按 `1/2/4/8/30 s` 退避重启崩溃的反应堆 | 首轮对账凭 `RTPROT_FLUX` 标记找回残留并收敛至目标规划（若 `disable` 在位则彻底清空）（见 [`control.md`](control.md)） | **无残留** |
 | 在守护进程被强杀后刷入或升级模块 | 安装器持有守护进程锁并在种子化前清扫全部 `RTPROT_FLUX` 规则与路由（见 [`engine.md`](engine.md)）；清扫报错仅告警不阻断刷机 | **无残留** |
 | 监督进程自身被 `SIGKILL` 而反应堆存活 | 流量不受影响：反应堆继续持锁运行（仅失去崩溃自动拉起）；后续重复执行 `fluxd daemon` 因锁冲突以退出码 `3` 拒绝 | **无残留** |
@@ -97,7 +97,7 @@
 
 ## `status` 输出结构与错误码规范
 
-`status` 是 Flux 的核心可观测面（无后台遥测、无周期心跳日志），**必须**足以独立回答“流量此刻为何被代理、持闭或直连”。
+`status` 是 Flux 的核心可观测面（无后台遥测、无周期心跳日志），**必须**足以独立回答“流量此刻为何被代理、隔离或直连”。
 
 ### JSON 字段定义
 

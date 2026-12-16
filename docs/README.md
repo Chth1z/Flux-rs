@@ -6,7 +6,7 @@
 
 - **原则与取舍**：[产品哲学](philosophy.md) · [工程原则](engineering.md) · [决策、实测与陷阱](decisions.md) · [路线图](roadmap.md)
 - **技术合同**：[产品合同](spec/contract.md) · [数据面](spec/dataplane.md) · [引擎与打包](spec/engine.md) · [控制面与配置](spec/control.md) · [交互契约](spec/interaction.md) · [故障矩阵与状态](spec/failures.md)
-- **使用与开发**：[产品介绍](guide/introduction.md) · [安装与配置](guide/how-to.md) · [架构定向](guide/architecture.md) · [校园网与 DNS 适配](guide/network-policy.md) · [开发机与门禁](guide/dev-setup.md) · [真机工具](../tools/device/README.md)
+- **使用与开发**：[产品介绍](guide/introduction.md) · [使用指南](guide/how-to.md) · [架构概览](guide/architecture.md) · [校园网与 DNS 适配](guide/network-policy.md) · [开发环境与门禁](guide/dev-setup.md) · [真机工具](../tools/device/README.md)
 
 ## 文档职责、权威与语体
 
@@ -17,7 +17,7 @@
 | 技术合同 | `spec/*.md` | 代码与合同冲突时，错的是代码 | 紧凑正式书面语，明确条件与例外 |
 | 决策与陷阱 | `decisions.md` | 事实锚点；被新实测推翻时就地更新 | 表格与短条目，只写可复核依据 |
 | 路线图 | `roadmap.md` | 仅列未决门禁，不代表既有能力 | 状态表，不写已关闭历史流水 |
-| 使用与开发指南 | `guide/*.md` | 投影；与合同冲突时，错的是指南 | 面向读者与操作步骤的日常书面语 |
+| 使用与开发指南 | `guide/*.md` | 非权威说明；与合同冲突时，以合同为准 | 面向读者与操作步骤的日常书面语 |
 
 现行文档统一以中文编写（根目录 `README.en.md` 为唯一英文镜像），内核、AOSP、协议、路径与代码标识符保留英文原词；章节不编节号，过程性历史保留在 Git。
 

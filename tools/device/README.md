@@ -53,7 +53,7 @@ adb shell su -c 'sh /data/local/tmp/flux-suites/device-suites.sh'
 | `dns` | [`../../docs/spec/contract.md`](../../docs/spec/contract.md) —— 枚举各活跃网络的 DNS 解析器地址类别：仅链路本地（`fe80::/10`）或回环解析器位于策略捕获之外，私网 IPv4/IPv6 解析器均经表 `20261` 送入引擎 |
 | `switch` | [`../../docs/spec/dataplane.md`](../../docs/spec/dataplane.md) —— **改动运行态**：通过管理器 `disable` 开关执行禁用与重新启用，在每一步枚举内核中的 Flux 规则、路由、`flux0` 锚、BPF 链接与引擎进程 |
 | `hold` | [`../../docs/spec/contract.md`](../../docs/spec/contract.md)、[`../../docs/spec/engine.md`](../../docs/spec/engine.md) —— **改动运行态**：强杀引擎子进程并持续观测直至下一代次就绪期间的内核对象与被选流返回结果——内核规则与地板保持在位，被选流量不会直连漏出 |
-| `orphan` | [`../../docs/spec/dataplane.md`](../../docs/spec/dataplane.md) —— **改动运行态**：强杀反应堆进程，观测监督进程拉起新实例前内核保留的孤儿保护态（持闭地板仍在位，被选应用无路由而不漏直连） |
+| `orphan` | [`../../docs/spec/dataplane.md`](../../docs/spec/dataplane.md) —— **改动运行态**：强杀反应堆进程，观测监督进程拉起新实例前内核保留的孤儿保护态（fail-closed 地板仍在位，被选应用无路由而不漏直连） |
 
 ```bash
 adb push tools/device/device-measure.sh /data/local/tmp/flux-suites/
