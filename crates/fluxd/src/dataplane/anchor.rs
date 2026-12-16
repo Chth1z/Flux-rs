@@ -45,6 +45,17 @@ impl IfReq {
     }
 }
 
+/// Outcome of checking an existing [`Anchor`] netdev.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum AnchorHealth {
+    /// Netdev is still present at the same `ifindex` and already `IFF_UP`.
+    Up,
+    /// Netdev was admin-DOWN and has just been brought back `IFF_UP` in place.
+    ReUpped,
+    /// Netdev disappeared or could not be brought back `IFF_UP`.
+    Gone,
+}
+
 impl Anchor {
     pub(super) fn open() -> io::Result<Self> {
         let clone_device = |path: &str| fs::OpenOptions::new().read(true).write(true).open(path);
@@ -87,19 +98,18 @@ impl Anchor {
         })
     }
 
-    /// Whether the netdev this descriptor created still carries the name AND
-    /// is administratively `IFF_UP`. If an external tool set `flux0` DOWN
-    /// without deleting it, attempts to bring it back UP in place so the
-    /// `ifindex` stays stable; returns `false` if the netdev vanished or
-    /// cannot be brought UP.
-    pub(super) fn ensure_alive_and_up(&self) -> bool {
+    /// Checks whether the netdev this descriptor created still carries the
+    /// name AND is administratively `IFF_UP`. If an external tool set `flux0`
+    /// DOWN without deleting it, brings it back UP in place so the `ifindex`
+    /// stays stable and reports [`AnchorHealth::ReUpped`].
+    pub(super) fn ensure_alive_and_up(&self) -> AnchorHealth {
         if index_of_anchor(&self.control).ok() != Some(self.ifindex) {
-            return false;
+            return AnchorHealth::Gone;
         }
         match flags_of_anchor(&self.control) {
-            Ok(flags) if (flags & libc::IFF_UP as i16) != 0 => true,
-            Ok(_) => set_anchor_up(&self.control).is_ok(),
-            Err(_) => false,
+            Ok(flags) if (flags & libc::IFF_UP as i16) != 0 => AnchorHealth::Up,
+            Ok(_) if set_anchor_up(&self.control).is_ok() => AnchorHealth::ReUpped,
+            _ => AnchorHealth::Gone,
         }
     }
 }

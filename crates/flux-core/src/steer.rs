@@ -211,6 +211,7 @@ pub fn program(maps: Maps) -> Vec<Insn> {
     let mut asm = Assembler::new();
     let v4 = asm.label();
     let v6 = asm.label();
+    let v6_lookup_dst = asm.label();
     let v4_sent_here = asm.label();
     let transport = asm.label();
     let select = asm.label();
@@ -228,29 +229,51 @@ pub fn program(maps: Maps) -> Vec<Insn> {
 
     // IPv4. An address word is network byte order, so its first octet is the
     // low byte of the register on the little-endian targets Flux supports.
-    // 127/8 is tested by value: only 127.0.0.1 is an address the kernel
-    // reports, but all of it is this device.
+    // 127/8 is tested by value before touching the stack or `self4`: only
+    // 127.0.0.1 is an address the kernel reports, but all of 127/8 is this
+    // device.
     asm.bind(v4);
     asm.load32(Reg::R1, CTX, CTX_LOCAL_IP4);
+    asm.mov(Reg::R2, Reg::R1);
+    asm.and_imm(Reg::R2, 0xff);
+    asm.jeq32(Reg::R2, 127, pass);
     asm.store32(FP, KEY4, Reg::R1);
-    asm.and_imm(Reg::R1, 0xff);
-    asm.jeq32(Reg::R1, 127, pass);
     lookup(&mut asm, maps.self4, KEY4);
     asm.jnonnull(Reg::R0, pass);
     asm.load32(Reg::R1, CTX, CTX_REMOTE_IP4);
+    asm.mov(Reg::R2, Reg::R1);
+    asm.and_imm(Reg::R2, 0xff);
+    asm.jeq32(Reg::R2, 127, v4_sent_here);
     asm.store32(FP, KEY4, Reg::R1);
-    asm.and_imm(Reg::R1, 0xff);
-    asm.jeq32(Reg::R1, 127, v4_sent_here);
     lookup(&mut asm, maps.self4, KEY4);
     asm.jnull(Reg::R0, pass);
     asm.bind(v4_sent_here);
     asm.mov_imm(SLOT_REG, Slot::Tcp4 as i32);
     asm.ja(transport);
 
-    // IPv6. `::1` is an address the kernel reports, so the map answers for
-    // loopback too.
+    // IPv6. Fast-pass `fe80::/10` (after 1 ctx word load) and `::` / `::1`
+    // before touching `self6`, skipping the 16-byte hash lookup on local
+    // loopback and link-local traffic. Network-byte-order masks are built via
+    // `u32::from_ne_bytes` so little-endian arm64/x86_64 word layouts are
+    // explicit and self-documenting.
     asm.bind(v6);
-    copy_ip6(&mut asm, CTX_LOCAL_IP6);
+    asm.load32(Reg::R1, CTX, CTX_LOCAL_IP6);
+    asm.mov(Reg::R2, Reg::R1);
+    asm.and_imm(Reg::R2, u32::from_ne_bytes([0xff, 0xc0, 0, 0]) as i32);
+    asm.jeq32(Reg::R2, u32::from_ne_bytes([0xfe, 0x80, 0, 0]), pass);
+    asm.store32(FP, KEY6, Reg::R1);
+    asm.load32(Reg::R2, CTX, CTX_LOCAL_IP6 + 4);
+    asm.store32(FP, KEY6 + 4, Reg::R2);
+    asm.load32(Reg::R3, CTX, CTX_LOCAL_IP6 + 8);
+    asm.store32(FP, KEY6 + 8, Reg::R3);
+    asm.load32(Reg::R4, CTX, CTX_LOCAL_IP6 + 12);
+    asm.store32(FP, KEY6 + 12, Reg::R4);
+    asm.jne32(Reg::R1, 0, v6_lookup_dst);
+    asm.jne32(Reg::R2, 0, v6_lookup_dst);
+    asm.jne32(Reg::R3, 0, v6_lookup_dst);
+    asm.jeq32(Reg::R4, u32::from_ne_bytes([0, 0, 0, 1]), pass);
+    asm.jeq32(Reg::R4, 0, pass);
+    asm.bind(v6_lookup_dst);
     lookup(&mut asm, maps.self6, KEY6);
     asm.jnonnull(Reg::R0, pass);
     copy_ip6(&mut asm, CTX_REMOTE_IP6);
@@ -279,8 +302,8 @@ pub fn program(maps: Maps) -> Vec<Insn> {
     asm.mov(Reg::R1, SOCK);
     asm.call(Helper::SkRelease);
     asm.jne32(RESULT, 0, error);
+    const { assert!(Outcome::Steered.counter(Slot::Tcp4) == 0) };
     asm.mov(Reg::R1, SLOT_REG);
-    asm.add_imm(Reg::R1, Outcome::Steered.counter(Slot::Tcp4) as i32);
     asm.mov_imm(VERDICT, SK_PASS);
     asm.ja(count);
 
@@ -375,6 +398,8 @@ mod tests {
         counters: [u64; (Outcome::COUNT * Slot::COUNT) as usize],
         assigned: Option<u32>,
         references: i32,
+        self4_lookups: u32,
+        self6_lookups: u32,
     }
 
     #[derive(Clone, Copy)]
@@ -437,6 +462,8 @@ mod tests {
                 counters: [0; (Outcome::COUNT * Slot::COUNT) as usize],
                 assigned: None,
                 references: 0,
+                self4_lookups: 0,
+                self6_lookups: 0,
             }
         }
 
@@ -573,9 +600,11 @@ mod tests {
                         &stack[at..at + len]
                     };
                     if fd == MAPS.self4 {
+                        self.self4_lookups += 1;
                         let key: [u8; 4] = bytes(4).try_into().unwrap();
                         present(self.self4.contains(&key))
                     } else if fd == MAPS.self6 {
+                        self.self6_lookups += 1;
                         let key: [u8; 16] = bytes(16).try_into().unwrap();
                         present(self.self6.contains(&key))
                     } else if fd == MAPS.listeners {
@@ -821,6 +850,58 @@ mod tests {
         assert_eq!(machine.assigned, Some(Slot::Tcp4 as u32));
         assert_eq!(machine.run(Flow::v4(IPPROTO_TCP, REMOTE4, from)), PASS);
         assert_eq!(machine.assigned, None);
+    }
+
+    #[test]
+    fn ipv6_loopback_unspecified_and_link_local_fast_pass_without_map_lookup() {
+        // Every address below MUST return SK_PASS with ZERO `self6` lookups,
+        // even when `self6` is completely empty.
+        let fast_pass_dsts = [
+            "::1",
+            "::",
+            "fe80::1",
+            "febf:ffff:ffff:ffff:ffff:ffff:ffff:ffff",
+        ];
+        for dst in fast_pass_dsts {
+            let mut machine = Machine::new();
+            machine.self6.clear();
+            let flow = Flow::v6(IPPROTO_UDP, ours6(), dst.parse().unwrap());
+            assert_eq!(machine.run(flow), PASS, "dst {dst}");
+            assert_eq!(machine.assigned, None, "dst {dst} must not be steered");
+            assert_eq!(
+                machine.self6_lookups, 0,
+                "dst {dst} must bypass self6 hash lookup"
+            );
+            assert_eq!(machine.total(), 0);
+        }
+
+        // IPv4 127/8 fast-pass must also skip `self4` lookups completely.
+        let mut machine = Machine::new();
+        machine.self4.clear();
+        assert_eq!(
+            machine.run(Flow::v4(IPPROTO_UDP, OURS4, Ipv4Addr::new(127, 0, 0, 53))),
+            PASS
+        );
+        assert_eq!(machine.assigned, None);
+        assert_eq!(machine.self4_lookups, 0);
+
+        // Adjacent non-link-local / non-loopback IPv6 addresses MUST NOT
+        // fast-pass: fec0::1 (site-local), fe7f::1, ::ffff:203.0.113.9, and
+        // global 2001:db8::1 must still consult `self6` and steer to Tcp6.
+        for dst in ["fec0::1", "fe7f::1", "::ffff:203.0.113.9", "2001:db8::1"] {
+            let mut machine = Machine::new();
+            let flow = Flow::v6(IPPROTO_TCP, ours6(), dst.parse().unwrap());
+            assert_eq!(machine.run(flow), PASS, "dst {dst}");
+            assert_eq!(
+                machine.assigned,
+                Some(Slot::Tcp6 as u32),
+                "dst {dst} must NOT fast-pass"
+            );
+            assert_eq!(
+                machine.self6_lookups, 2,
+                "dst {dst} must check both local and remote in self6"
+            );
+        }
     }
 
     #[test]

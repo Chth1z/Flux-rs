@@ -49,11 +49,12 @@
 //! the objects that should exist, and [`transition`] orders the writes that
 //! get there from what does exist.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
-use crate::cidr::{reserved_v4, reserved_v6, Ipv4Cidr, Ipv6Cidr};
+use crate::cidr::{aggregate_v4, aggregate_v6, reserved_v4, reserved_v6, Ipv4Cidr, Ipv6Cidr};
 use crate::config::{CaptureConfig, ListMode};
 use crate::egress::EgressClass;
 pub use crate::selector::UidRange;
@@ -263,15 +264,20 @@ pub struct Route {
 
 /// The objects that should exist.
 ///
-/// Routes are keyed by table, destination and metric — the kernel's own
-/// notion of "the same route" — so two answers of one rank for one
-/// destination cannot be planned.
+/// Routes are kept sorted and unique by `(table, dst, metric)` — the kernel's
+/// own notion of "the same route" — so two answers of one rank for one
+/// destination cannot be planned and diffing against an [`Observed`] dump runs
+/// as a linear merge-scan without B-tree or per-route heap allocations.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Plan {
     /// Every rule.
     pub rules: BTreeSet<Rule>,
-    /// Every route.
-    pub routes: BTreeMap<(u32, Prefix, u32), Verdict>,
+    /// Every route, sorted and deduplicated by `(table, dst, metric)`.
+    pub routes: Vec<Route>,
+}
+
+fn route_key(route: &Route) -> (u32, Prefix, u32) {
+    (route.table, route.dst, route.metric)
 }
 
 impl Plan {
@@ -279,23 +285,20 @@ impl Plan {
     pub fn observed(&self) -> Observed {
         Observed {
             rules: self.rules.iter().copied().collect(),
-            routes: self
-                .routes
-                .iter()
-                .map(|(&(table, dst, metric), &verdict)| Route {
-                    table,
-                    dst,
-                    metric,
-                    verdict,
-                })
-                .collect(),
+            routes: self.routes.clone(),
         }
+    }
+
+    /// Builds an indexed view directly from this plan without cloning
+    /// [`Self::routes`] into a temporary [`Observed`].
+    pub fn index(&self) -> LookupIndex {
+        LookupIndex::build_from(self.rules.iter().copied(), &self.routes)
     }
 
     /// Whether any destination is delivered locally.
     pub fn captures(&self, family: Family) -> bool {
-        self.routes.iter().any(|((_, dst, _), verdict)| {
-            dst.family() == family && matches!(verdict, Verdict::Local { .. })
+        self.routes.iter().any(|route| {
+            route.dst.family() == family && matches!(route.verdict, Verdict::Local { .. })
         })
     }
 }
@@ -615,9 +618,13 @@ pub struct LookupIndex {
 
 impl LookupIndex {
     fn build(observed: &Observed) -> Self {
+        Self::build_from(observed.rules.iter().copied(), &observed.routes)
+    }
+
+    fn build_from(rules: impl Iterator<Item = Rule>, routes: &[Route]) -> Self {
         let mut rules_v4 = Vec::new();
         let mut rules_v6 = Vec::new();
-        for &rule in &observed.rules {
+        for rule in rules {
             match rule.family {
                 Family::V4 => rules_v4.push(rule),
                 Family::V6 => rules_v6.push(rule),
@@ -630,7 +637,7 @@ impl LookupIndex {
 
         let mut tables_v4: BTreeMap<u32, V4Table> = BTreeMap::new();
         let mut tables_v6: BTreeMap<u32, V6Table> = BTreeMap::new();
-        for route in &observed.routes {
+        for route in routes {
             match route.dst {
                 Prefix::V4(cidr) => {
                     tables_v4.entry(route.table).or_default().insert(
@@ -960,50 +967,71 @@ fn reserved() -> impl Iterator<Item = Prefix> {
 }
 
 /// The destinations the configuration sends direct, and the ones it sends to
-/// the proxy.
+/// the proxy, collapsed to their exact minimal disjoint prefix cover.
 fn destinations(policy: &Policy) -> (Vec<Prefix>, Vec<Prefix>) {
-    // The reserved set is direct in either direction of the user's list.
-    let mut direct: Vec<Prefix> = reserved().collect();
-    let mut proxied: Vec<Prefix> = Vec::new();
     match policy.cidr_mode {
-        // Listed destinations are direct; everything else is proxied.
+        // Listed destinations + reserved are direct; everything else is proxied.
+        // Aggregating `reserved ∪ user` preserves exact LPM coverage for every
+        // IP while collapsing overlaps, buddies, and `0/1 + 128/1 -> 0/0`.
         ListMode::Blacklist => {
-            direct.extend(policy.cidrs_v4.iter().copied().map(Prefix::V4));
-            direct.extend(policy.cidrs_v6.iter().copied().map(Prefix::V6));
-            proxied.extend(Family::ALL.map(Prefix::default_of));
+            let mut raw_v4 = Vec::with_capacity(reserved_v4().len() + policy.cidrs_v4.len());
+            raw_v4.extend_from_slice(reserved_v4());
+            raw_v4.extend_from_slice(&policy.cidrs_v4);
+            let direct_v4 = aggregate_v4(&raw_v4);
+
+            let mut raw_v6 = Vec::with_capacity(reserved_v6().len() + policy.cidrs_v6.len());
+            raw_v6.extend_from_slice(reserved_v6());
+            raw_v6.extend_from_slice(&policy.cidrs_v6);
+            let direct_v6 = aggregate_v6(&raw_v6);
+
+            let mut proxied = Vec::with_capacity(2);
+            if !direct_v4.first().is_some_and(|c| c.prefix_len() == 0) {
+                proxied.push(Prefix::default_of(Family::V4));
+            }
+            if !direct_v6.first().is_some_and(|c| c.prefix_len() == 0) {
+                proxied.push(Prefix::default_of(Family::V6));
+            }
+
+            let mut direct = Vec::with_capacity(direct_v4.len() + direct_v6.len());
+            direct.extend(direct_v4.into_iter().map(Prefix::V4));
+            direct.extend(direct_v6.into_iter().map(Prefix::V6));
+            (direct, proxied)
         }
-        // Only listed destinations are proxied. A listed prefix inside a
-        // reserved one would out-match it, so it is left out; one that
-        // contains a reserved prefix is fine, the longer `throw` wins.
+        // Only listed destinations are proxied (`Cover(user) \ Cover(reserved)`).
+        // Aggregate user prefixes first, then drop any prefix contained in
+        // `Cover(reserved)` (tested against `aggregate(reserved)` because a
+        // canonical prefix lies inside `Cover(R)` iff one entry of `Agg(R)`
+        // contains it — e.g. `::/128 + ::1/128 -> ::/127`). Any surviving
+        // prefix wider than a reserved prefix is cleanly overridden by the
+        // reserved prefix's longer `throw`.
         ListMode::Whitelist => {
+            let direct: Vec<Prefix> = reserved().collect();
+            let res_v4 = aggregate_v4(reserved_v4());
+            let res_v6 = aggregate_v6(reserved_v6());
+            let agg_v4 = aggregate_v4(&policy.cidrs_v4);
+            let agg_v6 = aggregate_v6(&policy.cidrs_v6);
+            let mut proxied = Vec::with_capacity(agg_v4.len() + agg_v6.len());
             proxied.extend(
-                policy
-                    .cidrs_v4
-                    .iter()
-                    .filter(|cidr| !reserved_v4().iter().any(|r| r.contains_prefix(cidr)))
-                    .copied()
+                agg_v4
+                    .into_iter()
+                    .filter(|cidr| !res_v4.iter().any(|r| r.contains_prefix(cidr)))
                     .map(Prefix::V4),
             );
             proxied.extend(
-                policy
-                    .cidrs_v6
-                    .iter()
-                    .filter(|cidr| !reserved_v6().iter().any(|r| r.contains_prefix(cidr)))
-                    .copied()
+                agg_v6
+                    .into_iter()
+                    .filter(|cidr| !res_v6.iter().any(|r| r.contains_prefix(cidr)))
                     .map(Prefix::V6),
             );
+            (direct, proxied)
         }
     }
-    // Where the default route itself is listed as direct, direct wins.
-    let listed: BTreeSet<Prefix> = direct.iter().copied().collect();
-    proxied.retain(|dst| !listed.contains(dst));
-    (direct, proxied)
 }
 
 /// Sends `dst` in `table` to the proxy: a floor under it, and the capture
 /// route when there is an anchor to hang it on and a source to give it.
 fn send_to_proxy(
-    plan: &mut Plan,
+    routes: &mut Vec<Route>,
     table: u32,
     dst: Prefix,
     policy: &Policy,
@@ -1019,16 +1047,22 @@ fn send_to_proxy(
     {
         return;
     }
-    plan.routes
-        .insert((table, dst, FLOOR_METRIC), Verdict::Unreachable);
+    routes.push(Route {
+        table,
+        dst,
+        metric: FLOOR_METRIC,
+        verdict: Verdict::Unreachable,
+    });
     if let (Some(dev), Some((_, source))) = (anchor, uplink) {
-        plan.routes.insert(
-            (table, dst, ANSWER_METRIC),
-            Verdict::Local {
+        routes.push(Route {
+            table,
+            dst,
+            metric: ANSWER_METRIC,
+            verdict: Verdict::Local {
                 dev,
                 source: Some(source),
             },
-        );
+        });
     }
 }
 
@@ -1038,36 +1072,56 @@ fn send_to_proxy(
 /// is none. Rules, `throw` routes and the floor do not depend on it: they are
 /// what stays in force when the anchor is gone.
 pub fn plan(policy: &Policy, network: &Network, anchor: Option<u32>) -> Plan {
-    let mut plan = Plan::default();
-
+    let mut rules = BTreeSet::new();
     for range in policy.effective_uid_ranges() {
         for (family, transport, question) in SELECTIONS {
-            plan.rules
-                .insert(selection_rule(family, transport, question, range));
+            rules.insert(selection_rule(family, transport, question, range));
         }
     }
 
     // Where traffic goes: the configuration's destinations.
     let (direct, proxied) = destinations(policy);
+    let mut routes = Vec::with_capacity(
+        direct.len() + proxied.len() * 2 + reserved_v4().len() + reserved_v6().len() + 4,
+    );
     for dst in direct {
-        plan.routes
-            .insert((TABLE, dst, ANSWER_METRIC), Verdict::Throw);
+        routes.push(Route {
+            table: TABLE,
+            dst,
+            metric: ANSWER_METRIC,
+            verdict: Verdict::Throw,
+        });
     }
     for dst in proxied {
-        send_to_proxy(&mut plan, TABLE, dst, policy, network, anchor);
+        send_to_proxy(&mut routes, TABLE, dst, policy, network, anchor);
     }
 
     // Who resolves names: the engine, wherever the question was addressed,
     // except where it cannot be delivered to a proxy at all.
     for dst in reserved() {
-        plan.routes
-            .insert((LOOKUP_TABLE, dst, ANSWER_METRIC), Verdict::Throw);
+        routes.push(Route {
+            table: LOOKUP_TABLE,
+            dst,
+            metric: ANSWER_METRIC,
+            verdict: Verdict::Throw,
+        });
     }
     for family in Family::ALL {
         let everywhere = Prefix::default_of(family);
-        send_to_proxy(&mut plan, LOOKUP_TABLE, everywhere, policy, network, anchor);
+        send_to_proxy(
+            &mut routes,
+            LOOKUP_TABLE,
+            everywhere,
+            policy,
+            network,
+            anchor,
+        );
     }
-    plan
+    routes.sort_unstable_by_key(route_key);
+    debug_assert!(routes
+        .windows(2)
+        .all(|w| route_key(&w[0]) < route_key(&w[1])));
+    Plan { rules, routes }
 }
 
 /// One write to the kernel.
@@ -1158,60 +1212,198 @@ fn rank(verdict: Verdict) -> Rank {
     }
 }
 
-/// Puts every missing or stale route in ascending rank, then deletes what is
-/// left over in descending rank.
-fn route_ops(observed: &Observed, desired: &Plan) -> Vec<Op> {
-    let mut seen: BTreeMap<(u32, Prefix, u32), Vec<Verdict>> = BTreeMap::new();
-    for route in &observed.routes {
-        seen.entry((route.table, route.dst, route.metric))
-            .or_default()
-            .push(route.verdict);
+/// Returns `true` if applying `ops` to transition `observed -> desired` could
+/// cause at least one live flow that `observed` delivered locally
+/// (`Outcome::Captured`) to stop being captured under `desired`.
+///
+/// Sound over-approximation that skips `LookupIndex` builds and `sock_diag`
+/// sweeps when:
+/// * `observed` has no rules or no `Verdict::Local` capture routes (nothing
+///   was captured before), or
+/// * no route op withdraws capture (`DelRoute(Local)` / `PutRoute(Throw)`)
+///   and every `(family, transport, question)` UID range set in `observed` is
+///   a subset of `desired`'s (e.g. a range grew from `[10000..=10010]` to
+///   `[10000..=10011]`, emitting `DelRule` for the old range shape even though
+///   zero UIDs left selection).
+pub fn has_possible_withdrawal(observed: &Observed, desired: &Plan, ops: &[Op]) -> bool {
+    if ops.is_empty()
+        || observed.rules.is_empty()
+        || !observed
+            .routes
+            .iter()
+            .any(|route| matches!(route.verdict, Verdict::Local { .. }))
+    {
+        return false;
     }
+    let route_withdraws = ops.iter().any(|op| match op {
+        Op::DelRoute(route) => matches!(route.verdict, Verdict::Local { .. }),
+        Op::PutRoute(route) => match route.verdict {
+            Verdict::Throw => true,
+            Verdict::Local { .. } => false,
+            Verdict::Unreachable | Verdict::Other(_) => {
+                // Only safe to ignore if `desired` installs a strictly lower-metric
+                // `Local` route for the same `(table, dst)` (e.g. Whitelist adding
+                // `Local(1)` + `Unreachable(2)`). Otherwise an in-place replacement
+                // could overwrite an orphan `Local` at the same metric.
+                let start = desired
+                    .routes
+                    .partition_point(|r| (r.table, r.dst) < (route.table, route.dst));
+                !desired.routes[start..]
+                    .iter()
+                    .take_while(|r| r.table == route.table && r.dst == route.dst)
+                    .any(|r| r.metric < route.metric && matches!(r.verdict, Verdict::Local { .. }))
+            }
+        },
+        Op::AddRule(_) | Op::DelRule(_) => false,
+    });
+    if route_withdraws {
+        return true;
+    }
+    if !ops.iter().any(|op| matches!(op, Op::DelRule(_))) {
+        return false;
+    }
+    // Conservatively treat deleting any non-Flux-shaped tagged rule (e.g.
+    // wildcard UID/transport/dport or unexpected table/priority) as a possible
+    // withdrawal since `selected()` only models standard Flux rule shapes.
+    for op in ops {
+        if let Op::DelRule(rule) = op {
+            let standard = SELECTIONS.iter().any(|&(family, transport, question)| {
+                let shape =
+                    selection_rule(family, transport, question, UidRange { first: 0, last: 0 });
+                rule.uids.is_some()
+                    && Rule {
+                        uids: shape.uids,
+                        ..*rule
+                    } == shape
+            });
+            if !standard {
+                return true;
+            }
+        }
+    }
+    for (family, transport, question) in SELECTIONS {
+        let before = selected(observed.rules.iter(), family, transport, question);
+        let after = selected(desired.rules.iter(), family, transport, question);
+        if !ranges_are_subset(&before, &after) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether every UID in normalized sorted disjoint `sub` is also in normalized
+/// sorted disjoint `sup`. Because `sup` merges adjacent intervals, each
+/// interval in `sub` must lie entirely within a single interval of `sup`.
+fn ranges_are_subset(sub: &[UidRange], sup: &[UidRange]) -> bool {
+    let mut j = 0usize;
+    for &needle in sub {
+        while j < sup.len() && sup[j].last < needle.first {
+            j += 1;
+        }
+        if j >= sup.len() || sup[j].first > needle.first || sup[j].last < needle.last {
+            return false;
+        }
+    }
+    true
+}
+
+/// Puts every missing or stale route in ascending rank, then deletes what is
+/// left over in descending rank, using a two-pointer sorted merge-diff with
+/// zero B-tree or per-route heap allocations.
+fn route_ops(observed: &Observed, desired: &Plan) -> Vec<Op> {
+    let mut obs: Vec<&Route> = observed.routes.iter().collect();
+    obs.sort_unstable_by_key(|route| route_key(route));
+
+    let des: Cow<'_, [Route]> = if desired
+        .routes
+        .windows(2)
+        .all(|w| route_key(&w[0]) < route_key(&w[1]))
+    {
+        Cow::Borrowed(&desired.routes)
+    } else {
+        let mut owned = desired.routes.clone();
+        owned.sort_by_key(route_key);
+        // Keep last entry for duplicate keys (matching BTreeMap::insert).
+        let mut deduped: Vec<Route> = Vec::with_capacity(owned.len());
+        for route in owned {
+            if deduped
+                .last()
+                .is_some_and(|prev| route_key(prev) == route_key(&route))
+            {
+                *deduped.last_mut().expect("non-empty") = route;
+            } else {
+                deduped.push(route);
+            }
+        }
+        Cow::Owned(deduped)
+    };
 
     let mut puts: Vec<Route> = Vec::new();
-    for (&(table, dst, metric), &verdict) in &desired.routes {
-        let present = seen
-            .get(&(table, dst, metric))
-            .is_some_and(|verdicts| verdicts.contains(&verdict));
-        if !present {
-            puts.push(Route {
-                table,
-                dst,
-                metric,
-                verdict,
-            });
-        }
-    }
-
     let mut deletes: Vec<Route> = Vec::new();
-    for (&(table, dst, metric), verdicts) in &seen {
-        let wanted = desired.routes.get(&(table, dst, metric));
-        for &verdict in verdicts {
-            if wanted == Some(&verdict) {
-                continue;
+    let mut i = 0usize;
+    let mut j = 0usize;
+
+    while i < obs.len() && j < des.len() {
+        let ko = route_key(obs[i]);
+        let mut group_end = i + 1;
+        while group_end < obs.len() && route_key(obs[group_end]) == ko {
+            group_end += 1;
+        }
+        let kd = route_key(&des[j]);
+        match ko.cmp(&kd) {
+            std::cmp::Ordering::Less => {
+                for &route in &obs[i..group_end] {
+                    deletes.push(*route);
+                }
+                i = group_end;
             }
-            // A lone stale route is replaced in place by the put above. Only
-            // surplus ones, which the kernel would keep beside it, are
-            // deleted.
-            if wanted.is_some() && verdicts.len() == 1 {
-                continue;
+            std::cmp::Ordering::Greater => {
+                puts.push(des[j]);
+                j += 1;
             }
-            deletes.push(Route {
-                table,
-                dst,
-                metric,
-                verdict,
-            });
+            std::cmp::Ordering::Equal => {
+                let group = &obs[i..group_end];
+                let wanted = des[j].verdict;
+                let present = group.iter().any(|route| route.verdict == wanted);
+                if !present {
+                    puts.push(des[j]);
+                }
+                for &route in group {
+                    if route.verdict == wanted {
+                        continue;
+                    }
+                    // A lone stale route is replaced in place by the put above.
+                    // Only surplus ones, which the kernel would keep beside it,
+                    // are deleted.
+                    if group.len() == 1 {
+                        continue;
+                    }
+                    deletes.push(*route);
+                }
+                i = group_end;
+                j += 1;
+            }
         }
     }
+    while i < obs.len() {
+        deletes.push(*obs[i]);
+        i += 1;
+    }
+    while j < des.len() {
+        puts.push(des[j]);
+        j += 1;
+    }
 
-    // Stable: within a rank the order of the maps above is kept.
+    if puts.is_empty() && deletes.is_empty() {
+        return Vec::new();
+    }
+    // Stable: within a rank the canonical key order is preserved.
     puts.sort_by_key(|route| rank(route.verdict));
     deletes.sort_by_key(|route| std::cmp::Reverse(rank(route.verdict)));
-    puts.into_iter()
-        .map(Op::PutRoute)
-        .chain(deletes.into_iter().map(Op::DelRoute))
-        .collect()
+    let mut ops = Vec::with_capacity(puts.len() + deletes.len());
+    ops.extend(puts.into_iter().map(Op::PutRoute));
+    ops.extend(deletes.into_iter().map(Op::DelRoute));
+    ops
 }
 
 #[cfg(test)]
@@ -1265,19 +1457,27 @@ mod tests {
 
     /// The answer the traffic table gives for exactly `dst`.
     fn answer_of(plan: &Plan, dst: Prefix) -> Option<Verdict> {
-        plan.routes.get(&(TABLE, dst, ANSWER_METRIC)).copied()
+        plan.routes
+            .iter()
+            .find(|route| route.table == TABLE && route.dst == dst && route.metric == ANSWER_METRIC)
+            .map(|route| route.verdict)
     }
 
     /// Whether the traffic table has a floor under exactly `dst`.
     fn floored(plan: &Plan, dst: Prefix) -> bool {
-        plan.routes.get(&(TABLE, dst, FLOOR_METRIC)) == Some(&Verdict::Unreachable)
+        plan.routes.iter().any(|route| {
+            route.table == TABLE
+                && route.dst == dst
+                && route.metric == FLOOR_METRIC
+                && route.verdict == Verdict::Unreachable
+        })
     }
 
     /// The routes of one table, by what they answer.
     fn count(plan: &Plan, table: u32, wanted: fn(&Verdict) -> bool) -> usize {
         plan.routes
             .iter()
-            .filter(|((owner, _, _), verdict)| *owner == table && wanted(verdict))
+            .filter(|route| route.table == table && wanted(&route.verdict))
             .count()
     }
 
@@ -1732,8 +1932,8 @@ mod tests {
             Some(Verdict::Throw)
         );
         assert!(!floored(&plan, Prefix::default_of(Family::V4)));
-        assert!(plan.routes.iter().all(|((table, dst, _), verdict)| {
-            *table != TABLE || dst.family() != Family::V4 || is_throw(verdict)
+        assert!(plan.routes.iter().all(|route| {
+            route.table != TABLE || route.dst.family() != Family::V4 || is_throw(&route.verdict)
         }));
         assert!(matches!(
             answer_of(&plan, Prefix::default_of(Family::V6)),
@@ -2386,19 +2586,29 @@ mod tests {
             let desired = plan(&next_state.0, &next_state.1, next_state.2);
             let before_idx = kernel.index();
             let after_obs = desired.observed();
-            let after_idx = after_obs.index();
+            let after_idx = desired.index();
+            let ops = transition(&kernel, &desired);
+            let possible_withdrawal = has_possible_withdrawal(&kernel, &desired, &ops);
 
             for &(uid, transport, port, dst) in &test_flows {
+                let before_out = before_idx.outcome(uid, transport, port, dst);
+                let after_out = after_idx.outcome(uid, transport, port, dst);
                 assert_eq!(
-                    before_idx.outcome(uid, transport, port, dst),
+                    before_out,
                     kernel.outcome(uid, transport, port, dst),
                     "trial {trial} before mismatch on ({uid}, {transport}, {port}, {dst})"
                 );
                 assert_eq!(
-                    after_idx.outcome(uid, transport, port, dst),
+                    after_out,
                     after_obs.outcome(uid, transport, port, dst),
                     "trial {trial} after mismatch on ({uid}, {transport}, {port}, {dst})"
                 );
+                if !possible_withdrawal {
+                    assert!(
+                        !(before_out == Outcome::Captured && after_out != Outcome::Captured),
+                        "trial {trial} has_possible_withdrawal false negative on ({uid}, {transport}, {port}, {dst})"
+                    );
+                }
                 compared += 2;
             }
 
@@ -2411,7 +2621,7 @@ mod tests {
                 .map(|&(u, t, p, d)| after_idx.outcome(u, t, p, d))
                 .collect();
 
-            for op in transition(&kernel, &desired) {
+            for op in ops {
                 apply(&mut kernel, op);
                 let step_idx = kernel.index();
                 for (i, &(uid, transport, port, dst)) in test_flows.iter().enumerate() {
@@ -2517,5 +2727,115 @@ mod tests {
         }
         assert_eq!(inv_idx.outcome(10_505, TCP, 443, ip), Outcome::Captured);
         assert_eq!(inv_idx.outcome(15_000, TCP, 443, ip), Outcome::Direct);
+    }
+
+    #[test]
+    fn plan_aggregates_cidrs_losslessly_in_blacklist_and_whitelist() {
+        // Blacklist: 0/1 + 128/1 collapses to 0/0 Throw, removing dead default Local/Floor.
+        let mut all_direct = policy(&[10_100]);
+        all_direct.cidrs_v4 = vec![v4("0.0.0.0/1"), v4("128.0.0.0/1")];
+        let p_all = plan(&all_direct, &dual_stack(), Some(ANCHOR_IF));
+        assert_eq!(
+            answer_of(&p_all, Prefix::default_of(Family::V4)),
+            Some(Verdict::Throw)
+        );
+        assert!(!floored(&p_all, Prefix::default_of(Family::V4)));
+        assert!(p_all.routes.iter().all(|r| {
+            r.table != TABLE || r.dst.family() != Family::V4 || r.verdict == Verdict::Throw
+        }));
+
+        // Blacklist: 16 contiguous /24s collapse into 1 /20 Throw route.
+        let mut blk = policy(&[10_100]);
+        blk.cidrs_v4 = (0..16u8)
+            .map(|i| Ipv4Cidr::from_octets([100, 80, i, 0], 24).unwrap())
+            .collect();
+        let p_blk = plan(&blk, &dual_stack(), Some(ANCHOR_IF));
+        assert_eq!(
+            answer_of(&p_blk, Prefix::V4(v4("100.80.0.0/20"))),
+            Some(Verdict::Throw)
+        );
+        assert_eq!(
+            p_blk
+                .routes
+                .iter()
+                .filter(|r| r.table == TABLE && r.dst.len() == 24)
+                .count(),
+            0
+        );
+
+        // Whitelist: buddies surrounding LISTEN_V4 (198.51.100.1/32) aggregate to /30
+        // (1 prefix = 2 routes) while LISTEN_V4's longer /32 Throw still wins.
+        let mut wl = policy(&[10_100]);
+        wl.cidr_mode = ListMode::Whitelist;
+        wl.cidrs_v4 = vec![
+            v4("198.51.100.0/32"),
+            v4("198.51.100.1/32"),
+            v4("198.51.100.2/31"),
+        ];
+        let p_wl = plan(&wl, &dual_stack(), Some(ANCHOR_IF));
+        assert!(matches!(
+            answer_of(&p_wl, Prefix::V4(v4("198.51.100.0/30"))),
+            Some(Verdict::Local { .. })
+        ));
+        assert!(floored(&p_wl, Prefix::V4(v4("198.51.100.0/30"))));
+        assert_eq!(
+            answer_of(&p_wl, Prefix::V4(v4("198.51.100.1/32"))),
+            Some(Verdict::Throw)
+        );
+        let idx = p_wl.index();
+        for (ip, expected) in [
+            ("198.51.100.0", Outcome::Captured),
+            ("198.51.100.1", Outcome::Direct),
+            ("198.51.100.2", Outcome::Captured),
+            ("198.51.100.3", Outcome::Captured),
+            ("198.51.100.4", Outcome::Direct),
+        ] {
+            assert_eq!(
+                idx.outcome(10_100, TCP, HTTPS, ip.parse().unwrap()),
+                expected,
+                "{ip}"
+            );
+        }
+
+        // Whitelist: buddies completely inside a reserved prefix merge and are dropped.
+        let mut wl_res = policy(&[10_100]);
+        wl_res.cidr_mode = ListMode::Whitelist;
+        wl_res.cidrs_v4 = vec![v4("127.0.0.0/9"), v4("127.128.0.0/9")];
+        wl_res.cidrs_v6 = vec![v6("::/128"), v6("::1/128")];
+        let p_res = plan(&wl_res, &dual_stack(), Some(ANCHOR_IF));
+        assert_eq!(count(&p_res, TABLE, is_local), 0);
+        assert_eq!(count(&p_res, TABLE, is_floor), 0);
+    }
+
+    #[test]
+    fn has_possible_withdrawal_skips_range_growth_and_floor_only_teardown() {
+        // Growing an adjacent UID range emits DelRule for the old shape, but zero UIDs leave.
+        let before = plan(&policy(&[10_100, 10_101]), &dual_stack(), Some(ANCHOR_IF)).observed();
+        let after_grow = plan(
+            &policy(&[10_100, 10_101, 10_102]),
+            &dual_stack(),
+            Some(ANCHOR_IF),
+        );
+        let ops_grow = transition(&before, &after_grow);
+        assert!(ops_grow.iter().any(|op| matches!(op, Op::DelRule(_))));
+        assert!(
+            !has_possible_withdrawal(&before, &after_grow, &ops_grow),
+            "growing UID selection must not trigger unnecessary SOCK_DESTROY"
+        );
+
+        // Shrinking a UID range genuinely withdraws 10_101.
+        let after_shrink = plan(&policy(&[10_100]), &dual_stack(), Some(ANCHOR_IF));
+        let ops_shrink = transition(&before, &after_shrink);
+        assert!(has_possible_withdrawal(&before, &after_shrink, &ops_shrink));
+
+        // Floor-only state (no Local routes, e.g. post-crash teardown) admits nothing.
+        let floor_only = plan(&policy(&[10_100]), &dual_stack(), None).observed();
+        let empty = Plan::default();
+        let ops_withdraw = transition(&floor_only, &empty);
+        assert!(!ops_withdraw.is_empty());
+        assert!(
+            !has_possible_withdrawal(&floor_only, &empty, &ops_withdraw),
+            "floor-only state with zero Local routes has no captured flows to reset"
+        );
     }
 }

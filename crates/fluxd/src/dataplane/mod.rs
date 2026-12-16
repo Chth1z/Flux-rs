@@ -54,12 +54,14 @@ mod platform {
 
     use crate::netlink::{self, sock_diag, DrainResult, EventSocket, GenlRequest, Link, Rtnl};
 
-    use super::anchor::Anchor;
+    use super::anchor::{Anchor, AnchorHealth};
     use super::probe::{probe_in_isolated_netns, probe_pidfd_getfd_cross_process, ProbeReport};
     use super::steer::{RegisterError, Steer};
 
-    /// Maximum homogeneous RTNL operations pipelined per ACK drain.
-    const RTNL_BATCH_SIZE: usize = 64;
+    /// Maximum homogeneous RTNL operations pipelined per slab ACK drain
+    /// (`128 * 512 B = 64 KiB` fits inside `RequestSocket`'s initial receive
+    /// buffer and stays well under default `rmem_max`).
+    const RTNL_BATCH_SIZE: usize = 128;
     /// Drain self-echoes from `EventSocket` every N ops during very large
     /// transitions so `SO_RCVBUF` never fills up with our own writes even on
     /// kernels with default `rmem_max`.
@@ -636,18 +638,37 @@ mod platform {
             if self.steer.is_none() {
                 self.steer = Some(Steer::start()?);
             }
-            if self
-                .anchor
-                .as_ref()
-                .is_some_and(|anchor| !anchor.ensure_alive_and_up())
-            {
-                self.anchor = None;
+            let mut anchor_upped: Option<u32> = None;
+            if let Some(anchor) = self.anchor.as_ref() {
+                match anchor.ensure_alive_and_up() {
+                    AnchorHealth::Up => {}
+                    AnchorHealth::ReUpped => anchor_upped = Some(anchor.ifindex),
+                    AnchorHealth::Gone => self.anchor = None,
+                }
             }
             if self.anchor.is_none() {
-                self.anchor = Some(
-                    Anchor::open()
-                        .map_err(|error| DataplaneError::io("anchor_unavailable", error))?,
-                );
+                let anchor = Anchor::open()
+                    .map_err(|error| DataplaneError::io("anchor_unavailable", error))?;
+                anchor_upped = Some(anchor.ifindex);
+                self.anchor = Some(anchor);
+            }
+            if let Some(ifindex) = anchor_upped {
+                // Creating or re-upping `flux0` synchronously emits kernel
+                // (`pid == 0`) `RTM_NEWLINK` and IPv6 `addrconf_add_mroute`
+                // (`ff00::/8 table local proto kernel`) notifications for
+                // `ifindex`. Drain those now so cold-start bursts do not
+                // falsely trigger a redundant 2nd full reconciliation pass,
+                // while preserving any real foreign RTNL event in
+                // `pending_foreign_event`.
+                match self
+                    .events
+                    .drain_ignoring_anchor(Some(self.rtnl.port_id()), ifindex)
+                {
+                    Ok(DrainResult::Quiet) => {}
+                    Ok(DrainResult::Changed | DrainResult::Resync) | Err(_) => {
+                        self.pending_foreign_event = true;
+                    }
+                }
             }
             Ok(())
         }
@@ -674,13 +695,13 @@ mod platform {
                 .observed()
                 .map_err(|error| DataplaneError::io("admission_dump", error))?;
             let ops = admission::transition(&observed, &desired);
-            let had_withdrawal = ops.iter().any(withdraws);
+            let had_withdrawal = admission::has_possible_withdrawal(&observed, &desired, &ops);
             let mut reset_report = sock_diag::DestroyReport::default();
             let mut reset_error: Option<io::Error> = None;
 
             let indices = if had_withdrawal {
                 let before_idx = observed.index();
-                let after_idx = desired.observed().index();
+                let after_idx = desired.index();
                 match reset_leaving_flows(&before_idx, &after_idx, false) {
                     Ok(outcome) => {
                         reset_report.merge(outcome.report);
@@ -1013,16 +1034,6 @@ mod platform {
         (link.name.clone(), egress::classify(name, kind, iftype))
     }
 
-    /// Whether a write can take capture away from a flow.
-    fn withdraws(op: &Op) -> bool {
-        match op {
-            Op::DelRule(_) => true,
-            Op::DelRoute(route) => matches!(route.verdict, Verdict::Local { .. }),
-            Op::PutRoute(route) => route.verdict == Verdict::Throw,
-            Op::AddRule(_) => false,
-        }
-    }
-
     /// Whether a write hangs a capture route.
     fn captures(op: &Op) -> bool {
         matches!(
@@ -1211,14 +1222,51 @@ mod platform {
                 verdict: Verdict::Unreachable,
                 ..local
             };
-            assert!(withdraws(&Op::DelRule(rule)));
-            assert!(withdraws(&Op::DelRoute(local)));
-            assert!(withdraws(&Op::PutRoute(throw)));
-            assert!(!withdraws(&Op::AddRule(rule)));
-            assert!(!withdraws(&Op::PutRoute(local)));
-            assert!(!withdraws(&Op::DelRoute(throw)));
-            assert!(!withdraws(&Op::PutRoute(floor)));
-            assert!(!withdraws(&Op::DelRoute(floor)));
+            let observed = Observed {
+                rules: vec![rule],
+                routes: vec![local],
+            };
+            let empty_plan = Plan::default();
+            assert!(admission::has_possible_withdrawal(
+                &observed,
+                &empty_plan,
+                &[Op::DelRule(rule)]
+            ));
+            assert!(admission::has_possible_withdrawal(
+                &observed,
+                &empty_plan,
+                &[Op::DelRoute(local)]
+            ));
+            assert!(admission::has_possible_withdrawal(
+                &observed,
+                &empty_plan,
+                &[Op::PutRoute(throw)]
+            ));
+            assert!(!admission::has_possible_withdrawal(
+                &observed,
+                &empty_plan,
+                &[Op::AddRule(rule)]
+            ));
+            assert!(!admission::has_possible_withdrawal(
+                &observed,
+                &empty_plan,
+                &[Op::PutRoute(local)]
+            ));
+            assert!(!admission::has_possible_withdrawal(
+                &observed,
+                &empty_plan,
+                &[Op::DelRoute(throw)]
+            ));
+            assert!(!admission::has_possible_withdrawal(
+                &observed,
+                &empty_plan,
+                &[Op::PutRoute(floor)]
+            ));
+            assert!(!admission::has_possible_withdrawal(
+                &observed,
+                &empty_plan,
+                &[Op::DelRoute(floor)]
+            ));
         }
 
         #[test]

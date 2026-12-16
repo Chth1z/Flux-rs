@@ -10,6 +10,14 @@ pub(crate) const NLMSG_NOOP: u16 = 1;
 pub(crate) const NLMSG_ERROR: u16 = 2;
 pub(crate) const NLMSG_DONE: u16 = 3;
 pub(crate) const NLMSG_OVERRUN: u16 = 4;
+const RTM_NEWLINK_KIND: u16 = 16;
+const RTM_NEWROUTE_KIND: u16 = 24;
+const LINUX_AF_INET6: u8 = 10;
+const RT_TABLE_LOCAL_ID: u8 = 255;
+const RTPROT_KERNEL_ID: u8 = 2;
+const RTN_MULTICAST_ID: u8 = 5;
+const RTA_DST_KIND: u16 = 1;
+const RTA_OIF_KIND: u16 = 4;
 
 pub(crate) const NLM_F_REQUEST: u16 = 0x0001;
 pub(crate) const NLM_F_ACK: u16 = 0x0004;
@@ -200,46 +208,111 @@ impl MessageBuilder {
     }
 }
 
+/// Appends one netlink message directly into a caller-owned reusable byte
+/// slab, avoiding per-message `Vec<u8>` allocations during batched RTNL writes.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub(crate) struct SlabMessage<'a> {
+    buf: &'a mut Vec<u8>,
+    start: usize,
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+impl<'a> SlabMessage<'a> {
+    pub fn begin(buf: &'a mut Vec<u8>, kind: u16, flags: u16, seq: u32, payload: &[u8]) -> Self {
+        let start = buf.len();
+        let header = NlMsgHdr {
+            len: 0,
+            kind,
+            flags,
+            seq,
+            pid: 0,
+        };
+        buf.extend_from_slice(as_bytes(&header));
+        buf.extend_from_slice(payload);
+        Self { buf, start }
+    }
+
+    pub fn attr(&mut self, kind: u16, payload: &[u8]) {
+        let len = 4usize + payload.len();
+        self.buf.extend_from_slice(&(len as u16).to_ne_bytes());
+        self.buf.extend_from_slice(&kind.to_ne_bytes());
+        self.buf.extend_from_slice(payload);
+        self.buf.resize(align4(self.buf.len()), 0);
+    }
+
+    pub fn attr_u32(&mut self, kind: u16, value: u32) {
+        self.attr(kind, &value.to_ne_bytes());
+    }
+
+    pub fn finish(self) -> (usize, usize) {
+        let len = self.buf.len() - self.start;
+        self.buf[self.start..self.start + 4].copy_from_slice(&(len as u32).to_ne_bytes());
+        (self.start, len)
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Attr<'a> {
     pub kind: u16,
     pub payload: &'a [u8],
 }
 
-pub(crate) fn attrs(mut bytes: &[u8]) -> io::Result<Vec<Attr<'_>>> {
-    let mut out = Vec::new();
-    while !bytes.is_empty() {
-        if bytes.len() < 4 {
-            return Err(io::Error::new(
+/// Zero-allocation iterator over TLV netlink attributes inside a payload slice.
+pub(crate) struct AttrIter<'a> {
+    bytes: &'a [u8],
+}
+
+impl<'a> Iterator for AttrIter<'a> {
+    type Item = io::Result<Attr<'a>>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.bytes.is_empty() {
+            return None;
+        }
+        if self.bytes.len() < 4 {
+            self.bytes = &[];
+            return Some(Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "truncated netlink attribute header",
-            ));
+            )));
         }
-        let len = usize::from(u16::from_ne_bytes([bytes[0], bytes[1]]));
-        let raw_kind = u16::from_ne_bytes([bytes[2], bytes[3]]);
-        if len < 4 || len > bytes.len() {
-            return Err(io::Error::new(
+        let len = usize::from(u16::from_ne_bytes([self.bytes[0], self.bytes[1]]));
+        let raw_kind = u16::from_ne_bytes([self.bytes[2], self.bytes[3]]);
+        if len < 4 || len > self.bytes.len() {
+            self.bytes = &[];
+            return Some(Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "invalid netlink attribute length",
-            ));
+            )));
         }
-        out.push(Attr {
+        let attr = Attr {
             kind: raw_kind & NLA_TYPE_MASK,
-            payload: &bytes[4..len],
-        });
+            payload: &self.bytes[4..len],
+        };
         let advance = align4(len);
-        if advance > bytes.len() {
-            if len == bytes.len() {
-                break;
+        if advance > self.bytes.len() {
+            if len == self.bytes.len() {
+                self.bytes = &[];
+                return Some(Ok(attr));
             }
-            return Err(io::Error::new(
+            self.bytes = &[];
+            return Some(Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "truncated netlink attribute padding",
-            ));
+            )));
         }
-        bytes = &bytes[advance..];
+        self.bytes = &self.bytes[advance..];
+        Some(Ok(attr))
     }
-    Ok(out)
+}
+
+pub(crate) fn attr_iter(bytes: &[u8]) -> AttrIter<'_> {
+    AttrIter { bytes }
+}
+
+#[cfg(test)]
+pub(crate) fn attrs(bytes: &[u8]) -> io::Result<Vec<Attr<'_>>> {
+    attr_iter(bytes).collect()
 }
 
 pub(crate) fn attr_u32(attr: Attr<'_>) -> io::Result<u32> {
@@ -514,11 +587,11 @@ impl RequestSocket {
         self.seq
     }
 
-    pub fn ack(&mut self, request: Vec<u8>, seq: u32) -> io::Result<()> {
+    pub fn ack(&mut self, request: &[u8], seq: u32) -> io::Result<()> {
         if self.dump_active {
             self.reopen()?;
         }
-        self.send(&request)?;
+        self.send(request)?;
         loop {
             for message in self.recv(seq)? {
                 match message.kind {
@@ -534,29 +607,44 @@ impl RequestSocket {
         }
     }
 
-    /// Sends a bounded batch of `NLM_F_ACK` requests via `sendmmsg` and drains
-    /// all of their acknowledgements via `recvmmsg` (zero per-ACK heap
-    /// allocation), returning each request's result in input order.
+    /// Sends a bounded batch of `NLM_F_ACK` requests packed contiguously inside
+    /// `slab` (indexed by `(offset, len, seq)` in `entries`) via `sendmmsg` and
+    /// drains all of their acknowledgements via `recvmmsg`, returning each
+    /// request's result in input order with zero per-op heap allocations.
     ///
     /// On transport error mid-drain the socket is reopened so stray ACKs can
     /// never desynchronize later calls.
-    pub fn ack_batch(&mut self, requests: &[(Vec<u8>, u32)]) -> io::Result<Vec<io::Result<()>>> {
-        if requests.is_empty() {
+    pub fn ack_batch_slab(
+        &mut self,
+        slab: &[u8],
+        entries: &[(usize, usize, u32)],
+    ) -> io::Result<Vec<io::Result<()>>> {
+        if entries.is_empty() {
             return Ok(Vec::new());
         }
         if self.dump_active {
             self.reopen()?;
         }
-        let n = requests.len();
+        let n = entries.len();
         let mut kernel = netlink_address(0, 0);
-        // Derive raw pointer once so later `send_msgs` entries never re-borrow
-        // `kernel` and invalidate earlier pointers.
+        // Derive raw pointers once so later entries never re-borrow `kernel` or
+        // `slab` and invalidate earlier pointers.
         let kernel_ptr: *mut libc::c_void = std::ptr::addr_of_mut!(kernel).cast();
-        let mut send_iovs: Vec<libc::iovec> = requests
+        let slab_ptr = slab.as_ptr();
+        let mut send_iovs: Vec<libc::iovec> = entries
             .iter()
-            .map(|(req, _)| libc::iovec {
-                iov_base: req.as_ptr() as *mut libc::c_void,
-                iov_len: req.len(),
+            .map(|&(offset, len, _)| {
+                assert!(
+                    offset.checked_add(len).is_some_and(|end| end <= slab.len()),
+                    "ack_batch_slab slice out of bounds: offset={offset} len={len} slab={}",
+                    slab.len()
+                );
+                libc::iovec {
+                    // SAFETY: `offset + len <= slab.len()`, and `slab` stays
+                    // immutable and live through the `sendmmsg` loop below.
+                    iov_base: unsafe { slab_ptr.add(offset) } as *mut libc::c_void,
+                    iov_len: len,
+                }
             })
             .collect();
         let mut send_msgs: Vec<libc::mmsghdr> = send_iovs
@@ -602,7 +690,8 @@ impl RequestSocket {
 
         // Each NLMSG_ERROR ACK is 36 bytes on success and <= 256 bytes on
         // error (header + echoed request header); carve fixed slices out of
-        // `self.recv_buf` (already >= 64 KiB) for zero heap allocations.
+        // `self.recv_buf` (already >= 64 KiB, fitting 128 x 512B slots with
+        // zero reallocation).
         // Derive a single base pointer `recv_base` and read every slot through
         // it so no later `&self.recv_buf[..]` borrow invalidates `recv_iovs`
         // across `recvmmsg` loop iterations.
@@ -694,9 +783,9 @@ impl RequestSocket {
                     let payload = &slot[offset + size_of::<NlMsgHdr>()..payload_end];
                     match header.kind {
                         NLMSG_ERROR => {
-                            if let Some(pos) = requests[..sent]
+                            if let Some(pos) = entries[..sent]
                                 .iter()
-                                .position(|(_, seq)| *seq == header.seq)
+                                .position(|&(_, _, seq)| seq == header.seq)
                             {
                                 if results[pos].is_none() {
                                     results[pos] = Some(parse_ack(payload));
@@ -753,38 +842,123 @@ impl RequestSocket {
         }
     }
 
-    pub fn dump(&mut self, request: Vec<u8>, seq: u32) -> io::Result<Vec<RawMessage>> {
+    /// Streams a complete netlink dump directly out of `self.recv_buf`,
+    /// invoking `on_msg(kind, payload)` for each matching non-control record
+    /// with zero per-message heap allocations.
+    ///
+    /// Preserves all dump safety invariants: reopens first on `dump_active`,
+    /// drains until `NLMSG_DONE` on `NLM_F_DUMP_INTR` before returning
+    /// `ErrorKind::Interrupted` (callers must discard partial items on `Err`),
+    /// and reopens on transport/framing/callback errors so `nlk->cb_running`
+    /// never wedges on `-EBUSY`.
+    pub fn dump_with(
+        &mut self,
+        request: &[u8],
+        seq: u32,
+        mut on_msg: impl FnMut(u16, &[u8]) -> io::Result<()>,
+    ) -> io::Result<()> {
         if self.dump_active {
             self.reopen()?;
         }
-        self.send(&request)?;
+        self.send(request)?;
         self.dump_active = true;
-        let mut acc = DumpAcc::default();
+        let mut interrupted = false;
         loop {
-            let messages = match self.recv(seq) {
-                Ok(messages) => messages,
-                Err(err) => {
+            if self.nonblocking {
+                if let Err(err) = wait_fd(self.fd.as_raw_fd(), libc::POLLIN) {
                     let _ = self.reopen();
                     return Err(err);
                 }
-            };
-            let saw_terminal = messages
-                .iter()
-                .any(|m| m.kind == NLMSG_DONE || m.kind == NLMSG_ERROR);
-            match feed_dump(acc, &messages, false) {
-                Ok(DumpFeed::NeedMore(next)) => acc = next,
-                Ok(DumpFeed::Complete(done)) => {
-                    self.dump_active = false;
-                    return Ok(done);
-                }
-                Err(err) => {
-                    if saw_terminal {
-                        self.dump_active = false;
-                    } else {
+            }
+            let (read, truncated) =
+                match recv_datagram_into(self.fd.as_raw_fd(), &mut self.recv_buf) {
+                    Ok(pair) => pair,
+                    Err(err) => {
                         let _ = self.reopen();
+                        return Err(err);
                     }
-                    return Err(err);
+                };
+            if truncated {
+                let _ = self.reopen();
+                return Err(dump_truncated());
+            }
+            let port_id = self.port_id;
+            let mut offset = 0usize;
+            while offset < read {
+                if read - offset < size_of::<NlMsgHdr>() {
+                    let _ = self.reopen();
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "truncated netlink message header",
+                    ));
                 }
+                let header: NlMsgHdr = match read_struct(&self.recv_buf[offset..read]) {
+                    Ok(h) => h,
+                    Err(err) => {
+                        let _ = self.reopen();
+                        return Err(err);
+                    }
+                };
+                let len = header.len as usize;
+                if len < size_of::<NlMsgHdr>() || offset + len > read {
+                    let _ = self.reopen();
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "invalid netlink message length",
+                    ));
+                }
+                let payload = &self.recv_buf[offset + size_of::<NlMsgHdr>()..offset + len];
+                if header.seq == seq {
+                    if header.pid != 0 && header.pid != port_id {
+                        let _ = self.reopen();
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "netlink response came from an unexpected port",
+                        ));
+                    }
+                    match header.kind {
+                        NLMSG_DONE => {
+                            self.dump_active = false;
+                            let done_interrupted =
+                                interrupted || (header.flags & NLM_F_DUMP_INTR != 0);
+                            let done_status = parse_done_status(payload);
+                            return validate_dump_completion(done_interrupted, false, done_status);
+                        }
+                        NLMSG_ERROR => {
+                            if let Err(err) = parse_ack(payload) {
+                                self.dump_active = false;
+                                return Err(err);
+                            }
+                        }
+                        NLMSG_OVERRUN => {
+                            let _ = self.reopen();
+                            return Err(overrun());
+                        }
+                        NLMSG_NOOP => {}
+                        kind => {
+                            if header.flags & NLM_F_DUMP_INTR != 0 {
+                                interrupted = true;
+                            } else if !interrupted {
+                                if let Err(err) = on_msg(kind, payload) {
+                                    let _ = self.reopen();
+                                    return Err(err);
+                                }
+                            }
+                        }
+                    }
+                }
+                let advance = align4(len);
+                if offset + advance > read {
+                    if offset + len == read {
+                        break;
+                    }
+                    let _ = self.reopen();
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "truncated netlink message padding",
+                    ));
+                }
+                offset += advance;
             }
         }
     }
@@ -897,25 +1071,35 @@ impl NonblockingSocket {
         }
     }
 
-    /// Empties the queue using batched 16-byte `recvmmsg(MSG_TRUNC)` header
-    /// reads and reports whether any non-echo notification arrived.
+    /// Empties the queue using batched 256-byte `recvmmsg(MSG_TRUNC)` prefix
+    /// reads and reports whether any non-ignorable notification arrived.
     ///
-    /// Notifications whose sole `NlMsgHdr` covers the full datagram and carries
-    /// `nlmsg_pid == ignore_pid` (non-zero) are the echo of this daemon's own
-    /// `Rtnl` writes and do not trigger a redundant reconciliation. Kernel events
-    /// (`nlmsg_pid == 0`), foreign writers, multi-message datagrams, and
-    /// `ENOBUFS` all trigger change/resync, and the queue is always drained to
-    /// `EAGAIN` before returning.
-    pub fn drain_ignoring(&self, ignore_pid: Option<u32>) -> io::Result<DrainResult> {
+    /// Notifications whose sole message covers the full datagram and either:
+    /// * carry `nlmsg_pid == ignore_pid` (non-zero, echo of this daemon's own
+    ///   `Rtnl` writes), OR
+    /// * are kernel-originated (`pid == 0`) `RTM_NEWLINK` or IPv6
+    ///   `addrconf_add_mroute` (`ff00::/8 table local proto kernel multicast`)
+    ///   `RTM_NEWROUTE` for `ignore_anchor_ifindex` (used strictly right after
+    ///   `Anchor::open()` / re-up so creating `flux0` does not cause a
+    ///   redundant cold-start reconciliation)
+    ///
+    /// are treated as quiet. Kernel events for other links, `RTM_DELLINK`,
+    /// `RTM_DELROUTE`, foreign writers, multi-message datagrams, and `ENOBUFS`
+    /// all trigger change/resync, and the queue is always drained to `EAGAIN`.
+    pub fn drain_ignoring(
+        &self,
+        ignore_pid: Option<u32>,
+        ignore_anchor_ifindex: Option<u32>,
+    ) -> io::Result<DrainResult> {
         const DRAIN_BATCH: usize = 64;
         let mut result = DrainResult::Quiet;
-        let mut hdrs = [[0u8; size_of::<NlMsgHdr>()]; DRAIN_BATCH];
+        let mut hdrs = [[0u8; DRAIN_PREFIX_BYTES]; DRAIN_BATCH];
         let hdrs_ptr = hdrs.as_mut_ptr();
         let mut iovs: [libc::iovec; DRAIN_BATCH] = std::array::from_fn(|i| libc::iovec {
             // SAFETY: `i < DRAIN_BATCH`; derived once from `hdrs_ptr` so later
             // iterations never re-borrow `hdrs` and invalidate earlier pointers.
             iov_base: unsafe { hdrs_ptr.add(i) }.cast(),
-            iov_len: size_of::<NlMsgHdr>(),
+            iov_len: DRAIN_PREFIX_BYTES,
         });
         let iovs_ptr = iovs.as_mut_ptr();
         let mut msgs: [libc::mmsghdr; DRAIN_BATCH] = std::array::from_fn(|i| {
@@ -931,7 +1115,7 @@ impl NonblockingSocket {
         while drained < EVENT_DRAIN_LIMIT {
             // SAFETY: `msgs`, `iovs`, and `hdrs` are stack-resident and live.
             // `MSG_TRUNC` reports the full datagram length in `msg_len` while
-            // copying only the 16-byte `NlMsgHdr`.
+            // copying up to `DRAIN_PREFIX_BYTES` bytes.
             let got = unsafe {
                 libc::recvmmsg(
                     self.fd.as_raw_fd(),
@@ -949,8 +1133,9 @@ impl NonblockingSocket {
                         let full_len = msg.msg_len as usize;
                         // SAFETY: `i < count <= DRAIN_BATCH`; read through the
                         // same `hdrs_ptr` provenance handed to `recvmmsg`.
-                        let hdr = unsafe { &*hdrs_ptr.add(i) };
-                        if !header_is_single_self_echo(hdr, full_len, ignore_pid) {
+                        let prefix = unsafe { &*hdrs_ptr.add(i) };
+                        if !header_is_ignorable(prefix, full_len, ignore_pid, ignore_anchor_ifindex)
+                        {
                             result = DrainResult::Changed;
                         }
                     }
@@ -1045,28 +1230,97 @@ impl NonblockingSocket {
     }
 }
 
-/// Whether a 16-byte `NlMsgHdr` copied with `MSG_TRUNC` proves the datagram
-/// holds exactly one message echoed from `ignore_pid` (non-zero). Kernel events
-/// (`pid == 0`), foreign senders, and multi-message datagrams return `false`.
-pub(crate) fn header_is_single_self_echo(
-    hdr_bytes: &[u8; size_of::<NlMsgHdr>()],
+const DRAIN_PREFIX_BYTES: usize = 256;
+
+/// Whether a `MSG_TRUNC` prefix proves the datagram holds exactly one ignorable
+/// notification: either our own non-zero `ignore_pid` RTNL echo, or (only right
+/// after opening/re-upping `flux0`) a kernel-originated (`pid == 0`)
+/// `RTM_NEWLINK` or IPv6 `addrconf_add_mroute` (`ff00::/8 table local proto
+/// kernel multicast`) `RTM_NEWROUTE` for `ignore_anchor_ifindex`. Multi-message
+/// datagrams, `RTM_DELLINK`, `RTM_DELROUTE`, and unrelated events return `false`.
+pub(crate) fn header_is_ignorable(
+    prefix: &[u8; DRAIN_PREFIX_BYTES],
     full_len: usize,
     ignore_pid: Option<u32>,
+    ignore_anchor_ifindex: Option<u32>,
 ) -> bool {
-    let Some(own_pid) = ignore_pid.filter(|&pid| pid != 0) else {
-        return false;
-    };
     if full_len < size_of::<NlMsgHdr>() {
         return false;
     }
-    let Ok(header) = read_struct::<NlMsgHdr>(hdr_bytes) else {
+    let Ok(header) = read_struct::<NlMsgHdr>(&prefix[..size_of::<NlMsgHdr>()]) else {
         return false;
     };
     let msg_len = header.len as usize;
     if msg_len < size_of::<NlMsgHdr>() {
         return false;
     }
-    header.pid == own_pid && (msg_len == full_len || align4(msg_len) == full_len)
+    let single_msg = msg_len == full_len || align4(msg_len) == full_len;
+    if !single_msg {
+        return false;
+    }
+    if ignore_pid.is_some_and(|own_pid| own_pid != 0 && header.pid == own_pid) {
+        return true;
+    }
+    if let Some(target_ifindex) = ignore_anchor_ifindex {
+        let min_link = size_of::<NlMsgHdr>() + size_of::<IfInfoMsg>();
+        if header.pid == 0
+            && header.kind == RTM_NEWLINK_KIND
+            && msg_len >= min_link
+            && full_len >= min_link
+        {
+            if let Ok(info) = read_struct::<IfInfoMsg>(&prefix[size_of::<NlMsgHdr>()..min_link]) {
+                if info.index == target_ifindex as i32 {
+                    return true;
+                }
+            }
+        }
+        // Bringing `flux0` `IFF_UP` on an IPv6 kernel synchronously runs
+        // `addrconf_add_mroute()`, emitting a kernel-originated `RTM_NEWROUTE`
+        // for `ff00::/8 dev flux0 table local proto kernel` (~116 bytes).
+        let min_route = size_of::<NlMsgHdr>() + size_of::<RtMsg>();
+        if header.pid == 0
+            && header.kind == RTM_NEWROUTE_KIND
+            && msg_len >= min_route
+            && msg_len <= prefix.len()
+        {
+            if let Ok(rtm) = read_struct::<RtMsg>(&prefix[size_of::<NlMsgHdr>()..min_route]) {
+                if rtm.family == LINUX_AF_INET6
+                    && rtm.dst_len == 8
+                    && rtm.table == RT_TABLE_LOCAL_ID
+                    && rtm.protocol == RTPROT_KERNEL_ID
+                    && rtm.kind == RTN_MULTICAST_ID
+                {
+                    let mut oif_matches = false;
+                    let mut dst_is_ff00 = false;
+                    for attr in attr_iter(&prefix[min_route..msg_len]) {
+                        let Ok(attr) = attr else {
+                            return false;
+                        };
+                        match attr.kind {
+                            RTA_OIF_KIND if attr.payload.len() == 4 => {
+                                let idx = u32::from_ne_bytes([
+                                    attr.payload[0],
+                                    attr.payload[1],
+                                    attr.payload[2],
+                                    attr.payload[3],
+                                ]);
+                                oif_matches = idx == target_ifindex;
+                            }
+                            RTA_DST_KIND if attr.payload.len() == 16 => {
+                                dst_is_ff00 = attr.payload[0] == 0xff
+                                    && attr.payload[1..].iter().all(|&b| b == 0);
+                            }
+                            _ => {}
+                        }
+                    }
+                    if oif_matches && dst_is_ff00 {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
 }
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -1249,6 +1503,34 @@ pub(crate) fn feed_dump(
         }
     }
     Ok(DumpFeed::NeedMore(acc))
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn validate_dump_completion(
+    interrupted: bool,
+    truncated: bool,
+    done_status: i32,
+) -> io::Result<()> {
+    flux_core::snapshot::TrustedSnapshot::try_from_parts(
+        (),
+        interrupted,
+        truncated,
+        false,
+        done_status,
+    )
+    .map(|_| ())
+    .map_err(|incomplete| {
+        let kind = if incomplete.interrupted
+            && !incomplete.truncated
+            && !incomplete.overrun
+            && incomplete.done_status == 0
+        {
+            io::ErrorKind::Interrupted
+        } else {
+            io::ErrorKind::InvalidData
+        };
+        io::Error::new(kind, incomplete.to_string())
+    })
 }
 
 fn finish_dump(
@@ -1469,29 +1751,135 @@ mod tests {
     }
 
     #[test]
-    fn self_echo_filter_ignores_only_own_nonzero_port_id() {
-        let make_hdr = |pid: u32, len: u32| -> [u8; size_of::<NlMsgHdr>()] {
-            let hdr = NlMsgHdr {
-                len,
-                kind: 24,
-                flags: 0,
-                seq: 1,
-                pid,
+    fn self_echo_filter_ignores_only_own_nonzero_port_id_and_matching_anchor_newlink() {
+        let make_prefix =
+            |kind: u16, pid: u32, len: u32, ifindex: i32| -> [u8; DRAIN_PREFIX_BYTES] {
+                let hdr = NlMsgHdr {
+                    len,
+                    kind,
+                    flags: 0,
+                    seq: 1,
+                    pid,
+                };
+                let info = IfInfoMsg {
+                    index: ifindex,
+                    ..IfInfoMsg::default()
+                };
+                let mut out = [0u8; DRAIN_PREFIX_BYTES];
+                out[..size_of::<NlMsgHdr>()].copy_from_slice(as_bytes(&hdr));
+                out[size_of::<NlMsgHdr>()..size_of::<NlMsgHdr>() + size_of::<IfInfoMsg>()]
+                    .copy_from_slice(as_bytes(&info));
+                out
             };
-            as_bytes(&hdr).try_into().expect("header size")
+        let make_mroute = |kind: u16,
+                           pid: u32,
+                           oif: u32,
+                           dst: [u8; 16],
+                           rtm_kind: u8|
+         -> ([u8; DRAIN_PREFIX_BYTES], usize) {
+            let rtm = RtMsg {
+                family: LINUX_AF_INET6,
+                dst_len: 8,
+                table: RT_TABLE_LOCAL_ID,
+                protocol: RTPROT_KERNEL_ID,
+                kind: rtm_kind,
+                ..RtMsg::default()
+            };
+            let mut msg = MessageBuilder::new(kind, 0, 0, as_bytes(&rtm));
+            msg.attr(RTA_DST_KIND, &dst);
+            msg.attr_u32(RTA_OIF_KIND, oif);
+            let mut bytes = msg.finish();
+            let len = bytes.len();
+            // Override `pid` in the header to test kernel (`pid == 0`) vs foreign.
+            bytes[12..16].copy_from_slice(&pid.to_ne_bytes());
+            let mut out = [0u8; DRAIN_PREFIX_BYTES];
+            out[..len].copy_from_slice(&bytes[..len]);
+            (out, len)
         };
-        let own = make_hdr(4242, 52);
-        let kernel = make_hdr(0, 52);
-        let foreign = make_hdr(9999, 52);
+        let own = make_prefix(24, 4242, 52, 0);
+        let kernel_route = make_prefix(24, 0, 52, 0);
+        let foreign = make_prefix(24, 9999, 52, 0);
 
-        assert!(header_is_single_self_echo(&own, 52, Some(4242)));
-        assert!(!header_is_single_self_echo(&own, 52, Some(1111)));
-        assert!(!header_is_single_self_echo(&own, 52, None));
-        // Kernel-originated events (`pid == 0`) are never ignored.
-        assert!(!header_is_single_self_echo(&kernel, 52, Some(0)));
-        assert!(!header_is_single_self_echo(&kernel, 52, Some(4242)));
-        assert!(!header_is_single_self_echo(&foreign, 52, Some(4242)));
+        assert!(header_is_ignorable(&own, 52, Some(4242), None));
+        assert!(!header_is_ignorable(&own, 52, Some(1111), None));
+        assert!(!header_is_ignorable(&own, 52, None, None));
+        // Kernel-originated events (`pid == 0`) are never ignored without anchor match.
+        assert!(!header_is_ignorable(&kernel_route, 52, Some(0), None));
+        assert!(!header_is_ignorable(&kernel_route, 52, Some(4242), None));
+        assert!(!header_is_ignorable(&foreign, 52, Some(4242), None));
         // Multi-message datagram (full_len > align4(msg_len)) is conservatively foreign.
-        assert!(!header_is_single_self_echo(&own, 104, Some(4242)));
+        assert!(!header_is_ignorable(&own, 104, Some(4242), None));
+
+        // Anchor RTM_NEWLINK (`kind == 16`) with matching ifindex is ignored ONLY
+        // when `ignore_newlink_ifindex == Some(77)`. `RTM_DELLINK` (`kind == 17`),
+        // another link's ifindex, or multi-message datagrams are NEVER ignored.
+        let anchor_newlink = make_prefix(16, 0, 64, 77);
+        let anchor_dellink = make_prefix(17, 0, 64, 77);
+        let wlan_newlink = make_prefix(16, 0, 64, 78);
+        assert!(header_is_ignorable(
+            &anchor_newlink,
+            64,
+            Some(4242),
+            Some(77)
+        ));
+        assert!(!header_is_ignorable(&anchor_newlink, 64, Some(4242), None));
+        assert!(!header_is_ignorable(
+            &anchor_dellink,
+            64,
+            Some(4242),
+            Some(77)
+        ));
+        assert!(!header_is_ignorable(
+            &wlan_newlink,
+            64,
+            Some(4242),
+            Some(77)
+        ));
+        assert!(!header_is_ignorable(
+            &anchor_newlink,
+            128,
+            Some(4242),
+            Some(77)
+        ));
+
+        // Kernel-originated IPv6 `addrconf_add_mroute` (`ff00::/8` on anchor)
+        // is ignored ONLY when matching anchor ifindex and `RTM_NEWROUTE`.
+        let mut ff00 = [0u8; 16];
+        ff00[0] = 0xff;
+        let (anchor_mroute, mlen) = make_mroute(24, 0, 77, ff00, RTN_MULTICAST_ID);
+        let (anchor_delroute, dlen) = make_mroute(25, 0, 77, ff00, RTN_MULTICAST_ID);
+        let (wlan_mroute, wlen) = make_mroute(24, 0, 78, ff00, RTN_MULTICAST_ID);
+        let (unicast_route, ulen) = make_mroute(
+            24,
+            0,
+            77,
+            [0x20, 0x01, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+            1,
+        );
+        assert!(header_is_ignorable(
+            &anchor_mroute,
+            mlen,
+            Some(4242),
+            Some(77)
+        ));
+        assert!(!header_is_ignorable(&anchor_mroute, mlen, Some(4242), None));
+        assert!(!header_is_ignorable(
+            &anchor_delroute,
+            dlen,
+            Some(4242),
+            Some(77)
+        ));
+        assert!(!header_is_ignorable(
+            &wlan_mroute,
+            wlen,
+            Some(4242),
+            Some(77)
+        ));
+        assert!(!header_is_ignorable(
+            &unicast_route,
+            ulen,
+            Some(4242),
+            Some(77)
+        ));
     }
 }

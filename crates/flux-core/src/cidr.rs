@@ -286,6 +286,92 @@ fn mask128(prefix_len: u8) -> u128 {
     }
 }
 
+/// Collapses `cidrs` into its unique minimal cover of pairwise-disjoint
+/// canonical IPv4 prefixes (removing duplicates/subsumed subnets and merging
+/// aligned buddy pairs up to `/0`).
+///
+/// The returned prefixes are sorted in canonical ascending `(addr, prefix_len)`
+/// order and cover the exact same set of IPv4 addresses as `cidrs`.
+pub fn aggregate_v4(cidrs: &[Ipv4Cidr]) -> Vec<Ipv4Cidr> {
+    if cidrs.len() <= 1 {
+        return cidrs.to_vec();
+    }
+    let mut sorted = cidrs.to_vec();
+    sorted.sort_unstable();
+    let mut out: Vec<Ipv4Cidr> = Vec::with_capacity(sorted.len());
+    for cidr in sorted {
+        if out.last().is_some_and(|last| last.contains_prefix(&cidr)) {
+            continue;
+        }
+        out.push(cidr);
+        while out.len() >= 2 {
+            let len = out.len();
+            let a = out[len - 2];
+            let b = out[len - 1];
+            if a.prefix_len != b.prefix_len || a.prefix_len == 0 {
+                break;
+            }
+            let shift = 32 - u32::from(a.prefix_len);
+            let bit = 1u32 << shift;
+            let a_bits = u32::from(a.addr);
+            let b_bits = u32::from(b.addr);
+            if (a_bits ^ b_bits) == bit && (a_bits & bit) == 0 {
+                out.pop();
+                out[len - 2] = Ipv4Cidr {
+                    addr: Ipv4Addr::from(a_bits),
+                    prefix_len: a.prefix_len - 1,
+                };
+            } else {
+                break;
+            }
+        }
+    }
+    out
+}
+
+/// Collapses `cidrs` into its unique minimal cover of pairwise-disjoint
+/// canonical IPv6 prefixes (removing duplicates/subsumed subnets and merging
+/// aligned buddy pairs up to `/0`).
+///
+/// The returned prefixes are sorted in canonical ascending `(addr, prefix_len)`
+/// order and cover the exact same set of IPv6 addresses as `cidrs`.
+pub fn aggregate_v6(cidrs: &[Ipv6Cidr]) -> Vec<Ipv6Cidr> {
+    if cidrs.len() <= 1 {
+        return cidrs.to_vec();
+    }
+    let mut sorted = cidrs.to_vec();
+    sorted.sort_unstable();
+    let mut out: Vec<Ipv6Cidr> = Vec::with_capacity(sorted.len());
+    for cidr in sorted {
+        if out.last().is_some_and(|last| last.contains_prefix(&cidr)) {
+            continue;
+        }
+        out.push(cidr);
+        while out.len() >= 2 {
+            let len = out.len();
+            let a = out[len - 2];
+            let b = out[len - 1];
+            if a.prefix_len != b.prefix_len || a.prefix_len == 0 {
+                break;
+            }
+            let shift = 128 - u32::from(a.prefix_len);
+            let bit = 1u128 << shift;
+            let a_bits = u128::from(a.addr);
+            let b_bits = u128::from(b.addr);
+            if (a_bits ^ b_bits) == bit && (a_bits & bit) == 0 {
+                out.pop();
+                out[len - 2] = Ipv6Cidr {
+                    addr: Ipv6Addr::from(a_bits),
+                    prefix_len: a.prefix_len - 1,
+                };
+            } else {
+                break;
+            }
+        }
+    }
+    out
+}
+
 /// The reserved IPv4 prefixes, parsed once. The listener `/32` is derived
 /// from [`LISTEN_V4`].
 pub fn reserved_v4() -> &'static [Ipv4Cidr] {
@@ -475,5 +561,158 @@ mod tests {
         assert!(Ipv4Cidr::parse_masked("198.18.0.0/+24").is_err());
         assert!(Ipv6Cidr::parse("2001:db8::/+32").is_err());
         assert!(Ipv6Cidr::parse_masked("2001:db8::/+32").is_err());
+    }
+
+    #[test]
+    fn aggregate_v4_handles_edges_and_cascading_buddies() {
+        let p = |s: &str| Ipv4Cidr::parse(s).unwrap();
+        assert_eq!(aggregate_v4(&[]), vec![]);
+        assert_eq!(aggregate_v4(&[p("10.0.0.0/8")]), vec![p("10.0.0.0/8")]);
+
+        // 0/1 + 128/1 -> 0/0 without shift overflow; extra subnets subsumed.
+        assert_eq!(
+            aggregate_v4(&[p("128.0.0.0/1"), p("192.168.0.0/16"), p("0.0.0.0/1")]),
+            vec![p("0.0.0.0/0")]
+        );
+        // u32::MAX top edge: .254/32 + .255/32 -> .254/31.
+        assert_eq!(
+            aggregate_v4(&[p("255.255.255.255/32"), p("255.255.255.254/32")]),
+            vec![p("255.255.255.254/31")]
+        );
+        // Cascading multi-level merge with a delayed gap-filler.
+        assert_eq!(
+            aggregate_v4(&[
+                p("10.0.0.0/24"),
+                p("10.0.1.0/25"),
+                p("10.0.2.0/23"),
+                p("10.0.1.128/25"),
+                p("10.0.1.128/26"),
+            ]),
+            vec![p("10.0.0.0/22")]
+        );
+        // Adjacent non-buddy pair must NOT merge.
+        assert_eq!(
+            aggregate_v4(&[p("10.0.1.0/24"), p("10.0.2.0/24")]),
+            vec![p("10.0.1.0/24"), p("10.0.2.0/24")]
+        );
+    }
+
+    #[test]
+    fn aggregate_v6_handles_edges_and_cascading_buddies() {
+        let p = |s: &str| Ipv6Cidr::parse(s).unwrap();
+        assert_eq!(aggregate_v6(&[]), vec![]);
+        assert_eq!(
+            aggregate_v6(&[p("8000::/1"), p("::/1"), p("2001:db8::/32")]),
+            vec![p("::/0")]
+        );
+        // u128::MAX top edge.
+        assert_eq!(
+            aggregate_v6(&[
+                p("ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff/128"),
+                p("ffff:ffff:ffff:ffff:ffff:ffff:ffff:fffe/128"),
+            ]),
+            vec![p("ffff:ffff:ffff:ffff:ffff:ffff:ffff:fffe/127")]
+        );
+        assert_eq!(
+            aggregate_v6(&[p("::/128"), p("::1/128")]),
+            vec![p("::/127")]
+        );
+        // Adjacent non-buddies stay separate.
+        assert_eq!(
+            aggregate_v6(&[p("2001:db8:1::/48"), p("2001:db8:2::/48")]),
+            vec![p("2001:db8:1::/48"), p("2001:db8:2::/48")]
+        );
+    }
+
+    #[test]
+    fn aggregate_is_exact_minimal_cover_on_randomized_v4_and_v6_sets() {
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = || {
+            seed = seed
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            seed
+        };
+
+        // 200 randomized IPv4 prefix sets inside a dense 256-address universe
+        // (10.0.0.0/24) so we exhaustively verify every single address 0..=255.
+        for _ in 0..200 {
+            let count = (next() % 24) as usize;
+            let mut raw = Vec::with_capacity(count);
+            for _ in 0..count {
+                let len = 24 + (next() % 9) as u8; // /24..=/32
+                let host = (next() & 0xff) as u32;
+                let bits = (0x0a00_0000u32 | host) & mask32(len);
+                raw.push(Ipv4Cidr {
+                    addr: Ipv4Addr::from(bits),
+                    prefix_len: len,
+                });
+            }
+            let agg = aggregate_v4(&raw);
+            // Exhaustive membership equivalence on every IP in 10.0.0.0/24.
+            for host in 0..=255u32 {
+                let ip = Ipv4Addr::from(0x0a00_0000u32 | host);
+                assert_eq!(
+                    agg.iter().any(|c| c.contains(ip)),
+                    raw.iter().any(|c| c.contains(ip)),
+                    "v4 coverage mismatch for {ip}: raw={raw:?} agg={agg:?}"
+                );
+            }
+            // Pairwise disjoint, sorted, and no unmerged buddy pairs remain.
+            for w in agg.windows(2) {
+                assert!(w[0] < w[1]);
+                assert!(!w[0].overlaps(w[1]));
+                if w[0].prefix_len == w[1].prefix_len && w[0].prefix_len > 0 {
+                    let bit = 1u32 << (32 - u32::from(w[0].prefix_len));
+                    let a = u32::from(w[0].addr);
+                    let b = u32::from(w[1].addr);
+                    assert!(
+                        !((a ^ b) == bit && (a & bit) == 0),
+                        "unmerged buddies: {w:?}"
+                    );
+                }
+            }
+            // Idempotent.
+            assert_eq!(aggregate_v4(&agg), agg);
+        }
+
+        // 200 randomized IPv6 prefix sets inside a dense 256-address /120 slice.
+        let base6: u128 = u128::from("2001:db8::".parse::<Ipv6Addr>().unwrap());
+        for _ in 0..200 {
+            let count = (next() % 24) as usize;
+            let mut raw = Vec::with_capacity(count);
+            for _ in 0..count {
+                let len = 120 + (next() % 9) as u8; // /120..=/128
+                let host = u128::from(next() & 0xff);
+                let bits = (base6 | host) & mask128(len);
+                raw.push(Ipv6Cidr {
+                    addr: Ipv6Addr::from(bits),
+                    prefix_len: len,
+                });
+            }
+            let agg = aggregate_v6(&raw);
+            for host in 0..=255u128 {
+                let ip = Ipv6Addr::from(base6 | host);
+                assert_eq!(
+                    agg.iter().any(|c| c.contains(ip)),
+                    raw.iter().any(|c| c.contains(ip)),
+                    "v6 coverage mismatch for {ip}: raw={raw:?} agg={agg:?}"
+                );
+            }
+            for w in agg.windows(2) {
+                assert!(w[0] < w[1]);
+                assert!(!w[0].overlaps(w[1]));
+                if w[0].prefix_len == w[1].prefix_len && w[0].prefix_len > 0 {
+                    let bit = 1u128 << (128 - u32::from(w[0].prefix_len));
+                    let a = u128::from(w[0].addr);
+                    let b = u128::from(w[1].addr);
+                    assert!(
+                        !((a ^ b) == bit && (a & bit) == 0),
+                        "unmerged buddies: {w:?}"
+                    );
+                }
+            }
+            assert_eq!(aggregate_v6(&agg), agg);
+        }
     }
 }

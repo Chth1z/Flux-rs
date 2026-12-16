@@ -15,9 +15,9 @@ use flux_core::admission::{
 use flux_core::cidr::{Ipv4Cidr, Ipv6Cidr};
 
 use super::wire::{
-    as_bytes, attr_cstr, attr_u32, attrs, read_struct, DrainResult, FibRuleHdr, IfAddrMsg,
-    IfInfoMsg, MessageBuilder, NonblockingSocket, RequestSocket, RtMsg, NLM_F_ACK, NLM_F_CREATE,
-    NLM_F_EXCL, NLM_F_REPLACE, NLM_F_REQUEST,
+    as_bytes, attr_cstr, attr_iter, attr_u32, read_struct, DrainResult, FibRuleHdr, IfAddrMsg,
+    IfInfoMsg, MessageBuilder, NonblockingSocket, RequestSocket, RtMsg, SlabMessage, NLM_F_ACK,
+    NLM_F_CREATE, NLM_F_EXCL, NLM_F_REPLACE, NLM_F_REQUEST,
 };
 
 const RTM_NEWLINK: u16 = 16;
@@ -113,7 +113,7 @@ pub enum Answer {
 /// Receive buffer for the rtnetlink multicast event socket (1 MiB requested;
 /// Linux doubles it to 2 MiB up to `rmem_max`).
 const EVENT_RCVBUF: usize = 1024 * 1024;
-/// Receive buffer for the request socket so 64-op ACK batches never overflow.
+/// Receive buffer for the request socket so 128-op ACK batches never overflow.
 const REQUEST_RCVBUF: usize = 256 * 1024;
 
 /// Subscription to everything that can invalidate a fact read here.
@@ -133,13 +133,28 @@ impl EventSocket {
     /// Drains pending notifications, ignoring self-echoes carrying
     /// `ignore_pid` (the daemon's own `Rtnl` port id).
     pub fn drain_ignoring(&self, ignore_pid: Option<u32>) -> io::Result<DrainResult> {
-        self.socket.drain_ignoring(ignore_pid)
+        self.socket.drain_ignoring(ignore_pid, None)
+    }
+
+    /// Drains pending notifications right after creating or re-upping the
+    /// `flux0` anchor, ignoring both self-echoes (`ignore_pid`) and kernel
+    /// `RTM_NEWLINK` notifications for `anchor_ifindex` only. Any foreign link,
+    /// `RTM_DELLINK`, route/rule/addr event, or overrun still reports changed.
+    pub fn drain_ignoring_anchor(
+        &self,
+        ignore_pid: Option<u32>,
+        anchor_ifindex: u32,
+    ) -> io::Result<DrainResult> {
+        self.socket.drain_ignoring(ignore_pid, Some(anchor_ifindex))
     }
 }
 
 /// The request side.
 pub struct Rtnl {
     socket: RequestSocket,
+    /// Reusable contiguous buffer for single-op and slab-batched writes.
+    batch_slab: Vec<u8>,
+    batch_entries: Vec<(usize, usize, u32)>,
 }
 
 impl Rtnl {
@@ -150,7 +165,11 @@ impl Rtnl {
         // half-understand.
         socket.set_strict_checking()?;
         socket.set_rcvbuf(REQUEST_RCVBUF);
-        Ok(Self { socket })
+        Ok(Self {
+            socket,
+            batch_slab: Vec::new(),
+            batch_entries: Vec::new(),
+        })
     }
 
     /// Netlink port id bound to this request socket, used by [`EventSocket`]
@@ -161,8 +180,11 @@ impl Rtnl {
 
     /// Every rule and route carrying the owner tag, both families.
     ///
-    /// A dump the kernel reports as interrupted or incomplete is an error:
-    /// "not seen" must never be read as "absent".
+    /// Streams directly from the socket's receive buffer without intermediate
+    /// per-message payload or attribute `Vec` allocations. A dump the kernel
+    /// reports as interrupted or incomplete is retried (truncating only that
+    /// partial family slice) or returned as an error: "not seen" must never be
+    /// read as "absent".
     pub fn observed(&mut self) -> io::Result<Observed> {
         let mut observed = Observed::default();
         for family in Family::ALL {
@@ -170,27 +192,37 @@ impl Rtnl {
                 family: af(family),
                 ..FibRuleHdr::default()
             };
-            for message in self.dump(RTM_GETRULE, as_bytes(&header))? {
-                if message.kind != RTM_NEWRULE {
-                    continue;
-                }
-                if let Some(rule) = parse_rule(&message.payload)? {
-                    observed.rules.push(rule);
-                }
-            }
+            self.dump_into(
+                RTM_GETRULE,
+                as_bytes(&header),
+                &mut observed.rules,
+                |kind, payload, rules| {
+                    if kind == RTM_NEWRULE {
+                        if let Some(rule) = parse_rule(payload)? {
+                            rules.push(rule);
+                        }
+                    }
+                    Ok(())
+                },
+            )?;
             let header = RtMsg {
                 family: af(family),
                 protocol: OWNER,
                 ..RtMsg::default()
             };
-            for message in self.dump(RTM_GETROUTE, as_bytes(&header))? {
-                if message.kind != RTM_NEWROUTE {
-                    continue;
-                }
-                if let Some(route) = parse_route(&message.payload)? {
-                    observed.routes.push(route);
-                }
-            }
+            self.dump_into(
+                RTM_GETROUTE,
+                as_bytes(&header),
+                &mut observed.routes,
+                |kind, payload, routes| {
+                    if kind == RTM_NEWROUTE {
+                        if let Some(route) = parse_route(payload)? {
+                            routes.push(route);
+                        }
+                    }
+                    Ok(())
+                },
+            )?;
         }
         Ok(observed)
     }
@@ -201,47 +233,45 @@ impl Rtnl {
     /// capture routes by itself when their anchor disappears, and that is
     /// the state the delete asked for.
     pub fn apply(&mut self, op: Op) -> io::Result<()> {
-        let request = self.encode_op(op);
-        normalize_op_ack(op, self.ack(request))
+        self.batch_slab.clear();
+        let seq = self.socket.next_seq();
+        let (offset, len) = encode_op_into(&mut self.batch_slab, seq, op);
+        let result = self.socket.ack(&self.batch_slab[offset..offset + len], seq);
+        normalize_op_ack(op, result)
     }
 
-    /// Pipelines a homogeneous batch of admission writes (recommended `<= 64`
-    /// ops per call) and returns each op's normalized result in input order.
+    /// Pipelines a homogeneous batch of admission writes (recommended `<= 128`
+    /// ops per call) encoded contiguously in one reusable byte slab and returns
+    /// each op's normalized result in input order.
     pub fn apply_batch(&mut self, ops: &[Op]) -> io::Result<Vec<io::Result<()>>> {
         if ops.is_empty() {
             return Ok(Vec::new());
         }
-        let requests: Vec<(Vec<u8>, u32)> = ops.iter().map(|&op| self.encode_op(op)).collect();
-        let raw = self.socket.ack_batch(&requests)?;
+        self.batch_slab.clear();
+        self.batch_entries.clear();
+        let reserve_bytes = ops.len().saturating_mul(88);
+        if self.batch_slab.capacity() < reserve_bytes {
+            self.batch_slab
+                .reserve(reserve_bytes - self.batch_slab.len());
+        }
+        if self.batch_entries.capacity() < ops.len() {
+            self.batch_entries
+                .reserve(ops.len() - self.batch_entries.len());
+        }
+        for &op in ops {
+            let seq = self.socket.next_seq();
+            let (offset, len) = encode_op_into(&mut self.batch_slab, seq, op);
+            self.batch_entries.push((offset, len, seq));
+        }
+        let raw = self
+            .socket
+            .ack_batch_slab(&self.batch_slab, &self.batch_entries)?;
         Ok(ops
             .iter()
             .copied()
             .zip(raw)
             .map(|(op, res)| normalize_op_ack(op, res))
             .collect())
-    }
-
-    fn encode_op(&mut self, op: Op) -> (Vec<u8>, u32) {
-        let seq = self.socket.next_seq();
-        match op {
-            Op::PutRoute(route) => route_message(
-                RTM_NEWROUTE,
-                NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE | NLM_F_REPLACE,
-                seq,
-                &route,
-                false,
-            ),
-            Op::DelRoute(route) => {
-                route_message(RTM_DELROUTE, NLM_F_REQUEST | NLM_F_ACK, seq, &route, true)
-            }
-            Op::AddRule(rule) => rule_message(
-                RTM_NEWRULE,
-                NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE | NLM_F_EXCL,
-                seq,
-                &rule,
-            ),
-            Op::DelRule(rule) => rule_message(RTM_DELRULE, NLM_F_REQUEST | NLM_F_ACK, seq, &rule),
-        }
     }
 
     /// Asks how `uid` would reach `destination`: the outgoing interface and
@@ -271,7 +301,8 @@ impl Rtnl {
         }
         let mut ifindex = None;
         let mut source = None;
-        for attr in attrs(&reply.payload[std::mem::size_of::<RtMsg>()..])? {
+        for attr in attr_iter(&reply.payload[std::mem::size_of::<RtMsg>()..]) {
+            let attr = attr?;
             match attr.kind {
                 RTA_OIF => ifindex = Some(attr_u32(attr)?),
                 RTA_PREFSRC => source = Some(address(header.family, attr.payload)?),
@@ -341,7 +372,8 @@ impl Rtnl {
         }
         let header: RtMsg = read_struct(&reply.payload)?;
         let mut ifindex = 0;
-        for attr in attrs(&reply.payload[std::mem::size_of::<RtMsg>()..])? {
+        for attr in attr_iter(&reply.payload[std::mem::size_of::<RtMsg>()..]) {
+            let attr = attr?;
             if attr.kind == RTA_OIF {
                 ifindex = attr_u32(attr)?;
             }
@@ -358,61 +390,94 @@ impl Rtnl {
     pub fn addresses(&mut self) -> io::Result<Vec<IpAddr>> {
         let header = IfAddrMsg::default();
         let mut addresses = Vec::new();
-        for message in self.dump(RTM_GETADDR, as_bytes(&header))? {
-            if message.kind != RTM_NEWADDR {
-                continue;
-            }
-            let header: IfAddrMsg = read_struct(&message.payload)?;
-            let mut local = None;
-            let mut peer_or_address = None;
-            for attr in attrs(&message.payload[std::mem::size_of::<IfAddrMsg>()..])? {
-                match attr.kind {
-                    IFA_LOCAL => local = Some(address(header.family, attr.payload)?),
-                    IFA_ADDRESS => peer_or_address = Some(address(header.family, attr.payload)?),
-                    _ => {}
+        self.dump_into(
+            RTM_GETADDR,
+            as_bytes(&header),
+            &mut addresses,
+            |kind, payload, out| {
+                if kind != RTM_NEWADDR {
+                    return Ok(());
                 }
-            }
-            // On a point-to-point IPv4 link IFA_ADDRESS is the peer; the
-            // device's own address is IFA_LOCAL whenever it is present.
-            if let Some(address) = local.or(peer_or_address) {
-                addresses.push(address);
-            }
-        }
+                let header: IfAddrMsg = read_struct(payload)?;
+                let mut local = None;
+                let mut peer_or_address = None;
+                for attr in attr_iter(&payload[std::mem::size_of::<IfAddrMsg>()..]) {
+                    let attr = attr?;
+                    match attr.kind {
+                        IFA_LOCAL => local = Some(address(header.family, attr.payload)?),
+                        IFA_ADDRESS => {
+                            peer_or_address = Some(address(header.family, attr.payload)?)
+                        }
+                        _ => {}
+                    }
+                }
+                // On a point-to-point IPv4 link IFA_ADDRESS is the peer; the
+                // device's own address is IFA_LOCAL whenever it is present.
+                if let Some(address) = local.or(peer_or_address) {
+                    out.push(address);
+                }
+                Ok(())
+            },
+        )?;
         Ok(addresses)
     }
 
     pub fn links(&mut self) -> io::Result<Vec<Link>> {
         let header = IfInfoMsg::default();
-        self.dump(RTM_GETLINK, as_bytes(&header))?
-            .into_iter()
-            .filter(|message| message.kind == RTM_NEWLINK)
-            .map(|message| parse_link(&message.payload))
-            .collect()
+        let mut links = Vec::new();
+        self.dump_into(
+            RTM_GETLINK,
+            as_bytes(&header),
+            &mut links,
+            |kind, payload, out| {
+                if kind == RTM_NEWLINK {
+                    out.push(parse_link(payload)?);
+                }
+                Ok(())
+            },
+        )?;
+        Ok(links)
     }
 
-    /// One complete dump.
+    /// One complete streaming dump into `out`.
     ///
     /// The kernel marks a dump interrupted when the table changed underneath
     /// it. That is routine exactly when this is called most — a network
     /// coming up is a burst of address, route and rule changes — so it is
-    /// answered by reading again, not by failing.
-    fn dump(&mut self, kind: u16, header: &[u8]) -> io::Result<Vec<super::wire::RawMessage>> {
+    /// answered by truncating `out` back to its starting length and reading
+    /// again, not by failing.
+    fn dump_into<T>(
+        &mut self,
+        kind: u16,
+        header: &[u8],
+        out: &mut Vec<T>,
+        mut on_msg: impl FnMut(u16, &[u8], &mut Vec<T>) -> io::Result<()>,
+    ) -> io::Result<()> {
+        let start = out.len();
         let mut attempts_left = DUMP_ATTEMPTS;
         loop {
             let seq = self.socket.next_seq();
-            let request =
-                MessageBuilder::new(kind, NLM_F_REQUEST | super::wire::NLM_F_DUMP, seq, header)
-                    .finish();
+            self.batch_slab.clear();
+            let (offset, len) = SlabMessage::begin(
+                &mut self.batch_slab,
+                kind,
+                NLM_F_REQUEST | super::wire::NLM_F_DUMP,
+                seq,
+                header,
+            )
+            .finish();
             attempts_left -= 1;
-            match self.socket.dump(request, seq) {
-                Err(error) if error.kind() == io::ErrorKind::Interrupted && attempts_left > 0 => {}
+            match self
+                .socket
+                .dump_with(&self.batch_slab[offset..offset + len], seq, |k, p| {
+                    on_msg(k, p, out)
+                }) {
+                Err(error) if error.kind() == io::ErrorKind::Interrupted && attempts_left > 0 => {
+                    out.truncate(start);
+                }
                 result => return result,
             }
         }
-    }
-
-    fn ack(&mut self, request: (Vec<u8>, u32)) -> io::Result<()> {
-        self.socket.ack(request.0, request.1)
     }
 
     /// Test seam: starts a multi-page `RTM_GETROUTE` dump, abandons it after
@@ -495,15 +560,47 @@ fn address(family: u8, bytes: &[u8]) -> io::Result<IpAddr> {
     }
 }
 
-fn prefix_bytes(prefix: Prefix) -> Vec<u8> {
-    match prefix {
-        Prefix::V4(cidr) => cidr.addr().octets().to_vec(),
-        Prefix::V6(cidr) => cidr.addr().octets().to_vec(),
+fn encode_op_into(slab: &mut Vec<u8>, seq: u32, op: Op) -> (usize, usize) {
+    match op {
+        Op::PutRoute(route) => route_message_into(
+            slab,
+            RTM_NEWROUTE,
+            NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE | NLM_F_REPLACE,
+            seq,
+            &route,
+            false,
+        ),
+        Op::DelRoute(route) => route_message_into(
+            slab,
+            RTM_DELROUTE,
+            NLM_F_REQUEST | NLM_F_ACK,
+            seq,
+            &route,
+            true,
+        ),
+        Op::AddRule(rule) => rule_message_into(
+            slab,
+            RTM_NEWRULE,
+            NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE | NLM_F_EXCL,
+            seq,
+            &rule,
+        ),
+        Op::DelRule(rule) => {
+            rule_message_into(slab, RTM_DELRULE, NLM_F_REQUEST | NLM_F_ACK, seq, &rule)
+        }
     }
 }
 
-/// `RTM_NEWROUTE` / `RTM_DELROUTE` for one admission route.
-fn route_message(kind: u16, flags: u16, seq: u32, route: &Route, deleting: bool) -> (Vec<u8>, u32) {
+/// `RTM_NEWROUTE` / `RTM_DELROUTE` for one admission route, encoded directly
+/// into `slab` using stack address octets (zero heap allocations).
+fn route_message_into(
+    slab: &mut Vec<u8>,
+    kind: u16,
+    flags: u16,
+    seq: u32,
+    route: &Route,
+    deleting: bool,
+) -> (usize, usize) {
     let (route_type, scope) = match route.verdict {
         Verdict::Throw => (RTN_THROW, RT_SCOPE_UNIVERSE),
         Verdict::Local { .. } => (RTN_LOCAL, RT_SCOPE_HOST),
@@ -519,9 +616,12 @@ fn route_message(kind: u16, flags: u16, seq: u32, route: &Route, deleting: bool)
         kind: route_type,
         ..RtMsg::default()
     };
-    let mut request = MessageBuilder::new(kind, flags, seq, as_bytes(&header));
+    let mut request = SlabMessage::begin(slab, kind, flags, seq, as_bytes(&header));
     request.attr_u32(RTA_TABLE, route.table);
-    request.attr(RTA_DST, &prefix_bytes(route.dst));
+    match route.dst {
+        Prefix::V4(cidr) => request.attr(RTA_DST, &cidr.addr().octets()),
+        Prefix::V6(cidr) => request.attr(RTA_DST, &cidr.addr().octets()),
+    }
     // The metric is part of which route this is: a put replaces, and a
     // delete removes, the route to this destination of this metric only.
     request.attr_u32(RTA_PRIORITY, route.metric);
@@ -533,18 +633,25 @@ fn route_message(kind: u16, flags: u16, seq: u32, route: &Route, deleting: bool)
             None => {}
         }
     }
-    (request.finish(), seq)
+    request.finish()
 }
 
-/// `RTM_NEWRULE` / `RTM_DELRULE` for one admission rule. A delete names every
-/// selector the rule was observed with, so it can only match that rule.
-fn rule_message(kind: u16, flags: u16, seq: u32, rule: &Rule) -> (Vec<u8>, u32) {
+/// `RTM_NEWRULE` / `RTM_DELRULE` for one admission rule, encoded directly into
+/// `slab`. A delete names every selector the rule was observed with, so it can
+/// only match that rule.
+fn rule_message_into(
+    slab: &mut Vec<u8>,
+    kind: u16,
+    flags: u16,
+    seq: u32,
+    rule: &Rule,
+) -> (usize, usize) {
     let header = FibRuleHdr {
         family: af(rule.family),
         action: FR_ACT_TO_TBL,
         ..FibRuleHdr::default()
     };
-    let mut request = MessageBuilder::new(kind, flags, seq, as_bytes(&header));
+    let mut request = SlabMessage::begin(slab, kind, flags, seq, as_bytes(&header));
     request.attr_u32(FRA_PRIORITY, rule.priority);
     request.attr_u32(FRA_TABLE, rule.table);
     request.attr(FRA_PROTOCOL, &[OWNER]);
@@ -564,7 +671,21 @@ fn rule_message(kind: u16, flags: u16, seq: u32, rule: &Rule) -> (Vec<u8>, u32) 
         bytes[2..].copy_from_slice(&ports.last.to_ne_bytes());
         request.attr(FRA_DPORT_RANGE, &bytes);
     }
-    (request.finish(), seq)
+    request.finish()
+}
+
+#[cfg(test)]
+fn route_message(kind: u16, flags: u16, seq: u32, route: &Route, deleting: bool) -> (Vec<u8>, u32) {
+    let mut slab = Vec::with_capacity(96);
+    route_message_into(&mut slab, kind, flags, seq, route, deleting);
+    (slab, seq)
+}
+
+#[cfg(test)]
+fn rule_message(kind: u16, flags: u16, seq: u32, rule: &Rule) -> (Vec<u8>, u32) {
+    let mut slab = Vec::with_capacity(96);
+    rule_message_into(&mut slab, kind, flags, seq, rule);
+    (slab, seq)
 }
 
 /// One dumped rule, if it carries the owner tag.
@@ -582,7 +703,8 @@ fn parse_rule(payload: &[u8]) -> io::Result<Option<Rule>> {
         transport: None,
         dport: None,
     };
-    for attr in attrs(&payload[std::mem::size_of::<FibRuleHdr>()..])? {
+    for attr in attr_iter(&payload[std::mem::size_of::<FibRuleHdr>()..]) {
+        let attr = attr?;
         match attr.kind {
             FRA_PRIORITY => rule.priority = attr_u32(attr)?,
             FRA_TABLE => rule.table = attr_u32(attr)?,
@@ -606,7 +728,7 @@ fn parse_rule(payload: &[u8]) -> io::Result<Option<Rule>> {
     Ok((owner == Some(OWNER)).then_some(rule))
 }
 
-/// One dumped route, if it carries the owner tag.
+/// One dumped route, if it carries the owner tag (zero heap allocations).
 fn parse_route(payload: &[u8]) -> io::Result<Option<Route>> {
     let header: RtMsg = read_struct(payload)?;
     if header.protocol != OWNER {
@@ -616,15 +738,16 @@ fn parse_route(payload: &[u8]) -> io::Result<Option<Route>> {
         return Ok(None);
     };
     let mut table = u32::from(header.table);
-    let mut dst: Vec<u8> = Vec::new();
+    let mut dst: &[u8] = &[];
     // An IPv4 route of metric 0 is dumped without the attribute.
     let mut metric = 0;
     let mut dev = None;
     let mut source = None;
-    for attr in attrs(&payload[std::mem::size_of::<RtMsg>()..])? {
+    for attr in attr_iter(&payload[std::mem::size_of::<RtMsg>()..]) {
+        let attr = attr?;
         match attr.kind {
             RTA_TABLE => table = attr_u32(attr)?,
-            RTA_DST => dst = attr.payload.to_vec(),
+            RTA_DST => dst = attr.payload,
             RTA_PRIORITY => metric = attr_u32(attr)?,
             RTA_OIF => dev = Some(attr_u32(attr)?),
             RTA_PREFSRC => source = Some(address(header.family, attr.payload)?),
@@ -636,7 +759,7 @@ fn parse_route(payload: &[u8]) -> io::Result<Option<Route>> {
         Family::V4 => {
             let mut octets = [0u8; 4];
             if dst.len() == 4 {
-                octets.copy_from_slice(&dst);
+                octets.copy_from_slice(dst);
             } else if !dst.is_empty() {
                 return Err(invalid("route destination does not fit its family"));
             }
@@ -645,7 +768,7 @@ fn parse_route(payload: &[u8]) -> io::Result<Option<Route>> {
         Family::V6 => {
             let mut octets = [0u8; 16];
             if dst.len() == 16 {
-                octets.copy_from_slice(&dst);
+                octets.copy_from_slice(dst);
             } else if !dst.is_empty() {
                 return Err(invalid("route destination does not fit its family"));
             }
@@ -674,11 +797,13 @@ fn parse_link(payload: &[u8]) -> io::Result<Link> {
     let header: IfInfoMsg = read_struct(payload)?;
     let mut name = None;
     let mut kind = None;
-    for attr in attrs(&payload[std::mem::size_of::<IfInfoMsg>()..])? {
+    for attr in attr_iter(&payload[std::mem::size_of::<IfInfoMsg>()..]) {
+        let attr = attr?;
         match attr.kind {
             IFLA_IFNAME => name = Some(attr_cstr(attr)?),
             IFLA_LINKINFO => {
-                for inner in attrs(attr.payload)? {
+                for inner in attr_iter(attr.payload) {
+                    let inner = inner?;
                     if inner.kind == IFLA_INFO_KIND {
                         // The kernel sends the kind with or without a NUL
                         // depending on the driver.
@@ -710,7 +835,7 @@ mod tests {
     };
     use std::mem::size_of;
 
-    use super::super::wire::NlMsgHdr;
+    use super::super::wire::{attrs, NlMsgHdr};
 
     fn body<T>(message: &[u8]) -> &[u8] {
         &message[size_of::<NlMsgHdr>() + size_of::<T>()..]

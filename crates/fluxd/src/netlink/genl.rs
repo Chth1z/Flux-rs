@@ -10,7 +10,7 @@ use std::mem::size_of;
 use std::os::fd::RawFd;
 
 use super::wire::{
-    as_bytes, attr_cstr, attr_u16, attr_u32, attrs, read_struct, Attr, MessageBuilder,
+    as_bytes, attr_cstr, attr_iter, attr_u16, attr_u32, read_struct, AttrIter, MessageBuilder,
 };
 #[cfg(any(target_os = "linux", target_os = "android"))]
 use super::wire::{
@@ -133,29 +133,31 @@ impl GenlRequest {
             version: 1,
             reserved: 0,
         };
+        let mut interfaces = Vec::new();
         let mut attempts_left = DUMP_ATTEMPTS;
-        let messages = loop {
+        loop {
             let seq = self.socket.next_seq();
             let request =
                 MessageBuilder::new(family, NLM_F_REQUEST | NLM_F_DUMP, seq, as_bytes(&header))
                     .finish();
             attempts_left -= 1;
-            match self.socket.dump(request, seq) {
-                Err(error) if error.kind() == io::ErrorKind::Interrupted && attempts_left > 0 => {}
-                result => break result?,
-            }
-        };
-        messages
-            .into_iter()
-            .map(|message| {
-                if message.kind != family {
+            interfaces.clear();
+            match self.socket.dump_with(&request, seq, |kind, payload| {
+                if kind != family {
                     return Err(invalid_data(
                         "interface dump replied with the wrong family id",
                     ));
                 }
-                parse_interface(&message.payload)
-            })
-            .collect()
+                interfaces.push(parse_interface(payload)?);
+                Ok(())
+            }) {
+                Err(error) if error.kind() == io::ErrorKind::Interrupted && attempts_left > 0 => {}
+                result => {
+                    result?;
+                    return Ok(interfaces);
+                }
+            }
+        }
     }
 }
 
@@ -209,13 +211,16 @@ fn parse_family(payload: &[u8]) -> io::Result<Nl80211Family> {
     let mut family_id = None;
     let mut mlme_group = None;
     for attr in top {
+        let attr = attr?;
         match attr.kind {
             CTRL_ATTR_FAMILY_ID => set_once(&mut family_id, attr_u16(attr), "family id")?,
             CTRL_ATTR_MCAST_GROUPS => {
-                for group in attrs(attr.payload)? {
+                for group in attr_iter(attr.payload) {
+                    let group = group?;
                     let mut name = None;
                     let mut id = None;
-                    for field in attrs(group.payload)? {
+                    for field in attr_iter(group.payload) {
+                        let field = field?;
                         match field.kind {
                             CTRL_ATTR_MCAST_GRP_NAME => {
                                 set_once(&mut name, attr_cstr(field), "multicast group name")?
@@ -254,6 +259,7 @@ fn parse_interface(payload: &[u8]) -> io::Result<WirelessInterface> {
     let mut iftype = None;
     let mut ssid = None;
     for attr in fields {
+        let attr = attr?;
         match attr.kind {
             NL80211_ATTR_IFINDEX => set_once(&mut ifindex, attr_u32(attr), "interface index")?,
             NL80211_ATTR_IFTYPE => set_once(&mut iftype, attr_u32(attr), "interface type")?,
@@ -274,9 +280,9 @@ fn parse_interface(payload: &[u8]) -> io::Result<WirelessInterface> {
     })
 }
 
-fn genl_attrs(payload: &[u8]) -> io::Result<(GenlMsgHdr, Vec<Attr<'_>>)> {
+fn genl_attrs(payload: &[u8]) -> io::Result<(GenlMsgHdr, AttrIter<'_>)> {
     let header: GenlMsgHdr = read_struct(payload)?;
-    let fields = attrs(&payload[size_of::<GenlMsgHdr>()..])?;
+    let fields = attr_iter(&payload[size_of::<GenlMsgHdr>()..]);
     Ok((header, fields))
 }
 

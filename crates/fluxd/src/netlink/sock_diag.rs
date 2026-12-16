@@ -263,7 +263,7 @@ fn destroy_targets(socket: &mut RequestSocket, targets: &[DiagFlow]) -> DestroyR
     for diag in targets.iter().take(SOCK_DESTROY_MAX) {
         let seq = socket.next_seq();
         match socket.ack(
-            destroy_request(diag.family, diag.protocol, &diag.sockid, seq),
+            &destroy_request(diag.family, diag.protocol, &diag.sockid, seq),
             seq,
         ) {
             Ok(()) => report.destroyed = report.destroyed.saturating_add(1),
@@ -670,7 +670,7 @@ mod tests {
         // SAFETY: geteuid has no preconditions.
         let is_root = unsafe { libc::geteuid() } == 0;
         match socket.ack(
-            destroy_request(diag.family, diag.protocol, &diag.sockid, seq),
+            &destroy_request(diag.family, diag.protocol, &diag.sockid, seq),
             seq,
         ) {
             Ok(()) => {}

@@ -104,6 +104,13 @@ fn main() {
         cold_start_arm_failure_leaves_no_floor();
         nlm_f_dump_intr_drains_without_ebusy();
         non_transparent_decoy_listener_rejected();
+        // Drain foreign `ip route` table-219 mutations emitted by
+        // `nlm_f_dump_intr_drains_without_ebusy()` while `manager` still has
+        // no policy, so cold-start `in_force_before_any_engine` starts with a
+        // quiet `EventSocket`.
+        let _ = manager
+            .on_network_event()
+            .expect("drain pre-cold-start test mutations");
     }
 
     in_force_before_any_engine(&mut manager);
@@ -429,6 +436,15 @@ fn connected_udp_reset_on_capture_withdrawal(manager: &mut dataplane::Manager) {
 fn in_force_before_any_engine(manager: &mut dataplane::Manager) {
     println!("# in force before any engine");
     manager.enforce(&base_policy()).expect("enforce");
+    // Cold-start `Anchor::open()` drains `flux0`'s own kernel-emitted
+    // `RTM_NEWLINK` and IPv6 `ff00::/8` `RTM_NEWROUTE` synchronously, so
+    // `EventSocket` must be completely quiet right after cold-start `enforce`.
+    assert!(
+        !manager
+            .on_network_event()
+            .expect("cold-start anchor creation must leave EventSocket quiet"),
+        "cold-start flux0 creation leaked RTNL events into EventSocket"
+    );
     let status = manager.status();
     assert!(status.in_force && status.armed, "{status:?}");
     assert_ne!(if_index(ANCHOR), 0, "the anchor exists");
@@ -699,20 +715,62 @@ fn a_large_destination_list(manager: &mut dataplane::Manager) {
     };
     let source = IpAddr::V4(uplink.source);
 
-    // Drain any kernel-originated setup notifications (such as `RTM_NEWLINK`
-    // from opening `flux0`) left unread by earlier test phases so this test
-    // measures only the RTNL writes performed below.
-    let _ = manager
-        .on_network_event()
-        .expect("drain prior setup events");
+    // Opening `flux0` during cold start drains its own kernel-emitted
+    // `RTM_NEWLINK`, so EventSocket must already be quiet before this test
+    // starts (proving cold-start does not trigger a redundant 2nd full pass).
+    assert!(
+        !manager
+            .on_network_event()
+            .expect("cold-start anchor creation must leave EventSocket quiet"),
+        "flux0 creation RTM_NEWLINK leaked into EventSocket"
+    );
 
-    // The listed half of the documentation /24 the suite probes, then /24s
-    // of the shared address space, which the suite sends nothing to.
+    // Part A: 9,999 contiguous /24s collapse via CIDR minimal prefix cover
+    // into <= 20 kernel routes while preserving exact LPM verdicts.
+    let mut contiguous = base_policy();
+    contiguous
+        .cidrs_v4
+        .extend((0..LARGE_LIST as u16 - 1).map(|index| {
+            let [high, low] = index.to_be_bytes();
+            Ipv4Cidr::from_octets([100, 80 + high, low, 0], 24).unwrap()
+        }));
+    assert_eq!(contiguous.cidrs_v4.len(), LARGE_LIST);
+    manager
+        .enforce(&contiguous)
+        .expect("load contiguous /24 list");
+    let observed_agg = manager.observed_for_test().expect("dump aggregated");
+    let user_table_throws = observed_agg
+        .routes
+        .iter()
+        .filter(|route| {
+            route.table == TABLE
+                && route.dst.family() == Family::V4
+                && route.verdict == Verdict::Throw
+        })
+        .count();
+    assert!(
+        user_table_throws <= 20,
+        "9,999 contiguous /24s must aggregate to <= 20 TABLE IPv4 throws, got {user_table_throws}"
+    );
+    expect_direct(PROBE_UID, DST_V4_BYPASSED);
+    expect_tcp_captured(PROBE_UID, DST_V4, source);
+    assert!(!observed_agg.admits(PROBE_UID, 6, 443, "100.99.7.9".parse().unwrap()));
+    assert!(observed_agg.admits(PROBE_UID, 6, 443, "100.79.255.9".parse().unwrap()));
+    assert!(observed_agg.admits(PROBE_UID, 17, 53, "100.99.7.9".parse().unwrap()));
+    manager
+        .enforce(&base_policy())
+        .expect("clear contiguous list");
+    println!(
+        "  9,999 contiguous /24s aggregated to {user_table_throws} total IPv4 TABLE throw routes"
+    );
+
+    // Part B: 9,999 non-adjacent /24s (stride 2 -> unmergeable) exercise raw
+    // 10,000-route kernel FIB loading, re-check, and withdrawal throughput.
     let mut policy = base_policy();
     policy
         .cidrs_v4
         .extend((0..LARGE_LIST as u16 - 1).map(|index| {
-            let [high, low] = index.to_be_bytes();
+            let [high, low] = (index * 2).to_be_bytes();
             Ipv4Cidr::from_octets([100, 80 + high, low, 0], 24).unwrap()
         }));
     assert_eq!(policy.cidrs_v4.len(), LARGE_LIST);
@@ -729,14 +787,19 @@ fn a_large_destination_list(manager: &mut dataplane::Manager) {
             .filter(|route| route.verdict == Verdict::Throw && route.dst.len() == 24)
             .count()
     };
-    assert_eq!(listed(&observed), LARGE_LIST - 1, "every /24 is a route");
-    // Inside the list, not proxied; outside it, proxied. The dumped state
-    // says the same of destinations the suite does not send to.
+    assert_eq!(
+        listed(&observed),
+        LARGE_LIST - 1,
+        "every non-adjacent /24 is a route"
+    );
+    // Inside the list (even 3rd octet), not proxied; in the odd gaps or outside,
+    // proxied; DNS :53 ignores the list.
     expect_direct(PROBE_UID, DST_V4_BYPASSED);
     expect_tcp_captured(PROBE_UID, DST_V4, source);
-    assert!(!observed.admits(PROBE_UID, 6, 443, "100.99.7.9".parse().unwrap()));
+    assert!(!observed.admits(PROBE_UID, 6, 443, "100.99.6.9".parse().unwrap()));
+    assert!(observed.admits(PROBE_UID, 6, 443, "100.99.7.9".parse().unwrap()));
     assert!(observed.admits(PROBE_UID, 6, 443, "100.79.255.9".parse().unwrap()));
-    assert!(observed.admits(PROBE_UID, 17, 53, "100.99.7.9".parse().unwrap()));
+    assert!(observed.admits(PROBE_UID, 17, 53, "100.99.6.9".parse().unwrap()));
 
     // What every later network event pays while the list is loaded: a dump
     // of the table and a plan that finds nothing to write.
@@ -748,7 +811,7 @@ fn a_large_destination_list(manager: &mut dataplane::Manager) {
     manager.enforce(&base_policy()).expect("drop the list");
     let dropped = started.elapsed();
     println!(
-        "  {LARGE_LIST} prefixes: loaded in {} ms, re-checked in {} ms, dropped in {} ms",
+        "  {LARGE_LIST} non-adjacent prefixes: loaded in {} ms, re-checked in {} ms, dropped in {} ms",
         loaded.as_millis(),
         settled.as_millis(),
         dropped.as_millis()
@@ -769,8 +832,9 @@ fn a_large_destination_list(manager: &mut dataplane::Manager) {
     );
 
     // P1 #2 regression: if a foreign RTNL notification is queued before/during
-    // a large (> ECHO_DRAIN_STRIDE) write burst, mid-burst self-echo draining
-    // must NOT swallow it — `on_network_event()` must still report `true`.
+    // a large (> ECHO_DRAIN_STRIDE) write burst of non-adjacent /24s, mid-burst
+    // self-echo draining must NOT swallow it — `on_network_event()` must still
+    // report `true`.
     ip(&[
         "route",
         "add",
@@ -782,7 +846,7 @@ fn a_large_destination_list(manager: &mut dataplane::Manager) {
     ]);
     let mut burst = base_policy();
     burst.cidrs_v4.extend((0..320u16).map(|index| {
-        let [high, low] = index.to_be_bytes();
+        let [high, low] = (index * 2).to_be_bytes();
         Ipv4Cidr::from_octets([100, 80 + high, low, 0], 24).unwrap()
     }));
     manager
