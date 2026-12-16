@@ -1,116 +1,119 @@
-# Interaction Contract
+# Flux-rs 交互与控制接口规范
 
-> **Normative contract.** If the implementation disagrees with this document, the implementation is wrong. Sibling specifications: [`contract.md`](contract.md), [`dataplane.md`](dataplane.md), [`engine.md`](engine.md), [`control.md`](control.md), and [`failures.md`](failures.md). Reader-facing guides live in [`../guide/introduction.md`](../guide/introduction.md), [`../guide/architecture.md`](../guide/architecture.md), and [`../guide/how-to.md`](../guide/how-to.md).
+> **规范性合同** · 状态：**已实现** · 本文使用 **必须 / 禁止 / 应 / 不应 / 可**（对应 RFC 2119 / BCP 14 `MUST / MUST NOT / SHOULD / SHOULD NOT / MAY`）与 **已实现 / 已验证 / 拟 / 待验证**；平台事实按 **Verified / Measured / Inferred** 标注。
+> 配套规范：[`contract.md`](contract.md) · [`dataplane.md`](dataplane.md) · [`engine.md`](engine.md) · [`control.md`](control.md) · **interaction.md** · [`failures.md`](failures.md) · 代码与本文冲突时以本文为准。
 
-## Module Switch and Live Status Display
+面向使用者的入门与排障指南见 [`../guide/introduction.md`](../guide/introduction.md)、[`../guide/architecture.md`](../guide/architecture.md) 与 [`../guide/how-to.md`](../guide/how-to.md)。
 
-### Single Source of Truth
+## 模块开关与实时状态面板
+
+### 单一开关真相源
 
 ```text
 /data/adb/modules/flux-rs/disable
-present     = desired disabled (MAY briefly be Inactive during convergence; Disabled on completion)
-absent      = desired enabled (then MAY be Inactive or Active)
-unreadable  = not enabled: no policy is put or kept in force; `status` reports the observation failure
+present     = 目标状态为禁用（收敛期间可短暂呈 Inactive；撤出完成后为 Disabled）
+absent      = 目标状态为启用（随后按现场证据呈 Inactive 或 Active）
+unreadable  = 视为未启用：禁止武装或保留任何内核策略，`status` 报告观测失败
 ```
 
-**This is the same file that Magisk, KernelSU, and APatch create and delete when the user toggles the module switch.** Flux maintains no second switch: `/data/adb/flux-rs/disable` does not exist, and `flux.toml` has no `enabled` key. Installation places a thin `0755` boot launcher at `/data/adb/service.d/flux-rs.sh` delegating to `/data/adb/modules/flux-rs/service.sh`, so even when `disable` is present at boot (where managers skip module `service.sh`), `fluxd` still starts passively in `Disabled` and watches `disable` via `inotify` — re-enabling the module later takes effect immediately without a second reboot.
+该文件即 Magisk、KernelSU 与 APatch 在用户拨动模块开关时创建与删除的同一个 `disable` 文件（**已实现**）：
 
-`fluxd` watches the module directory with its `inotify` source:
+- Flux **禁止**维护第二套开关：`/data/adb/flux-rs/disable` 不存在，`flux.toml` 亦无 `enabled` 键。
+- 安装期在 `/data/adb/service.d/flux-rs.sh` 写入 `0755` 薄启动委托脚本（调用 `/data/adb/modules/flux-rs/service.sh`）。即使开机时 `disable` 已存在（此时管理器跳过模块自身的 `service.sh`），`fluxd` 仍以 `Disabled` 被动启动并通过 `inotify` 监听 `disable`，后续在管理器中重新打开开关无需二次重启即可当场生效。
+- `fluxd` 通过 `inotify` 监听模块目录：
+  - `disable` 出现：立即撤出内核策略（重置正被代理的连接并删除全部带 Flux 标记的规则与路由），随后终止引擎子进程；守护进程留在事件循环中静默待命。
+  - `disable` 消失：重读权威配置并执行收敛。
+- `fluxd enable` 与 `fluxd disable` 读写同一文件，命令行与管理器界面始终一致。
 
-- File appears: withdraw the policy — reset flows that were being proxied and remove every Flux-tagged rule and route from the kernel — then stop the engine; the daemon remains in the event loop and waits.
-- File disappears: reread the authority files and converge.
+“立即禁用”**必须**意味着彻底退场：被代理的活动流被重置，所有带 Flux 协议标与表号的规则和路由（含持闭地板）全部删除，`flux0` 锚设备释放，`sk_lookup` 引导程序解绑，引擎进程终止（见 [`dataplane.md`](dataplane.md)）。禁用态的 Flux 在内核中不留任何对象；清理**必须**仅凭内核回报的 Flux 自有标记精确匹配，**禁止**按固定位置或接口名称误删外部对象（见 [`dataplane.md`](dataplane.md)）。
 
-Turning off the module in the manager therefore **takes effect immediately, without a reboot**. The manager's boot-time semantics (do not activate while `disable` is present) remain intact, and Flux gives the same switch immediate runtime effect.
+模块开关是释放已武装策略下被选应用的唯一用户入口：
 
-`fluxd enable` and `fluxd disable` write the same file, so the CLI and manager UI always agree.
+- 在开关开启且策略已武装期间，被选应用要么经代理解析与转发，要么断网（见 [`contract.md`](contract.md)），任何运行期故障均**禁止**放回直连。
+- 当代理配置或上游节点损坏而用户急需恢复直连网络时，在管理器中关闭开关即可一键当场退净。
+- 若反应堆（reactor）崩溃，监督进程重启后的首轮对账**必须**优先服从 `disable`（见 [`control.md`](control.md)）；若监督进程亦不存在，在 root shell 执行 `fluxd disable` **必须**直接清扫内核残留对象（见 [`dataplane.md`](dataplane.md)、[`control.md`](control.md)）。
 
-"Disable immediately" means complete withdrawal: proxied flows are reset, every rule and route carrying Flux's protocol/table ownership is deleted (including the fail-closed floor), the `flux0` anchor is released, the `sk_lookup` steering program is detached, and the engine process is terminated ([`dataplane.md`](dataplane.md)). A disabled Flux leaves nothing in the kernel. Nothing outside Flux's ownership is touched: objects are deleted solely by Flux's own kernel-reported tags, never by position or name ([`dataplane.md`](dataplane.md)).
+### 模块目录写入边界
 
-**The switch is the only user control that releases selected apps from an armed policy.** While enabled and armed, an application selected for proxying is either proxied or offline ([`contract.md`](contract.md)); no runtime failure relaxes that invariant. Turning the switch off is the immediate one-tap recovery when a user needs direct connectivity while their proxy configuration or upstream node is broken. If the reactor crashed, its supervisor restarts it and obeys `disable` on startup ([`control.md`](control.md)); if the supervisor is also absent, `fluxd disable` from a root shell withdraws any residual kernel objects directly ([`dataplane.md`](dataplane.md), [`control.md`](control.md)).
+`/data/adb/modules/flux-rs/` 归 Root 管理器所有。运行期 Flux **必须**仅写入 `disable` 与 `module.prop` 中的 `description=` 行；**禁止**创建、移动或删除模块目录，且**禁止**改动 `module.prop` 的任何其他键值。
 
-### Module Directory Ownership
+### `module.prop` 状态投影语法
 
-The module directory belongs to the root manager. At runtime Flux writes only `disable` and the `description=` line in `module.prop`; it MUST NOT create, move, or delete the module directory, and it MUST NOT modify any other key in `module.prop`.
-
-### `module.prop` Status Display
-
-There is no `action.sh`: the switch is the manager's own toggle, avoiding a second button and avoiding any dependency on Magisk v28+ Action support.
-
-Instead, `fluxd` projects live state into `description=` in `module.prop`, turning the manager's module list into a live status panel:
+模块不提供 `action.sh`（复用管理器原生开关，不依赖 Magisk v28+ Action 按钮）。`fluxd` 将当前运行态投影写入 `module.prop` 的 `description=` 行，使管理器模块列表直接充当实时状态面板：
 
 ```text
 description=Seamlessly redirect your network Flux.\n🥰 [RUNNING] proxied · blacklist (all apps)
 ```
 
-`\n` (`DESCRIPTION_BREAK`, two literal characters `\` and `n`) separates the base description from the live status on a single physical `module.prop` line: KernelSU (`ksud`) and APatch unescape `\n` via `java_properties` into a two-line card (Magisk displays it literally). That base sentence MUST state only what the module does for the user and MUST NOT carry marketing or implementation claims ("unmodified", "official", "eBPF") or overstate the failure boundaries defined in [`contract.md`](contract.md).
+`\n`（`DESCRIPTION_BREAK`，字面量反斜杠与 `n` 两个字符）在同一物理行内分隔基础简介与实时状态：KernelSU（`ksud`）与 APatch 按 `java_properties` 将 `\n` 解析为两行卡片（Magisk 原样显示）。基础简介**必须**仅陈述模块用途，**禁止**夹带定位宣传词（`"unmodified"`、`"official"`、`"eBPF"`）或夸大 [`contract.md`](contract.md) 所界定的故障边界。
 
-Every rendered status line MUST obey one English invariant grammar:
-`<emoji> [<STATE>] <traffic> · <detail>` (plus an optional trailing ` · <note>` on `RUNNING`), where `<traffic>` is ALWAYS `"proxied"`, `"held"`, or `"direct"` in slot 1, and internal error tokens are humanized (`invalid config`, `engine exited`, `missing sing-box.json`, `invalid sing-box.json`, etc. — never raw `snake_case` tokens or a PID):
+每条渲染状态**必须**遵守单一英文不变量语法：
+`<emoji> [<STATE>] <traffic> · <detail>`（`RUNNING` 末尾**可**附加 ` · <note>`），其中槽位 1 的 `<traffic>` **必须**恒为 `"proxied"`、`"held"` 或 `"direct"`，内部错误码**必须**转为人类可读短语（如 `invalid config`、`engine exited`、`missing sing-box.json`、`invalid sing-box.json`，**禁止**直接暴露原始 `snake_case` 错误码或 PID）：
 
-| State | Display |
+| 运行态 | `module.prop` 渲染文本 |
 |---|---|
-| Active, admitted uplink(s), `selected > 0` | `🥰 [RUNNING] proxied · whitelist (<matched> app/apps)` or `🥰 [RUNNING] proxied · blacklist (all apps)` (when `excluded_apps == 0`) or `🥰 [RUNNING] proxied · blacklist (<excl> excluded)`, optionally followed by ` · reload failed: <reason>` or ` · <N> warning(s)` |
-| Active, no apps selected (`selected == 0`, no error) | `🥱 [IDLE] direct · no apps selected` |
-| Active, no active uplink (`uplinks` empty, e.g. airplane mode, no error) | `🥱 [IDLE] held · no active uplink` (when `selected > 0`, floor active) or `🥱 [IDLE] direct · no active uplink` |
-| Active, all present uplinks excluded by `[network]` | `😴 [PAUSED] direct · network disabled` / `Wi-Fi disabled` / `cellular disabled` / `network excluded` |
-| Inactive, unconfigured cold start (`traffic == direct`, `config/sing-box.json` absent, `last_error == null`) | `🥱 [IDLE] direct · not configured` (`last_error` remains `null`) |
-| Inactive, concrete error | `🤯 [ERROR] held · <humanized reason> (apps offline)` when `traffic == held`, or `🤯 [ERROR] <traffic> · <humanized reason>` otherwise ([`failures.md`](failures.md)) |
-| Inactive, converging / switching generation | `🤔 [STARTING] held · reloading` when `traffic == held`, or `🤔 [STARTING] <traffic> · applying config` |
-| Inactive, paused by `[ssid]` on the current Wi-Fi network ([`control.md`](control.md)) | `😴 [PAUSED] <traffic> · Wi-Fi excluded` (`blacklist`) or `😴 [PAUSED] <traffic> · Wi-Fi not in whitelist` (`whitelist`) — never the network's name |
-| Stopping | `🤯 [ERROR] held · <humanized reason> (apps offline)` if `withdraw_pending && traffic == held` with an error, else `🤔 [STOPPING] <traffic> · disabling` / `pausing` / `shutting down` / `stopping engine` |
-| Disabled, engine stopped | `😴 [DISABLED] direct · module disabled` (or `🤯 [ERROR] direct · switch unreadable` when `disable` metadata is `Presence::Unreadable`) |
-| Stopped, graceful shutdown complete | `😴 [STOPPED] direct · daemon stopped` |
+| `Active`，存在已准入上行且 `selected > 0` | `🥰 [RUNNING] proxied · whitelist (<matched> app/apps)`，或 `🥰 [RUNNING] proxied · blacklist (all apps)`（`excluded_apps == 0`），或 `🥰 [RUNNING] proxied · blacklist (<excl> excluded)`；末尾**可**附 ` · reload failed: <reason>` 或 ` · <N> warning(s)` |
+| `Active`，未选中任何应用（`selected == 0`，无错误） | `🥱 [IDLE] direct · no apps selected` |
+| `Active`，无活跃上行（`uplinks` 为空，如飞行模式，无错误） | `🥱 [IDLE] held · no active uplink`（`selected > 0`，地板生效）或 `🥱 [IDLE] direct · no active uplink` |
+| `Active`，当前全部上行均被 `[network]` 排除 | `😴 [PAUSED] direct · network disabled` / `Wi-Fi disabled` / `cellular disabled` / `network excluded` |
+| `Inactive`，未配置冷启动（`traffic == direct`，`config/sing-box.json` 缺失，`last_error == null`） | `🥱 [IDLE] direct · not configured`（`last_error` 保持 `null`） |
+| `Inactive`，存在具体错误 | `traffic == held` 时为 `🤯 [ERROR] held · <humanized reason> (apps offline)`；否则为 `🤯 [ERROR] <traffic> · <humanized reason>`（见 [`failures.md`](failures.md)） |
+| `Inactive`，正在收敛或切换引擎代次 | `traffic == held` 时为 `🤔 [STARTING] held · reloading`；否则为 `🤔 [STARTING] <traffic> · applying config` |
+| `Inactive`，因当前 Wi-Fi 命中 `[ssid]` 暂停（见 [`control.md`](control.md)） | `😴 [PAUSED] <traffic> · Wi-Fi excluded`（`blacklist`）或 `😴 [PAUSED] <traffic> · Wi-Fi not in whitelist`（`whitelist`）——**禁止**输出 Wi-Fi 名称 |
+| `Stopping` | `withdraw_pending && traffic == held` 且带错误时为 `🤯 [ERROR] held · <humanized reason> (apps offline)`；否则为 `🤔 [STOPPING] <traffic> · disabling` / `pausing` / `shutting down` / `stopping engine` |
+| `Disabled`，引擎已停止 | `😴 [DISABLED] direct · module disabled`（当 `disable` 元数据为 `Presence::Unreadable` 时为 `🤯 [ERROR] direct · switch unreadable`） |
+| `Stopped`，优雅停机完成 | `😴 [STOPPED] direct · daemon stopped` |
 
-These labels project the three-state runtime model; they do not introduce a separate state machine. `RUNNING` requires the `Active` evidence specified in [`control.md`](control.md), at least one admitted uplink, and `selected > 0` (not merely a live PID), and makes no claim about upstream Internet reachability. **A failure line MUST state its user impact**: under [`contract.md`](contract.md), a failure while a policy is in force holds selected apps offline, so `(apps offline)` is appended whenever `traffic == held` and omitted whenever no policy is in force (including cold-start capability or bootstrap errors; see [`failures.md`](failures.md)). `<matched>` and `<excl>` count distinct resolved Android applications (`appId`s) rather than multi-user UID slots (`PolicyCounts.selection`), so multi-user installations (`user 0` + Work Profile / Dual Apps) never inflate the displayed app count. An `Active` generation with a rejected hot reload keeps `RUNNING` and appends ` · reload failed: <reason>`. Generation numbers belong in `fluxd status`.
+投影语义与写入约束如下：
 
-Three write invariants apply to `module.prop`: compare before writing and skip unchanged content; write to a same-directory temporary file and `rename` atomically so the manager never observes a torn file; and rewrite `description=` idempotently so repeated updates never append without bound. A `module.prop` write failure removes only the display update and MUST NOT disrupt the daemon.
+- **纯投影无第二状态机**：上述标签仅投影三态运行模型；`RUNNING` **必须**同时具备 [`control.md`](control.md) 定义的 `Active` 证据、至少一条已准入上行以及 `selected > 0`（而非仅凭子进程 PID 存活），且不宣称远端互联网可达。
+- **故障代价明示**：按 [`contract.md`](contract.md)，策略在位期间发生故障将使被选应用断网，故当且仅当 `traffic == held` 时**必须**附加 `(apps offline)`；冷启动能力不满足或未配置引导态尚未挂入策略（见 [`failures.md`](failures.md)），**禁止**附加该后缀。
+- **多用户去重应用计数**：`<matched>` 与 `<excl>` **必须**统计去重后的 Android 应用（`appId`）数量，而非多用户展开后的 UID 槽位数（`PolicyCounts.selection`），避免 `user 0` 与工作资料/双开分身重复放大应用数。
+- **热重载失败保留运行态**：`Active` 代次遇到被拒绝的候选更新时**必须**保持 `RUNNING` 并追加 ` · reload failed: <reason>`；代次编号仅在 `fluxd status` 中展示。
+- **原子幂等落盘**：写入 `module.prop` 前**必须**先比对内容，未变化则跳过写入；写入时**必须**使用同目录临时文件加 `rename` 原子替换，并保持幂等改写（重复刷新**禁止**令 `description=` 无限增长）。写入失败仅影响状态展示，**禁止**中断守护进程运行。
 
----
+## 配置文件与目录所有权
 
-## Configuration
-
-### Paths and Ownership
+### 路径拓扑与读写归属
 
 ```text
-/data/adb/service.d/flux-rs.sh       0755 delegator to /data/adb/modules/flux-rs/service.sh
+/data/adb/service.d/flux-rs.sh       0755 启动委托脚本，转调 /data/adb/modules/flux-rs/service.sh
 
 /data/adb/modules/flux-rs/
-├── disable                          Manager-owned; the sole enable/disable switch
+├── disable                          管理器持有；唯一启停开关
 ├── etc/
-│   ├── sing-box.example.json        Read-only sing-box 1.14 deprecation-free example
-│   └── update-subscription.sh       Optional standalone user-run reference script
-└── webroot/index.html               On-origin status card and external UI launcher
+│   ├── sing-box.example.json        只读 sing-box 1.14 零弃用示例配置
+│   └── update-subscription.sh       可选独立用户自运行订阅更新参考脚本
+└── webroot/index.html               驻留管理器原域的只读状态卡片与外部面板拉起页
 
 /data/adb/flux-rs/
-├── config/                          User authority; read-only to the running daemon
-│   ├── flux.toml                    Single English Flux configuration (5 flat tables, zero hidden keys)
-│   ├── sing-box.json                Complete user sing-box JSONC without inbounds (NOT seeded on install)
-│   └── *.txt                        List files referenced with leading @
-├── cache/                           Persistent machine-managed caches
-│   └── sing-box.db                  Default engine cache (plus any sing-box rule-set caches)
-└── run/                             Runtime locks, IPC, logs, and diagnostic bundles
-    ├── fluxd.log                    Current log (4 MiB cap, 1 retained rotated file)
-    ├── service.log                  Supervisor stderr log (capped at 64 KiB on startup)
+├── config/                          用户权威配置目录；运行期守护进程只读
+│   ├── flux.toml                    单一英文键名 Flux 配置（5 张扁平表，零隐藏键）
+│   ├── sing-box.json                不含 inbounds 的完整用户 sing-box JSONC（新装不预写）
+│   └── *.txt                        以 @ 前缀引用的列表文件
+├── cache/                           守护进程与引擎管理的持久化缓存
+│   └── sing-box.db                  默认引擎缓存（及 sing-box 远端 rule-set 缓存）
+└── run/                             运行期文件锁、控制套接字、日志与诊断包
+    ├── fluxd.log                    当前守护进程日志（4 MiB 上限，保留 1 份轮转文件）
+    ├── service.log                  监督进程 stderr 日志（启动时截断上限 64 KiB）
     ├── daemon.lock
     ├── supervisor.lock
     └── control.sock
 ```
 
-**There is no `disable` under `/data/adb/flux-rs/`, and `backups/` is not pre-created.**
+`/data/adb/flux-rs/` 下不存在 `disable`，且不预建 `backups/`。`config/` 下的一切归用户所有；`cache/` 与 `run/` 归守护进程管理：
 
-**Everything under `config/` belongs to the user; `cache/` and `run/` belong to the daemon.** User configuration consists of exactly two files:
+- `config/flux.toml`：仅包含 5 张扁平表——`[apps]`、`[cidr]`、`[ssid]`、`[network]`（`wifi`、`cellular`）与 `[log]`（`level`，见 [`control.md`](control.md)）。**无 `[nodes]` 表**；未知键（含已退役的 `[nodes]`、`[interfaces]`、`[capture]` 或 `hotspot`，见 [`contract.md`](contract.md)）及 `[network]` 下的非布尔值**必须**拒绝解析。
+- `config/sing-box.json`：**不含 `inbounds`** 且 `outbounds` 非空的完整用户 `sing-box` JSONC 配置。**新装不预写**：在用户放入前，冷启动保持干净的未配置 `Inactive` / `Direct` 状态（`last_error: null`）；一旦武装生效，删除 `config/sing-box.json` **必须**严格持闭（见 [`failures.md`](failures.md)）。
+- 密封匿名 `memfd`（`-c /proc/self/fd/3`）：在内存中向 `config/sing-box.json` 注入 `flux-in-v4` / `flux-in-v6` 与默认缓存路径后生成的生效配置，通过不可变密封 `memfd_create` 描述符（`F_SEAL_WRITE | F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_SEAL`，优先 `MFD_NOEXEC_SEAL`，遇 `EINVAL` 回退）直接传给 `sing-box check` 与 `sing-box run`，校验、激活与回滚全程**禁止**在磁盘落盘（见 [`engine.md`](engine.md)；冷启动仍清理早期版本遗留的 `run/sing-box.<u64>.json`）。
 
-- `config/flux.toml`: five flat tables only — `[apps]`, `[cidr]`, `[ssid]`, `[network]` (`wifi`, `cellular`), and `[log]` (`level`; see [`control.md`](control.md)). There is **no `[nodes]` table**. Unknown keys (including `[nodes]`, `[interfaces]`, `[capture]`, or `hotspot`; see [`contract.md`](contract.md)) and non-booleans under `[network]` fail parsing.
-- `config/sing-box.json`: a complete user `sing-box` JSONC configuration **without `inbounds`** and with a non-empty `outbounds` array. **Not seeded on fresh install**: until placed, cold start stays in a clean unconfigured `Inactive` / `Direct` state (`last_error: null`). Once armed, deleting `config/sing-box.json` is fail-closed ([`failures.md`](failures.md)).
-- Sealed anonymous `memfd` (`-c /proc/self/fd/3`): the effective engine configuration synthesized in memory by injecting `flux-in-v4` / `flux-in-v6` and the default cache path into `config/sing-box.json`, passed to `sing-box check` and `sing-box run` via an immutable sealed `memfd_create` descriptor (`F_SEAL_WRITE | F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_SEAL`, preferring `MFD_NOEXEC_SEAL` with `EINVAL` fallback), **never touching disk** during validation, activation, or rollback ([`engine.md`](engine.md); cold start sweeps any legacy `run/sing-box.<u64>.json` left by an earlier release).
+运行中的守护进程**禁止**写入 `config/` 下的任何文件。安装流程仅在 `config/flux.toml` 缺失时种子化默认 `flux.toml`（**禁止**预写 `sing-box.json`，**禁止**覆盖已有用户文件），并直接校验既有 `flux.toml`，不设 TOML 迁移层（见 [`engine.md`](engine.md)）。`flux.toml` 缺失属于配置错误（不同于显式留空的合法文件）；首次武装前 `sing-box.json` 缺失属于正常未配置态而非错误。
 
-The running daemon MUST NOT write any file under `config/`. Installation seeds only a missing default `flux.toml` (never seeding `sing-box.json` and never overwriting existing user files) and validates any existing `flux.toml` without a TOML migration layer ([`engine.md`](engine.md)). A missing `flux.toml` is a configuration error distinct from an explicitly empty valid file; a missing `sing-box.json` prior to first arm is a clean unconfigured state, not an error.
+`cache/` 与 `run/` 在重启与升级时保留。引擎进程工作目录固定为 `/data/adb/flux-rs`（见 [`engine.md`](engine.md)）：用户显式填写的相对路径按该目录解析；当 `experimental.cache_file.enabled` 为 `true` 且 `path` 省略或为空串时，默认补全为 `/data/adb/flux-rs/cache/sing-box.db`。
 
-`cache/` and `run/` are preserved across boots and upgrades. `cache/` holds `sing-box`'s persistent cache (`sing-box.db` and any remote rule-set cache); `run/` holds live locks, `control.sock`, logs, and generated bugreports. Explicit user-supplied engine paths retain their native meaning relative to the engine working directory `/data/adb/flux-rs` ([`engine.md`](engine.md)); an omitted or empty enabled `experimental.cache_file.path` defaults to `/data/adb/flux-rs/cache/sing-box.db`.
+### `flux.toml` 模式与规则
 
-### `flux.toml` Schema
-
-Every traffic-selection dimension uses the same `{ mode, list }` structure. Full parser and capacity bounds live in [`control.md`](control.md); this subsection defines the user-visible contract. Every legal key appears in the shipped English `flux.toml` (zero hidden schema):
+所有流量选择维度统一采用 `{ mode, list }` 结构（完整解析与容量上限见 [`control.md`](control.md)）。全部合法键均显式出现在出厂 `flux.toml` 中，零隐藏键：
 
 ```toml
 [apps]
@@ -129,146 +132,140 @@ cellular = true
 level = "info"       # off | error | warn | info | debug
 ```
 
-Rules:
+规范条款：
 
-- Unknown keys MUST be rejected with the closest valid key suggested in the error detail.
-- `[network]` accepts only `wifi` and `cellular` as booleans. An omitted `[network]` table defaults to `true` / `true`. An interface name (`wlan0`), `hotspot` (excluded permanently due to AOSP IPv6 tether offload; see [`contract.md`](contract.md)), or extra role (`vpn`) is a parse error. Setting both `wifi` and `cellular` to `false` is valid: no uplink class is admitted and `status` emits `capture_all_off`.
-- A bare `packageName` in `[apps]` applies to **every active Android user** (`0`, Work Profile, Private Space, Dual Apps); an explicit `userId:packageName` targets only that user ([`control.md`](control.md)). Blacklist mode subtracts excluded UIDs from each active user's `[10000, 19999]` application UID range.
-- Package selectors and CIDRs MUST be canonical, deduplicated, and within configured capacity limits.
-- A missing package in `blacklist` mode produces a non-fatal `app_not_installed:<pkg>` warning (suppressed for an absent captive-portal sibling when the other standard captive-portal package is installed). In `whitelist` mode, missing entries warn while valid entries remain selected; only a non-empty whitelist that resolves to zero installed UIDs is rejected ([`failures.md`](failures.md)). Shared-UID sibling expansion MUST be surfaced explicitly by `check` and `status`.
-- A list entry beginning with `@` in `[apps]`, `[cidr]`, or `[ssid]` names a direct child file inside `config/`, one entry per line, `#` starting a comment. **Whether an entry is a file reference is determined solely by the leading `@`** — never by fallback parsing after a CIDR parse error.
-- `mode = "blacklist"` with an empty `list` is the automatic full-selection mode; no third `mode` enum value exists.
-- `[cidr]` omitted, or `mode = "blacklist"` with an empty list, routes every non-reserved destination into the engine, including private address space. The shipped `default-flux.toml` lists the four private prefixes (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `fc00::/7`) as direct configuration rather than hardcoded mechanism ([`control.md`](control.md)). Destination port `53` (TCP and UDP DNS) always enters the engine regardless of `[cidr]` ([`dataplane.md`](dataplane.md)).
-- `[log] level` accepts `"off"`, `"error"`, `"warn"`, `"info"` (default), or `"debug"`. Log rotation is fixed at 4 MiB with 1 retained file; `"off"` creates and writes no `run/fluxd.log`.
-- **`status` MUST print the active `mode`, never merely an entry count.**
-- Legacy or retired keys (`apps`, `bypass_cidrs`, `bypass_v4`, `bypass_v6`, `bypass.files`, `[capture]`, `[interfaces]`, `[nodes]`, `[nodes.refine]`, `[nodes.groups]`, `[nodes.fetch]`, `{ node = ... }`, `enabled`) do not exist and MUST fail parsing.
+- 未知键**必须**拒绝解析，并在错误详情中提示最接近的合法键名。
+- `[network]` **必须**仅接受布尔类型的 `wifi` 与 `cellular`；整表省略时默认为 `true` / `true`。填写接口名（`wlan0`）、`hotspot`（因 AOSP IPv6 tether offload 永久划出范围，见 [`contract.md`](contract.md)）或额外角色（`vpn`）**必须**判定为解析失败。`wifi` 与 `cellular` 同时为 `false` 合法：此时不准入任何上行类别，`status` 产出 `capture_all_off` 告警。
+- `[apps]` 中的裸包名 `packageName` **必须**作用于**全部活跃 Android 用户**（`0`、Work Profile、Private Space、双开应用）；显式 `userId:packageName` 仅作用于指定用户（见 [`control.md`](control.md)）。`blacklist` 模式从各活跃用户的 `[10000, 19999]` 应用 UID 区间中减去排除项。
+- 包选择器与 CIDR **必须**规范化、去重且不超过容量上限。
+- `blacklist` 模式下未安装的包仅产生非致命告警 `app_not_installed:<pkg>`（若标准认证门户包中另一个已安装，则缺席兄弟包静默免警）。`whitelist` 模式下未安装包产生告警而其余有效项照常生效；仅当非空 `whitelist` 解析后命中零个已安装 UID 时**必须**拒绝该候选配置（见 [`failures.md`](failures.md)）。共享 UID（`sharedUserId`）连带命中的兄弟包**必须**在 `check` 与 `status` 中显式列出。
+- `[apps]`、`[cidr]` 或 `[ssid]` 中以 `@` 开头的条目表示 `config/` 下的直接子文件名（每行一项，`#` 开头为注释）。**是否按文件引用解析必须仅由前导 `@` 决定**，**禁止**在 CIDR 解析失败后回退尝试文件名。
+- `mode = "blacklist"` 配空 `list` 即自动全选模式，不设第三种 `mode` 枚举值。
+- 省略 `[cidr]` 或 `mode = "blacklist"` 配空 `list` 时，除机制保留前缀外的全部目的地址（含私网地址段）均进入引擎。出厂 `default-flux.toml` 将四段私网前缀（`10.0.0.0/8`、`172.16.0.0/12`、`192.168.0.0/16`、`fc00::/7`）列为直连配置而非硬编码后门（见 [`control.md`](control.md)）。目的端口 `53`（TCP/UDP DNS）无论 `[cidr]` 如何配置**必须**一律进入引擎（见 [`dataplane.md`](dataplane.md)）。
+- `[log] level` 接受 `"off"`、`"error"`、`"warn"`、`"info"`（默认）或 `"debug"`。日志轮转固定上限 `4 MiB` 并保留 `1` 份历史文件；`"off"` **禁止**创建或写入 `run/fluxd.log`。
+- **`status` 必须打印当前生效的 `mode`，禁止仅打印条目数量。**
+- 历史或已退役键（`apps`、`bypass_cidrs`、`bypass_v4`、`bypass_v6`、`bypass.files`、`[capture]`、`[interfaces]`、`[nodes]`、`[nodes.refine]`、`[nodes.groups]`、`[nodes.fetch]`、`{ node = ... }`、`enabled`）不存在且**必须**拒绝解析。
 
-### Bootstrap Engine Configuration
+### 引导引擎配置与参考文件
 
-Fresh installation does **not** seed `/data/adb/flux-rs/config/sing-box.json`. Instead, the module ships two read-only reference files under `/data/adb/modules/flux-rs/etc/` (mode `0644`):
+新装**禁止**预写 `/data/adb/flux-rs/config/sing-box.json`。模块在 `/data/adb/modules/flux-rs/etc/`（权限 `0644`）释放两份只读参考文件：
 
-- `etc/sing-box.example.json` (repository source `module/sing-box.example.json`): a `sing-box 1.14` deprecation-free JSONC example with DNS splitting, FakeIP, `clash_mode`, `http_clients` + `route.default_http_client`, official upstream SagerNet `.srs` rule-sets (`SagerNet/sing-geosite`, `SagerNet/sing-geoip`), and minimal non-empty `outbounds` (`DIRECT`, `PROXY` selecting `["EXAMPLE-NODE"]`, and an RFC 5737 placeholder `EXAMPLE-NODE` at `192.0.2.1:1080`).
-- `etc/update-subscription.sh` (repository source `module/update-subscription.sh`): an optional, standalone, user-run POSIX `sh` reference script (**never** invoked or scheduled by `fluxd`) that fetches a remote `sing-box` JSON profile with `curl` (optionally stripping `inbounds` via `jq`), validates it with `sing-box check -D /data/adb/flux-rs -c`, backs up any existing `sing-box.json` to `sing-box.json.bak`, and atomically replaces `/data/adb/flux-rs/config/sing-box.json`.
+- `etc/sing-box.example.json`（仓库源 `module/sing-box.example.json`）：零弃用警告的 `sing-box 1.14` JSONC 示例，包含国内外 DNS 分流、FakeIP、`clash_mode`、`http_clients` + `route.default_http_client`、上游官方 SagerNet `.srs` 规则集（`SagerNet/sing-geosite`、`SagerNet/sing-geoip`）及最小非空 `outbounds`（`DIRECT`、选择 `["EXAMPLE-NODE"]` 的 `PROXY` 与指向 RFC 5737 占位地址 `192.0.2.1:1080` 的 `EXAMPLE-NODE`）。
+- `etc/update-subscription.sh`（仓库源 `module/update-subscription.sh`）：可选、独立、由用户自行运行的 POSIX `sh` 参考脚本（`fluxd` **禁止**调用或定时调度），演示使用 `curl` 拉取远端 `sing-box` JSON 订阅（可选经 `jq` 剔除 `inbounds`）、执行 `sing-box check -D /data/adb/flux-rs -c` 校验、备份 `sing-box.json.bak` 并原子替换 `/data/adb/flux-rs/config/sing-box.json`。
 
-Four invariants MUST hold for `module/sing-box.example.json` (`cargo xtask engine-check` enforces all four, runs `sing-box check` with the zero-patch trimmed host binary, and fails if stdout or stderr contains `deprecated`):
+`module/sing-box.example.json` **必须**同时满足以下四项不变量（`cargo xtask engine-check` 使用零补丁裁剪宿主 `sing-box` 二进制逐项强校验，且 stdout/stderr 出现 `deprecated` 即判定失败）：
 
-| Constraint | Rationale |
+| 约束 | 原因 |
 |---|---|
-| No `inbounds` | Flux injects `flux-in-v4` and `flux-in-v6` at runtime; user-declared inbounds would compete with or bypass Flux's listeners |
-| No **active** `experimental.clash_api` | The shipped example opens no control port; a commented example block documents the opt-in trade-offs |
-| Non-empty `outbounds`, no empty `selector`/`urltest` groups, all outbound references resolve | `sing-box` rejects empty groups; Flux performs no outbound synthesis or group pruning |
-| FakeIP ranges do not overlap reserved prefixes or the private prefixes listed in `default-flux.toml` | The shipped `[cidr]` sends `fc00::/7` direct; an overlapping FakeIP range would route FakeIP traffic direct and break IPv6 FakeIP. Symmetric prefix overlap (`flux_core::cidr::overlaps`) MUST be checked on parsed prefixes against reserved and `PRIVATE_PREFIXES` |
+| 禁止声明 `inbounds` | Flux 在运行期注入 `flux-in-v4` 与 `flux-in-v6`；用户声明 `inbounds` 会抢占或绕过透明监听端口 |
+| 禁止默认启用 `experimental.clash_api` | 示例默认不开控制端口；文件末尾仅保留带风险注释的示例块供用户按需取消注释 |
+| `outbounds` 非空，无空 `selector`/`urltest` 组且全部成员引用可解析 | `sing-box` 直接拒绝空出站组；Flux 不做节点合成或空组裁剪 |
+| FakeIP 网段不与保留前缀及 `default-flux.toml` 默认直连私网前缀重叠 | 出厂 `[cidr]` 将整段 ULA `fc00::/7` 直连；若 FakeIP 与之重叠会导致 FakeIP 流量直连出网而静默破坏 IPv6 FakeIP。重叠判定**必须**基于解析后的前缀对保留集合与 `PRIVATE_PREFIXES` 做对称区间检测（`flux_core::cidr::overlaps`） |
 
-**The user owns `config/sing-box.json` directly.** Flux parses JSONC in memory, injects `flux-in-v4` / `flux-in-v6` and the default `cache/sing-box.db` path when `cache_file.enabled` is true with an omitted or empty `path`, and passes the result to `sing-box check` and `sing-box run` via a sealed anonymous `memfd` (`-c /proc/self/fd/3`) without writing effective JSON to disk (inspectable on demand via `fluxd check --dump`). All other user fields retain their exact values, and `config/sing-box.json` on disk is never modified.
+用户直接持有 `config/sing-box.json`：Flux 在内存中解析 JSONC，注入 `flux-in-v4` / `flux-in-v6` 及启用 `cache_file` 且 `path` 为空时的默认 `cache/sing-box.db` 路径，经密封匿名 `memfd`（`-c /proc/self/fd/3`）交付 `sing-box check` 与 `sing-box run`（可通过 `fluxd check --dump` 按需打印生效 JSON），磁盘上的 `config/sing-box.json`（含注释与排版）分毫不动。
 
-### Optional `clash_api` and Webroot Status Card
+### 可选 `clash_api` 与 Webroot 状态卡片
 
-Flux packages no bundled Clash dashboard. `webroot/index.html` is a single self-contained page that stays strictly on the manager WebView's own origin (`https://mui.kernelsu.org`): opened from the manager's module card, it runs `fluxd status --json` to render a read-only live status summary (state, traffic, generation, engine, selection, network policy, steered lookups, uplinks, warnings, and last error, with a `Refresh` button). Whenever `engine.state == "running"`, it reveals an `Open Clash UI` button that invokes `fluxd open-ui` (explaining exit codes `3`/`4`/`5`/`1` inline if `clash_api` or `external_ui` is unconfigured or invalid) to launch Android's external browser (`/system/bin/am start --user current -a android.intent.action.VIEW -d <url>`) without navigating the privileged manager WebView to cleartext `http://` or exposing the controller URL, `clash_api.secret`, or node credentials to WebView JavaScript ([`control.md`](control.md)). `clash_api.secret` MUST never appear in `status --json` or `bugreport`.
+Flux 不内置任何第三方 Clash 面板压缩包。`webroot/index.html` 是严格驻留于管理器 WebView 原域（`https://mui.kernelsu.org`）的单文件自包含页面：
 
-The example configuration carries a commented `clash_api` block at the end of `experimental` with an empty `secret` and explicit warnings: on Android every app with `INTERNET` can connect to `127.0.0.1`, so an empty secret grants local apps full proxy control; and `external_ui_download_url` instructs `sing-box` to download and unpack an unverified archive at runtime into `/data/adb/flux-rs`.
+- 从管理器模块卡片打开时，调用 `fluxd status --json` 渲染只读实时状态摘要（运行态、流量处置、代次、引擎 PID 与套接字数、应用选择摘要、网络策略、引导计数、上行列表、告警与最近错误，配 `Refresh` 按钮）。
+- 当 `engine.state == "running"` 时显示 `Open Clash UI` 按钮；点击后调用 `fluxd open-ui`（若未配置或配置无效则按退出码 `3`/`4`/`5`/`1` 在页内给出诊断说明），通过 `/system/bin/am start --user current -a android.intent.action.VIEW -d <url>` 拉起系统外部浏览器。
+- 特权 WebView **禁止**导航跳转至明文 `http://` 地址，且**禁止**将控制器 URL、`clash_api.secret` 或节点凭据读入 WebView JavaScript 上下文（见 [`control.md`](control.md)）。`clash_api.secret` **禁止**出现在 `status --json` 或 `bugreport` 中。
 
-When a user configures `experimental.clash_api`:
+示例配置在 `experimental` 末尾附有注释态 `clash_api` 块（`secret` 留空）并就地注明两项风险：Android 上任何持有 `INTERNET` 权限的应用均可访问 `127.0.0.1`，空 `secret` 等同向本机全体联网应用开放代理控制权；而 `external_ui_download_url` 会让 `sing-box` 在运行期经代理下载并解压无哈希校验的压缩包至 `/data/adb/flux-rs`。
 
-- `external_controller` SHOULD bind loopback only;
-- `secret` SHOULD be non-empty;
-- UI downloads, TLS, updates, and access control remain the user's responsibility.
+当用户启用 `experimental.clash_api` 时：
 
-**`fluxd check` warns on a non-loopback controller or empty `secret`; it MUST NOT refuse activation or edit user configuration.** Per [`failures.md`](failures.md), an unsafe control port is a visible, user-correctable policy choice inside `sing-box`'s own authority ([`engine.md`](engine.md)), not a silent data-plane failure.
+- `external_controller` **应**仅监听回环地址；
+- `secret` **应**设置为非空密钥；
+- 面板下载、TLS、更新与访问控制由用户自行负责。
 
----
+**`fluxd check` 对非回环控制端口或空 `secret` 发出告警，但禁止拒绝启动，亦禁止篡改用户配置文件。** 按 [`failures.md`](failures.md)，不安全的控制端口属于可在 `status` 中直观可见、由用户在 `sing-box` 权限边界内自主纠正的意图差异（见 [`engine.md`](engine.md)），而非静默数据面故障。
 
-## CLI and Control Socket
+## CLI 与控制套接字
 
-### Command Set
+### 命令集
 
-| Command | Behavior |
+| 命令 | 行为 |
 |---|---|
-| `fluxd daemon` | Foreground supervisor that launches and crash-restarts the reactor ([`control.md`](control.md); no `start` or `run` aliases) |
-| `fluxd status [--json]` | Human-readable or raw JSON runtime status |
-| `fluxd check [--dump]` | Read-only validation of `flux.toml`, package resolution, `sing-box.json`, and (when run as root) kernel data-plane capability; `--dump` writes diagnostics to stderr and prints pretty-printed effective JSON (including credentials) to stdout without writing to disk |
-| `fluxd ui-url` | Reads `experimental.clash_api` from `config/sing-box.json` and prints only the RFC 3986 percent-encoded controller UI URL to stdout (exit `0`), or exits `3` (absent), `4` (invalid controller), `5` (no `external_ui`), or `1` (unreadable/invalid JSONC) |
-| `fluxd open-ui` | Resolves the same controller UI URL from `config/sing-box.json` (returning exit codes `3`/`4`/`5`/`1` on absence or error) and launches `/system/bin/am start --user current -a android.intent.action.VIEW -d <url>` while capturing output and checking for `Error:` without echoing the URL or secret |
-| `fluxd enable` | Remove `/data/adb/modules/flux-rs/disable` and request convergence |
-| `fluxd disable` | Create `disable`, withdraw Flux from the kernel, and stop the engine; when no daemon holds `run/daemon.lock`, directly clean any orphaned kernel objects ([`dataplane.md`](dataplane.md)) |
-| `fluxd reload` | Reconcile policy and engine candidates independently; while disabled, report validation diagnostics |
-| `fluxd stop` | Withdraw Flux from the kernel, stop the engine child, and terminate the daemon; when no daemon holds `run/daemon.lock`, directly clean any orphaned kernel objects |
-| `fluxd bugreport` | Generate a redacted diagnostic ZIP archive |
-| `fluxd version` | Print product version and build commit |
+| `fluxd daemon` | 前台监督进程，负责拉起并在崩溃后退避重启反应堆（见 [`control.md`](control.md)；无 `start` 或 `run` 别名） |
+| `fluxd status [--json]` | 输出人类可读状态或原始 JSON 状态快照 |
+| `fluxd check [--dump]` | 只读校验 `flux.toml`、包名解析、`sing-box.json` 以及（root 下）当前内核数据面能力；`--dump` 将诊断输出至 stderr，并将美化后的生效 JSON（含节点凭据）打印至 stdout，全程不落盘 |
+| `fluxd ui-url` | 读取 `config/sing-box.json` 的 `experimental.clash_api`，仅向 stdout 打印经 RFC 3986 百分号编码的外部面板 URL（退出码 `0`）；缺失退出 `3`，控制器地址非法退出 `4`，未配置 `external_ui` 退出 `5`，文件不可读或 JSONC 非法退出 `1` |
+| `fluxd open-ui` | 按与 `ui-url` 相同的规则解析面板 URL（缺失或非法时同样返回 `3`/`4`/`5`/`1`），并通过 `/system/bin/am start --user current -a android.intent.action.VIEW -d <url>` 拉起外部浏览器，捕获输出检查 `Error:` 且不回显 URL 或密钥 |
+| `fluxd enable` | 删除 `/data/adb/modules/flux-rs/disable` 并请求收敛 |
+| `fluxd disable` | 创建 `disable`，从内核撤出 Flux 并停止引擎；无守护进程持有 `run/daemon.lock` 时直接清扫被杀守护进程遗留的内核对象（见 [`dataplane.md`](dataplane.md)） |
+| `fluxd reload` | 独立对账策略候选与引擎候选；处于禁用态时返回与 `check` 相同的校验诊断 |
+| `fluxd stop` | 从内核撤出 Flux、停止引擎子进程并退出守护进程；无守护进程持有 `run/daemon.lock` 时直接清扫遗留内核对象 |
+| `fluxd bugreport` | 生成默认脱敏的诊断 ZIP 归档 |
+| `fluxd version` | 打印产品版本号与构建提交标识 |
 
-Commands not in this table (such as `subscribe`, `explain`, or `watch`) do not exist and MUST exit `2`; **documentation MUST NOT reference non-existent subcommands.**
+未列入上表的子命令（如已退役的 `subscribe`，或未设的 `explain`、`watch`）不存在且**必须**返回退出码 `2`；**现行文档禁止引用不存在的子命令。**
 
-### Socket Interface
+### 控制套接字协议
 
-`/data/adb/flux-rs/run/control.sock` is a root-only `SOCK_SEQPACKET` Unix domain socket with mode `0600`, serving six idempotent control requests: `status`, `check`, `enable`, `disable`, `reload`, and `stop`.
+`/data/adb/flux-rs/run/control.sock` 是权限 `0600`、仅允许 root 连接的 Unix 域 `SOCK_SEQPACKET` 套接字，承载 6 类幂等控制请求：`status`、`check`、`enable`、`disable`、`reload` 与 `stop`。
 
-Idempotence is mandatory: replaying any control request MUST produce the same state as executing it once, eliminating any need for request-ID deduplication caches ([`control.md`](control.md)).
+幂等性是协议的承重不变量：重放任意请求**必须**产生与单次执行一致的系统状态，因此协议无需维护请求 ID 去重缓存（见 [`control.md`](control.md)），任何新增控制操作**必须**保持幂等。响应携带工作区 `Cargo.toml` 的产品 `version`，不单设 `wire_version`（CLI 与守护进程在同一模块包内原子同装）。
 
-No separate `wire_version` field is carried: responses include the workspace `version`, and the `fluxd` CLI is shipped atomically in the same module archive.
+### `status` 人类可读输出下限
 
-### Minimum `status` Output
+`fluxd status` 人类可读输出**必须**至少包含：
 
-Human-readable `fluxd status` output MUST include at least:
+- 顶层状态：`Disabled | Inactive | Active`；
+- 当前被选流量的实时处置结果：`proxied`、`held` 或 `direct`（见 [`failures.md`](failures.md)）；
+- 当前代次编号（`generation`）与崩溃退避剩余秒数（`backoff`）；
+- Root 管理器名称、版本与运行模式；
+- 引擎 PID 与已核验透明监听套接字数量（就绪时为 `4`）；
+- 生效模式与计数：去重后命中/排除的应用数、展开后的 UID 槽位数、规范化 UID 区间数、按地址族统计的用户 CIDR 数，以及已载入 BPF 的本机自身地址数；
+- 当 `[ssid]` 非空时：Wi-Fi 是否已关联以及 `[ssid]` 是否正暂停 Flux，且**禁止**打印 Wi-Fi 名称（见 [`control.md`](control.md)）；
+- `[network]` 布尔开关（`network: wifi ..., cellular ...`）及按地址族查询得到的 `uid 0` 上行接口名、类别与被 `[network]` 关闭时的 `"not proxied"` 标记（无上行的地址族不输出行，其缺席本身即信息）；
+- 非零后的 `sk_lookup` 引导计数（见 [`failures.md`](failures.md)）：各槽位 `steered`、`miss` 与 `error`；
+- 当前活跃告警、计数器提示（`hints`）与首个具体错误码 `last_error`。
 
-- Top-level state: `Disabled | Inactive | Active`;
-- Effective disposition for selected traffic right now: `proxied`, `held`, or `direct` ([`failures.md`](failures.md));
-- Active generation number and crash-recovery backoff seconds;
-- Root manager identity and runtime mode;
-- Engine PID and verified socket count (`4` when ready);
-- Active modes and counts: deduplicated matched/excluded apps alongside selected UID slots and canonical UID ranges, user CIDR counts per address family, and device self-address count loaded into BPF;
-- When `[ssid]` is non-empty: whether Wi-Fi is connected and whether `[ssid]` is pausing Flux, without printing the SSID string ([`control.md`](control.md));
-- `[network]` booleans (`wifi`, `cellular`) and, per address family, the kernel-resolved uid-0 uplink (interface name, class, and `"not proxied"` when excluded by `[network]`); families without an active uplink are omitted;
-- Steering counters ([`failures.md`](failures.md)) once non-zero: steered lookups per slot, misses, and errors;
-- Active warnings, counter hints, and the primary `last_error` token.
+流量捕获严格按应用 UID 与目的地址，从不按网卡挂载：人类可读输出**禁止**打印逐网卡挂载行、**禁止**打印 `[interfaces]` 模式，且**禁止**打印上行网卡的源 IP 地址。
 
-Capture is strictly per-UID/destination, never per-interface. Human-readable output MUST NOT print per-interface attachment rows, an `[interfaces]` mode, or any uplink source IP address.
+`Active` **必须**同时满足：`sk_lookup` 引导程序与 `flux0` 锚在位，且当前引擎代次的 4 个透明监听套接字已经 `pidfd_getfd` 核验并写入 `SOCKMAP`（见 [`engine.md`](engine.md)、[`control.md`](control.md)）。网络切换**不**退出 `Active`：捕获路由跟随默认网络迁移，无上行的地址族由其 `RTN_UNREACHABLE` 地板应答（见 [`dataplane.md`](dataplane.md)）。
 
-`Active` requires the `sk_lookup` steering program and `flux0` anchor to be in force alongside an engine generation whose four transparent listeners have been verified via `pidfd_getfd` and registered in `SOCKMAP` ([`engine.md`](engine.md), [`control.md`](control.md)). Network handovers do **not** leave `Active`: capture routes track the default uplink, while any address family lacking an uplink falls through to its `RTN_UNREACHABLE` floor ([`dataplane.md`](dataplane.md)).
+### 进程退出码
 
-### Exit Codes
+CLI 退出码不等同于 `Response.ok`，三类结果严格区分：
 
-CLI exit status is distinct from `Response.ok`:
-
-| Outcome | Exit code | Semantics |
+| 结果类别 | 退出码 | 含义 |
 |---|---|---|
-| Request failed to reach a live daemon | `1` | Missing socket, timeout, or protocol error. `stop` exits `0` without a live socket ONLY when `run/daemon.lock` is **not** held and orphan kernel cleanup succeeds; `disable` exits non-zero if orphan cleanup fails |
-| Switch file updated | `0` (with warning if convergence is still in progress) | `enable` / `disable` updated `/data/adb/modules/flux-rs/disable`; target runtime state may still be converging |
-| Synchronous request completed | `0` when `Response.ok == true`, `1` otherwise | `reload`, `check`, and `status` reflect `Response.ok` |
+| 请求未送达存活守护进程 | `1` | 套接字缺失、超时或协议错误。仅当 `run/daemon.lock` **未被持有**且孤儿内核对象清扫成功时，`stop` 才在无套接字下返回 `0`；`disable` 的孤儿清扫若失败同样返回非零 |
+| 权威开关文件已更新 | `0`（若运行态仍在收敛则输出提示） | `enable` / `disable` 已更新 `/data/adb/modules/flux-rs/disable`，目标状态**可**仍在异步收敛 |
+| 同步请求已完成 | `Response.ok == true` 为 `0`，否则为 `1` | `reload`、`check` 与 `status` 直接反映 `Response.ok` |
 
-`status` exiting `0` does not assert upstream Internet connectivity. When `run/daemon.lock` is held by an unresponsive daemon, `stop` MUST exit non-zero and MUST NOT delete kernel rules or routes out from under the lock holder.
+`status` 退出 `0` 不代表远端互联网连通。当 `run/daemon.lock` 仍被无响应的守护进程持有时，`stop` **必须**返回非零，且**禁止**越过持锁进程私自删除内核规则或路由。
 
----
+## 诊断归档包（`bugreport`）
 
-## Diagnostic Bundle
+默认情况下，`fluxd bugreport` 生成脱敏 ZIP 诊断包：
 
-By default, `fluxd bugreport` writes a redacted diagnostic ZIP:
+- 收录 `status`、`version`、Root 管理器元数据、`run/fluxd.log` 与 `run/service.log`（归档内为 `service.log.txt`）有界日志尾部、内核实时策略规则、Flux 路由表、`flux0` 锚与 BPF 链接状态，以及脱敏后的配置结构摘要；
+- **禁止**收录原始 `flux.toml`、原始 `sing-box.json`、`clash_api.secret` 或生效引擎 JSON；
+- 默认对 IP 地址、CIDR、MAC、SSID、接口名、URL 用户信息与查询串、`Authorization`/密码/令牌赋值，以及除标准路由组名外的自定义节点标签执行确定性一致脱敏；
+- 默认不包含 `logcat`；仅显式传入 `--with-logcat` 时收录并输出隐私提示；
+- 仅显式传入 `--raw` 时关闭地址与令牌脱敏并输出提示；
+- 默认写入 `/data/adb/flux-rs/run/`（不用进程当前工作目录，因为 root shell 的 `cwd` 常为只读 `/`）；显式指定 `-o <dir>` 时**必须**以 `0700` 独占新建目录，目标路径已存在时**必须**拒绝。
 
-- Captures `status`, `version`, root manager metadata, bounded tails of `run/fluxd.log` and `run/service.log` (`service.log.txt`), live kernel policy rules, Flux routing tables, the `flux0` anchor, BPF links, and redacted configuration shape;
-- Excludes raw `flux.toml`, raw `sing-box.json`, `clash_api.secret`, and effective engine JSON;
-- Applies deterministic token redaction to IP addresses, CIDRs, MACs, SSIDs, interface names, URL userinfo/query parameters, `Authorization`/password/token assignments, and custom outbound node tags (preserving only well-known routing tags);
-- Excludes `logcat` unless `--with-logcat` is passed explicitly (which emits a privacy warning);
-- Disables address/token redaction only when `--raw` is passed explicitly (which emits a warning);
-- Defaults output directory to `/data/adb/flux-rs/run/` (never process `cwd`, which is read-only `/` in root shells); an explicit `-o <dir>` MUST create a new directory with mode `0700` and refuse an existing path.
+除非一次全新的内核枚举证实带 Flux 标记的对象确实为零，否则诊断包**禁止**宣称内核已清理（`"cleaned"`）。
 
-A diagnostic bundle MUST NOT report kernel state as `"cleaned"` unless a fresh netlink enumeration confirms zero Flux-tagged objects remain.
+## 首次安装与使用流程
 
----
+全新安装按以下确定性顺序运行：
 
-## First-Use Lifecycle
-
-A fresh installation proceeds deterministically:
-
-1. `customize.sh` creates `config/`, `run/`, and `cache/` (`0700`), installs `/data/adb/service.d/flux-rs.sh` (`0755`), extracts `etc/sing-box.example.json` and `etc/update-subscription.sh` (`0644`) into `/data/adb/modules/flux-rs/etc/`, and seeds only a missing default `config/flux.toml` (`config/sing-box.json` is **not** seeded, and `etc/default-flux.toml` is removed from `$MODPATH/etc/` after seeding).
-2. Upgrades stop any running daemon until reboot while preserving the user's `disable` file and everything under `config/`. At boot, `/data/adb/service.d/flux-rs.sh` starts `fluxd` even if `disable` is present (`Disabled`, watching via `inotify`). When enabled while `config/sing-box.json` is absent, the capability/bootstrap gate ([`failures.md`](failures.md)) stays in a clean unconfigured `Inactive` / **Direct** state (`last_error: null`, `🥱 [IDLE] direct · not configured`) while watching `config/` via `inotify`.
-3. After the single post-flash reboot, the user places a complete inbound-less `sing-box` JSONC file at `/data/adb/flux-rs/config/sing-box.json` (for example copied from `/data/adb/modules/flux-rs/etc/sing-box.example.json` with real outbound credentials, or fetched via `etc/update-subscription.sh`); `fluxd` detects the write via `inotify` and converges automatically without another reboot.
-4. Before arming, `fluxd` verifies kernel capabilities and validates the synthesized configuration via `sing-box check` ([`engine.md`](engine.md)). On cold start with `sing-box.json` absent, invalid, or on an incapable kernel, Flux remains `Inactive` with traffic **Direct** (`last_error: null` when absent; concrete error token otherwise). Once capable and validated (including on every subsequent reboot), Flux arms kernel policy **before** spawning `sing-box` and holds traffic fail-closed across engine crashes, invalid reloads, `sing-box.json` deletion, and reactor crashes until disabled, stopped, or paused by `[ssid]` ([`contract.md`](contract.md)).
-5. Operators inspect live health via `fluxd status`, the manager's `module.prop` description, or the on-origin Webroot card, and run `fluxd check` (or `fluxd check --dump`) for read-only preflight diagnostics without network I/O.
-
-**Only one reboot is required after flashing.** Subsequent edits to `config/flux.toml`, `config/sing-box.json`, `@file` lists, or the manager's module toggle converge live.
+1. `customize.sh` 确保 `config/`、`run/`、`cache/`（`0700`）存在，安装 `/data/adb/service.d/flux-rs.sh`（`0755`），向 `/data/adb/modules/flux-rs/etc/` 释放 `etc/sing-box.example.json` 与 `etc/update-subscription.sh`（`0644`），并仅在 `config/flux.toml` 缺失时种子化默认配置（**不**预写 `config/sing-box.json`，种子化后移除 `$MODPATH/etc/default-flux.toml`）。
+2. 覆盖升级会先停止旧守护进程直至重启，同时完整保留用户已有的 `disable` 开关与 `config/` 下全部文件。开机时 `/data/adb/service.d/flux-rs.sh` 即使在 `disable` 存在时也会被动拉起 `fluxd`（处于 `Disabled` 并以 `inotify` 监听 `disable`）；启用状态下若 `config/sing-box.json` 尚未放置，能力与引导门控（见 [`failures.md`](failures.md)）保持干净的未配置 `Inactive` / **Direct** 状态（`last_error: null`，`🥱 [IDLE] direct · not configured`）并监听 `config/`。
+3. 刷入模块并完成**唯一一次**重启后，用户将不含 `inbounds` 的完整 `sing-box` JSONC 放入 `/data/adb/flux-rs/config/sing-box.json`（例如复制 `/data/adb/modules/flux-rs/etc/sing-box.example.json` 填入真实节点，或运行可选脚本 `etc/update-subscription.sh`）；`fluxd` 经 `inotify` 自动感知并收敛，无需第二次重启。
+4. 武装前，`fluxd` 先核验内核能力并用 `sing-box check` 校验合成后的生效配置（见 [`engine.md`](engine.md)）。冷启动期间若 `sing-box.json` 缺失、非法或设备内核不兼容，Flux 保持 `Inactive` 且流量维持 **Direct**（缺失时 `last_error: null`，其余填具体错误码）。一旦设备能力与配置校验通过（含此后每次开机重启），Flux **必须**在拉起 `sing-box` **之前**先武装内核策略与持闭地板，并在引擎崩溃、热重载失败、`sing-box.json` 被删及反应堆崩溃期间全程维持持闭，直至开关关闭、`stop` 或命中 `[ssid]` 暂停（见 [`contract.md`](contract.md)）。
+5. 用户可通过 `fluxd status`、管理器 `module.prop` 状态行或原域 Webroot 卡片确认引擎与各地址族上行状态，并用 `fluxd check`（或 `fluxd check --dump`）执行零网络 I/O 的只读预检。
 
 ```sh
 FLUXD=/data/adb/modules/flux-rs/bin/fluxd
 $FLUXD status
-$FLUXD check       # Read-only configuration and capability diagnostics (--dump prints effective JSON)
+$FLUXD check       # 只读配置与内核能力预检（--dump 向 stdout 打印生效 JSON）
 ```
 
-When a valid configuration resolves to zero selected UIDs (`uid_slots == 0`), `status` MUST report `selected = 0` and `traffic = "direct"` regardless of engine state.
+当合法配置解析出的选中 UID 槽位数为零（`uid_slots == 0`）时，`status` **必须**显式报告选中数为 `0`，且无论引擎是否运行，`traffic` **必须**报告为 `"direct"`，**禁止**描述为 `"proxied"`。

@@ -13,6 +13,8 @@
 //!   built from official upstream source must satisfy 16 KiB base-page
 //!   alignment and `p_offset ≡ p_vaddr (mod 0x4000)` congruence.
 
+#![forbid(unsafe_code)]
+
 mod doc_check;
 mod engine_release;
 mod freeze;
@@ -42,7 +44,7 @@ cargo xtask <TASK>
 TASKS:
     ci             fmt --check, clippy -D warnings, test, deny, doc-check
     engine-check   build trimmed host sing-box and validate the shipped example config
-    doc-check      doc checks (relative links, live xtask commands, workflow SHA pins)
+    doc-check      doc checks (links, xtask commands, workflow SHA pins, file hygiene)
     package        build the module ZIP from the allowlist
     verify-package package twice from clean cross-build state, assert equal hashes
     freeze         record candidate identity under dist/freeze/

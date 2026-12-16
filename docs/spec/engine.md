@@ -1,220 +1,272 @@
-# Engine and Packaging
+# Flux-rs 引擎与打包规范
 
-> **Normative specification.** The key words `MUST`, `MUST NOT`, `REQUIRED`, `SHOULD`, and `MAY` in this document are to be interpreted as described in RFC 2119. If the implementation disagrees with this document, the implementation is wrong. Sibling specifications: [contract.md](contract.md), [dataplane.md](dataplane.md), [control.md](control.md), [interaction.md](interaction.md), and [failures.md](failures.md).
+> **规范性合同** · 状态：**已实现** · 本文使用 **必须 / 禁止 / 应 / 不应 / 可**（对应 RFC 2119 / BCP 14 `MUST / MUST NOT / SHOULD / SHOULD NOT / MAY`）与 **已实现 / 已验证 / 拟 / 待验证**；平台事实按 **Verified / Measured / Inferred** 标注。
+> 配套规范：[`contract.md`](contract.md) · [`dataplane.md`](dataplane.md) · **engine.md** · [`control.md`](control.md) · [`interaction.md`](interaction.md) · [`failures.md`](failures.md) · 代码与本文冲突时以本文为准。
 
-## Listener Addresses and FakeIP Collision Resolution
+## 监听地址与 FakeIP 冲突消解
 
-Flux reserves two documentation-range host addresses for its local `sing-box` listeners:
+Flux 为本地 `sing-box` 监听器保留两个文档地址段的主机地址：
 
-- `LISTEN_V4 = 198.51.100.1` (RFC 5737 TEST-NET-2), bypassed only as `/32`.
-- `LISTEN_V6 = 2001:db8:0:1::2` (RFC 3849), bypassed only as `/128`.
+- `LISTEN_V4 = 198.51.100.1`（RFC 5737 TEST-NET-2），仅以 `/32` 放行直连。
+- `LISTEN_V6 = 2001:db8:0:1::2`（RFC 3849），仅以 `/128` 放行直连。
 
-The wider `198.18.0.0/15` benchmark range MUST NOT be reserved for listeners so users can assign it to FakeIP. The shipped example configuration (`module/sing-box.example.json`) uses `198.18.0.0/15` for IPv4 FakeIP and `2001:db8:f::/48` for IPv6 FakeIP (avoiding `fc00::/7` ULA so private LAN traffic remains separable).
+禁止将更宽的 `198.18.0.0/15` 基准测试地址段保留给监听器，以便用户将其分配给 FakeIP。
 
-`fluxd check`, every policy candidate, and every engine candidate MUST cross-validate every declared FakeIP `inet4_range` and `inet6_range` against every direct destination (the kernel reserved set plus user `[cidr]` `blacklist` CIDRs after `@file` expansion). Validation MUST:
+随包附带的示例配置（`module/sing-box.example.json`）在 IPv4 上使用 `198.18.0.0/15`，在 IPv6 上使用 `2001:db8:f::/48`（避开 `fc00::/7` ULA，使私有局域网流量保持可区分）。
 
-1. Reject any FakeIP range that is not a string or is not a canonical CIDR.
-2. Perform a symmetric overlap check: neither prefix may intersect or contain the other.
-3. Reject overlapping candidates with `fakeip_bypass_overlap`.
-4. When no engine generation is currently committed (`current_user` is absent), also drop the candidate policy and record `policy_error` so cold start cannot arm policy against a colliding FakeIP range.
+`fluxd check`、每次策略候选与每次引擎候选，都必须将所有声明的 FakeIP `inet4_range` 与 `inet6_range` 同全部直连目标（内核保留集合加展开 `@file` 后的用户 `[cidr]` `blacklist` CIDR）交叉校验：
 
-## Injected Inbounds and Listener Sockets
+1. 拒绝任何非字符串或非规范 CIDR 格式的 FakeIP 地址段。
+2. 执行对称重叠检查：双方前缀均禁止相交或相互包含。
+3. 存在重叠时，必须以 `fakeip_bypass_overlap` 拒绝该候选。
+4. 若当前无已提交引擎代际（`current_user` 缺失），同时丢弃候选策略并记录 `policy_error`，防止冷启动在存在 FakeIP 冲突时布防策略。
 
-For each engine generation, `fluxd` injects exactly two inbounds tagged with `RESERVED_TAGS = ["flux-in-v4", "flux-in-v6"]`, bound to `198.51.100.1` and `2001:db8:0:1::2` respectively, yielding four kernel sockets (TCP and UDP per address family):
+## 注入入站与监听套接字
 
-| Key | `flux-in-v4` | `flux-in-v6` | Notes |
+每个引擎代际由 `fluxd` 注入恰好两个入站，标签取自 `RESERVED_TAGS = ["flux-in-v4", "flux-in-v6"]`，分别绑定 `198.51.100.1` 与 `2001:db8:0:1::2`，产生四个内核套接字（每个地址族各含 TCP 与 UDP）：
+
+| 键 | `flux-in-v4` | `flux-in-v6` | 说明 |
 | --- | --- | --- | --- |
-| `type` | `"tproxy"` | `"tproxy"` | Fixed inbound type. |
-| `tag` | `"flux-in-v4"` | `"flux-in-v6"` | Reserved in `RESERVED_TAGS`. |
-| `listen` | `"198.51.100.1"` | `"2001:db8:0:1::2"` | Documentation-range host address. |
-| `listen_port` | Random `61000..=65535` | Distinct random `61000..=65535` | Drawn via `getrandom()` per generation. |
+| `type` | `"tproxy"` | `"tproxy"` | 固定入站类型 |
+| `tag` | `"flux-in-v4"` | `"flux-in-v6"` | 位于 `RESERVED_TAGS` 保留集 |
+| `listen` | `"198.51.100.1"` | `"2001:db8:0:1::2"` | 文档地址段主机地址 |
+| `listen_port` | `61000..=65535` 随机端口 | 另一互异随机端口 | 每代通过 `getrandom()` 抽取 |
 
-No other key may appear in either injected inbound. In particular, `fluxd` MUST NOT inject `sniff`, `sniff_override_destination`, `sniff_timeout`, `domain_strategy`, `udp_disable_domain_unmapping`, `bind_interface`, `routing_mark`, or `reuse_addr`. Port numbers lie above Android's `ip_local_port_range` (`32768..60999`), are not credentials, and stay fixed for the lifetime of that generation.
+两个注入入站对象均禁止包含上述四键之外的任何键。尤其禁止注入以下键：
 
-Every verified listener socket MUST satisfy four kernel requirements:
+- `sniff`、`sniff_override_destination`、`sniff_timeout`
+- `domain_strategy`、`udp_disable_domain_unmapping`
+- `bind_interface`、`routing_mark`、`reuse_addr`
 
-1. `IP_TRANSPARENT` (IPv4) or `IPV6_TRANSPARENT` (IPv6) is enabled before `bind()` so the engine can bind non-local documentation addresses under `CAP_NET_RAW`.
-2. TCP sockets are listening (`SO_ACCEPTCONN == 1`); UDP sockets are bound and unconnected (RCU-freed, compatible with `bpf_sk_assign` and `SOCKMAP`).
-3. Family and transport match the expected slot, and UDP listeners carry `IP_RECVORIGDSTADDR` or `IPV6_RECVORIGDSTADDR`.
-4. Neither `SO_BINDTODEVICE` (`bind_interface`, which forces replies off `lo`) nor `SO_MARK` (`routing_mark`, which is inherited by accepted TCP children via `ireq->ir_mark`) is set. `SO_REUSEPORT` is neither required nor constrained by `sk_lookup`.
+端口号高于 Android 默认 `ip_local_port_range`（`32768..60999`，Verified）；端口不是凭据，且在该代际生命周期内保持不变。
 
-## User Engine Configuration Boundary
+每个通过验证的监听套接字必须满足四项内核要求：
 
-The user engine configuration lives at `/data/adb/flux-rs/config/sing-box.json`. It is user-owned: `fluxd` MUST NOT rewrite it, and installation MUST NOT seed it.
+1. 在 `bind()` 之前启用 `IP_TRANSPARENT`（IPv4）或 `IPV6_TRANSPARENT`（IPv6），使引擎可在 `CAP_NET_RAW` 下绑定非本地文档地址。
+2. TCP 套接字处于监听态（`SO_ACCEPTCONN == 1`）；UDP 套接字为已绑定且未连接状态（RCU 释放，兼容 `bpf_sk_assign` 与 `SOCKMAP`，Verified）。
+3. 地址族与传输层协议与目标槽位一致，且 UDP 监听器启用 `IP_RECVORIGDSTADDR` 或 `IPV6_RECVORIGDSTADDR`。
+4. 禁止设置 `SO_BINDTODEVICE`（`bind_interface` 会迫使回包离开 `lo`，Verified）与 `SO_MARK`（`routing_mark` 会经 `ireq->ir_mark` 被已接受的 TCP 子套接字继承，Verified）。`sk_lookup` 既不要求也不受限于 `SO_REUSEPORT`。
 
-`fluxd` reads the file through a JSONC reader that replaces `//` and `/* ... */` comments with whitespace while preserving line and byte offsets, rejecting unterminated block comments and comment-based token joining (such as `1/* */2`). The file MUST NOT exceed `MAX_ENGINE_CONFIG_BYTES` (`8 MiB`).
+## 用户引擎配置边界
 
-A candidate configuration MUST satisfy:
+用户引擎配置位于 `/data/adb/flux-rs/config/sing-box.json`，归用户所有：`fluxd` 禁止改写该文件，安装流程禁止预置该文件。
 
-- Top-level JSON value is an object.
-- `inbounds` is absent or an empty array `[]`.
-- `outbounds` is a non-empty array (otherwise fail with `EmptyOutbounds`).
-- No declared tag matches any entry in `RESERVED_TAGS`.
+`fluxd` 使用 JSONC 读取器解析该文件：将 `//` 与 `/* ... */` 注释替换为空白并保留行号与字节偏移；拒绝未闭合块注释及借助注释拼接词法单元（例如 `1/* */2`）。文件大小禁止超过 `MAX_ENGINE_CONFIG_BYTES`（`8 MiB`）。
 
-`fluxd` MUST NOT overwrite user `dns`, `outbounds`, `route`, `log`, or `experimental` sections. Its sole completion rule is: when `experimental.cache_file.enabled` is `true` and `experimental.cache_file.path` is absent or empty, `fluxd` injects the absolute path `<state-root>/cache/sing-box.db`.
+候选配置必须满足以下条件：
 
-The following conditions emit non-blocking warnings and MUST NOT reject the candidate:
+- 顶层 JSON 值为对象。
+- `inbounds` 缺失或为空数组 `[]`。
+- `outbounds` 为非空数组（否则以 `EmptyOutbounds` 失败）。
+- 全文不存在与 `RESERVED_TAGS` 任一项同名的标签。
 
-- No `route.rules` entry has action `hijack-dns` to handle captured port-53 traffic.
-- `flux.toml` omits part of `PRIVATE_PREFIXES` and no route rule uses `ip_is_private` (`private_follows_final`).
-- A user outbound sets `routing_mark` or `bind_interface`.
-- One or more outbounds enable insecure TLS (reported via `count_insecure_tls_outbounds`).
+`fluxd` 禁止覆盖用户的 `dns`、`outbounds`、`route`、`log` 或 `experimental` 区块。唯一允许的自动补全规则为：当 `experimental.cache_file.enabled` 为 `true` 且 `experimental.cache_file.path` 缺失或为空时，注入绝对路径 `<state-root>/cache/sing-box.db`。
 
-## Sealed memfd Delivery and Candidate Switch
+下列情形仅输出非阻塞警告，禁止因此拒绝候选：
 
-`fluxd` assigns each engine launch a strictly monotonic `generation` number that is never reused within a boot. Effective JSON MUST NOT be written to disk.
+- `route.rules` 中缺少 `hijack-dns` 动作规则来处理被捕获的 53 端口流量。
+- `flux.toml` 省略了部分 `PRIVATE_PREFIXES` 且无路由规则匹配 `ip_is_private`（`private_follows_final`）。
+- 用户出站设置了 `routing_mark` 或 `bind_interface`。
+- 存在一个或多个启用不安全 TLS 的出站（通过 `count_insecure_tls_outbounds` 报告）。
 
-To deliver an effective configuration, `fluxd` MUST:
+## 密封 memfd 交付与候选切换
 
-1. Assemble the effective JSON bytes in memory.
-2. Call `memfd_create("flux-singbox-cfg", MFD_CLOEXEC | MFD_ALLOW_SEALING | MFD_NOEXEC_SEAL)` (`MFD_NOEXEC_SEAL = 0x0008`, required on Linux 6.3+ when `vm.memfd_noexec = 2`). Only on `EINVAL` (pre-6.3 kernels), retry with `MFD_CLOEXEC | MFD_ALLOW_SEALING`.
-3. Write the full byte slice (retrying `EINTR`, failing on a zero-length write) and rewind with `lseek(fd, 0, SEEK_SET)`.
-4. Permanently seal the descriptor via `fcntl(fd, F_ADD_SEALS, F_SEAL_WRITE | F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_SEAL)`.
-5. Duplicate the descriptor to fd `3` in the child and invoke `sing-box` with `-c /proc/self/fd/3`.
+`fluxd` 为每次引擎启动分配严格单调递增的 `generation` 编号，同一次开机内禁止复用。生效后的完整 JSON 禁止落盘。
 
-If a candidate's effective JSON (ignoring generation-scoped port assignments) equals the running generation's snapshot, `fluxd` skips the restart. Otherwise, candidate switching MUST follow this sequence:
+交付生效配置时，`fluxd` 必须按以下顺序执行：
 
-1. **Pre-flight check:** Run `sing-box check -c /proc/self/fd/3` in the same working directory as `run` (the state root) under `CHECK_DEADLINE = 15 s`. On failure, discard only the candidate and leave the active generation untouched.
-2. **Retain snapshot:** Keep the active generation's in-memory snapshot. Kernel policy, rules, routes, and the BPF anchor remain in force throughout the switch.
-3. **Stop old child:** Send `SIGTERM`, wait up to `TERMINATE_GRACE = 3 s`, then send `SIGKILL` and wait up to `ENGINE_KILL_WAIT = 2 s` for exit confirmation via `pidfd` (total stop window bounded to `5 s`). At most one `sing-box run` process MAY exist at any instant; `fluxd` MUST NOT use `SIGHUP` or run dual parallel engines.
-4. **Start candidate:** Spawn `sing-box run -c /proc/self/fd/3` with a fresh sealed `memfd`. Between stopping the old child and registering the new listeners, selected applications' new flows remain held (never released direct).
-5. **Commit point:** Atomically register all four verified listener sockets into `SOCKMAP`.
-6. **Rollback:** If candidate spawn, readiness, or `SOCKMAP` registration fails, stop the candidate and restart the previous generation from the retained in-memory snapshot. If recovery also fails, leave no engine running, keep kernel policy in force (held), and record the error in `status`.
+1. 在内存中拼装生效 JSON 字节序列。
+2. 调用 `memfd_create("flux-singbox-cfg", MFD_CLOEXEC | MFD_ALLOW_SEALING | MFD_NOEXEC_SEAL)`（`MFD_NOEXEC_SEAL = 0x0008`，Linux 6.3+ 启用 `vm.memfd_noexec = 2` 时必需，Verified）；仅当返回 `EINVAL`（6.3 之前内核）时回退为 `MFD_CLOEXEC | MFD_ALLOW_SEALING`。
+3. 写完整个字节切片（遇 `EINTR` 重试，零字节写入直接失败），再以 `lseek(fd, 0, SEEK_SET)` 回到起始偏移。
+4. 通过 `fcntl(fd, F_ADD_SEALS, F_SEAL_WRITE | F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_SEAL)` 永久密封。
+5. 在子进程中将该描述符复制到 fd `3`，并以 `-c /proc/self/fd/3` 启动 `sing-box`。
 
-## Listener Readiness and Flow Reset
+若候选配置的生效 JSON（忽略每代随机分配的端口）与当前运行代际的快照字节相等，`fluxd` 跳过重启。否则，候选切换必须遵循以下步骤：
 
-During startup, `fluxd` inspects `/proc/<candidate-pid>/fd` after confirming process identity, duplicates candidate descriptors via `pidfd_getfd(2)`, and verifies `SO_DOMAIN`, `SO_TYPE`, `SO_PROTOCOL`, exact `getsockname(2)` address and port, `SO_ACCEPTCONN == 1` (TCP), and `IP_TRANSPARENT == 1` or `IPV6_TRANSPARENT == 1` (in production builds).
+1. **预检：** 在与 `run` 相同的工作目录（状态根目录）中运行 `sing-box check -c /proc/self/fd/3`，超时为 `CHECK_DEADLINE = 15 s`。失败时仅丢弃候选，保持当前活动代际不变。
+2. **保留快照：** 在内存中保留当前活动代际快照。整个切换期间，内核策略、规则、路由与 BPF 锚点保持生效。
+3. **停止旧子进程：** 发送 `SIGTERM` 并最多等待 `TERMINATE_GRACE = 3 s`；随后发送 `SIGKILL` 并经 `pidfd` 最多等待 `ENGINE_KILL_WAIT = 2 s` 确认退出（总停止窗口上限 `5 s`）。任意时刻最多可存在一个 `sing-box run` 进程；`fluxd` 禁止使用 `SIGHUP` 或并行运行双引擎。
+4. **启动候选：** 使用新的密封 `memfd` 启动 `sing-box run -c /proc/self/fd/3`。在旧子进程停止与新监听器注册完成之间，选中应用的新建流量保持阻断（`held`），禁止放行直连。
+5. **提交点：** 就绪验证通过后，将四个已验证监听套接字原子注册进 `SOCKMAP`。
+6. **回滚：** 若候选启动、就绪或 `SOCKMAP` 注册失败，停止候选并从内存中保留的上一代快照重启旧代际。若恢复亦失败，则不运行引擎、保持内核策略生效（`held`），并在 `status` 中记录错误。
 
-Once all four sockets pass, `fluxd` atomically populates all four `SOCKMAP` slots and immediately closes the duplicated descriptors so `sing-box` remains the sole socket owner and `SOCKMAP` auto-eviction occurs immediately if the child closes a socket or exits.
+## 监听器就绪与流重置
 
-Readiness probing runs on a bounded one-shot `timerfd` backoff starting at `ENGINE_POLL_INTERVAL = 10 ms`, doubling on each incomplete pass (`10, 20, 40, ... ms`) and capped at `250 ms`. Because `fork` returns before `execv` completes, an early tick may still observe `fluxd` as `/proc/<pid>/exe`; readiness continues retrying until the deadline while catching premature exits via `pidfd`. The total deadline is:
+启动期间，`fluxd` 在确认进程身份后扫描 `/proc/<candidate-pid>/fd`，经 `pidfd_getfd(2)` 复制候选描述符，并校验：
 
-- `READY_DEADLINE = 5 s` for normal starts and restarts.
-- `COLD_RULE_SET_READY_DEADLINE = 30 s` when the configuration declares remote `route.rule_set` entries and the configured engine cache database (`sing-box.db` or explicit path) does not yet exist.
+- `SO_DOMAIN`、`SO_TYPE`、`SO_PROTOCOL` 与目标槽位一致。
+- `getsockname(2)` 返回的地址与端口精确匹配。
+- TCP 满足 `SO_ACCEPTCONN == 1`。
+- 生产构建下满足 `IP_TRANSPARENT == 1` 或 `IPV6_TRANSPARENT == 1`。
 
-The readiness timer MUST be cancelled immediately once the child is ready, exits, or times out. It MUST NOT be used as a steady-state health probe.
+四个套接字全部通过后，`fluxd` 原子写入全部四个 `SOCKMAP` 槽位，并立即关闭复制出的描述符，使 `sing-box` 保持唯一所有者；一旦子进程关闭套接字或退出，内核即可立即从 `SOCKMAP` 自动驱逐。
 
-Before and after route transitions, `fluxd` performs a one-shot `NETLINK_SOCK_DIAG` dump and issues `SOCK_DESTROY` (netlink message type `21`) for active-client TCP sockets and connected UDP sockets (`TCP_ESTABLISHED`). Flow reset MUST NOT run periodically, MUST NOT shell out to `ss`, and MUST destroy nothing if the diagnostic dump is incomplete.
+就绪探测使用有界一次性 `timerfd` 退避：
 
-## Child Process Lifecycle and Orphan Prevention
+- 初始间隔 `ENGINE_POLL_INTERVAL = 10 ms`，每次未完成加倍（`10, 20, 40, ... ms`），上限 `250 ms`。
+- 因 `fork` 在 `execv` 完成前即返回，早期探测可能仍观察到 `/proc/<pid>/exe` 指向 `fluxd`；此时继续重试至截止时间，同时通过 `pidfd` 捕获提前退出。
+- 常规启动与重启总截止时间为 `READY_DEADLINE = 5 s`。
+- 若配置声明了远程 `route.rule_set` 且引擎缓存数据库（`sing-box.db` 或显式路径）尚未存在，总截止时间为 `COLD_RULE_SET_READY_DEADLINE = 30 s`。
+- 子进程就绪、退出或超时后，必须立即取消就绪定时器；禁止将其用作稳态健康探针。
 
-`fluxd` spawns `sing-box` directly via `fork` and `execv` and MUST NOT daemonize it. Between `fork` and `execv`, the child performs strictly async-signal-safe operations with zero heap allocation in this order:
+在路由切换前后，`fluxd` 执行一次性 `NETLINK_SOCK_DIAG` 转储，并对活跃客户端 TCP 套接字及已连接 UDP 套接字（`TCP_ESTABLISHED`）发送 `SOCK_DESTROY`（netlink 消息类型 `21`）。流重置禁止周期执行，禁止调用外部 `ss`，且在诊断转储不完整时禁止销毁任何套接字。
 
-1. Restore default signal dispositions (skipping `SIGKILL` and `SIGSTOP`) and clear the blocked signal mask.
-2. For `run` children: call `setsid()` and clear supplementary groups via raw `SYS_setgroups(0, NULL)` (MUST succeed when `geteuid() == 0`).
-3. Call `prctl(PR_SET_PDEATHSIG, SIGKILL)`. The death signal MUST be `SIGKILL`, not `SIGTERM`, because the engine owns no kernel state and must vanish immediately if `fluxd` dies.
-4. Re-check `getppid() == parent_pid` to close the pre-`prctl` parent-death window; terminate with `_exit(124)` on mismatch.
-5. Relocate `/dev/null`, the merged stdout/stderr pipe write end, and the sealed config `memfd` strictly above fd `3`, `chdir` to the working directory, then `dup2` them onto fd `0` (`/dev/null`), fds `1` and `2` (output pipe), and fd `3` (sealed `memfd`).
-6. Mark all descriptors `>= 4` close-on-exec via `SYS_close_range(4, u32::MAX, CLOSE_RANGE_CLOEXEC)` so no caller descriptor leaks across `execv` while the relocated pipe fd stays open for pre-exec failure reporting.
-7. Invoke `execv`.
+## 子进程生命周期与防孤儿
 
-In the parent, `fluxd` closes child-side descriptors immediately and opens `pidfd_open(pid)` (sending `SIGKILL` and reaping if `pidfd_open` fails).
+`fluxd` 直接通过 `fork` 与 `execv` 拉起 `sing-box`，禁止将其守护进程化。在 `fork` 与 `execv` 之间，子进程必须按以下顺序仅执行异步信号安全、零堆分配的操作：
 
-Process identity uses composite `(pid, starttime)` paired with `/proc/<pid>/exe`. When parsing `/proc/<pid>/stat`, `fluxd` MUST locate the **last** `)` character before reading the state and `starttime` fields, and MUST reject states `Z` and `X`. Child stdout and stderr are drained non-blockingly into `fluxd`'s log with a bounded output tail retained for diagnostics.
+1. 恢复默认信号处置（跳过 `SIGKILL` 与 `SIGSTOP`）并清空阻塞信号掩码。
+2. 仅对 `run` 子进程：调用 `setsid()`，并通过原始 `SYS_setgroups(0, NULL)` 清空附加组（`geteuid() == 0` 时必须成功）。
+3. 调用 `prctl(PR_SET_PDEATHSIG, SIGKILL)`。死亡信号必须是 `SIGKILL` 而非 `SIGTERM`，因为引擎不持有内核状态，一旦 `fluxd` 异常退出必须立即消亡。
+4. 复核 `getppid() == parent_pid` 以关闭 `prctl` 前父进程已退出的竞态窗口；不匹配时以 `_exit(124)` 退出。
+5. 将 `/dev/null`、合并后的 stdout/stderr 管道写端及密封配置 `memfd` 全部重定位至严格大于 fd `3` 的编号，`chdir` 进入工作目录，再依次 `dup2` 至 fd `0`（`/dev/null`）、fd `1` 与 `2`（输出管道）、fd `3`（密封 `memfd`）。
+6. 调用 `SYS_close_range(4, u32::MAX, CLOSE_RANGE_CLOEXEC)` 将所有 `>= 4` 的描述符标记为 close-on-exec，防止调用方描述符泄漏，同时保留重定位后的管道写端用于 `execv` 失败上报。
+7. 调用 `execv`。
 
-## Zero-Patch Trimmed Engine Build
+父进程必须立即关闭子进程侧描述符并调用 `pidfd_open(pid)`；若 `pidfd_open` 失败，立即发送 `SIGKILL` 并回收子进程。
 
-Flux ships an unmodified upstream `SagerNet/sing-box` commit archive (`sing-box-<commit>.tar.gz`). **Zero Go source patches** are permitted.
+进程身份采用复合键 `(pid, starttime)` 配合 `/proc/<pid>/exe`。解析 `/proc/<pid>/stat` 时必须定位**最后一个** `)` 字符再读取状态与 `starttime` 字段，并拒绝 `Z` 与 `X` 状态。子进程合并后的 stdout/stderr 经非阻塞管道读入 `fluxd` 日志，并保留有界尾部供诊断输出。
 
-Archive ingestion MUST verify `source_sha256` and `source_size` when pinned, reject `..` path traversal, require the exact `sing-box-<commit>/` root prefix, and confirm the presence of `Makefile`, `go.mod`, `go.sum`, `LICENSE`, `release/DEFAULT_BUILD_TAGS_OTHERS`, and `release/LDFLAGS`.
+## 零补丁裁剪引擎构建
 
-Go compilation MUST run with `GOTOOLCHAIN=local` and `-mod=readonly -trimpath -buildvcs=false`. Build tags follow a default-deny policy evaluated against upstream `release/DEFAULT_BUILD_TAGS_OTHERS`:
+Flux 打包未经修改的上游 `SagerNet/sing-box` commit 归档（`sing-box-<commit>.tar.gz`），禁止对 Go 源码打任何补丁。
 
-| Category | Tags | Rule |
+归档校验必须：
+
+- 在已固定时校验 `source_sha256` 与 `source_size`。
+- 拒绝 `..` 路径穿越，要求唯一根目录前缀为 `sing-box-<commit>/`。
+- 确认存在 `Makefile`、`go.mod`、`go.sum`、`LICENSE`、`release/DEFAULT_BUILD_TAGS_OTHERS` 与 `release/LDFLAGS`。
+
+Go 编译必须启用 `GOTOOLCHAIN=local` 与 `-mod=readonly -trimpath -buildvcs=false`。构建标签采用默认拒绝策略，对照上游 `release/DEFAULT_BUILD_TAGS_OTHERS` 判定：
+
+| 类别 | 标签 | 规则 |
 | --- | --- | --- |
-| `REQUIRED_TAGS` | `with_quic`, `with_wireguard`, `with_utls`, `with_clash_api` | MUST be present upstream; missing tag is a hard build error. |
-| `CONDITIONAL_TAGS` | `with_gvisor`, `badlinkname`, `tfogo_checklinkname0` | Included if and only if present upstream (`with_gvisor` covers userspace WireGuard `system: false` on 1.14.x and drops automatically on 1.15.0+). |
-| All other tags | Any other upstream or custom tag | MUST be excluded. |
+| `REQUIRED_TAGS` | `with_quic`, `with_wireguard`, `with_utls`, `with_clash_api` | 上游必须存在；缺失为硬构建错误 |
+| `CONDITIONAL_TAGS` | `with_gvisor`, `badlinkname`, `tfogo_checklinkname0` | 当且仅当上游存在时启用（`with_gvisor` 用于 1.14.x 用户态 WireGuard `system: false`，1.15.0+ 自动移除） |
+| 其余所有标签 | 任何其他上游或自定义标签 | 禁止启用 |
 
-Base `-ldflags` MUST concatenate verbatim `release/LDFLAGS` with `-X 'github.com/sagernet/sing-box/constant.Version=<version>' -s -w -buildid=`.
+基础 `-ldflags` 必须将上游 `release/LDFLAGS` 原文与 `-X 'github.com/sagernet/sing-box/constant.Version=<version>' -s -w -buildid=` 拼接：
 
-| Target | Key Build Environment / Flags |
+| 目标 | 关键构建环境 / 参数 |
 | --- | --- |
-| Android (`bin/sing-box`) | `CGO_ENABLED=1`, `GOOS=android`, `GOARCH=arm64`, `GOARM64=v8.0`, `CC=aarch64-linux-android31-clang` (API 31) |
+| Android（`bin/sing-box`） | `CGO_ENABLED=1`、`GOOS=android`、`GOARCH=arm64`、`GOARM64=v8.0`、`CC=aarch64-linux-android31-clang`（API 31） |
 | Android `-extldflags` | `'-Wl,-z,max-page-size=16384 -Wl,-z,common-page-size=16384 -Wl,--pack-dyn-relocs=relr -Wl,--build-id=none'` |
-| Host verification binary | `CGO_ENABLED=0`, exact same build-tag set and base `-ldflags` |
+| 宿主机校验二进制 | `CGO_ENABLED=0`，使用完全相同的构建标签集与基础 `-ldflags` |
 
-Every packaged build MUST pass six verification gates:
+每次打包构建必须通过六道校验门禁：
 
-1. **ELF and page alignment:** `bin/sing-box` is ELF64 `aarch64` (`e_machine == 183`) and every `PT_LOAD` segment supports `0x4000` (16 KiB) page-size alignment.
-2. **Version and tags:** Host `sing-box version` prints the exact target version and exact order-independent `Tags:` set.
-3. **Example and probe validation:** `cargo xtask engine-check` validates `module/sing-box.example.json` against the example contract below, accepts the effective JSON with zero `"deprecated"` occurrences (ASCII case-insensitive), and validates a synthetic `system: false` WireGuard probe when `with_wireguard` is present.
-4. **Dual-build reproducibility:** Two builds using clean `GOCACHE` and clean Cargo target directories (rebuilding both `fluxd` and Android `sing-box`, sharing `GOMODCACHE` and one resolved source archive) MUST produce byte-identical ZIP archives.
-5. **Build metadata:** `build-info.toml` MUST record `zero_patch = true`, `build_tags`, `upstream_default_tags`, `upstream_ldflags`, `android_extldflags`, `go_version`, `android_api = 31`, version and commit, `source_sha256`, `source_size`, binary digests, segment alignments, `max_page_size`, `version_output`, and tool versions.
-6. **GPLv3 Corresponding Source:** `dist/sing-box-v<version>-source.tar.gz` MUST be emitted beside the module ZIP and MUST NOT be placed inside the ZIP.
+1. **ELF 与页对齐：** `bin/sing-box` 为 ELF64 `aarch64`（`e_machine == 183`），且每个 `PT_LOAD` 段满足 `0x4000`（16 KiB）页对齐。
+2. **版本与标签：** 宿主机 `sing-box version` 输出精确的目标版本与与顺序无关的精确 `Tags:` 集合。
+3. **示例与探针校验：** `cargo xtask engine-check` 按下方示例合同校验 `module/sing-box.example.json`，确认生效 JSON 无任何 `"deprecated"`（ASCII 大小写不敏感）诊断；当启用 `with_wireguard` 时同时校验合成的 `system: false` WireGuard 探针。
+4. **双构建可复现：** 使用两个干净的 `GOCACHE` 与 Cargo 目标目录（同时重编 `fluxd` 与 Android `sing-box`，共享 `GOMODCACHE` 与同一份已解析源码归档）产出的 ZIP 必须逐字节一致。
+5. **构建元数据：** `build-info.toml` 必须记录 `zero_patch = true`、`build_tags`、`upstream_default_tags`、`upstream_ldflags`、`android_extldflags`、`go_version`、`android_api = 31`、版本与 commit、`source_sha256`、`source_size`、二进制摘要、段对齐、`max_page_size`、`version_output` 及工具版本。
+6. **GPLv3 对应源码：** 必须在模块 ZIP 同目录输出 `dist/sing-box-v<version>-source.tar.gz`，禁止放入 ZIP 内部。
 
-`module/sing-box.example.json` MUST satisfy all of the following:
+`module/sing-box.example.json` 必须全部满足：
 
-- Valid JSONC top-level object with no `inbounds` and no active `experimental.clash_api`.
-- Non-empty `outbounds` array containing an official `direct` outbound.
-- Every outbound group (`selector`, `urltest`, etc.) has a non-empty `outbounds` array whose members are strings referencing declared outbound tags.
-- `route.rules` is an array beginning with a `sniff` action rule and containing a `hijack-dns` action rule.
-- `route.rule_set` is an array whose remote URLs come directly from official upstream sources.
-- Any FakeIP ranges are canonical CIDR strings that do not overlap any reserved or default direct prefix.
+- 合法 JSONC 顶层对象，无 `inbounds`，无启用的 `experimental.clash_api`。
+- 非空 `outbounds` 数组，且包含官方 `direct` 出站。
+- 每个出站组（如 `selector`、`urltest`）具有非空 `outbounds` 字符串数组，且所有成员均指向已声明的出站标签。
+- `route.rules` 为数组，首条为 `sniff` 动作规则，且包含 `hijack-dns` 动作规则。
+- `route.rule_set` 为数组，其远程 URL 直接指向官方上游来源。
+- 若存在 FakeIP 地址段，必须为规范 CIDR 字符串，且不与任何保留前缀或默认直连前缀重叠。
 
-## Module Archive Allowlist and Thin Scripts
+## 模块归档白名单与薄脚本
 
-The module ZIP MUST contain strictly the following 16 entries in exact order and UNIX mode:
+模块 ZIP 必须严格按以下顺序与 UNIX 权限仅包含 16 个条目：
 
-| # | Path | Mode | Notes |
+| # | 路径 | 权限 | 说明 |
 | --- | --- | --- | --- |
-| 1 | `module.prop` | `0644` | Generated at package time; MUST NOT exist in the git tree. |
-| 2 | `skip_mount` | `0644` | Empty marker; no `system/` overlay. |
-| 3 | `customize.sh` | `0755` | Install-time extractor and wrapper. |
-| 4 | `service.sh` | `0755` | Shared late-start boot entry. |
-| 5 | `uninstall.sh` | `0755` | Cleanup script on module removal. |
-| 6 | `webroot/index.html` | `0644` | Sole regular file under `module/webroot/`. |
-| 7 | `bin/fluxd` | `0755` | Stripped `aarch64` daemon binary. |
-| 8 | `bin/sing-box` | `0755` | Zero-patch trimmed `aarch64` engine binary. |
-| 9 | `etc/default-flux.toml` | `0644` | Transient install seed; MUST NOT remain in `$MODPATH/etc/`. |
-| 10 | `etc/sing-box.example.json` | `0644` | Reference engine configuration. |
-| 11 | `etc/update-subscription.sh` | `0644` | Optional standalone user-run script. |
-| 12 | `build-info.toml` | `0644` | Reproducible build evidence. |
-| 13 | `LICENSE` | `0644` | Flux-rs license. |
-| 14 | `THIRD_PARTY_NOTICES.md` | `0644` | Third-party attributions. |
-| 15 | `licenses/sing-box-LICENSE` | `0644` | Upstream `sing-box` license. |
-| 16 | `licenses/DEPENDENCIES.md` | `0644` | Generated Rust dependency inventory. |
+| 1 | `module.prop` | `0644` | 打包时生成；禁止存在于 Git 仓库中 |
+| 2 | `skip_mount` | `0644` | 空标记文件；无 `system/` 覆盖 |
+| 3 | `customize.sh` | `0755` | 安装期解包与调用封装 |
+| 4 | `service.sh` | `0755` | 统一 late-start 启动入口 |
+| 5 | `uninstall.sh` | `0755` | 模块卸载清理脚本 |
+| 6 | `webroot/index.html` | `0644` | `module/webroot/` 下唯一常规文件 |
+| 7 | `bin/fluxd` | `0755` | 裁剪后的 `aarch64` 守护进程 |
+| 8 | `bin/sing-box` | `0755` | 零补丁裁剪 `aarch64` 引擎二进制 |
+| 9 | `etc/default-flux.toml` | `0644` | 临时安装种子；禁止残留在 `$MODPATH/etc/` |
+| 10 | `etc/sing-box.example.json` | `0644` | 参考引擎配置 |
+| 11 | `etc/update-subscription.sh` | `0644` | 可选独立脚本（用户手动运行） |
+| 12 | `build-info.toml` | `0644` | 可复现构建证据 |
+| 13 | `LICENSE` | `0644` | Flux-rs 许可证 |
+| 14 | `THIRD_PARTY_NOTICES.md` | `0644` | 第三方声明 |
+| 15 | `licenses/sing-box-LICENSE` | `0644` | 上游 `sing-box` 许可证 |
+| 16 | `licenses/DEPENDENCIES.md` | `0644` | 生成的 Rust 依赖清单 |
 
-The archive MUST NOT include `action.sh`, `post-fs-data.sh`, `boot-completed.sh`, recovery `META-INF`, multi-file WebUI assets, APKs, SEPolicy files, multi-ABI directories, per-file hash manifests, `.o`/`.ko` objects, or source tarballs. Text entries use LF line endings, timestamps use `SOURCE_DATE_EPOCH` (default `0`), and compression uses pure-Rust `miniz_oxide` DEFLATE level `6` (falling back to `STORE` if not strictly smaller).
+禁止包含 `action.sh`、`post-fs-data.sh`、`boot-completed.sh`、recovery `META-INF`、多文件 WebUI 资源、APK、SEPolicy 文件、多 ABI 目录、逐文件哈希清单、`.o`/`.ko` 目标文件或源码归档。
 
-### Root-Manager Detection and Compatibility
+确定性 ZIP 约束：文本条目使用 LF 换行；时间戳取 `SOURCE_DATE_EPOCH`（默认 `0`）；压缩采用纯 Rust `miniz_oxide` DEFLATE 6 级（若未严格更小则回退 `STORE`）。
 
-All shell scripts use POSIX `sh` compatible with Standalone Mode `ash`, compute `MODDIR=${0%/*}`, and MUST NOT hardcode BusyBox paths. Root-manager detection MUST use positive environment markers and MUST NOT branch on `MAGISK_VER_CODE` (which KernelSU and APatch spoof for compatibility):
+### Root 管理器识别与兼容性
 
-| Manager | Detection Marker | Recorded Mode | `service.sh` | Built-in WebUI |
+所有 Shell 脚本必须为兼容 Standalone Mode `ash` 的 POSIX `sh`，以 `MODDIR=${0%/*}` 计算目录，禁止硬编码 BusyBox 路径。管理器识别必须使用正向环境变量，禁止依据 `MAGISK_VER_CODE` 分支（KernelSU 与 APatch 为兼容性会伪报该值，Verified）：
+
+| 管理器 | 识别标记 | 记录模式 | `service.sh` | 内置 WebUI |
 | --- | --- | --- | --- | --- |
-| KernelSU | `$KSU = "true"` | `KSU_RUNTIME_MODE` (`built-in`, `lkm`, `late-load`) | Yes (`post-fs-data.sh` skipped in `late-load`) | Yes |
-| APatch | `$APATCH = "true"` | `n/a` | Yes | Yes |
-| Magisk | Default fallback | `n/a` | Yes (no `boot-completed.sh`) | No (external launcher) |
+| KernelSU | `$KSU = "true"` | `KSU_RUNTIME_MODE`（`built-in` / `lkm` / `late-load`） | 支持（`late-load` 跳过 `post-fs-data.sh`，Verified） | 有 |
+| APatch | `$APATCH = "true"` | `n/a` | 支持 | 有 |
+| Magisk | 默认回退 | `n/a` | 支持（无 `boot-completed.sh`，Verified） | 无（需外部启动器） |
 
-### Script and Installer Contracts
+### 脚本与安装器合同
 
-- **`customize.sh`:** Sets `SKIPUNZIP=1` and `SKIPMOUNT=true`. Extracts and checks `module.prop` first, aborts unless `ARCH = "arm64"`, extracts and verifies every remaining payload entry is non-empty (and `skip_mount` exists), sets `0755` on `bin/*` and `service.sh`, extracts `etc/default-flux.toml` solely into transient `$MODPATH/.install-defaults`, invokes `fluxd install --root ... --defaults ...`, and deletes `.install-defaults`. On upgrades only, preserves an existing `disable` marker; fresh installs omit `disable` so `fluxd` watches passively in `unconfigured_idle` (see [control.md](control.md)). Atomically installs `/data/adb/service.d/flux-rs.sh` (`0:0 0755`) delegating to `$MODDIR/service.sh` (exiting cleanly if `remove` exists; removing itself if `$MODDIR` is absent). MUST NOT run any install-time BPF probe.
-- **`service.sh`:** The sole boot stage common to all three managers. Exports `FLUX_ROOT_MANAGER`, `FLUX_ROOT_MANAGER_VERSION`, and `FLUX_ROOT_MANAGER_MODE`; ensures `/data/adb/flux-rs/run` exists (`0700`); appends (never truncates, because `service.sh` and `service.d/flux-rs.sh` may race on enabled boots) a boot header to `run/service.log` (`0:0 0600`); and executes `exec "$MODDIR/bin/fluxd" daemon >>"$LOG" 2>&1`.
-- **`uninstall.sh`:** Removes `/data/adb/service.d/flux-rs.sh`, invokes `"$MODDIR/bin/fluxd" stop >/dev/null 2>&1 || true`, removes `/data/adb/flux-rs`, and exits `0`. It MUST NOT flush kernel rules or routes directly.
-- **`fluxd install`:** MUST be strictly offline. Creates `0700` state-root directories (no `backups/`), stops any running supervisor and reactor and sweeps `RTPROT_FLUX = 202` state under lock, seeds `config/flux.toml` only when absent, never seeds `config/sing-box.json`, and preserves `disable`, `cache/`, `run/`, and existing user files.
+**`customize.sh`：**
 
-## Versioning, Packaging, Freeze, and Release
+- 设置 `SKIPUNZIP=1` 与 `SKIPMOUNT=true`；先解压并校验 `module.prop`，非 `ARCH = "arm64"` 立即中止。
+- 逐项解压其余载荷并校验非空（`skip_mount` 校验存在）；设置 `bin/*` 与 `service.sh` 为 `0755`。
+- 仅将 `etc/default-flux.toml` 解压到临时目录 `$MODPATH/.install-defaults`，调用 `fluxd install --root ... --defaults ...`，随后删除 `.install-defaults`。
+- 仅在升级时保留既有 `disable` 标记；全新安装不创建 `disable`，使 `fluxd` 处于被动 `unconfigured_idle`（见 [`control.md`](control.md)）。
+- 原子写入 `/data/adb/service.d/flux-rs.sh`（`0:0 0755`）转发至 `$MODDIR/service.sh`（若存在 `remove` 则静默退出；若 `$MODDIR` 不存在则自我删除）。
+- 禁止在安装期执行任何 BPF 探针。
 
-`[workspace.package].version` in `Cargo.toml` is the single version source. `module.prop` is generated with `id=flux-rs`, `name=Flux-rs`, `author=Flux-rs contributors`, `updateJson=https://github.com/Chth1z/Flux-rs/releases/latest/download/update.json`, and a checked monotonic `versionCode` satisfying `major.minor.patch-rc.N < major.minor.patch`. Development artifact filenames include the git revision (plus `-dirty` when the working tree is dirty).
+**`service.sh`：**
 
-### Build and Release Automation
+- 作为三大管理器唯一共同支持的启动阶段。
+- 导出 `FLUX_ROOT_MANAGER`、`FLUX_ROOT_MANAGER_VERSION` 与 `FLUX_ROOT_MANAGER_MODE`。
+- 确保 `/data/adb/flux-rs/run` 存在（`0700`）；向 `run/service.log`（`0:0 0600`）**追加**启动头（禁止截断，因启用状态下 `service.sh` 与 `service.d/flux-rs.sh` 可能并发触发）。
+- 执行 `exec "$MODDIR/bin/fluxd" daemon >>"$LOG" 2>&1`。
 
-Build automation exposes seven `cargo xtask` subcommands:
+**`uninstall.sh`：**
 
-| Command | Purpose |
+- 删除 `/data/adb/service.d/flux-rs.sh`，执行 `"$MODDIR/bin/fluxd" stop >/dev/null 2>&1 || true`，删除 `/data/adb/flux-rs`，返回 `0`。
+- 禁止直接清空内核规则或路由。
+
+**`fluxd install`：**
+
+- 必须完全离线运行。
+- 创建 `0700` 状态根目录及子目录（不创建 `backups/`）。
+- 停止运行中的监督进程与反应器，并在持锁下清扫 `RTPROT_FLUX = 202` 残留。
+- 仅在 `config/flux.toml` 缺失时写入默认配置；禁止预置 `config/sing-box.json`；保留 `disable`、`cache/`、`run/` 与既有用户文件。
+
+## 版本、打包、冻结与发布
+
+根目录 `Cargo.toml` 的 `[workspace.package].version` 是唯一版本真源。`module.prop` 固定生成：
+
+- `id=flux-rs`、`name=Flux-rs`、`author=Flux-rs contributors`
+- `updateJson=https://github.com/Chth1z/Flux-rs/releases/latest/download/update.json`
+- 经过单调性校验的 `versionCode`，满足 `major.minor.patch-rc.N < major.minor.patch`
+
+开发构建产物文件名包含 Git 修订号（工作区脏时附加 `-dirty`）。
+
+### 构建与发布自动化
+
+自动化入口提供七个 `cargo xtask` 子命令：
+
+| 命令 | 用途 |
 | --- | --- |
-| `cargo xtask ci` | Run workspace formatting, clippy (`-D warnings`), tests, and `cargo deny check`. |
-| `cargo xtask engine-check` | Build host `sing-box` and validate `module/sing-box.example.json` plus WireGuard probe. |
-| `cargo xtask doc-check` | Check relative markdown links, cited `cargo xtask` subcommands, and workflow SHA pins. |
-| `cargo xtask package` | Build and assemble the deterministic 16-entry module ZIP and `build-info.toml`. |
-| `cargo xtask verify-package` | Run all packaging gates, including dual clean-`GOCACHE` reproducibility. |
-| `cargo xtask freeze` | Snapshot toolchain, dependency lockfile, actions, and engine commit into `dist/freeze/`. |
-| `cargo xtask release` | Verify a release tag against `dist/freeze/` and emit all signed-release artifacts. |
+| `cargo xtask ci` | 运行格式检查、clippy（`-D warnings`）、工作区测试、`doc-check` 与 `cargo deny check` |
+| `cargo xtask engine-check` | 构建宿主机 `sing-box`，校验 `module/sing-box.example.json` 与 WireGuard 探针 |
+| `cargo xtask doc-check` | 检查相对 Markdown 链接、`cargo xtask` 引用、workflow SHA 固定及已跟踪文件卫生 |
+| `cargo xtask package` | 构建并组装确定性 16 条目模块 ZIP 与 `build-info.toml` |
+| `cargo xtask verify-package` | 执行全部打包门禁，含双干净 `GOCACHE` 可复现构建 |
+| `cargo xtask freeze` | 将工具链、锁文件、Actions 与引擎 commit 快照至 `dist/freeze/` |
+| `cargo xtask release` | 对照 `dist/freeze/` 校验发布标签并产出全部正式发布产物 |
 
-### Freeze, Release, and Verification Scripts
+### 冻结、发布与校验脚本
 
-- `cargo xtask freeze` writes `dist/freeze/` containing `manifest.toml`, `Cargo.lock`, `rustc-vv.txt`, `go-version`, `ndk-revision`, and `source-commit`. Every workflow `uses:` reference MUST pin a 40-character commit SHA.
-- `cargo xtask release` requires `<TAG> == v<version>`, loads `dist/freeze/`, verifies the active Go version matches `[toolchain].go_version` and `[actions]` match workflow pins, installs `Cargo.lock`, requires a clean working tree, runs dual-build `verify-package` against the frozen source, and emits `dist/flux-rs-v<version>-arm64.zip`, `dist/sing-box-v<version>-source.tar.gz`, `dist/update.json`, and `dist/SHA256SUMS` (covering the ZIP, source tarball, and `update.json`).
-- The release workflow invokes verification with `use_freeze: true` (setting `FLUX_USE_FREEZE=1`, so `engine-check` and `verify-package` resolve from `dist/freeze/` instead of upstream `/releases/latest`), `ndk_revision`, and `go_version`. Only the `publish` job holds `contents: write`. Releases require a signed annotated tag; `-rc.` versions publish with `--prerelease`.
-- `tools/ci/setup-go.sh` and `tools/ci/setup-ndk.sh` provision Go and the Android NDK, checking local `PATH` and cache before contacting upstream download endpoints when pinned. `tools/ci/module-lifecycle-test.sh` verifies install, upgrade, uninstall, and `service.d` behavior; `tools/device/` holds on-device acceptance scripts and recorded results.
+- `cargo xtask freeze` 写入 `dist/freeze/`，包含 `manifest.toml`、`Cargo.lock`、`rustc-vv.txt`、`go-version`、`ndk-revision` 与 `source-commit`。工作流中所有 `uses:` 必须固定为 40 位 commit SHA。
+- `cargo xtask release` 要求 `<TAG> == v<version>`，加载 `dist/freeze/`，校验当前 Go 版本与 `[toolchain].go_version`、工作流 pin 与 `[actions]` 一致，安装 `Cargo.lock`，要求工作区干净，并基于冻结源码执行双构建 `verify-package`。
+- 发布产物包括 `dist/flux-rs-v<version>-arm64.zip`、`dist/sing-box-v<version>-source.tar.gz`、`dist/update.json` 与 `dist/SHA256SUMS`（覆盖 ZIP、源码归档与 `update.json`）。
+- 发布工作流以 `use_freeze: true`（设置 `FLUX_USE_FREEZE=1`，使 `engine-check` 与 `verify-package` 从 `dist/freeze/` 而非上游 `/releases/latest` 解析）、`ndk_revision` 与 `go_version` 调用校验工作流。仅 `publish` 任务持有 `contents: write`。发布必须使用已签名附注标签；含 `-rc.` 的版本以 `--prerelease` 发布。
+- `tools/ci/setup-go.sh` 与 `tools/ci/setup-ndk.sh` 负责准备 Go 与 Android NDK（固定版本时优先检查本地 `PATH` 与缓存）。
+- `tools/ci/module-lifecycle-test.sh` 验证安装、升级、卸载与 `service.d` 行为；`tools/device/` 存放真机验收脚本与记录结果。

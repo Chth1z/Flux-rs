@@ -17,6 +17,9 @@
 //! The design contract lives under `docs/spec/`. Do not modify a module
 //! without checking the specification file it implements.
 
+#![forbid(unsafe_code)]
+#![warn(missing_docs)]
+
 pub mod admission;
 pub mod android;
 pub mod bpf;

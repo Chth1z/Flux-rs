@@ -1,212 +1,212 @@
-# Failure Matrix and `status` Specification
+# Flux-rs 故障矩阵与 `status` 规范
 
-> **Normative contract.** If the implementation disagrees with this document, the implementation is wrong. Sibling specifications: [`contract.md`](contract.md), [`dataplane.md`](dataplane.md), [`engine.md`](engine.md), [`control.md`](control.md), and [`interaction.md`](interaction.md).
+> **规范性合同** · 状态：**已实现** · 本文使用 **必须 / 禁止 / 应 / 不应 / 可**（对应 RFC 2119 / BCP 14 `MUST / MUST NOT / SHOULD / SHOULD NOT / MAY`）与 **已实现 / 已验证 / 拟 / 待验证**；平台事实按 **Verified / Measured / Inferred** 标注。
+> 配套规范：[`contract.md`](contract.md) · [`dataplane.md`](dataplane.md) · [`engine.md`](engine.md) · [`control.md`](control.md) · [`interaction.md`](interaction.md) · **failures.md** · 代码与本文冲突时以本文为准。
 
----
+## 故障矩阵
 
-## Failure Matrix
+每一个故障点均规定**检测方式、处置动作与用户可见结果**。表中“处置动作”列**必须**写明精确的运行态迁移与流量去向，**禁止**出现“记录日志并继续”之类含糊表述（状态诚实原则，见 [`contract.md`](contract.md)）。
 
-Every failure point defines **how it is detected, what action is taken, and what the user observes**. The "Action" column MUST state the exact runtime transition and traffic disposition — never an ambiguous phrase such as `"log and continue"` ([`contract.md`](contract.md)).
+已退役历史数据面的错误码（`lkm_*`、`rp_filter_conflict`、`veth_*`、`rule_conflict`、`route_table_conflict`、`btf_load`、`prog_load`、`tc_*`、`clsact_*`、`identity_drift`、`too_many_interfaces`、`policy_capacity:kmod_uids`）在现行实现中**禁止**产出。
 
-Error tokens from retired data planes (`lkm_*`, `rp_filter_conflict`, `veth_*`, `rule_conflict`, `route_table_conflict`, `btf_load`, `prog_load`, `tc_*`, `clsact_*`, `identity_drift`, `too_many_interfaces`, `policy_capacity:kmod_uids`) are never emitted.
+### 启动与激活前
 
-### Startup and Pre-Activation
+当 Flux 不处于 `Active` 时，被选应用的流量去向取决于**内核策略是否已挂入生效**（见 [`contract.md`](contract.md)）：
 
-**What a selected application experiences while Flux is not `Active` depends on whether a kernel policy is in force** ([`contract.md`](contract.md)). Under the capability/bootstrap gate, cold start puts **no policy in force** — leaving traffic **Direct** — until the device is proven capable, `flux.toml` and `packages.list` are valid, `bin/sing-box` is compatible with the host page size, and `config/sing-box.json` is present and passes `sing-box check`. Once those gates pass (including on reboot when `config/sing-box.json` is already valid), Flux arms kernel policy **before** starting `sing-box`, and from that point forward every failure holds selected traffic (**held**, `status.traffic = "held"`): packets addressed by the policy do not leave the device. A row stating "retain" preserves whatever policy and generation are currently in force.
+- **首次武装前（能力与未配置引导门控）**：冷启动在证实设备具备完整内核能力、`flux.toml` 与 `packages.list` 合法、`bin/sing-box` 满足宿主内存页对齐且 `config/sing-box.json` 存在并通过 `sing-box check` 之前，**禁止**向内核挂入任何策略，被选应用保持 **Direct**（直连）。
+- **武装生效后（全程持闭）**：一旦上述条件满足（含已放置合法 `config/sing-box.json` 的设备开机重启），Flux **必须**在启动 `sing-box` **之前**先向内核写入规则与 `RTN_UNREACHABLE` 地板；此后任何故障均将被选流量锁定为 **held**（`status.traffic = "held"`，报文不出本机）。表中写明“保留现行策略/代次”的行均维持当时已在位的策略与活跃代次不变。
 
-| Failure point | Detection | Action | User-visible result |
+| 故障点 | 检测方式 | 处置动作 | 用户可见结果 |
 |---|---|---|---|
-| Second daemon instance | `flock(LOCK_EX\|LOCK_NB)` fails | Immediately `exit(3)` — the non-restart exit code recognized by the supervisor ([`control.md`](control.md)); **touch no kernel or filesystem object and do not unlink `control.sock`** | Second invocation reports `"already running"` and names the lock holder's PID |
-| Engine ELF `PT_LOAD` incompatible with host page size | Parse `bin/sing-box` `PT_LOAD` `p_align` and `(p_offset % page_size) == (p_vaddr % page_size)` via `flux_core::elf` against `sysconf(_SC_PAGESIZE)` | Cold start: remain `Inactive` and **do not arm a policy or start the engine**: **Direct** ([`contract.md`](contract.md)). If a policy was already in force (hot binary replacement), retain it: **held** | `status.last_error = "unsupported_page_size:16384"` |
-| Network namespace is not initial netns | Compare `/proc/self/ns/net` with `/proc/1/ns/net` | `Inactive`; create nothing and put no policy in force: **Direct** | `"netns_mismatch"` |
-| A symlink or non-directory occupies the state root, `run/`, `config/`, or `cache/` | `symlink_metadata` on all four paths at startup and on every convergence | `Inactive`; **MUST NOT replace, unlink, or follow it** ([`../engineering.md`](../engineering.md)). No configuration is read through it: cold start stays **Direct**; once armed, existing policy stays in force | `"runtime_dir_type:<path> expected directory"` |
-| State-root directory mode or owner drifted from `root:root 0700` | Same `symlink_metadata` inspection | **Not a failure.** All four directories belong to Flux ([`control.md`](control.md)): restore `0700` and `root:root`, log one repair line per path, and continue ([`../engineering.md`](../engineering.md)) | `fluxd.log`: `state root repaired: <path>: mode 0755 restored to 0700` |
-| `bpf(2)` denied when creating a map | `EPERM` / `EACCES` from `BPF_MAP_CREATE` (isolated probe or arming) | Cold start (never armed): `Inactive`, touch nothing in the kernel, start no engine: **Direct**. Once armed: retain existing rules and floor: **held** ([`dataplane.md`](dataplane.md)). Queue one retry ([`control.md`](control.md)) and retry on network events | `"bpf_denied"` + map name and errno in detail |
-| BPF map creation fails for another reason | errno from `BPF_MAP_CREATE` | Cold start: **Direct**; once armed: **held** | `"map_create:<map>:<errno>"` |
-| Kernel verifier rejects steering program | errno from `BPF_PROG_LOAD` | Cold start: **Direct**; once armed: **held**. Repeat load once with verifier log buffer ([`dataplane.md`](dataplane.md)) | `"steer_load:<errno>"` + last 4 KiB of verifier log in detail |
-| Steering program cannot attach to netns | errno from `BPF_LINK_CREATE` | Cold start: **Direct**; once armed: **held** | `"steer_attach:<errno>"` |
-| Cross-process `pidfd_getfd` capability probe fails | errno from `pidfd_getfd(child_pidfd, fd, 0)` across a forked child ([`contract.md`](contract.md)) | Cold start: **Direct** (engine listeners cannot be extracted); once armed: **held** | `"pidfd_getfd:<errno>"` |
-| Kernel lacks TUN/TAP character device | Neither `/dev/tun` nor `/dev/net/tun` exists | Cold start: `Inactive`, **Direct**; once armed: **held** | `"anchor_unavailable:<errno>"` |
-| `flux0` anchor cannot be opened, named, or brought up (`flux0` owned by a foreign interface or `TUNSETIFF`/`SIOCSIFFLAGS` fails) | errno from `open`, `TUNSETIFF`, or `SIOCSIFFLAGS` | Cold start (never armed): drop partial steering objects and write no floor: **Direct**. Once armed: keep floor routes in place and start no engine: **held** ([`dataplane.md`](dataplane.md)). Queue one retry and retry on network changes. **MUST NOT pick an alternate interface name or delete the foreign device** | `"anchor_unavailable:<errno>"` |
-| Netlink dump of Flux's own rules and routes fails or remains interrupted | Netlink error, or `NLM_F_DUMP_INTR` persists across 16 dump attempts ([`dataplane.md`](dataplane.md)) | Write nothing (diffs require a complete snapshot). Kernel keeps prior state — at cold start nothing (**Direct**, a published boundary in [`contract.md`](contract.md)); queue one retry ([`control.md`](control.md)) | `"admission_dump:<errno>"` |
-| Netlink dump of addresses or links fails or remains interrupted | Same | Last verified network facts stand (before first read: `"no network"`), keeping the floor and last known uplink capture routes; queue one retry | `"address_dump:<errno>"` / `"link_dump:<errno>"` |
-| Uplink route query fails with an error other than no-route | errno | Same | `"route_query:<errno>"` |
-| Device holds more local addresses than the self-address BPF map capacity | `E2BIG` on map update | Same; **facts MUST NOT advance on a truncated self-address set** | `"self_addresses:E2BIG"` |
-| A rule or route write is rejected by netlink | errno in netlink ACK | Stop reconciliation at the failing write so every flow sees either old or new state ([`control.md`](control.md)). **Exception**: a rejected capture route is recorded while continuing subsequent writes so the fail-closed floor and rules underneath still apply ([`dataplane.md`](dataplane.md)). Queue one retry | `"rule_add:<errno>"` / `"rule_del:<errno>"` / `"route_put:<errno>"` / `"route_del:<errno>"` |
-| More than `1024` canonical UID ranges after resolution/subtraction | Post-resolution range count (`MAX_UID_RANGES`) | Reject candidate and retain current policy; cold start: **Direct** | `"flux_config_invalid"` + range count in detail |
-| More than `65536` user CIDR prefixes in one family | Prefix count | Reject candidate without truncating entries; cold start: **Direct** | `"flux_config_invalid"` + count in detail |
-| `flux.toml` unreadable or fails parsing (including unknown keys such as `[nodes]`, `[interfaces]`, `[capture]`, or `hotspot`) | Bounded read errno or `FluxConfig::parse_with_list_files` | Reject candidate and retain current policy; cold start: `Inactive`, **Direct** ([`control.md`](control.md)) | `"flux_config_unreadable"` / `"flux_config_invalid"` + file and reason in detail |
-| `packages.list` unreadable | `open` / read errno | Retain current policy; cold start: `Inactive`, **Direct** | `"packages_list_unreadable"` (`fluxd check` appends `: <errno>`) |
-| Configured package is not installed | Package table lookup miss | **Mode-asymmetric:** in `blacklist` mode, **warning only** (`app_not_installed:<pkg>`), applying remaining exclusions. In `whitelist` mode, warn on missing packages and keep valid ones; **reject** only when a non-empty whitelist resolves to zero installed UIDs (retain current policy; cold start: **Direct**) | Warning `app_not_installed:<pkg>`; or `"selector_empty_after_resolve"` when a non-empty whitelist selects zero UIDs |
-| Configured package runs as root (`appId == 0`) | Selector composition rejects UID 0 ([`contract.md`](contract.md)) | Reject entire candidate and retain current policy (cold start: **Direct**) with explicit reason | `"selector_invalid"` + entry detail |
-| Configured package resolves to a platform UID outside `[10000, 19999]` | Selector composition | **Warning only.** Apply selection and warn in `check` and `status` (selecting `uid 1000` breaks Android connectivity validation when the proxy is offline) | Warning naming the package and UID |
-| Engine FakeIP prefix overlaps a direct destination (reserved prefix or user `[cidr]` direct prefix) | Cross-check of `sing-box.json` FakeIP ranges against policy ([`engine.md`](engine.md)) | Reject whichever candidate introduced the overlap and retain active state; cold start rejects the pair and leaves traffic **Direct** | `"fakeip_bypass_overlap"` + overlapping ranges in detail |
-| Engine binary missing, unreadable, or invalid ELF64 executable | `checks::check_engine_binary` | Cold start (never armed): `Inactive`, **Direct**. Once armed: retain policy, **held** | `"engine_binary_missing:<path>"` / `"engine_binary_unreadable"` / `"engine_binary_invalid"` |
-| `config/sing-box.json` absent (`ENOENT`) | `ENOENT` on `open` | Cold start (never armed, no running child): **clean unconfigured** `Inactive`, **Direct**, cancelling any stale restart backoff ([`control.md`](control.md)). Already armed (deleted while armed): **fail-closed** — retain current policy and running generation (or remain **held** if no generation is alive) | Cold start: `last_error = null` (`🥱 [IDLE] direct · not configured`); already armed: `"engine_config_missing"` |
-| `config/sing-box.json` unreadable (non-`ENOENT` or exceeds size bound) | `open` / bounded read | Cold start (never armed): `Inactive`, **Direct**; already armed: retain current policy and generation | `"engine_config_unreadable:<errno>"` / `"engine_config_too_large"` |
-| `config/sing-box.json` fails UTF-8 or JSONC syntax parsing | `parse_jsonc` | Cold start (never armed): `Inactive`, **Direct**; hot reload: retain current generation | `"engine_config_invalid"` + parse reason |
-| `config/sing-box.json` fails structural boundary validation (declares `inbounds`, uses reserved tag `flux-in-v4`/`flux-in-v6`, omits or empties `outbounds`, or root is not an object) | `build_effective` in `flux-core` ([`engine.md`](engine.md)) | Cold start (never armed): `Inactive`, **Direct**; hot reload: retain current generation | `"engine_config_invalid"` + specific reason |
-| `sing-box check` fails | Child exit status + stderr | Cold start (never armed): `Inactive`, **Direct**; hot reload: retain current generation | `"engine_check_failed"` + bounded stderr excerpt |
-| Engine exits immediately after spawn (policy already armed) | `pidfd` readable | Schedule exponential restart backoff (`1/2/4/8/30 s`); traffic remains **held** | `"engine_exited:code=1"` |
-| Four transparent listener sockets do not appear (or lack `SO_ACCEPTCONN` / `IP_TRANSPARENT`) within readiness deadline | Bounded `/proc/<pid>/fd` + `pidfd_getfd` + `getsockopt` poll ([`engine.md`](engine.md)) | Terminate candidate; remain `Inactive`, **held** (or roll back to prior live generation on reload) with backoff ([`engine.md`](engine.md)) | `"engine_not_ready:2/4 sockets"` |
-| Verified listener cannot be extracted from engine (`pidfd_getfd` error) | `pidfd_getfd(2)` / `/proc/<pid>/fd` inspection | Terminate candidate and apply engine transaction recovery/backoff | `"engine_io_error"` / `"listener_take"` |
-| `SOCKMAP` rejects listener registration | `BPF_MAP_UPDATE_ELEM` errno (rolling back earlier slots) | Same | `"listener_register:<slot>:<errno>"` |
-| Policy withdrawal cannot yet clear every Flux-tagged rule or floor route | Post-withdraw `rtnl.observed()` verification | Keep `in_force = true` and `traffic = "held"`, emit `withdraw_pending`, and retry via `withdraw_timer` / `rtnetlink` until verified empty | `"withdraw_incomplete"` |
+| 第二个守护进程实例并发启动 | `flock(LOCK_EX\|LOCK_NB)` 失败 | 立即 `exit(3)`（监督进程识别该退出码并**禁止**重启，见 [`control.md`](control.md)）；**禁止**触碰任何内核或文件系统对象，且**禁止** `unlink` `control.sock` | 第二次调用报告 `"already running"` 并给出持锁 PID |
+| 引擎 ELF `PT_LOAD` 与宿主页大小不兼容 | `flux_core::elf` 对照 `sysconf(_SC_PAGESIZE)` 校验 `bin/sing-box` 各 `PT_LOAD` 段的 `p_align` 与 `(p_offset % page_size) == (p_vaddr % page_size)` | 冷启动：保持 `Inactive`，**禁止**武装策略或启动引擎，流量 **Direct**（见 [`contract.md`](contract.md)）。若策略已在位（热替换二进制）：保留现行策略，流量 **held** | `status.last_error = "unsupported_page_size:16384"` |
+| 进程不在初始网络命名空间 | 比对 `/proc/self/ns/net` 与 `/proc/1/ns/net` | 保持 `Inactive`；不创建任何对象、不挂入策略，流量 **Direct** | `"netns_mismatch"` |
+| 状态根目录、`run/`、`config/` 或 `cache/` 被符号链接或非目录占用 | 启动及每次收敛时对四路径执行 `symlink_metadata` | 保持 `Inactive`；**禁止**替换、`unlink` 或跟随符号链接（见 [`../engineering.md`](../engineering.md)），不经其读取配置：冷启动保持 **Direct**，已武装则保留现行策略 | `"runtime_dir_type:<path> expected directory"` |
+| 状态根目录及子目录权限或属主偏离 `root:root 0700` | 同上 `symlink_metadata` 检查 | **非故障。** 四个目录均归 Flux 自有（见 [`control.md`](control.md)）：恢复 `0700` 与 `root:root`，每个修复路径记一行日志后继续收敛（见 [`../engineering.md`](../engineering.md)） | `fluxd.log`：`state root repaired: <path>: mode 0755 restored to 0700` |
+| 创建 BPF map 时 `bpf(2)` 被拒绝 | 隔离能力探针或武装阶段 `BPF_MAP_CREATE` 返回 `EPERM` / `EACCES` | 冷启动（未武装）：保持 `Inactive`，不改动内核、不启引擎，流量 **Direct**。已武装：保留既有规则与地板，流量 **held**（见 [`dataplane.md`](dataplane.md)）；排入一次重试（见 [`control.md`](control.md)）并在网络事件时再试 | `"bpf_denied"`（详情含 map 名与 errno） |
+| BPF map 因其他原因创建失败 | `BPF_MAP_CREATE` 返回其他 errno | 冷启动：**Direct**；已武装：**held** | `"map_create:<map>:<errno>"` |
+| 内核校验器拒绝 `sk_lookup` 引导程序 | `BPF_PROG_LOAD` 返回 errno | 冷启动：**Direct**；已武装：**held**。附带校验器日志缓冲重试加载一次（见 [`dataplane.md`](dataplane.md)） | `"steer_load:<errno>"`（详情附最后 4 KiB verifier 日志） |
+| 引导程序无法挂载到网络命名空间 | `BPF_LINK_CREATE` 返回 errno | 冷启动：**Direct**；已武装：**held** | `"steer_attach:<errno>"` |
+| 跨进程 `pidfd_getfd` 能力探针失败 | `fork()` 子进程探针中 `pidfd_getfd(child_pidfd, fd, 0)` 返回 errno（见 [`contract.md`](contract.md)） | 冷启动：**Direct**（无法提取引擎透明监听套接字）；已武装：**held** | `"pidfd_getfd:<errno>"` |
+| 内核缺失 TUN/TAP 字符设备 | `/dev/tun` 与 `/dev/net/tun` 均不存在 | 冷启动：`Inactive`、**Direct**；已武装：**held** | `"anchor_unavailable:<errno>"` |
+| `flux0` 锚无法打开、命名或拉起（含 `flux0` 已被外部接口占用，或 `TUNSETIFF`/`SIOCSIFFLAGS` 失败） | `open`、`TUNSETIFF` 或 `SIOCSIFFLAGS` 返回 errno | 冷启动（未武装）：丢弃半成品引导对象且不写地板，流量 **Direct**。已武装：保留已写入的地板且不启引擎，流量 **held**（见 [`dataplane.md`](dataplane.md)）；排入一次重试并随网络事件再试。**禁止改用其他接口名或删除外部设备** | `"anchor_unavailable:<errno>"` |
+| Flux 自有规则与路由的 Netlink dump 失败或持续被中断 | Netlink 报错，或连续 16 次读取仍带 `NLM_F_DUMP_INTR`（见 [`dataplane.md`](dataplane.md)） | **禁止**基于残缺快照做差分写入；内核保持原状——冷启动时为空（**Direct**，属 [`contract.md`](contract.md) 公开边界），排入一次重试（见 [`control.md`](control.md)） | `"admission_dump:<errno>"` |
+| 本机地址或链路 Netlink dump 失败或持续被中断 | 同上 | 沿用上一次核实的网络事实（首次读取前视为“无网络”），保留地板与上次已知上行捕获路由，排入一次重试 | `"address_dump:<errno>"` / `"link_dump:<errno>"` |
+| 上行路由查询返回非“无路由”错误 | `RTM_GETROUTE` 返回 errno | 同上 | `"route_query:<errno>"` |
+| 本机地址数量超出自身地址 BPF map 容量 | 更新 map 返回 `E2BIG` | 同上；**禁止在截断的自身地址集上推进网络事实** | `"self_addresses:E2BIG"` |
+| 规则或路由写入被 Netlink 拒绝 | Netlink ACK 返回 errno | 在失败处中止本次对账，使每条流要么命中旧状态要么命中新状态（见 [`control.md`](control.md)）。**唯一例外**：捕获路由写入被拒时记录错误并继续后续写入，确保其下的持闭地板与选择规则生效（见 [`dataplane.md`](dataplane.md)）。排入一次重试 | `"rule_add:<errno>"` / `"rule_del:<errno>"` / `"route_put:<errno>"` / `"route_del:<errno>"` |
+| 规范化/范围减法后 UID 区间数超过 `1024` | 解析后区间数超出 `MAX_UID_RANGES` | 拒绝候选并保留现行策略；冷启动保持 **Direct** | `"flux_config_invalid"`（详情含区间数） |
+| 单地址族用户 CIDR 前缀数超过 `65536` | 前缀计数超出上限 | 拒绝候选，**禁止**静默截断条目；冷启动保持 **Direct** | `"flux_config_invalid"`（详情含条目数） |
+| `flux.toml` 不可读或解析失败（含 `[nodes]`、`[interfaces]`、`[capture]`、`hotspot` 等未知键） | 有界读取 errno 或 `FluxConfig::parse_with_list_files` 失败 | 拒绝候选并保留现行策略；冷启动保持 `Inactive`、**Direct**（见 [`control.md`](control.md)） | `"flux_config_unreadable"` / `"flux_config_invalid"`（详情含文件与原因） |
+| `packages.list` 不可读 | `open` / 读取返回 errno | 保留现行策略；冷启动保持 `Inactive`、**Direct** | `"packages_list_unreadable"`（`fluxd check` 附加 `: <errno>`） |
+| 配置的包名未安装 | 包表查找未命中 | **按模式非对称处置**：`blacklist` 下仅发告警 `app_not_installed:<pkg>`，其余排除项照常生效；`whitelist` 下对缺失包告警并保留有效包，仅当非空 `whitelist` 解析出零个已安装 UID 时拒绝候选（保留现行策略；冷启动 **Direct**） | 告警 `app_not_installed:<pkg>`；非空 `whitelist` 全空时为 `"selector_empty_after_resolve"` |
+| 配置的包运行于 root（`appId == 0`） | 选择器合成拒绝 UID 0（见 [`contract.md`](contract.md)） | 拒绝整份候选并保留现行策略（冷启动 **Direct**），详情写明原因 | `"selector_invalid"` + 条目详情 |
+| 配置的包解析为 `[10000, 19999]` 之外的系统平台 UID | 选择器合成发现系统 UID | **仅告警并照常应用。** 在 `check` 与 `status` 指明条目与代价（例如代理 `uid 1000` 会在代理断连时破坏 Android 系统网络连通性校验） | 点名该包与 UID 的告警 |
+| 引擎 FakeIP 网段与直连目的前缀（机制保留前缀或 `[cidr]` 直连前缀）重叠 | 对照策略交叉校验 `sing-box.json` 的 FakeIP 前缀（见 [`engine.md`](engine.md)） | 拒绝引入重叠的候选并保留现行在位状态；冷启动成对拒绝并保持 **Direct** | `"fakeip_bypass_overlap"`（详情列出冲突前缀对） |
+| 引擎二进制缺失、不可读或非合法 ELF64 可执行文件 | `checks::check_engine_binary` 检查失败 | 冷启动（未武装）：保持 `Inactive`、**Direct**。已武装：保留现行策略、**held** | `"engine_binary_missing:<path>"` / `"engine_binary_unreadable"` / `"engine_binary_invalid"` |
+| `config/sing-box.json` 缺失（`ENOENT`） | `open` 返回 `ENOENT` | 冷启动（未武装且无运行中引擎子进程）：进入干净未配置态 `Inactive`、**Direct**，并取消任何残留退避计时器（见 [`control.md`](control.md)）。已武装（运行中删除）：**严格持闭**——保留现行策略与存活代次（无存活代次则维持 **held**） | 冷启动：`last_error = null`（`🥱 [IDLE] direct · not configured`）；已武装：`"engine_config_missing"` |
+| `config/sing-box.json` 不可读（非 `ENOENT` 或超出体积上限） | `open` / 有界读取报错 | 冷启动（未武装）：`Inactive`、**Direct**；已武装：保留现行策略与代次 | `"engine_config_unreadable:<errno>"` / `"engine_config_too_large"` |
+| `config/sing-box.json` 非合法 UTF-8 或 JSONC 语法错误 | `parse_jsonc` 失败 | 冷启动（未武装）：`Inactive`、**Direct**；热更新：保留现行代次 | `"engine_config_invalid"` + 解析原因 |
+| `config/sing-box.json` 违反结构边界（声明 `inbounds`、占用保留标签 `flux-in-v4`/`flux-in-v6`、`outbounds` 缺失或为空、顶层非对象） | `flux-core` 中 `build_effective` 失败（见 [`engine.md`](engine.md)） | 冷启动（未武装）：`Inactive`、**Direct**；热更新：保留现行代次 | `"engine_config_invalid"` + 具体原因 |
+| `sing-box check` 校验失败 | 子进程退出码非零 + stderr | 冷启动（未武装）：`Inactive`、**Direct**；热更新：保留现行代次 | `"engine_check_failed"` + 有界 stderr 摘要 |
+| 引擎启动后立即退出（此时策略已武装） | `pidfd` 立即变为可读 | 按 `1/2/4/8/30 s` 指数退避重启；期间流量 **held** | `"engine_exited:code=1"` |
+| 4 个透明监听套接字未在就绪截止前全部出现（或缺少 `SO_ACCEPTCONN` / `IP_TRANSPARENT`） | 有界 `/proc/<pid>/fd` + `pidfd_getfd` + `getsockopt` 轮询超时（见 [`engine.md`](engine.md)） | 终止候选进程；冷启动保持 `Inactive`、**held**（热重载则回滚至原存活代次）并进入退避（见 [`engine.md`](engine.md)） | `"engine_not_ready:2/4 sockets"` |
+| 已核验的监听套接字无法从引擎提取（`pidfd_getfd` 失败） | `pidfd_getfd(2)` / `/proc/<pid>/fd` 报错 | 终止候选进程并执行引擎事务恢复与退避 | `"engine_io_error"` / `"listener_take"` |
+| `SOCKMAP` 拒绝写入监听套接字 | `BPF_MAP_UPDATE_ELEM` 返回 errno（回滚已写入槽位） | 同上 | `"listener_register:<slot>:<errno>"` |
+| 策略撤出后尚未清净全部带 Flux 标记的规则或地板路由 | 撤出后 `rtnl.observed()` 复核非空 | 保持 `in_force = true` 与 `traffic = "held"`，发出 `withdraw_pending` 告警，经 `withdraw_timer` / `rtnetlink` 持续重试直至内核核实清空 | `"withdraw_incomplete"` |
 
-### Active Runtime
+### 活跃运行期
 
-| Failure point | Detection | Action | Data-plane consequence |
+| 故障点 | 检测方式 | 处置动作 | 数据面后果 |
 |---|---|---|---|
-| Engine process exits | `pidfd` readable | Restart with `1/2/4/8/30 s` backoff into a new generation. **Kernel rules, routes, floor, and `flux0` anchor remain untouched** ([`dataplane.md`](dataplane.md)) | Closed sockets leave `SOCKMAP` automatically. Until the next generation registers, admitted flows find no listener, drop, and increment `miss`: **held**. In-flight TCP SYN retries succeed once the new generation registers ([`contract.md`](contract.md)) |
-| Single engine listener closes while process stays alive | Kernel removes closed socket from `SOCKMAP` ([`dataplane.md`](dataplane.md)); process `pidfd` stays silent | No automatic restart | Admitted flows of that family/protocol miss and increment `miss` while `state` remains `Active`; counter hints surface the condition. **Published residual**: Flux never restarts a live engine on counter heuristics |
-| Engine event-loop livelock (process and listeners remain alive) | **Undetectable** ([`contract.md`](contract.md)) | None | Admitted flows stall until user reload/restart. **Published residual** |
-| Network handover, address change, or default-route move | `rtnetlink` event | Re-read kernel facts and reconcile immediately ([`dataplane.md`](dataplane.md)); top-level `Active` state does not flap | Capture routes track the new uplink. Any address family without an uplink retains its `RTN_UNREACHABLE` floor |
-| **`netd` restarts and flushes policy rules** | `rtnetlink` rule-deletion events | Reconcile immediately and restore Flux rules | Selected apps are briefly Direct between the external flush and reconciliation (published boundary in [`contract.md`](contract.md)) |
-| External deletion of a Flux rule | `rtnetlink` rule-deletion event | Same immediate reconciliation | Same |
-| External deletion of a Flux route | `rtnetlink` route-deletion event | Same immediate reconciliation | Deleted capture route falls through to the `RTN_UNREACHABLE` floor (no leak); deleted `throw` route temporarily captures that prefix until restored |
-| **External deletion of `flux0`** (`ip link del flux0`) | `rtnetlink` link-deletion event / stale anchor ifindex | Open a fresh `flux0` TAP anchor and rewrite capture routes; `sk_lookup` link and `SOCKMAP` listeners remain intact | Kernel drops `dev flux0` capture routes with the deleted link, so the `RTN_UNREACHABLE` floor holds traffic until `flux0` is recreated |
-| Unexpected Flux-tagged rule or route not in current plan | Observed in next netlink dump | Deleted by exact dumped selectors on next reconciliation | Active until swept; cannot capture into Flux unless routed via `flux0` |
-| Foreign untagged rule or route at Flux priority or in tables `20260`/`20261` | Ignored by tag filter | **Left untouched** ([`dataplane.md`](dataplane.md)) | No action by Flux |
-| Mid-reconciliation netlink write failure | Netlink ACK errno | Abort remaining writes (except capture-route errors), retain partial kernel state, and queue one full retry ([`control.md`](control.md)). **MUST NOT withdraw policy** | Every flow observes either prior or target disposition |
-| Netlink event socket receive buffer overflow | `ENOBUFS` / `NLMSG_OVERRUN` | Full state dump and level-triggered reconciliation ([`control.md`](control.md)) | None |
-| Incomplete `SOCK_DIAG` dump during capture withdrawal | Interrupted or erred `SOCK_DIAG` dump | Skip `SOCK_DESTROY` and proceed with rule/route withdrawal | Existing sockets time out or fail on next packet instead of immediate `ECONNABORTED`/RST; emits `sock_destroy_incomplete` |
-| `SOCK_DESTROY` error after complete dump | Netlink ACK errno | Proceed with withdrawal | Same; emits `sock_destroy_failed:<error>` |
-| `disable` switch `symlink_metadata` returns neither `Ok` nor `NotFound` | `EIO` / `EACCES` / filesystem error | Treat as `Presence::Unreadable` (not enabled): withdraw policy as when disabled and report unreadable switch ([`control.md`](control.md), [`interaction.md`](interaction.md)) | **Direct** (a user who disabled the module MUST NOT be held offline by a metadata error) |
-| Non-root peer connects to `control.sock` | `SO_PEERCRED.uid != 0` | Close connection immediately | Client observes EOF |
-| Control request exceeds `64 KiB` | Bounded socket read | Close connection immediately | Client observes EOF |
+| 引擎进程异常退出 | `pidfd` 可读 | 按 `1/2/4/8/30 s` 退避拉起新代次。**内核规则、路由、地板与 `flux0` 锚保持不动**（见 [`dataplane.md`](dataplane.md)） | 关闭的监听套接字由内核自动移出 `SOCKMAP`。新代次注册前，被准入流查无监听套接字而被丢弃并计入 `miss`（**held**）；应用尚未放弃的 TCP SYN 重传在新代次就绪后即可接通（见 [`contract.md`](contract.md)） |
+| 引擎进程存活但单个监听套接字被关闭 | 内核自动清空对应 `SOCKMAP` 槽位（见 [`dataplane.md`](dataplane.md)）；进程 `pidfd` 无事件 | 不自动重启 | 对应地址族/协议的准入流查无套接字，`miss` 上升而 `state` 仍为 `Active`，计数器提示（`hints`）点明原因。**公开残余边界**：属引擎自身缺陷，Flux 不凭计数器启发式杀活进程 |
+| 引擎事件循环活锁（进程与监听套接字均存活） | **不可检测**（见 [`contract.md`](contract.md)） | 无自动动作 | 新流持续准入并在引擎侧停滞，需用户重载或重启。**公开残余风险** |
+| 网络切换、地址增删或默认路由迁移 | `rtnetlink` 事件 | 立即重读内核事实并对账（见 [`dataplane.md`](dataplane.md)），顶层 `Active` 状态不抖动 | 捕获路由跟随新上行；失去上行的地址族保留 `RTN_UNREACHABLE` 地板，恢复上行前无直连泄漏 |
+| **`netd` 重启并清空策略规则** | `rtnetlink` 规则删除事件 | 立即对账并补回 Flux 规则 | 从外部清空到对账写回之间被选应用短暂直连（[`contract.md`](contract.md) 公开边界） |
+| 外部进程删除单条 Flux 规则 | `rtnetlink` 规则删除事件 | 立即对账补回 | 同上 |
+| 外部进程删除单条 Flux 路由 | `rtnetlink` 路由删除事件 | 立即对账补回 | 捕获路由被删时落入下方 `RTN_UNREACHABLE` 地板（不漏）；`throw` 路由被删时对应直连前缀在补回前暂时被捕获 |
+| **外部删除 `flux0` 锚**（如 `ip link del flux0`） | `rtnetlink` 链路删除事件 / 锚描述符失效 | 重新打开新 `flux0` TAP 锚并重写捕获路由；`sk_lookup` 链接与 `SOCKMAP` 监听套接字保持不动 | 链路删除瞬间内核连带移除 `dev flux0` 捕获路由，地板立即兜底拒发，重建完成前零直连泄漏 |
+| 出现不在当前规划内的带 Flux 标记规则或路由 | 下次 Netlink dump 观测到多余标记对象 | 按 dump 所得完整选择器在本次对账中精确删除 | 清扫前按其自身语义生效（除非指向 `flux0`，否则无法将流量引入 Flux） |
+| Flux 优先级或表 `20260`/`20261` 内存在无 Flux 标记的外部对象 | 标记过滤直接忽略 | **原样保留、禁止触碰**（见 [`dataplane.md`](dataplane.md)） | Flux 不施加任何影响 |
+| 对账中途某次 Netlink 写操作失败 | Netlink ACK 返回 errno | 停止后续写入（捕获路由写错除外），保留内核已写入部分并排入一次完整重试（见 [`control.md`](control.md)）；**禁止因此撤出策略** | 每条流观察到旧状态或新状态之一 |
+| Netlink 事件套接字接收缓冲溢出 | `ENOBUFS` / `NLMSG_OVERRUN` | 触发与常规事件一致的全量 dump 水平对账（见 [`control.md`](control.md)） | 无状态丢失 |
+| 撤出捕获时 `SOCK_DIAG` 枚举未完整结束 | `SOCK_DIAG` dump 中断或报错 | 跳过 `SOCK_DESTROY`，继续执行规则与路由撤出 | 既有连接在下一报文时失败而非当场收到复位；产出告警 `sock_destroy_incomplete` |
+| 完整 dump 后 `SOCK_DESTROY` 调用报错 | Netlink ACK 返回 errno | 继续执行撤出 | 同上；产出告警 `sock_destroy_failed:<error>` |
+| `disable` 开关 `symlink_metadata` 既非成功亦非 `NotFound` | `EIO` / `EACCES` 等文件系统错误 | 视为 `Presence::Unreadable`（非启用）：按关开关撤出内核策略并在 `status` 报告开关不可读（见 [`control.md`](control.md)、[`interaction.md`](interaction.md)） | **Direct**（已关开关的用户**禁止**因元数据读错被永久断网） |
+| 非 root 进程连接 `control.sock` | `SO_PEERCRED.uid != 0` | 立即关闭连接 | 客户端读到 EOF |
+| 控制请求体积超过 `64 KiB` | 有界读取超限 | 立即关闭连接 | 客户端读到 EOF |
 
-### Stop, Crash, and Uninstall
+### 停止、崩溃与卸载
 
-| Scenario | Behavior | Kernel / Disk Residue |
+| 场景 | 行为 | 内核 / 磁盘残留 |
 |---|---|---|
-| `fluxd stop` | Withdraw policy (`SOCK_DESTROY` + delete all `RTPROT_FLUX` rules and routes), close `flux0`, drop BPF link/maps, `SIGTERM` engine → bounded deadline → `SIGKILL` → verify via `pidfd` → exit `0` | **None** (supervisor exits cleanly on `0`) |
-| `fluxd stop` or `fluxd disable` when no daemon holds `run/daemon.lock` | CLI acquires lock confirmation and sweeps all `RTPROT_FLUX` rules and routes directly ([`control.md`](control.md)); refuses to touch kernel if an unresponsive daemon still holds `run/daemon.lock` | **None** (clears orphan fail-closed floor without reboot) |
-| Toggle module off in root manager | Manager creates `/data/adb/modules/flux-rs/disable`; `inotify` wakes `fluxd`, which withdraws policy and stops engine while staying alive | **None** (no reboot required) |
-| `fluxd disable` | Creates `/data/adb/modules/flux-rs/disable`, withdraws policy, and stops engine; daemon remains in event loop | **None** |
-| `SIGTERM` / `SIGINT` to reactor | Same bounded graceful teardown as `fluxd stop` | **None** |
-| `SIGKILL` to reactor | Kernel closes `flux0` (auto-deleting `RTN_LOCAL dev flux0` capture routes), detaches `sk_lookup` link/prog/maps, and sends `PDEATHSIG=SIGKILL` to `sing-box` | `RTPROT_FLUX` rules, `throw` routes, and `RTN_UNREACHABLE` floors remain: **selected traffic has no route (fail-closed) while unselected apps stay Direct** ([`dataplane.md`](dataplane.md)) |
-| Supervisor restarts crashed reactor (`1/2/4/8/30 s` backoff) | First cold-start reconciliation discovers `RTPROT_FLUX` leftovers by tag and converges to target state (or withdraws everything if `disable` is present) ([`control.md`](control.md)) | **None** |
-| Module install or upgrade over a killed daemon | Installer holds daemon lock and sweeps `RTPROT_FLUX` rules/routes before seeding ([`engine.md`](engine.md)); cleanup errors warn without aborting flash | **None** |
-| Supervisor receives `SIGKILL` while reactor lives | Reactor continues serving traffic and holding `run/daemon.lock` unsupervised; duplicate `fluxd daemon` invocations exit `3` | **None** |
-| Device reboot | All kernel rules, routes, TAP devices, and BPF objects are ephemeral | **None** |
-| Module uninstall (`uninstall.sh`) | Removes `/data/adb/service.d/flux-rs.sh`, requests best-effort `fluxd stop`, and deletes `/data/adb/flux-rs` so credentials never linger on disk; **script itself never flushes netfilter or routing tables** | **None** once `stop` completes or device reboots |
+| `fluxd stop` | 撤出策略（`SOCK_DESTROY` + 删除全部 `RTPROT_FLUX` 规则与路由）、关闭 `flux0`、释放 BPF 链接与 map、`SIGTERM` 引擎 → 短截止期 → `SIGKILL` → 经 `pidfd` 确认退出 → 正常退出 `0` | **无残留**（监督进程见退出码 `0` 正常结束） |
+| 无守护进程持锁时执行 `fluxd stop` 或 `fluxd disable` | CLI 确认 `run/daemon.lock` 未被持有后，自行清扫全部 `RTPROT_FLUX` 规则与路由（见 [`control.md`](control.md)）；若锁仍被无响应守护进程持有则拒绝动内核 | **无残留**（无需重启即可清除被杀守护进程留下的持闭地板） |
+| 在管理器中关闭模块开关 | 管理器创建 `/data/adb/modules/flux-rs/disable`；`inotify` 唤醒 `fluxd` 撤出策略并停引擎，守护进程留在事件循环待命 | **无残留**（无需重启） |
+| `fluxd disable` | 创建同一 `disable` 文件，撤出策略并停引擎，守护进程继续待命 | **无残留** |
+| 反应堆收到 `SIGTERM` / `SIGINT` | 执行与 `fluxd stop` 相同的有界优雅退场 | **无残留** |
+| 反应堆收到 `SIGKILL` | 内核自动注销 `flux0`（连带删除全部 `RTN_LOCAL dev flux0` 捕获路由）、释放 `sk_lookup` 链接/程序/map，并由 `PDEATHSIG=SIGKILL` 同步杀死 `sing-box` | 保留 `RTPROT_FLUX` 规则、`throw` 路由与 `RTN_UNREACHABLE` 地板：**被选应用无路由（持闭不漏），未选应用保持 Direct**（见 [`dataplane.md`](dataplane.md)） |
+| 监督进程按 `1/2/4/8/30 s` 退避重启崩溃的反应堆 | 首轮对账凭 `RTPROT_FLUX` 标记找回残留并收敛至目标规划（若 `disable` 在位则彻底清空）（见 [`control.md`](control.md)） | **无残留** |
+| 在守护进程被强杀后刷入或升级模块 | 安装器持有守护进程锁并在种子化前清扫全部 `RTPROT_FLUX` 规则与路由（见 [`engine.md`](engine.md)）；清扫报错仅告警不阻断刷机 | **无残留** |
+| 监督进程自身被 `SIGKILL` 而反应堆存活 | 流量不受影响：反应堆继续持锁运行（仅失去崩溃自动拉起）；后续重复执行 `fluxd daemon` 因锁冲突以退出码 `3` 拒绝 | **无残留** |
+| 设备重启 | Flux 创建的全部内核规则、路由、TAP 设备与 BPF 对象均为非持久化内存态对象 | **无残留** |
+| 卸载模块（`uninstall.sh`） | 移除 `/data/adb/service.d/flux-rs.sh`，尽力同步请求 `fluxd stop`，随后仅删除 `/data/adb/flux-rs` 以防节点凭据滞留磁盘；**卸载脚本自身禁止执行任何整表 flush** | `stop` 成功（或卸载后重启完成）后**无残留** |
 
-**Table-wide honesty invariant**: `status` MUST NOT claim kernel cleanup unless a fresh netlink dump of `RTPROT_FLUX` objects and absence of `flux0` prove the kernel empty. While any tagged rule or floor route remains, `withdraw_pending` keeps `traffic = "held"` and surfaces `"withdraw_incomplete"`.
+**全表诚实不变量**：除非一次全新的 `RTPROT_FLUX` 对象枚举与 `flux0` 缺席检查证实内核确已清空，否则 `status` **禁止**宣称清理完成。只要仍有任一标记规则或地板路由待清除，`withdraw_pending` **必须**保持 `traffic = "held"` 并报告 `"withdraw_incomplete"`。
 
----
+## `status` 输出结构与错误码规范
 
-## `status` Output and Error Codes
+`status` 是 Flux 的核心可观测面（无后台遥测、无周期心跳日志），**必须**足以独立回答“流量此刻为何被代理、持闭或直连”。
 
-`status` is Flux's primary diagnostic surface and MUST suffice to answer why traffic is proxied, held, or direct without requiring periodic background logs or external telemetry.
-
-### Field Specification
+### JSON 字段定义
 
 ```jsonc
 {
   "ok": true,
-  "version": "1.0.0",                // Workspace manifest version
+  "version": "0.0.0",                 // 唯一来源为工作区 Cargo.toml [workspace.package].version（此处仅为结构示例）
   "state": "Disabled" | "Inactive" | "Active",
-  "traffic": "proxied" | "held" | "direct",   // Effective disposition for selected flows right now
+  "traffic": "proxied" | "held" | "direct",   // 当前被策略选中的流量实际得到的处置
   "generation": 7,
-  "backoff_seconds": 0,               // Seconds until next crash-recovery attempt; 0 when disarmed
-  "root_manager": {                   // Captured by service.sh at boot
+  "backoff_seconds": 0,               // 距离下一次崩溃恢复重试的秒数；未武装退避时为 0
+  "root_manager": {                   // 由 service.sh 在启动时采集传入
     "name": "kernelsu", "version": "…", "runtime_mode": "lkm"
   },
-  "engine": {                         // Tagged enum: {"state":"stopped"} when no child is running
+  "engine": {                         // 标签枚举：无子进程运行时为 {"state":"stopped"}
     "state": "running", "pid": 1234,
-    "sockets_verified": 4             // 4 when all transparent listeners are verified and registered
+    "sockets_verified": 4             // 就绪时为 4；小于 4 表示就绪核验尚未闭合
   },
   "policy": {
-    "selection": {                    // Deduplicated app count + multi-user UID slots
+    "selection": {                    // 去重应用计数 + 多用户展开 UID 槽位数
       "mode": "blacklist", "excluded_apps": 0, "uid_slots": 19998
-      // or: { "mode": "whitelist", "matched_apps": 17, "uid_slots": 34 }
+      // 或: { "mode": "whitelist", "matched_apps": 17, "uid_slots": 34 }
     },
     "cidr_mode": "blacklist",
-    "uid_ranges": 2,                  // Canonical UID ranges installed at priority 8990
-    "cidrs_v4": 3, "cidrs_v6": 1,     // User-configured prefixes (reserved set excluded)
-    "self_addresses": 11              // Local device addresses loaded into self-address BPF maps
+    "uid_ranges": 2,                  // 写入优先级 8990 的规范化 UID 区间数
+    "cidrs_v4": 3, "cidrs_v6": 1,     // 用户配置的前缀数（不含机制保留前缀集）
+    "self_addresses": 11              // 已载入自身地址 BPF map 的本机地址数
   },
-  "ssid": {                           // Null when [ssid] list is empty
-    "connected": true,                // Station interface associated; null when nl80211 is unreadable
-    "paused": false,                  // True when [ssid] is holding Flux Inactive
-    "matched_entry": null             // 1-based index in expanded [ssid] list causing pause (never the SSID string)
+  "ssid": {                           // [ssid] 列表为空时为 null
+    "connected": true,                // station 接口已关联 BSS；nl80211 不可读时为 null
+    "paused": false,                  // [ssid] 维度当前是否正将 Flux 保持在暂停态
+    "matched_entry": null             // 触发暂停的展开列表 1-based 下标（禁止出现 SSID 明文）
   },
   "network": { "wifi": true, "cellular": true },
-  "uplinks": [                        // Kernel uid-0 route answer per family; read-only observation
+  "uplinks": [                        // 内核按地址族对 uid 0 给出的路由答案（只读观测，非可写配置）
     { "family": "ipv4", "ifindex": 22, "name": "wlan0", "class": "wifi", "admitted": true },
     { "family": "ipv6", "ifindex": 22, "name": "wlan0", "class": "wifi", "admitted": true }
   ],
-  "counters": {                       // Per-CPU sk_lookup counters summed across CPUs (lookups, not bytes)
+  "counters": {                       // 跨 CPU 汇总的 sk_lookup 查找次数（非字节流量统计）
     "steered": { "tcp4": 41, "udp4": 96, "tcp6": 12, "udp6": 30 },
     "miss":    { "tcp4": 0,  "udp4": 0,  "tcp6": 0,  "udp6": 0 },
     "error":   { "tcp4": 0,  "udp4": 0,  "tcp6": 0,  "udp6": 0 }
   },
-  "warnings": [ /* Mandatory warnings below */ ],
-  "hints":    [ /* Counter hints below */ ],
+  "warnings": [ /* 见下方必选告警表 */ ],
+  "hints":    [ /* 见下方计数器提示表 */ ],
   "last_error": null
 }
 ```
 
-**`traffic` reports what `state` alone cannot** — the live disposition of a flow selected by `[apps]` and `[cidr]`, derived rather than stored:
+`traffic` 回答单靠 `state` 无法区分的问题——被 `[apps]` 与 `[cidr]` 选中的流量此刻究竟如何处置（实时派生，从不持久化存储）：
 
-| `traffic` | Condition | Application behavior |
+| `traffic` | 判定条件 | 被选应用观察到的行为 |
 |---|---|---|
-| `direct` | No policy is in force (`Disabled`, `[ssid]` pause, or pre-arm capability/unconfigured bootstrap gate), OR `uid_slots == 0`, OR `!uplinks.is_empty()` and every present uplink has `admitted: false` under `[network]` | Native Android routing; Flux is not on the path |
-| `proxied` | Policy with `uid_slots > 0` is in force, `state == "Active"`, and at least one present uplink has `admitted: true` | Traffic enters `sing-box` |
-| `held` | Policy with `uid_slots > 0` is in force and either `state != "Active"` or `uplinks` is empty (e.g. airplane mode, where zero `RTN_LOCAL` capture routes exist and the `RTN_UNREACHABLE` floors answer) | Immediate host/network unreachable or connection timeout; packets never leak direct ([`contract.md`](contract.md)) |
+| `direct` | 内核未挂入策略（`Disabled`、`[ssid]` 暂停，或首次武装前的能力/未配置引导门控），或策略未选中任何 UID（`uid_slots == 0`），或存在上行但当前全部上行均在 `[network]` 下为 `admitted: false` | 走 Android 原生路由，Flux 不在路径上 |
+| `proxied` | `uid_slots > 0` 的策略已在位、`state == "Active"`，且至少存在一条 `admitted: true` 的上行 | 流量进入 `sing-box` |
+| `held` | `uid_slots > 0` 的策略已在位，且 `state != "Active"` 或 `uplinks` 为空（如飞行模式下无 `RTN_LOCAL` 捕获路由，由 `RTN_UNREACHABLE` 地板应答） | 立即返回主机/网络不可达或连接超时，报文**禁止**直连出网（见 [`contract.md`](contract.md)） |
 
-An address family absent from `uplinks` has no uid-0 default route, so it receives no `RTN_LOCAL` capture route and is answered by its `RTN_UNREACHABLE` floor even while the other family is `proxied`. A row with `admitted: false` indicates an active default network excluded by `[network]`, leaving that family direct. **Uplink source IP addresses MUST NOT be emitted in `status`.**
+未出现在 `uplinks` 中的地址族在内核中无 `uid 0` 默认路由，因此也没有 `RTN_LOCAL` 捕获路由，即使另一地址族处于 `proxied`，该族自身仍由 `RTN_UNREACHABLE` 地板应答；`admitted: false` 表示当前默认上行属于被 `[network]` 关闭的网络类别，该地址族保持直连。**`status` 禁止输出上行网卡的源 IP 地址。**
 
-There is no `abi_magic` and no global `sysctl` object: Flux loads no kernel module and mutates no global routing or forwarding sysctl (setting `addr_gen_mode` only on its own `flux0` anchor; see [`dataplane.md`](dataplane.md)).
+输出中无 `abi_magic` 亦无全局 `sysctl` 字段：Flux 不加载内核模块，也不修改任何全局路由或转发 `sysctl`（仅在自有 `flux0` 锚上设置 `addr_gen_mode`，见 [`dataplane.md`](dataplane.md)）。
 
-When `/data/adb/modules/flux-rs/disable` appears, `state` MAY briefly report `Inactive` while engine termination or kernel withdrawal finishes, transitioning to `Disabled` once teardown is verified complete.
+当 `/data/adb/modules/flux-rs/disable` 刚出现而引擎终止或内核撤出尚未完成时，`state` **可**短暂呈 `Inactive` 并带待完成告警，核实退净后转为 `Disabled`。`module.prop` 中的 `description=` 仅为上述 JSON 的单行投影，当且仅当 `traffic == "held"` 时错误行末尾附加 `(apps offline)`（见 [`interaction.md`](interaction.md)）。
 
-`module.prop` `description=` is a single-line projection of this authoritative snapshot; error lines append `(apps offline)` if and only if `traffic == "held"` ([`interaction.md`](interaction.md)).
+### 错误码命名规则
 
-### Error Code Naming Rules
+`last_error` **必须**为 `null` 或稳定的 `snake_case` 标识符（**可**后接 `:` 与具体参数值），**禁止**填入自由文本（自由说明文本归入 `warnings`）。合法取值集合严格等于本文故障矩阵所列错误码；新增任何错误码**必须**同步更新故障矩阵：
 
-`last_error` MUST be `null` or a stable `snake_case` identifier optionally suffixed with `:<detail_token>`. Free-form prose belongs in `warnings`, never in `last_error`. Valid error tokens are strictly those defined in the Failure Matrix above; adding a new token MUST update the Failure Matrix simultaneously.
-
-| Prefix class | Semantics | Examples |
+| 前缀类别 | 语义 | 示例 |
 |---|---|---|
-| `unsupported_*`, `*_denied`, `*_unavailable`, `netns_mismatch` | Non-retryable host capability or SELinux/namespace restriction | `unsupported_page_size:16384`, `bpf_denied` |
-| `<operation>:<errno>` | Kernel syscall or netlink failure (potentially retryable) | `route_put:ENOBUFS`, `steer_load:EACCES` |
-| `*_invalid`, `*_missing`, `*_unreadable`, `*_too_large` | Authority file or binary validation error | `flux_config_invalid`, `engine_config_missing` |
+| `unsupported_*`、`*_denied`、`*_unavailable`、`netns_mismatch` | 设备能力、SELinux 或命名空间硬限制，原地盲目重试无效 | `unsupported_page_size:16384`、`bpf_denied`、`anchor_unavailable:EBUSY` |
+| `<operation>:<errno>` | 内核系统调用或 Netlink 操作失败，可能随环境恢复而重试成功 | `route_put:ENOBUFS`、`steer_load:EACCES` |
+| `*_invalid`、`*_missing`、`*_unreadable`、`*_too_large` | 权威配置文件或引擎二进制校验失败 | `flux_config_invalid`、`engine_config_missing` |
 
-### Mandatory Warnings
+### 必选告警列表
 
-| Condition | Warning string |
+以下条件触发时**必须**产出对应英文告警字符串：
+
+| 触发条件 | 告警文本 |
 |---|---|
-| Selected package declares `BIND_VPN_SERVICE` (best-effort manifest scan) | `"0:com.foo declares BIND_VPN_SERVICE; its outer socket will be captured"` |
-| Selected UID is shared by sibling packages | `"uid 10231 also covers: com.bar, com.baz"` |
-| `sing-box.json` lacks port-53 DNS interception | `"no hijack-dns rule in route.rules; port 53 queries may not be intercepted"` ([`contract.md`](contract.md)) |
-| Android Private DNS is enabled (`hostname` or `opportunistic` active) | `"system private DNS is on; name resolution bypasses Flux"` ([`contract.md`](contract.md)) |
-| `sing-box.json` sets outbound `routing_mark` or `bind_interface` | `"user-set outbound routing_mark/bind_interface: Android network consequences are yours"` |
-| One or more outbounds set `tls.insecure = true` | `"insecure_tls:<count> outbound(s) have tls.insecure = true (TLS certificate verification disabled)"` |
-| Active default uplink belongs to a class disabled in `[network]` | `"network_off: the ipv4 default network is cellular and [network] cellular is false; selected apps are not proxied there"` |
-| Configured package in `[apps]` is not installed | `"app_not_installed:<pkg> (<selector> is not installed)"` |
-| Isolated `CLONE_NEWNET` capability probe denied, falling back to unattached checks | `"probe_unshare_denied: isolated netns capability probe was denied; fell back to unattached checks"` ([`dataplane.md`](dataplane.md)) |
-| `[network]` sets both `wifi` and `cellular` to `false` | `"capture_all_off: [network] wifi and cellular are both false; selected apps are never proxied"` |
-| `[cidr]` is a `whitelist` with zero entries | `"cidr_whitelist_empty: [cidr] mode is whitelist with no entries; traffic is direct while port 53 DNS is still routed to the engine"` |
-| `[cidr]` blacklist omits private ranges and `sing-box.json` has no `ip_is_private` rule | `"private_follows_final: private address space is not listed as direct in [cidr] and sing-box.json has no ip_is_private rule; a selected app's local-network traffic follows the engine's final outbound"` ([`control.md`](control.md)) |
-| Live TCP or connected UDP sockets reset on capture withdrawal | `"sock_destroy: destroyed=2 gone=0"` |
-| `SOCK_DIAG` dump incomplete during capture withdrawal | `"sock_destroy_incomplete: live flows leaving the proxy were not all reset"` |
-| `SOCK_DESTROY` failed after complete dump | `"sock_destroy_failed:<error>"` |
-| Kernel withdrawal still has Flux-tagged rules or floor routes pending | `"withdraw_pending: kernel rules or floor routes could not be cleared yet; retrying"` |
-| `[ssid]` is non-empty but `nl80211` is unavailable or unreadable | `"ssid_unreadable: Wi-Fi state cannot be read; the [ssid] list is not applied"` ([`control.md`](control.md) — activation is not blocked) |
-| `[ssid]` is holding Flux paused on the current Wi-Fi network | `"ssid_paused: the connected Wi-Fi network is excluded by [ssid]; Flux resumes when it changes"` |
-| `fluxd check` executed as non-root | `"kernel_unchecked: the data plane can only be probed as root"` |
+| 被选包声明了 `BIND_VPN_SERVICE`（尽力清单扫描） | `"0:com.foo declares BIND_VPN_SERVICE; its outer socket will be captured"` |
+| 被选 UID 由多个 `sharedUserId` 兄弟包共享 | `"uid 10231 also covers: com.bar, com.baz"` |
+| `sing-box.json` 缺少端口 `53` DNS 接管规则 | `"no hijack-dns rule in route.rules; port 53 queries may not be intercepted"`（见 [`contract.md`](contract.md)） |
+| 系统私人 DNS（Private DNS）未关闭 | `"system private DNS is on; name resolution bypasses Flux"`（见 [`contract.md`](contract.md)） |
+| 用户在出站上自行设置了 `routing_mark` 或 `bind_interface` | `"user-set outbound routing_mark/bind_interface: Android network consequences are yours"` |
+| 一个或多个出站设置了 `tls.insecure = true` | `"insecure_tls:<count> outbound(s) have tls.insecure = true (TLS certificate verification disabled)"` |
+| 某地址族当前默认上行属于被 `[network]` 关闭的类别 | `"network_off: the ipv4 default network is cellular and [network] cellular is false; selected apps are not proxied there"` |
+| `[apps]` 中配置的包未安装 | `"app_not_installed:<pkg> (<selector> is not installed)"` |
+| 隔离 `unshare(CLONE_NEWNET)` 能力探针被拒，回退为非挂载检查 | `"probe_unshare_denied: isolated netns capability probe was denied; fell back to unattached checks"`（见 [`dataplane.md`](dataplane.md)） |
+| `[network]` 的 `wifi` 与 `cellular` 同时为 `false` | `"capture_all_off: [network] wifi and cellular are both false; selected apps are never proxied"` |
+| `[cidr]` 为 `whitelist` 且条目数为零 | `"cidr_whitelist_empty: [cidr] mode is whitelist with no entries; traffic is direct while port 53 DNS is still routed to the engine"` |
+| `[cidr]` 黑名单未覆盖全部私网段且 `sing-box.json` 无 `ip_is_private` 规则 | `"private_follows_final: private address space is not listed as direct in [cidr] and sing-box.json has no ip_is_private rule; a selected app's local-network traffic follows the engine's final outbound"`（见 [`control.md`](control.md)） |
+| 撤出捕获时重置了活动 TCP 或已连接 UDP 套接字 | `"sock_destroy: destroyed=2 gone=0"` |
+| 撤出捕获时 `SOCK_DIAG` 快照未完整拼齐 | `"sock_destroy_incomplete: live flows leaving the proxy were not all reset"` |
+| 完整枚举后 `SOCK_DESTROY` 报错 | `"sock_destroy_failed:<error>"` |
+| 策略撤出后仍有带 Flux 标记的规则或地板路由待清空 | `"withdraw_pending: kernel rules or floor routes could not be cleared yet; retrying"` |
+| `[ssid]` 非空但 `nl80211` 不可用或接口枚举失败 | `"ssid_unreadable: Wi-Fi state cannot be read; the [ssid] list is not applied"`（见 [`control.md`](control.md)，不阻断激活） |
+| `[ssid]` 维度正使 Flux 在当前 Wi-Fi 下保持暂停 | `"ssid_paused: the connected Wi-Fi network is excluded by [ssid]; Flux resumes when it changes"` |
+| 以非 root 身份运行 `fluxd check` | `"kernel_unchecked: the data plane can only be probed as root"` |
 
-### Counter Hints
+### 计数器提示（`hints`）
 
-Counter hints translate kernel `sk_lookup` counter classes directly into one sentence per observed class without multi-counter heuristic guessing:
+计数器提示将内核 `sk_lookup` 已统计的计数类别直接翻译为每个类别至多一句诊断说明，**禁止**跨多个计数器做二次猜测推理：
 
-| Counter condition (current-generation delta) | Hint sentence |
+| 计数器条件（当前代次增量） | 提示文本 |
 |---|---|
-| Any `miss > 0` | `"admitted flows found no engine listener and were dropped; the engine was restarting or had just exited"` |
-| Any `error > 0` | `"the kernel refused to hand admitted flows to the engine; another sk_lookup program may have chosen first"` |
-| All generation-delta counters are `0` and `traffic == "proxied"` | `"no selected traffic observed; verify the app list resolves to the UIDs you expect"` |
+| 任一槽位 `miss > 0` | `"admitted flows found no engine listener and were dropped; the engine was restarting or had just exited"` |
+| 任一槽位 `error > 0` | `"the kernel refused to hand admitted flows to the engine; another sk_lookup program may have chosen first"` |
+| 当前代次全部计数增量均为 `0` 且 `traffic == "proxied"` | `"no selected traffic observed; verify the app list resolves to the UIDs you expect"` |
 
-`steered > 0` MUST NOT suppress `miss` or `error` hints when both occurred within the current generation. The zero-traffic hint MUST NOT be emitted when any generation-delta counter is non-zero or when `traffic != "proxied"` (e.g. empty `uplinks`, excluded `[network]`, or `uid_slots == 0`). `Response.counters` reports cumulative kernel totals since the steering BPF maps were created, whereas `hints` evaluates `counters.saturating_sub(counter_baseline)` relative to the baseline captured when the active generation committed, preventing historical misses from sticking after recovery.
+`steered > 0` **禁止**压制同一代次内曾发生过的 `miss` 或 `error` 提示；当任一代次增量非零或 `traffic != "proxied"`（如 `uplinks` 为空、`[network]` 排除了全部活跃上行或 `uid_slots == 0`）时，**禁止**产出“未观测到被选流量”提示。`Response.counters` 始终报告自引导 BPF map 创建以来的内核累计值，而 `hints` 按当前活跃代次提交时捕获的 `counter_baseline` 计算 `counters.saturating_sub(counter_baseline)`，防止旧代次切换期间的历史 `miss` 粘滞在已恢复健康的新代次上。
 
-Flows rejected by the `RTN_UNREACHABLE` floor never reach `lo` or `sk_lookup`, so they increment no BPF counter and return an immediate routing error to the socket caller.
+被 `RTN_UNREACHABLE` 地板直接拒绝的流从未抵达 `lo` 或 `sk_lookup`，因此不计入任何 BPF 计数器，调用方套接字会立即收到内核路由不可达错误而非静默超时。

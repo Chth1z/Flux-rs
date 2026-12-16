@@ -61,7 +61,7 @@ export PATH="$HOME/.cargo/bin:$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x
 Linux 门禁：
 
 ```sh
-cd /mnt/d/Github/Flux-rs
+cd /path/to/Flux-rs
 CARGO_TARGET_DIR=/tmp/flux-linux   cargo clippy --workspace --all-targets -- -D warnings
 CARGO_TARGET_DIR=/tmp/flux-linux   cargo test --workspace
 CARGO_TARGET_DIR=/tmp/flux-android cargo clippy -p fluxd --target aarch64-linux-android --all-targets -- -D warnings

@@ -38,7 +38,9 @@ Hysteria2 使用 QUIC/UDP；校园网限制 UDP 是一个需要现场比较的�
 
 **不要把 `type: local` 等同于 Android 系统 DNS。** 本次核对的 1.13.19 与 1.14.1 普通 bare CLI 路径读取 `/etc/resolv.conf`；它没有图形客户端提供的 Android DNS bridge，也不从 Android 当前网络的 LinkProperties 取得服务器。具体源码范围见研究记录末尾的 1.14.1 补充。
 
-**选中应用的 DNS 查询总是进代理，不管解析器在哪。** 很多校园网和家用路由器下发的 DNS 服务器是 `10.x`、`192.168.x` 这样的地址。更早的版本里私有地址永不捕获，发往它们的查询因此直连到校园解析器（2026-10-02 在一个解析器位于私网地址的家用 Wi-Fi 上实测如此：选中应用解析到的是真实地址而不是 fakeip）。现在不是了：选中应用发往 53 端口的查询按端口选中，不看目的地址，也不看 `[cidr]` 名单（见 [`contract.md`](../spec/contract.md) 与 [`dataplane.md`](../spec/dataplane.md)），由 `sing-box.json` 里的 `hijack-dns` 交给 sing-box 的 DNS 模块，fakeip 和域名规则在这类网络上与在蜂窝上表现一致。这一机制已在 Linux 6.18 网络命名空间与 SM-S9180（5.15.211，2026-12-16，见 [`../decisions.md`](../decisions.md) 与 `tools/device/results/2026-12-16-sm-s9180-b1plus-c17.txt`）实测验证（含纯私网 v4、无 `fe80::` RDNSS 的路由器经 `dnsproxyd` 返回 FakeIP，以及 `fe80::` 链路本地解析器边界）。
+**选中应用的 DNS 查询总是进代理，不管解析器在哪。** 很多校园网和家用路由器下发的 DNS 服务器是 `10.x`、`192.168.x` 这样的地址。更早的版本里私有地址永不捕获，发往它们的查询因此直连到校园解析器（2026-10-02 在一个解析器位于私网地址的家用 Wi-Fi 上实测如此：选中应用解析到的是真实地址而不是 fakeip）。现在不是了：选中应用发往 53 端口的查询按端口选中，不看目的地址，也不看 `[cidr]` 名单（见 [`contract.md`](../spec/contract.md) 与 [`dataplane.md`](../spec/dataplane.md)），由 `sing-box.json` 里的 `hijack-dns` 交给 sing-box 的 DNS 模块，fakeip 和域名规则在这类网络上与在蜂窝上表现一致。
+
+这一机制已在 Linux 6.18 网络命名空间与 SM-S9180（5.15.211，2026-12-16，见 [`../decisions.md`](../decisions.md) 与 `tools/device/results/2026-12-16-sm-s9180-b1plus-c17.txt`）实测验证，涵盖纯私网 v4、无 `fe80::` RDNSS 的路由器经 `dnsproxyd` 返回 FakeIP，以及 `fe80::` 链路本地解析器边界。
 
 随之而来的是「开了 Flux 之后解析不到校园域名」现在**会**发生：只有校园解析器认识的名字，代理的 DNS 答不出来，除非你在 `sing-box.json` 里告诉它去问谁（下表第二行）。校园网本身仍未实测。
 

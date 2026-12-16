@@ -90,7 +90,11 @@ flowchart LR
 
 `configuration` 是运行、诊断和安装共用的配置读取边界。`logger` 按 `[log] level`（`off | error | warn | info | debug`）过滤并在首次实际写入时惰性创建 `run/fluxd.log`（`off` 不创建或写入文件，固定 4 MiB 轮转并保留 1 份）。`layout` 统一私有路径（`/data/adb/modules/flux-rs`、`config/`、`cache/`、`run/`）和原子替换。安装器（`fluxd install`）停止旧进程并清扫内核标记对象、初始化目录、仅在缺失时写入默认 `flux.toml`（**不**预写 `sing-box.json`），并直接校验现有 `flux.toml`，不维护历史配置迁移层。
 
-`cache/` 与 `run/` 跨重启保留，分别存放持久化引擎缓存（`cache/sing-box.db` 与 rule-set 缓存，无 `cache/sources/`）与运行期锁/日志/IPC。生效配置全程在内存组装后通过密封匿名内存描述符 `memfd_create`（优先 `MFD_NOEXEC_SEAL`，`EINVAL` 回退；`-c /proc/self/fd/3`）交给 `sing-box check` 与 `sing-box run`，**绝不在磁盘写出含节点凭据的生成文件**（调试可用 `fluxd check --dump` 在 stdout 查看；冷启动仅清扫旧版升级遗留的 `sing-box.<u64>.json`）。`webroot/index.html` 驻留管理器原域展示实时状态卡片并通过 `fluxd open-ui` 拉起外部浏览器，绝不在特权 WebView 内跳转明文 `http://` 或读取凭据。sing-box 的工作目录仍是数据根；`check` 与 `run` 共用这份 cwd，只为未明确指定的已启用缓存补全 `cache/sing-box.db`，避免改变用户原有相对路径的意义。
+`cache/` 与 `run/` 跨重启保留，分别存放持久化引擎缓存（`cache/sing-box.db` 与 rule-set 缓存，无 `cache/sources/`）与运行期锁/日志/IPC。
+
+生效配置全程在内存组装后通过密封匿名内存描述符 `memfd_create`（优先 `MFD_NOEXEC_SEAL`，`EINVAL` 回退；`-c /proc/self/fd/3`）交给 `sing-box check` 与 `sing-box run`，**绝不在磁盘写出含节点凭据的生成文件**（调试可用 `fluxd check --dump` 在 stdout 查看；冷启动仅清扫旧版升级遗留的 `sing-box.<u64>.json`）。
+
+`webroot/index.html` 驻留管理器原域展示实时状态卡片并通过 `fluxd open-ui` 拉起外部浏览器，绝不在特权 WebView 内跳转明文 `http://` 或读取凭据。sing-box 的工作目录仍是数据根；`check` 与 `run` 共用这份 cwd，只为未明确指定的已启用缓存补全 `cache/sing-box.db`，避免改变用户原有相对路径的意义。
 
 CLI 退出码把三件事拆开（见 [`../spec/interaction.md`](../spec/interaction.md)）：请求未送达、权威开关文件已写、运行态已达目标。`stop` 仅在 `daemon.lock` 未持有时把通信失败当成幂等成功，并在那时自己清掉被杀的 daemon 留在内核里的规则与路由。
 
@@ -98,7 +102,11 @@ CLI 退出码把三件事拆开（见 [`../spec/interaction.md`](../spec/interac
 
 ## 两个进程
 
-`/data/adb/service.d/flux-rs.sh` 薄启动器委托调用 `/data/adb/modules/flux-rs/service.sh`（模块关闭开机时 `fluxd` 同样在 `Disabled` 下静默监听 `disable` 开关），`service.sh` 把 stderr 指向 `run/service.log` 并只启动一个进程就退场。那个进程是**监督进程**：它全程持有 `run/supervisor.lock`（覆盖退避睡眠窗口，确保 `fluxd stop`/升级/卸载绝不与退避复活竞态），持锁后若 `run/service.log` 超过 64 KiB 则安全截断，在启动时打开自身二进制 inode（`O_RDONLY | O_CLOEXEC`）并通过 `execveat(AT_EMPTY_PATH)`（若被 OEM SELinux/seccomp 拒绝则回退 `execve("/proc/self/exe")`）重新执行为 **reactor**（原地升级替换二进制后仍可正常崩溃恢复），然后只做两件事——等它退出、转发信号。reactor 启动时调用 `prctl(PR_SET_NAME, "fluxd")` 保持 `/proc/<pid>/comm` 一致，持 `run/daemon.lock`、开控制 socket、拥有全部内核对象、跑水平触发对账循环。reactor 崩了，监督进程按 1/2/4/8/30 s 退避重启它；reactor 以 `0` 退出（`fluxd stop` 干净完成），监督进程跟着退出 `0`；reactor 以 `3` 退出（锁已被别的实例持有）或以 `4` 退出（`SHUTDOWN_INCOMPLETE_EXIT_CODE`，显式停止排空超时仍留待撤出策略），监督进程均**不重启**（后者以 `1` 退出并释放 `supervisor.lock`）。杀掉监督进程不影响代理——reactor 拥有一切，它就是那个实例（见 [`../spec/control.md`](../spec/control.md)）。reactor 不在的那段时间，选中的应用面对的是它留下的地板，所以退避的第一档是一秒这件事对用户有意义。
+`/data/adb/service.d/flux-rs.sh` 薄启动器委托调用 `/data/adb/modules/flux-rs/service.sh`（模块关闭开机时 `fluxd` 同样在 `Disabled` 下静默监听 `disable` 开关）。`service.sh` 把 stderr 指向 `run/service.log`，只启动一个进程就退场。
+
+- **监督进程**：全程持有 `run/supervisor.lock`（覆盖退避睡眠窗口，确保 `fluxd stop`/升级/卸载绝不与退避复活竞态），持锁后若 `run/service.log` 超过 64 KiB 则安全截断。它在启动时打开自身二进制 inode（`O_RDONLY | O_CLOEXEC`）并通过 `execveat(AT_EMPTY_PATH)`（被 OEM SELinux/seccomp 拒绝时回退 `execve("/proc/self/exe")`）重新执行为 **reactor**（原地升级替换二进制后仍可正常崩溃恢复），之后只等它退出并转发信号。
+- **reactor**：启动时调用 `prctl(PR_SET_NAME, "fluxd")` 保持 `/proc/<pid>/comm` 一致，持 `run/daemon.lock`、开控制 socket、拥有全部内核对象、跑水平触发对账循环。杀掉监督进程不影响代理——reactor 拥有一切，它就是那个实例（见 [`../spec/control.md`](../spec/control.md)）。
+- **退出与退避**：reactor 崩溃时监督进程按 1/2/4/8/30 s 退避重启（期间选中的应用面对地板，所以第一档 1 s 对用户有意义）；以 `0` 退出（`fluxd stop` 干净完成）时跟着退出 `0`；以 `3` 退出（锁已被别的实例持有）或以 `4` 退出（`SHUTDOWN_INCOMPLETE_EXIT_CODE`，显式停止排空超时仍留待撤出策略）时均**不重启**，原样返回退出码并释放 `supervisor.lock`。
 
 ## 失败语义
 
@@ -126,7 +134,9 @@ CLI 退出码把三件事拆开（见 [`../spec/interaction.md`](../spec/interac
 
 reactor 是单线程 epoll，没有周期性轮询，也没有后台订阅工作线程。事件源：rtnetlink、inotify、pidfd、signalfd、控制 socket、timerfd（防抖、独立 `withdraw_timer`、就绪/崩溃退避、SSID 重试），以及 `[ssid]` 非空时的 nl80211 generic netlink。空闲时没有任何唤醒。
 
-三个对外状态：`Disabled`、`Inactive`、`Active`。策略先生效——导向程序挂上、锚建立、规则与路由写好——然后才轮到引擎；进入 `Active` 的唯一途径是一代引擎的四个监听 socket 经过 `pidfd_getfd` 身份核对、登记进 slot。`Inactive` 因此有两种读法，`status` 的 `traffic` 字段把它们分开：`held`（策略生效、没有引擎，选中的应用被留住）与 `direct`（没有策略生效）。内部不存在平行的影子状态：reactor 依据三项权威输入派生出唯一的 `DesiredMode`（`Shutdown > Disabled > SsidPaused > Run`），引擎生命周期由单一的代数枚举 `EngineState` 表达，对外状态与 `module.prop` 统一经 `Phase::observe` 从已提交事实实时投影（见 [`../spec/control.md`](../spec/control.md)）——只要仍有引擎退场或未验证清零的策略撤回（`withdraw_pending`），绝不谎报 `Disabled` 或 `Paused`。撤回策略只允许发生在 `Shutdown`、`Disabled` 与 `SsidPaused` 三种目标模式下，引擎崩溃或热切换绝不撤回。
+三个对外状态：`Disabled`、`Inactive`、`Active`。策略先生效——导向程序挂上、锚建立、规则与路由写好——然后才轮到引擎；进入 `Active` 的唯一途径是一代引擎的四个监听 socket 经过 `pidfd_getfd` 身份核对、登记进 slot。`Inactive` 因此有两种读法，`status` 的 `traffic` 字段把它们分开：`held`（策略生效、没有引擎，选中的应用被留住）与 `direct`（没有策略生效）。
+
+内部不存在平行的影子状态：reactor 依据三项权威输入派生出唯一的 `DesiredMode`（`Shutdown > Disabled > SsidPaused > Run`），引擎生命周期由单一的代数枚举 `EngineState` 表达，对外状态与 `module.prop` 统一经 `Phase::observe` 从已提交事实实时投影（见 [`../spec/control.md`](../spec/control.md)）——只要仍有引擎退场或未验证清零的策略撤回（`withdraw_pending`），绝不谎报 `Disabled` 或 `Paused`。撤回策略只允许发生在 `Shutdown`、`Disabled` 与 `SsidPaused` 三种目标模式下，引擎崩溃或热切换绝不撤回。
 
 **网络变化不是状态机的刺激。** 换网、断网、地址变化只让 `reconcile` 重新读一次事实并写入差异；`Active` 不因此离开。一个地址族没有上行，就没有它的捕获路由，地板作答——和没装 Flux 时应用在那个地址族上没有路由是同一件事。连着 `[ssid]` 列出的 Wi-Fi 时，Flux 走的是开关关掉时那一次转移，只是状态报 `Inactive` 并说明原因。
 

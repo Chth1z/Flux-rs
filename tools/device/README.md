@@ -1,44 +1,27 @@
-# Device tooling
+# 真机观测与验证工具（`tools/device/`）
 
-What it takes to learn what a device is like, and to prove the data plane on
-it. **For any design claim, read `docs/spec/`**; these tools exist
-to check it against a kernel, never to state it.
+本目录存放用于摸清目标 Android 设备内核实情、并在真实设备上验证 Flux 数据面与守护进程闭环的工具脚本。**一切设计契约以 [`../../docs/spec/`](../../docs/spec/) 为唯一规范真源**；此处脚本仅用于在真机内核上核验规范条款是否成立，本身不定义规范。
 
-| Tool | What it does | Changes state |
+| 工具 | 作用 | 是否改动系统运行态 |
 |---|---|---|
-| `observe.sh` | Describes a device: kernel config, policy routing, netfilter on the loopback hop, links, BPF already attached, DNS posture | **no** |
-| `build-android.sh` | Cross-builds `fluxd` and the two device suites into `scratch/device/` | build host only |
-| `device-suites.sh` | Runs `plane` and `daemon_device` on a device | **yes** — see its header |
-| `device-measure.sh` | Measures the installed daemon: idle wakeups and what causes them, its inotify watches, whom Android charges for proxied bytes, the class of each network's resolvers, what the module switch leaves in the kernel, what a selected flow gets while the engine or the daemon is dead | only its `switch`, `hold` and `orphan` subcommands |
+| `observe.sh` | 只读采集设备画像：内核配置、策略路由、回环跳点上的 netfilter、网络接口、已挂载 BPF 程序与 map、DNS 姿态 | **否** |
+| `build-android.sh` | 交叉编译 Android `aarch64` 版 `fluxd` 及两套真机测试二进制至 `scratch/device/` | 仅写入编译宿主机 |
+| `device-suites.sh` | 在真机上完整运行 `plane` 与 `daemon_device` 两套集成测试 | **是**（见脚本头部说明） |
+| `device-measure.sh` | 测量设备上已安装的守护进程：静默唤醒与归因、`inotify` 监控项、Android 流量计费归属、各网络 DNS 解析器类别、模块开关退场干净度、引擎或守护进程死亡期间被选流量的实际返回结果 | 仅 `switch`、`hold`、`orphan` 三个子命令会改动状态 |
 
-The harnesses of the earlier data planes and pre-implementation probes — the
-TC/veth probes `q1` to `q10`, the `LOCAL_OUT` module stages, the C
-falsification probe `route-admit-prove.c`, the hotspot inventory scripts
-`tether-forward-*.sh`, and the standalone `netns/` shell/Python scripts — were
-retired once `crates/fluxd/tests/plane.rs` and `daemon_netns.rs` covered those
-invariants directly. They remain in git history alongside `results/`, and the
-platform facts that still govern the design are distilled in
-`docs/decisions.md`.
+早期历史数据面与预研探针（TC/`veth` 探针 `q1..q10`、`LOCAL_OUT` 内核模块阶段脚本、C 证伪探针 `route-admit-prove.c`、热点探测脚本 `tether-forward-*.sh` 及早期独立 `netns/` 脚本）在 `crates/fluxd/tests/plane.rs` 与 `daemon_netns.rs` 直接覆盖对应不变量后已全部退役清理；历史记录保留在 Git 提交历史中，仍然支配现行架构的平台事实见 [`../../docs/decisions.md`](../../docs/decisions.md)。
 
-## The two device suites
+## 两套真机测试套件
 
-They are the same two test binaries a Linux host runs, built for Android
-(`crates/fluxd/tests/plane.rs`, `crates/fluxd/tests/daemon_device.rs`):
+真机运行的正是与 Linux 宿主机同源的两套集成测试二进制（`crates/fluxd/tests/plane.rs`、`crates/fluxd/tests/daemon_device.rs`）：
 
-- **`plane`** drives the data plane directly and plays both ends. A forked
-  child is the engine — four transparent listeners that report who each flow
-  came from and where it was going — and other forked children are apps that
-  take a UID and connect. What it asserts is what the kernel did and what it
-  says it would do: a policy in force before any engine, capture and every
-  boundary of it, name lookups, policy edits, a large destination list, the
-  uplink changing and the anchor deleted underneath, the engine replaced,
-  withdrawal, a killed daemon and the sweep of what it left.
-- **`daemon_device`** runs the real `fluxd daemon` with the official sing-box
-  installed on the device, through enable, traffic, reload, engine death and
-  stop.
+- **`plane`**：直接驱动数据面并同时扮演两端——`fork` 出的一个子进程充当引擎（挂载 4 个透明监听套接字，回报每条连接来自哪个源地址、原本发往哪个目的地址），其余 `fork` 子进程切换至目标应用 UID 发起真实连接。套件逐项断言内核实际转发与路由查询结果：引擎启动前策略先行在位、捕获命中与全部直连边界、端口 `53` 域名查询、策略热改、大规模目的前缀表、上行切换与底层 `flux0` 锚被删自愈、引擎换代、策略撤出，以及守护进程被强杀后的孤儿地板与清扫恢复。
+- **`daemon_device`**：驱动真机上真实安装的 `fluxd daemon` 与 `sing-box` 二进制，端到端走完启用、真实流量转发、配置热重载、引擎强杀恢复与优雅停止闭环。
+
+在 WSL2 或 Linux 宿主机（已配置 Android NDK）上交叉构建并推送执行：
 
 ```bash
-# WSL or Linux, with an NDK
+# 在具备 Android NDK 的 WSL2 或 Linux 宿主机上交叉编译
 bash tools/device/build-android.sh
 ```
 
@@ -54,32 +37,23 @@ adb push scratch/device/fluxd scratch/device/plane scratch/device/daemon_device 
 adb shell su -c 'sh /data/local/tmp/flux-suites/device-suites.sh'
 ```
 
-A pass ends with `DEVICE_SUITES_OK` and leaves no rule, route, netdev or BPF
-link of Flux's in the kernel. The script stops a running product daemon first
-and starts it again on every exit path; it never touches the module switch.
+全部通过时脚本末尾输出 `DEVICE_SUITES_OK`，且不在内核中遗留任何属于 Flux 的规则、路由、虚拟网卡或 BPF 链接。脚本启动前会先暂停设备上正在运行的生产守护进程，并在所有退出路径上恢复拉起，全程不触碰管理器模块开关文件。
 
-On a Linux host both `plane` and `daemon_netns` run in network namespaces of
-their own and touch nothing outside them (`FLUX_PLANE_TEST=netns`, as root).
-That is the run CI does. It proves the logic and the real daemon end-to-end
-against a real kernel; it does not prove the 5.15 verifier, Android's netd or
-SELinux, which is why the device run is not optional (`docs/spec/contract.md`).
+在 Linux 宿主机（含托管 CI）上，`plane`、`daemon_netns` 与 `singbox_netns` 以 root 身份运行于各自独立的网络命名空间（`FLUX_PLANE_TEST=netns`），不触碰宿主机网络栈。宿主机 `netns` 能端到端证明规划逻辑与真实内核数据面闭环，但**不能替代**对 Android `5.15` BPF verifier、`netd` 交互与 `SELinux Enforcing` 策略的真机实证——因此真机运行 `device-suites.sh` 是不可省略的发布门禁（见 [`../../docs/spec/contract.md`](../../docs/spec/contract.md)）。
 
-## `device-measure.sh`
+## `device-measure.sh`（真机在位测量）
 
-The suites prove behaviour with objects of their own. This measures the
-daemon that is actually installed, and each subcommand exists because the
-spec states a number or a boundary that should be checkable on the next
-device:
+测试套件用自建测试对象证明机制正确性；`device-measure.sh` 则直接测量真机上实际安装运行的守护进程，每个子命令对应规范中的一项量化预算或行为边界：
 
-| Subcommand | The claim it checks |
+| 子命令 | 核验的规范条款 |
 |---|---|
-| `idle [SECONDS]` | `dataplane.md` — an idle daemon is never scheduled. Counts the reactor's context switches, rtnetlink events and log lines, and lists what was written into `/data/system` meanwhile |
-| `watches` | `control.md` — the inotify instance watches `packages.list` itself, and this filesystem reports a rename over a watched file on the replaced inode |
-| `account UID` | `contract.md` — run before and after a transfer of a few hundred kilobytes by a selected UID: the bytes land on (uid 0, uplink) and (the UID, `lo`). A larger transfer makes Android poll and clear these maps mid-measurement |
-| `dns` | `contract.md` — the class of each network's resolvers. Only a link-local or loopback resolver is out of reach now; a private one marks the networks on which a selected app's lookups used to be direct and should now return the engine's answers |
-| `switch` | `dataplane.md` — **changes state**: disables and enables through the module switch, listing Flux's rules, routes, anchor, link and engine at each step |
-| `hold` | `contract.md`, `engine.md` — **changes state**: kills the engine and follows the kernel's objects and what a selected flow is answered until the next generation is up. Nothing of Flux's may move, and the flow must not leave |
-| `orphan` | `dataplane.md` — **changes state**: kills the reactor and shows what it leaves in force until its supervisor has started another: the floor, and no route for a selected flow |
+| `idle [SECONDS]` | [`../../docs/spec/dataplane.md`](../../docs/spec/dataplane.md) —— 空闲守护进程零轮询唤醒：统计观测窗口内反应堆的上下文切换次数、`rtnetlink` 事件数与新增日志行数，并列出同期 `/data/system` 下发生写入的系统文件 |
+| `watches` | [`../../docs/spec/control.md`](../../docs/spec/control.md) —— `inotify` 实例直接监控 `packages.list` 及目录原子重命名替换事件 |
+| `account UID` | [`../../docs/spec/contract.md`](../../docs/spec/contract.md) —— 在被选 UID 传输数百 KiB 流量前后采样对比，核验流量字节在 Android 内核计费 map 中记入 `(uid 0, uplink)` 与 `(UID, lo)`（单次流量过大可能触发系统后台轮询清零统计表，宜控制在数百 KiB） |
+| `dns` | [`../../docs/spec/contract.md`](../../docs/spec/contract.md) —— 枚举各活跃网络的 DNS 解析器地址类别：仅链路本地（`fe80::/10`）或回环解析器位于策略捕获之外，私网 IPv4/IPv6 解析器均经表 `20261` 送入引擎 |
+| `switch` | [`../../docs/spec/dataplane.md`](../../docs/spec/dataplane.md) —— **改动运行态**：通过管理器 `disable` 开关执行禁用与重新启用，在每一步枚举内核中的 Flux 规则、路由、`flux0` 锚、BPF 链接与引擎进程 |
+| `hold` | [`../../docs/spec/contract.md`](../../docs/spec/contract.md)、[`../../docs/spec/engine.md`](../../docs/spec/engine.md) —— **改动运行态**：强杀引擎子进程并持续观测直至下一代次就绪期间的内核对象与被选流返回结果——内核规则与地板保持在位，被选流量不会直连漏出 |
+| `orphan` | [`../../docs/spec/dataplane.md`](../../docs/spec/dataplane.md) —— **改动运行态**：强杀反应堆进程，观测监督进程拉起新实例前内核保留的孤儿保护态（持闭地板仍在位，被选应用无路由而不漏直连） |
 
 ```bash
 adb push tools/device/device-measure.sh /data/local/tmp/flux-suites/
@@ -89,11 +63,9 @@ adb push tools/device/device-measure.sh /data/local/tmp/flux-suites/
 adb shell su -c 'sh /data/local/tmp/flux-suites/device-measure.sh idle 300'
 ```
 
-## `observe.sh`
+## `observe.sh`（只读设备画像）
 
-Strictly read-only. Writes nothing, loads nothing, attaches nothing: every
-command either reads a file or asks the kernel to describe existing state. Safe
-to run on a daily driver.
+严格只读：不写任何文件、不加载任何 BPF 程序、不挂载任何钩子，所有命令仅读取系统只读信息或请求内核枚举现状，可安全在主力日常手机上随时执行。
 
 ```bash
 adb push tools/device/observe.sh scratch/device/fluxd /data/local/tmp/
@@ -103,57 +75,38 @@ adb push tools/device/observe.sh scratch/device/fluxd /data/local/tmp/
 adb shell 'su -c "FLUX_REDACTOR=/data/local/tmp/fluxd sh /data/local/tmp/observe.sh"' > result.txt
 ```
 
-Every section names the design claim it exists to check. Keep that mapping
-current — a probe whose findings cannot be traced to a claim is just noise.
+输出按 11 个分节逐一对齐设计规范中的前置假设（无法映射到具体规范假设的采集项不应塞入探针）：
 
-| Section | Checks |
+| 分节 | 核验内容 |
 |---|---|
-| 1 | `contract.md` — the kernel options the data plane needs, and the TUN clone device |
-| 2 | `dataplane.md` — the rule priorities below netd's are free; priorities 8990..8996 and tables 20260/20261 are unused or Flux's |
-| 3 | `contract.md` — which fwmark bits Android uses (Flux uses none) |
-| 4 | `contract.md` — netfilter rules on the loopback hop a captured flow takes |
-| 5 | `dataplane.md` — what an uplink can be on this device, and what the kernel answers uid 0 |
-| 6 | `contract.md` — BPF already on the path: netns links, cgroup programs, netd's loopback maps |
-| 7 | `dataplane.md` — sysctls a reader will ask about. Flux writes one, on its own anchor |
-| 8 | `contract.md` — DNS posture |
-| 9 | `control.md` — `packages.list` shape |
-| 10 | `contract.md`, `dataplane.md` — other proxies, a system VPN, a foreign `flux0` |
-| 11 | memlock and descriptor limits |
+| `1` | [`../../docs/spec/contract.md`](../../docs/spec/contract.md) —— 数据面所需的内核编译选项与 TUN 克隆设备节点 |
+| `2` | [`../../docs/spec/dataplane.md`](../../docs/spec/dataplane.md) —— `netd` 之前的策略路由优先级空闲情况；优先级 `8990..=8996` 与表 `20260`/`20261` 是否未被外部占用（或仅归属 Flux） |
+| `3` | [`../../docs/spec/contract.md`](../../docs/spec/contract.md) —— Android 系统使用的 `fwmark` 位域结构（Flux 自身零 `fwmark` 占用） |
+| `4` | [`../../docs/spec/contract.md`](../../docs/spec/contract.md) —— 被捕获流经回环跳点（`lo`）上的系统 `netfilter` 规则 |
+| `5` | [`../../docs/spec/dataplane.md`](../../docs/spec/dataplane.md) —— 当前设备可能出现的上行接口形态及内核对 `uid 0` 的路由回答 |
+| `6` | [`../../docs/spec/contract.md`](../../docs/spec/contract.md) —— 路径上已有的系统 BPF 对象：`netns` 链接、cgroup BPF 程序及 `netd` 的回环权限 map |
+| `7` | [`../../docs/spec/dataplane.md`](../../docs/spec/dataplane.md) —— 相关网络 `sysctl` 现状（Flux 仅在自有 `flux0` 锚上写一项 `addr_gen_mode`） |
+| `8` | [`../../docs/spec/contract.md`](../../docs/spec/contract.md) —— 系统私人 DNS 与解析器姿态 |
+| `9` | [`../../docs/spec/control.md`](../../docs/spec/control.md) —— `/data/system/packages.list` 与多用户目录形态 |
+| `10` | [`../../docs/spec/contract.md`](../../docs/spec/contract.md)、[`../../docs/spec/dataplane.md`](../../docs/spec/dataplane.md) —— 其他透明代理模块、系统 `VpnService` 或外部同名 `flux0` 占用检查 |
+| `11` | `RLIMIT_MEMLOCK` 与文件描述符上限 |
 
-### Redaction
+### 默认脱敏与入库红线
 
-Output is redacted by default, by the same code `fluxd bugreport` uses: host
-portions of addresses, MAC addresses and NFLOG cookies are masked, because the
-analytical value is in whether an address exists and what scope it has, never
-in its value. The script refuses to print in default mode when that redactor
-is missing.
+`observe.sh` 默认复用与 `fluxd bugreport` 同源的脱敏器对输出进行过滤：IP 地址主机位、MAC 地址与 NFLOG cookie 均被掩码脱敏（架构分析只需知道地址是否存在及其作用域，无需暴露具体地址值）。默认模式下若未提供 `FLUX_REDACTOR`，脚本直接拒绝输出。
 
-`FLUX_PROBE_RAW=1` disables redaction. **Never commit unredacted output** — the
-previous repository shipped a device serial number into git history, and that
-mistake is why the filter exists. Always audit a result before storing it.
+设置 `FLUX_PROBE_RAW=1` 会关闭脱敏。**禁止向 Git 提交任何未经脱敏的原始采集输出**——早期历史仓库曾发生设备序列号随探针文本入库的事故，脱敏强制门禁正是为此而设；任何实测快照在写入 `results/` 前均必须人工通读复核。
 
-## Traps the tooling was bitten by
+## 工具曾踩过的测量陷阱
 
-Worth knowing before writing the next probe:
+编写或解读真机探针时应注意以下五项实测陷阱：
 
-1. **A route query without a protocol is not a neutral question.**
-   `inet_rtm_getroute` substitutes UDP, so the answer is Flux's own UDP rule.
-   The neutral question names ICMP, which Flux never claims.
-2. **Bionic's `connect()` is not a route lookup.** It asks netd to mark the
-   socket first, which costs a hundred times more than the lookup being
-   measured. Benchmark with the raw syscall.
-3. **`bpftool` prints BTF-typed maps as JSON with the struct's field names**,
-   not as hex. A hex parser silently produces nothing.
-4. **`loaded_at` is not the attach time.** On Android everything the bpfloader
-   pins was loaded seconds after boot; attachment happens later and
-   separately. Do not infer occupancy from load time.
-5. **A device counter counts what it counts.** The steering counters count
-   socket lookups, and netd's loopback check performs one more per new flow
-   (`docs/spec/contract.md`): five flows are not five lookups.
+1. **未指定传输层协议的 `ip route get` 不是中立查询。** Linux 内核 `inet_rtm_getroute` 在未显式指定协议时默认代入 UDP，从而直接命中 Flux 自己的 UDP 捕获规则。若要提出与 Flux 无关的中立路由查询，必须显式指定 Flux 从不接管的 `proto icmp`。
+2. **Bionic 的 `connect()` 耗时不等于内核路由查找耗时。** Android Bionic `connect()` 会先经本地套接字请求 `netd` 为 socket 打 `fwmark`，该跨进程 RPC 开销比内核 FIB 规则查找高出两个数量级；微基准测量路由查找代价时必须直接调用原始系统调用。
+3. **`bpftool` 对携带 BTF 类型信息的 map 默认按结构体字段名输出 JSON，而非十六进制字节流。** 只按十六进制解析的脚本在 BTF map 上会静默读出空结果。
+4. **`bpftool` 显示的 `loaded_at` 不是挂载生效时间。** Android 开机数秒内 `bpfloader` 就会把所有系统 BPF 程序加载并 pin 入 `/sys/fs/bpf`，而实际挂载（attach）发生在后续独立阶段；切勿凭 `loaded_at` 推断某个钩子早已挂载在路径上。
+5. **计数器只统计它所在钩子的触发次数。** Flux 的 `sk_lookup` 计数器统计的是内核套接字查找次数，而 Android `netd` 的回环权限检查在每条新流建立时还会额外触发一次查找（见 [`../../docs/spec/contract.md`](../../docs/spec/contract.md)）——因此 5 条新连接在计数器上并不等于 5 次查找。
 
-## Results
+## 实测快照归档（`results/`）
 
-`results/` holds redacted, analysed snapshots, one file per device and
-question (currently `2026-12-16-sm-s9180-b1plus-c17.txt`). Earlier pre-`2026-12-16`
-snapshots were removed from the tree and remain in git history; findings that
-changed the design are distilled in `docs/decisions.md`.
+`results/` 保存经过脱敏与人工核对的真机基线实测记录，当前保留 [`results/2026-12-16-sm-s9180-b1plus-c17.txt`](results/2026-12-16-sm-s9180-b1plus-c17.txt)。`2026-12-16` 之前的旧阶段快照已从工作树移除并保留在 Git 历史中；所有影响架构取舍的真机结论均已提炼沉淀至 [`../../docs/decisions.md`](../../docs/decisions.md)。

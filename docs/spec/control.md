@@ -1,228 +1,260 @@
-# Control Plane and Configuration
+# Flux-rs 控制面与配置规范
 
-> **Normative specification.** The key words `MUST`, `MUST NOT`, `REQUIRED`, `SHOULD`, and `MAY` in this document are to be interpreted as described in RFC 2119. If the implementation disagrees with this document, the implementation is wrong. Sibling specifications: [contract.md](contract.md), [dataplane.md](dataplane.md), [engine.md](engine.md), [interaction.md](interaction.md), and [failures.md](failures.md).
+> **规范性合同** · 状态：**已实现** · 本文使用 **必须 / 禁止 / 应 / 不应 / 可**（对应 RFC 2119 / BCP 14 `MUST / MUST NOT / SHOULD / SHOULD NOT / MAY`）与 **已实现 / 已验证 / 拟 / 待验证**；平台事实按 **Verified / Measured / Inferred** 标注。
+> 配套规范：[`contract.md`](contract.md) · [`dataplane.md`](dataplane.md) · [`engine.md`](engine.md) · **control.md** · [`interaction.md`](interaction.md) · [`failures.md`](failures.md) · 代码与本文冲突时以本文为准。
 
-## Lifecycle State Machine
+## 生命周期状态机
 
-The external wire contract exposes exactly three top-level states (`Disabled`, `Inactive`, `Active`) and three `traffic` values (`proxied`, `held`, `direct`). A rejected hot-reload candidate MUST NOT introduce a fourth state; `fluxd` stays `Active` on the committed generation and attaches `last_error`.
+对外线协议仅暴露三个顶层状态（`Disabled`、`Inactive`、`Active`）与三个 `traffic` 取值（`proxied`、`held`、`direct`）。被拒绝的热重载候选禁止引入第四种状态：`fluxd` 保持 `Active` 与已提交代际，并附加 `last_error`。
 
-Internally, the reactor separates desired mode, lifecycle phase, engine supervision, and shutdown drain:
+内部反应器将期望模式、生命周期阶段、引擎监督与停机排空分离为四个代数状态：
 
-- **`DesiredMode`** (strict precedence `Shutdown > Disabled > SsidPaused > Run`): `Shutdown`, `Disabled`, `SsidPaused`, `Run`. `withdraws_policy()` is `true` if and only if the mode is `Shutdown`, `Disabled`, or `SsidPaused`.
-- **`EngineState`** (7 variants): `Idle`, `Running`, `Checking` (retaining optional `active`, `active_lost`, and `active_term_sent_at` so concurrent `SIGTERM` cancellation keeps total stop wait within `5 s`), `AwaitingArm`, `Stopping`, `Starting`, `AwaitingRegister`.
-- **`ShutdownPhase`** (`Running` | `Draining { deadline }`): initialized with `SHUTDOWN_DRAIN_BUDGET = 6 s`. Calling `begin()` while already `Draining` MUST NOT extend the active deadline. Shutdown completes with exit `0` only when the engine is idle, no withdrawal is pending, and pending control replies have flushed. If the deadline expires with incomplete teardown or drain, the reactor MUST exit `SHUTDOWN_INCOMPLETE_EXIT_CODE = 4`.
+- **`DesiredMode`**（严格优先级 `Shutdown > Disabled > SsidPaused > Run`）：`Shutdown`、`Disabled`、`SsidPaused`、`Run`。`withdraws_policy()` 当且仅当处于 `Shutdown`、`Disabled` 或 `SsidPaused` 时为 `true`。
+- **`EngineState`**（7 变体）：`Idle`、`Running`、`Checking`（保留可选的 `active`、`active_lost` 与 `active_term_sent_at`，使并发 `SIGTERM` 取消时总停止等待保持在 `5 s` 内）、`AwaitingArm`、`Stopping`、`Starting`、`AwaitingRegister`。
+- **`ShutdownPhase`**（`Running` | `Draining { deadline }`）：初始预算为 `SHUTDOWN_DRAIN_BUDGET = 6 s`。处于 `Draining` 时再次调用 `begin()` 禁止延长截止时间。仅当引擎空闲、无待完成撤防且挂起控制响应均已刷出时，以 `0` 退出；截止时间届满仍未完成时，反应器必须以 `SHUTDOWN_INCOMPLETE_EXIT_CODE = 4` 退出。
 
-Internal `Phase` (7 variants) projects onto the external wire contract as follows:
+内部 `Phase`（7 变体）向对外线协议的投影如下：
 
-| Internal `Phase` | Wire `state` | `DisplayKind` | `engine.running` | Policy May Be In Force |
+| 内部 `Phase` | 线协议 `state` | `DisplayKind` | `engine.running` | 策略是否允许生效 |
 | --- | --- | --- | --- | --- |
-| `Disabled` | `Disabled` | `Disabled` | `false` | No |
-| `Shutdown` | `Inactive` | `Stopped` | `false` | No |
-| `Stopping` | `Inactive` | `Stopping` | `false` | Only while withdrawal is pending |
-| `Paused` | `Inactive` | `Paused` | `false` | No |
-| `Inactive` | `Inactive` | `Starting` / `Failed` | `false` | Yes |
-| `Activating` | `Inactive` | `Starting` / `Failed` | `false` | Yes |
-| `Active` | `Active` | `Running` | `true` | Yes |
+| `Disabled` | `Disabled` | `Disabled` | `false` | 否 |
+| `Shutdown` | `Inactive` | `Stopped` | `false` | 否 |
+| `Stopping` | `Inactive` | `Stopping` | `false` | 仅在撤防未完成期间 |
+| `Paused` | `Inactive` | `Paused` | `false` | 否 |
+| `Inactive` | `Inactive` | `Starting` / `Failed` | `false` | 是 |
+| `Activating` | `Inactive` | `Starting` / `Failed` | `false` | 是 |
+| `Active` | `Active` | `Running` | `true` | 是 |
 
-In `Active`, `traffic` is `proxied`; in `Disabled`, `Shutdown`, and `Paused`, `traffic` is `direct`; in `Inactive`, `Activating`, and `Stopping`, `traffic` is `held` while kernel policy is in force and `direct` otherwise.
+`traffic` 投影规则：`Active` 为 `proxied`；`Disabled`、`Shutdown` 与 `Paused` 为 `direct`；`Inactive`、`Activating` 与 `Stopping` 在内核策略生效期间为 `held`，否则为 `direct`。
 
-On a cold start where `!ever_armed && !has_child`, an absent `config/sing-box.json` (`engine_config_missing`) places the reactor in `unconfigured_idle`: top-level `Inactive`, `traffic = direct`, `last_error = null`, no kernel policy, and `cancel_backoff()`. Once `ever_armed` is `true` or an engine child exists, absence or deletion of `sing-box.json` MUST fail closed, retaining committed policy and generation and recording `engine_config_missing`.
+**`unconfigured_idle`（冷启动未配置空闲）：**
 
-Three lifecycle invariants MUST hold at all times:
+- 当 `!ever_armed && !has_child` 且 `config/sing-box.json` 缺失（`engine_config_missing`）时，反应器进入 `unconfigured_idle`：顶层 `Inactive`、`traffic = direct`、`last_error = null`、零内核策略，并调用 `cancel_backoff()`。
+- 一旦 `ever_armed` 为 `true` 或存在引擎子进程，`sing-box.json` 缺失或被删除必须 fail-closed：保留已提交策略与代际，并记录 `engine_config_missing`。
 
-1. **Exclusive withdrawal:** Only `disable` (present or unreadable), `stop`/`SIGTERM`/`SIGINT`, and `[ssid]` pause MAY withdraw kernel policy. Only confirmed clean teardown resets `ever_armed` to `false`.
-2. **Policy-in-force scope:** Kernel policy MAY be in force only during `Inactive`, `Activating`, `Active`, and `Stopping` (while withdrawal is still pending).
-3. **Network neutrality:** Network change events reconcile policy and uplinks; they are not lifecycle events and MUST NOT withdraw policy or alter `DesiredMode::Run`.
+以下三条生命周期不变式必须在任意时刻成立：
 
-| Event | Effect |
+1. **独占撤防：** 仅有 `disable`（存在或不可读）、`stop`/`SIGTERM`/`SIGINT` 与 `[ssid]` 暂停可撤防内核策略；仅在确认干净卸载后才将 `ever_armed` 重置为 `false`。
+2. **策略生效范围：** 内核策略仅可在 `Inactive`、`Activating`、`Active` 以及 `Stopping`（撤防待完成期间）生效。
+3. **网络中性：** 网络变化事件仅触发策略与上行对账，不属于生命周期事件，禁止撤防策略或改变 `DesiredMode::Run`。
+
+| 事件 | 效果 |
 | --- | --- |
-| `disable` appears or becomes unreadable | `DesiredMode::Disabled`; enter `Stopping`, withdraw policy, stop engine, close `nl80211`, finish in `Disabled`. |
-| `disable` removed | Re-read authority files and converge toward `Run` (or `SsidPaused` if `[ssid]` matches). |
-| `stop` / `SIGTERM` / `SIGINT` | Enter `ShutdownPhase::Draining` (`6 s`, non-extending); withdraw policy, stop engine, cancel backoff, exit `0` or `4`. |
-| `[ssid]` pause verdict | `DesiredMode::SsidPaused`; withdraw policy, stop engine, enter `Paused` (wire `Inactive` / `direct`). |
-| Valid candidate edit while `Active` | Run `sing-box check`; keep committed policy/generation until commit; switch atomically (see [engine.md](engine.md)). |
-| Invalid candidate edit while `Active` | Keep committed policy/generation; attach error; remain `Active`. |
-| Engine child exits unexpectedly | Policy stays in force (`held`); restart on crash backoff (`1/2/4/8/30 s`). |
+| `disable` 出现或不可读 | `DesiredMode::Disabled`；进入 `Stopping`，撤防策略、停引擎、关闭 `nl80211`，收敛至 `Disabled` |
+| `disable` 移除 | 重读权威文件并收敛至 `Run`（若 `[ssid]` 命中则为 `SsidPaused`） |
+| `stop` / `SIGTERM` / `SIGINT` | 进入 `ShutdownPhase::Draining`（`6 s`，不可延长）；撤防、停引擎、取消退避，退出 `0` 或 `4` |
+| `[ssid]` 暂停裁决 | `DesiredMode::SsidPaused`；撤防策略、停引擎，进入 `Paused`（线协议 `Inactive` / `direct`） |
+| `Active` 期间有效候选编辑 | 执行 `sing-box check`；提交前保持既有策略与代际；原子切换（见 [`engine.md`](engine.md)） |
+| `Active` 期间无效候选编辑 | 保留既有策略与代际；附加错误；保持 `Active` |
+| 引擎子进程意外退出 | 策略保持生效（`held`）；按崩溃退避（`1/2/4/8/30 s`）重启 |
 
-## State Ownership and Two Transaction Domains
+## 状态归属与双事务域
 
-Each piece of state has a single authoritative writer:
+每份状态仅有一个权威写入者：
 
-| State | Single Writer |
+| 状态 | 唯一写入者 |
 | --- | --- |
-| `/data/adb/modules/flux-rs/disable` | Root manager toggle, `fluxd enable`, `fluxd disable`. |
-| `config/flux.toml`, `config/*.txt`, `config/sing-box.json` | User (read-only to `fluxd`). |
-| Kernel FIB rules, routes, BPF anchor, `SOCKMAP` | `fluxd` dataplane module (tagged `RTPROT_FLUX = 202`). |
-| Engine child lifecycle (`EngineState`) | `EngineSupervisor`. |
-| `nl80211` transport and pause verdict | `SsidMonitor`. |
-| `DesiredMode`, `Phase`, `ShutdownPhase`, timers, `unconfigured_idle` | `Reactor`. |
-| `module.prop` `description` | `fluxd` (output-only, atomic rename, deduplicated). |
+| `/data/adb/modules/flux-rs/disable` | Root 管理器开关、`fluxd enable`、`fluxd disable` |
+| `config/flux.toml`、`config/*.txt`、`config/sing-box.json` | 用户（对 `fluxd` 只读） |
+| 内核 FIB 规则、路由、BPF 锚点、`SOCKMAP` | `fluxd` 数据面模块（标记 `RTPROT_FLUX = 202`） |
+| 引擎子进程生命周期（`EngineState`） | `EngineSupervisor` |
+| `nl80211` 传输与暂停裁决 | `SsidMonitor` |
+| `DesiredMode`、`Phase`、`ShutdownPhase`、定时器、`unconfigured_idle` | `Reactor` |
+| `module.prop` 的 `description` | `fluxd`（仅输出，原子重命名，去重） |
 
-Policy (`flux.toml` + `@file` lists + `packages.list`) and engine (`sing-box.json` + injected effective JSON) form two independent transaction domains with no distributed transaction between them. A `PolicyEpoch` update touches neither the BPF anchor nor the engine generation. (As the sole cold-start coupling, `fakeip_bypass_overlap` with no committed engine suppresses the candidate policy; see [engine.md](engine.md).)
+策略（`flux.toml` + `@file` 列表 + `packages.list`）与引擎（`sing-box.json` + 注入后的生效 JSON）构成两个独立事务域，二者之间无分布式事务。`PolicyEpoch` 更新既不触碰 BPF 锚点也不触碰引擎代际（唯一的冷启动耦合是：无已提交引擎时 `fakeip_bypass_overlap` 会抑制候选策略，见 [`engine.md`](engine.md)）。
 
-Every kernel `PolicyEpoch` transition MUST execute in `SHRINK -> CHANGE -> GROW` order (detailed rule priorities live in [dataplane.md](dataplane.md)):
+每次内核 `PolicyEpoch` 切换必须按 `SHRINK -> CHANGE -> GROW` 顺序执行（详细规则优先级见 [`dataplane.md`](dataplane.md)）：
 
-1. **`SHRINK` rules** (teardown order: `8990 -> 8992..8995 -> 8991 -> 8996`).
-2. **`CHANGE` tables:** inserts longest-prefix first (`throw`, `local`, `floor`); deletes shortest-prefix first (`floor`, `local`, `throw`).
-3. **`GROW` rules:** `8996` (`nop`) `-> 8991` (`goto 8996`) `-> 8992..8995 -> 8990` (`uidrange goto 8992`), then delete stale `RTPROT_FLUX = 202` rules.
+1. **`SHRINK` 规则**（卸载顺序：`8990 -> 8992..8995 -> 8991 -> 8996`）。
+2. **`CHANGE` 路由表：** 插入按最长前缀优先（`throw`、`local`、`floor`）；删除按最短前缀优先（`floor`、`local`、`throw`）。
+3. **`GROW` 规则：** `8996`（`nop`）`-> 8991`（`goto 8996`）`-> 8992..8995 -> 8990`（`uidrange goto 8992`），随后删除陈旧的 `RTPROT_FLUX = 202` 规则。
 
-No intermediate write may expose a selected flow to a third outcome outside the old or new epoch. A failed capture-route write MUST NOT abort the sequence so the underlying `floor` route and selecting rules still land.
+任何中间写入都禁止让选中流量落入旧代际与新代际之外的第三种结果。某条捕获路由写入失败时禁止中止序列，以确保底层的 `floor` 路由与选择规则仍能落盘。
 
-## Reactor Event Loop and Timers
+## 反应器事件循环与定时器
 
-The reactor runs on a single thread over one `epoll` instance using contiguous stable tokens (never raw fd numbers). It MUST NOT perform periodic polling, busy loops, BPF timers, heartbeats, or lockout after repeated failures, and MUST NOT block on `wait()` or unbounded netlink `recv()`.
+反应器在单线程内围绕单个 `epoll` 实例运行，使用连续稳定 token（禁止使用原始 fd 编号）。禁止执行周期轮询、忙等循环、BPF 定时器、心跳或连续失败 N 次后永久锁死；禁止阻塞在 `wait()` 或无界 netlink `recv()` 上。
 
-Monitored descriptors:
+监听的描述符：
 
-- **`rtnetlink`:** Subscribed to `RTNLGRP_LINK`, `IPV4_IFADDR`, `IPV6_IFADDR`, `IPV4_ROUTE`, `IPV6_ROUTE`, `IPV4_RULE`, and `IPV6_RULE` before the initial dump. Treated strictly as triggers (not values), NOT debounced; the entire queue is drained per wakeup, and self-generated echoes trigger an idempotent reconcile.
-- **`inotify`:** Watches the module directory and its parent, `config/` and its files, the `packages.list` inode directly (watching `/data/system` only while absent), `/data/user_de/`, and the `settings_global.xml` parent if present. `MOVE_SELF`, `DELETE_SELF`, and `IGNORED` rebuild watches; queue overflow rereads all watched inputs.
-- **`pidfd` and child pipes:** Exit notifications and non-blocking merged stdout/stderr pipes for the active engine, transitioning engine, and `sing-box check`.
-- **`signalfd`:** Receives `SIGTERM`, `SIGINT` (shutdown), and `SIGHUP` (reload).
-- **`control.sock`:** Listener and active peer connections.
-- **`nl80211`:** Generic netlink `mlme` socket, opened only while `[ssid]` is non-empty and Flux is enabled.
+- **`rtnetlink`：** 在初始转储前订阅 `RTNLGRP_LINK`、`IPV4_IFADDR`、`IPV6_IFADDR`、`IPV4_ROUTE`、`IPV6_ROUTE`、`IPV4_RULE` 与 `IPV6_RULE`。仅作触发器（不作值），不做防抖；每次唤醒排空整个队列；自身写入产生的回显触发幂等对账。
+- **`inotify`：** 监听模块目录及其父目录、`config/` 及其中文件、`packages.list` 的 inode（仅在文件缺失时监听 `/data/system`）、`/data/user_de/` 以及 `settings_global.xml` 父目录（若存在）。收到 `MOVE_SELF`、`DELETE_SELF`、`IGNORED` 时重建监听；队列溢出时重读全部监听输入。
+- **`pidfd` 与子进程管道：** 活动引擎、切换中引擎与 `sing-box check` 的退出通知及非阻塞合并 stdout/stderr 管道。
+- **`signalfd`：** 接收 `SIGTERM`、`SIGINT`（停机）与 `SIGHUP`（重载）。
+- **`control.sock`：** 监听套接字及活动对端连接。
+- **`nl80211`：** 通用 netlink `mlme` 套接字，仅在 `[ssid]` 非空且 Flux 启用时打开。
 
-All timers are one-shot `timerfd` descriptors:
+所有定时器均为一次性 `timerfd`：
 
-| Timer / Constant | Duration | Semantics |
+| 定时器 / 常量 | 时长 | 语义 |
 | --- | --- | --- |
-| `DEBOUNCE` | `1500 ms` | Trailing debounce for config, package-database, and Wi-Fi churn. |
-| `DEBOUNCE_MAX_WAIT` | `3 s` | Hard ceiling from `debounce_first_armed` (reset on drain) against sustained churn. |
-| `WITHDRAW_RETRY_DELAY` | `250 ms` | Dedicated `withdraw_timer`, isolated from `DEBOUNCE`; MUST NOT withdraw while in `DesiredMode::Run`. |
-| `SSID_RETRY_DELAY` | `5 s` | Delayed retry after transient `nl80211` read or dump failure. |
-| `BACKOFF_STEPS` | `1, 2, 4, 8, 30 s` | Crash-restart backoff for both engine and reactor; resets after `BACKOFF_RESET_AFTER = 60 s` uptime. |
-| `SHUTDOWN_DRAIN_BUDGET` | `6 s` | Non-extending drain ceiling for `ShutdownPhase::Draining`. |
+| `DEBOUNCE` | `1500 ms` | 配置、包数据库与 Wi-Fi 抖动的尾部防抖 |
+| `DEBOUNCE_MAX_WAIT` | `3 s` | 自 `debounce_first_armed` 起的硬上限（排空时重置），防止持续抖动饿死 |
+| `WITHDRAW_RETRY_DELAY` | `250 ms` | 独立 `withdraw_timer`，与 `DEBOUNCE` 隔离；在 `DesiredMode::Run` 下禁止撤防 |
+| `SSID_RETRY_DELAY` | `5 s` | 瞬时 `nl80211` 读取或转储失败后的延迟重试 |
+| `BACKOFF_STEPS` | `1, 2, 4, 8, 30 s` | 引擎与反应器的崩溃重启退避；连续运行 `BACKOFF_RESET_AFTER = 60 s` 后重置 |
+| `SHUTDOWN_DRAIN_BUDGET` | `6 s` | `ShutdownPhase::Draining` 的不可延长排空上限 |
 
-## Process Supervision
+## 进程监督
 
-`fluxd daemon` runs as two processes: a process-only supervisor and a supervised reactor (`FLUX_SUPERVISOR=<pid>`). The reactor closes inherited descriptors `>= 3` via `SYS_close_range(3, u32::MAX, 0)`, sets `prctl(PR_SET_NAME, "fluxd")`, and MUST NOT set `PR_SET_PDEATHSIG` so a working reactor survives supervisor death.
+`fluxd daemon` 以双进程运行：仅负责进程监督的 supervisor 与受监督的 reactor（环境变量 `FLUX_SUPERVISOR=<pid>`）。reactor 启动时通过 `SYS_close_range(3, u32::MAX, 0)` 关闭继承的高位描述符，调用 `prctl(PR_SET_NAME, "fluxd")`，且禁止设置 `PR_SET_PDEATHSIG`，使正常工作的 reactor 在 supervisor 死亡后仍可存活。
 
-On startup, the supervisor MUST call `SYS_close_range(3, u32::MAX, 0)` to close inherited descriptors, prepare the state root, acquire `run/supervisor.lock` (`flock(LOCK_EX | LOCK_NB)`) for its entire lifetime (including backoff intervals), and truncate `run/service.log` if it is a regular root-owned file larger than `64 KiB` (opened with `O_NOFOLLOW`). On lock contention, it reads `run/daemon.lock` read-only for diagnostics and exits `3` (`LOCK_HELD_EXIT_CODE`).
+supervisor 启动时必须：
 
-The supervisor MUST NOT lock `daemon.lock` or open `control.sock`, netlink, BPF, or any configuration/state file. To survive in-place binary replacement during upgrades without `ENOENT`, it opens `/proc/self/exe` (`O_RDONLY | O_CLOEXEC`) at startup. Before executing the reactor in the forked child (using pre-built `argv` and `envp` with zero post-fork allocation), it resets supervised signal dispositions and mask, marks descriptors `>= 3` close-on-exec via `SYS_close_range(3, u32::MAX, CLOSE_RANGE_CLOEXEC)`, and calls `SYS_execveat(exe_fd, "", argv, envp, AT_EMPTY_PATH)`, falling back to `execve("/proc/self/exe", ...)` if LSM or seccomp rejects `execveat`.
+1. 调用 `SYS_close_range(3, u32::MAX, 0)` 关闭继承描述符并准备状态根目录。
+2. 以 `flock(LOCK_EX | LOCK_NB)` 获取并全程持有 `run/supervisor.lock`（含退避等待期间）。争锁失败时仅以只读方式读取 `run/daemon.lock` 记录 PID 并以 `3`（`LOCK_HELD_EXIT_CODE`）退出。
+3. 以 `O_NOFOLLOW` 检查 `run/service.log`：若为大于 `64 KiB` 的 root 属主常规文件，则截断。
+4. 以 `O_RDONLY | O_CLOEXEC` 打开 `/proc/self/exe` 固定自身可执行 inode，防止升级就地替换导致 `ENOENT`。
 
-The supervisor blocks in `sigwaitinfo`/`sigtimedwait` on `{SIGCHLD, SIGTERM, SIGINT, SIGHUP}` (no polling). It forwards `SIGHUP`, and forwards `SIGTERM`/`SIGINT` with `STOP_GRACE = 10 s` before escalating to `SIGKILL`.
+supervisor 禁止对 `daemon.lock` 加锁，禁止打开 `control.sock`、netlink、BPF 或任何配置与状态文件。
 
-| Reactor Outcome | Stopping? | Supervisor Action | Supervisor Exit |
+在 `fork` 出的子进程中（使用预先构造的 `argv`/`envp`，零堆分配）：重置受监督信号的处置与掩码，调用 `SYS_close_range(3, u32::MAX, CLOSE_RANGE_CLOEXEC)` 将 `>= 3` 的描述符标记为 close-on-exec，再调用 `SYS_execveat(exe_fd, "", argv, envp, AT_EMPTY_PATH)`；若 LSM 或 seccomp 拒绝 `execveat`，回退执行 `execve("/proc/self/exe", ...)`。
+
+supervisor 在 `sigwaitinfo` / `sigtimedwait` 上阻塞等待 `{SIGCHLD, SIGTERM, SIGINT, SIGHUP}`（无轮询）。转发 `SIGHUP`，并转发 `SIGTERM`/`SIGINT`（等待 `STOP_GRACE = 10 s` 后升级为 `SIGKILL`）。
+
+| Reactor 结果 | 是否正在停止 | Supervisor 动作 | Supervisor 退出码 |
 | --- | --- | --- | --- |
-| Exit `0` | Any | Do not restart | `0` |
-| Exit `3` (`LOCK_HELD_EXIT_CODE`) | Any | Do not restart | `3` |
-| Exit `4` (`SHUTDOWN_INCOMPLETE_EXIT_CODE`) | Any | Do not restart | `4` |
-| Any other exit or signal | No | Restart using `BACKOFF_STEPS` (`60 s` reset) | -- |
-| Any other exit `c` / signal | Yes | Do not restart | `c` / `1` |
-| Stop signal during backoff | -- | Cancel backoff, do not restart | `0` |
+| 退出 `0` | 任意 | 不重启 | `0` |
+| 退出 `3`（`LOCK_HELD_EXIT_CODE`） | 任意 | 不重启 | `3` |
+| 退出 `4`（`SHUTDOWN_INCOMPLETE_EXIT_CODE`） | 任意 | 不重启 | `4` |
+| 其他退出或信号 | 否 | 按 `BACKOFF_STEPS` 重启（`60 s` 重置） | -- |
+| 其他退出 `c` / 信号 | 是 | 不重启 | `c` / `1` |
+| 退避期间收到停止信号 | -- | 取消退避，不重启 | `0` |
 
-## Single Instance and Control Protocol
+## 单实例与控制协议
 
-Single-instance execution is enforced by non-blocking `flock(LOCK_EX | LOCK_NB)` on `run/supervisor.lock` (supervisor) and `run/daemon.lock` (reactor). A process that fails to acquire its lock MUST exit `3` without unlinking `control.sock` or modifying kernel objects; only the lock owner removes a stale socket.
+单实例通过非阻塞 `flock(LOCK_EX | LOCK_NB)` 分别锁定 `run/supervisor.lock`（supervisor）与 `run/daemon.lock`（reactor）。获取锁失败的进程必须以 `3` 退出，禁止 unlink `control.sock` 或修改任何内核对象；仅有持锁者可清理陈旧套接字。
 
-`fluxd stop` and `fluxd install` wait for both locks to clear (`INSTALL_POLL_INTERVAL = 250 ms`), signalling an unreachable supervisor via `pidfd_send_signal` only after verifying `/proc/<pid>/exe`.
+`fluxd stop` 与 `fluxd install` 等待两把锁全部释放（`INSTALL_POLL_INTERVAL = 250 ms`）；对不可达的 supervisor，仅在校验 `/proc/<pid>/exe` 后通过 `pidfd_send_signal` 发送信号。
 
-The control endpoint is `run/control.sock`: `AF_UNIX`, `SOCK_SEQPACKET`, mode `0600`. The reactor MUST reject any peer with `SO_PEERCRED.uid != 0`. Each message is one single-line JSON datagram of at most `64 KiB`. CLI calls enforce `CLI_REQUEST_TIMEOUT = 30 s`.
+控制端点为 `run/control.sock`：`AF_UNIX`、`SOCK_SEQPACKET`、权限 `0600`。反应器必须拒绝任何 `SO_PEERCRED.uid != 0` 的对端。每条消息为单行 JSON 数据报，最大 `64 KiB`。CLI 调用强制超时 `CLI_REQUEST_TIMEOUT = 30 s`。
 
-Exactly six idempotent wire operations exist: `status`, `check`, `enable`, `disable`, `reload`, and `stop`. There is no `toggle` operation and no `request_id` deduplication cache. CLI subcommands are `daemon`, `status`, `check`, `ui-url`, `open-ui`, `reload`, `stop`, `enable`, `disable`, `bugreport`, and `version` (full output and exit-code grammar live in [interaction.md](interaction.md)).
+线协议恰好提供六个幂等操作：`status`、`check`、`enable`、`disable`、`reload`、`stop`。不设 `toggle` 操作，也不设 `request_id` 去重缓存。CLI 子命令包括 `daemon`、`status`、`check`、`ui-url`、`open-ui`、`reload`、`stop`、`enable`、`disable`、`bugreport` 与 `version`（完整输出与退出码文法见 [`interaction.md`](interaction.md)）。
 
-## Authority Files, Permissions, and Persistent State
+## 权威文件、权限与持久状态
 
-The fixed state root resides in device-encrypted storage at `/data/adb/flux-rs` (never `/data/user/0/`).
+固定状态根目录位于设备加密存储（DE）`/data/adb/flux-rs`（禁止使用 `/data/user/0/`）：
 
-- `/data/adb/modules/flux-rs/disable`: three-state module switch (`present` = disabled, `absent` = enabled, `unreadable` = not enabled; contents are never read).
-- `config/flux.toml`: policy configuration (user-owned; seeded once on fresh install).
-- `config/sing-box.json`: engine configuration (user-owned; never seeded).
-- `config/*.txt`: sibling list files referenced via `@file`.
-- `cache/`: `sing-box.db` and remote rule-set caches.
-- `run/`: `daemon.lock`, `supervisor.lock`, `control.sock`, `fluxd.log`, `service.log`, and bugreport bundles.
-
-The state root and all subdirectories MUST be `root:root 0700`; configuration files and `control.sock` MUST be `0600`; effective engine JSON exists only in a sealed `memfd`. No persistent last-known-good configuration file is written. On cold start, `fluxd` sweeps only regular root-owned `run/sing-box.<u64>.json` leftovers. `module.prop` is output-only (updated via atomic rename, deduplicated, and idempotent).
-
-`/data/adb/modules/flux-rs/etc/update-subscription.sh` is an `OPTIONAL` standalone user-run reference script. `fluxd` MUST NOT execute, schedule, or manage it.
-
-## Policy Configuration Schema and Limits
-
-`config/flux.toml` contains strictly five flat tables:
-
-- `[apps]`: `mode` (`"whitelist"` | `"blacklist"`), `list` (package entries and `@file`).
-- `[cidr]`: `mode` (`"whitelist"` | `"blacklist"`), `list` (canonical CIDRs and `@file`).
-- `[ssid]`: `mode` (`"whitelist"` | `"blacklist"`), `list` (exact SSID strings and `@file`).
-- `[network]`: `wifi` (bool), `cellular` (bool). Omitting the table defaults both to `true`.
-- `[log]`: `level` (`"off"` | `"error"` | `"warn"` | `"info"` | `"debug"`, default `"info"`).
-
-Unknown keys, duplicate keys, and non-canonical CIDRs MUST reject the entire candidate. `@file` entries resolve strictly inside `config/` (no path traversal), read one entry per line with `#` comments, prohibit recursion, fail if the referenced file is missing, and never guess whether a literal entry is a path.
-
-Oversize inputs MUST be rejected whole and never truncated:
-
-| Resource | Limit |
+| 路径 | 角色与规则 |
 | --- | --- |
-| `flux.toml` and each `@file` | `256 KiB` |
+| `/data/adb/modules/flux-rs/disable` | 三态模块开关（存在 = 禁用，缺失 = 启用，不可读 = 非启用；从不读取内容） |
+| `config/flux.toml` | 策略配置（用户所有；仅首次安装时写入默认种子） |
+| `config/sing-box.json` | 引擎配置（用户所有；从不预置） |
+| `config/*.txt` | 供 `@file` 引用的同目录列表文件 |
+| `cache/` | `sing-box.db` 与远程 rule-set 缓存 |
+| `run/` | `daemon.lock`、`supervisor.lock`、`control.sock`、`fluxd.log`、`service.log` 与 bugreport 包 |
+
+权限与残留约束：
+
+- 状态根目录及所有子目录必须为 `root:root 0700`；配置文件与 `control.sock` 必须为 `0600`。
+- 生效引擎 JSON 仅存在于密封 `memfd`，不落盘任何持久化 last-known-good 配置文件。
+- 冷启动仅清扫 root 属主的常规文件 `run/sing-box.<u64>.json` 残留。
+- `module.prop` 仅作输出（原子重命名、去重、幂等）。
+- `/data/adb/modules/flux-rs/etc/update-subscription.sh` 为可选独立参考脚本，由用户手动运行；`fluxd` 禁止执行、调度或管理它。
+
+## 策略配置模式与硬限制
+
+`config/flux.toml` 严格包含五个扁平表：
+
+- `[apps]`：`mode`（`"whitelist"` | `"blacklist"`），`list`（包名条目与 `@file`）。
+- `[cidr]`：`mode`（`"whitelist"` | `"blacklist"`），`list`（规范 CIDR 与 `@file`）。
+- `[ssid]`：`mode`（`"whitelist"` | `"blacklist"`），`list`（精确 SSID 字符串与 `@file`）。
+- `[network]`：`wifi`（bool）、`cellular`（bool）；省略该表时默认均为 `true`。
+- `[log]`：`level`（`"off"` | `"error"` | `"warn"` | `"info"` | `"debug"`，默认 `"info"`）。
+
+未知键、重复键与非规范 CIDR 必须拒绝整个候选。`@file` 条目仅在 `config/` 内解析（禁止路径穿越），每行一条，支持 `#` 注释，禁止递归，文件缺失即报错，且禁止猜测字面量是值还是路径。
+
+超限输入必须整份拒绝，禁止截断：
+
+| 资源 | 上限 |
+| --- | --- |
+| `flux.toml` 及每个 `@file` | `256 KiB` |
 | `sing-box.json` | `8 MiB` |
 | `/data/system/packages.list` | `8 MiB` |
 | `/data/system/users/0/settings_global.xml` | `4 MiB` |
-| `cmd package` advisory VPN query output | `512 KiB` |
-| `control.sock` datagram | `64 KiB` |
-| Third-party `module.prop` in `bugreport` (`MAX_MODULE_PROP_BYTES`) | `16 KiB` |
-| UID ranges (`MAX_UID_RANGES`) | `1024` |
-| CIDR prefixes per address family | `65536` |
-| `run/fluxd.log` rotation threshold | `4 MiB` + 1 rotated file (`level = "off"` writes nothing) |
+| `cmd package` 建议性 VPN 查询输出 | `512 KiB` |
+| `control.sock` 数据报 | `64 KiB` |
+| `bugreport` 中的第三方 `module.prop`（`MAX_MODULE_PROP_BYTES`） | `16 KiB` |
+| UID 区间数（`MAX_UID_RANGES`） | `1024` |
+| 每个地址族的 CIDR 前缀数 | `65536` |
+| `run/fluxd.log` 轮转阈值 | `4 MiB` + 1 份轮转文件（`level = "off"` 不创建也不写入） |
 
-Reserved prefixes (MUST never be captured):
+保留前缀（禁止被捕获）：
 
-- **IPv4:** `0.0.0.0/8`, `127.0.0.0/8`, `169.254.0.0/16`, `198.51.100.1/32`, `224.0.0.0/4`, `255.255.255.255/32`.
-- **IPv6:** `::/128`, `::1/128`, `fe80::/10`, `ff00::/8`, `2001:db8:0:1::2/128`.
+- **IPv4：** `0.0.0.0/8`、`127.0.0.0/8`、`169.254.0.0/16`、`198.51.100.1/32`、`224.0.0.0/4`、`255.255.255.255/32`。
+- **IPv6：** `::/128`、`::1/128`、`fe80::/10`、`ff00::/8`、`2001:db8:0:1::2/128`。
 
-`PRIVATE_PREFIXES` (listed in the shipped default `flux.toml`, not reserved): `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `fc00::/7`.
+`PRIVATE_PREFIXES`（默认写入随包 `flux.toml`，不属于保留前缀）：`10.0.0.0/8`、`172.16.0.0/12`、`192.168.0.0/16`、`fc00::/7`。
 
-## Multi-User Package Resolution
+## 多用户包名解析
 
-`fluxd` resolves packages without Binder by reading `/data/system/packages.list` (`<= 8 MiB`), deriving `app_id = uid % 100000`.
+`fluxd` 不经 Binder，直接读取 `/data/system/packages.list`（`<= 8 MiB`），按 `app_id = uid % 100000` 提取应用 ID。
 
-Active Android users are discovered by scanning numeric directories under `/data/user_de/` and `/data/user/` (rejecting leading zeros, regular files, and dangling symlinks; user `0` is always included). For every `id != 0`, when `/data/system/users` exists, `fluxd` MUST verify that `/data/system/users/<id>.xml` is a regular file to exclude orphaned user directories.
+活跃 Android 用户发现规则：
 
-A bare `packageName` expands across all active users; `userId:packageName` targets only `userId`. Entries resolving to `app_id == 0` MUST be rejected. Each UID is `userId * 100000 + app_id`. Blacklist mode subtracts excluded UIDs from `[u * 100000 + 10000 ..= u * 100000 + 19999]`; UIDs outside that app range emit a warning.
+- 扫描 `/data/user_de/` 与 `/data/user/` 下的纯数字目录（拒绝前导零、常规文件与悬空符号链接；始终包含用户 `0`）。
+- 对所有 `id != 0`，当 `/data/system/users` 存在时，必须验证 `/data/system/users/<id>.xml` 为常规文件，以排除孤立用户目录。
 
-Missing-package handling is mode-asymmetric: `blacklist` warns `app_not_installed:<pkg>` and keeps going; `whitelist` warns while remaining matches stay active and fails with `selector_empty_after_resolve` only when a non-empty whitelist resolves to zero UIDs. Two packages sharing an `app_id` emit a warning.
+解析与展开规则：
 
-Advisory `cmd package` VPN detection runs only during `fluxd check` (`VPN_QUERY_POLL_INTERVAL = 20 ms`, output capped at `512 KiB`). Advisory Private DNS inspection reads `/data/system/users/0/settings_global.xml` (`<= 4 MiB`).
+- 裸 `packageName` 展开至全部活跃用户；`userId:packageName` 仅作用于该 `userId`。
+- 解析出 `app_id == 0` 的条目必须拒绝；UID 按 `userId * 100000 + app_id` 计算。
+- `blacklist` 模式从 `[u * 100000 + 10000 ..= u * 100000 + 19999]` 中扣减排除 UID；超出该应用区间的 UID 发出警告。
+- 缺失包容忍按模式不对称：`blacklist` 发出 `app_not_installed:<pkg>` 警告并继续；`whitelist` 在仍有命中时发出警告并继续，仅当非空白名单解析为零个 UID 时以 `selector_empty_after_resolve` 失败。
+- 两个包共享同一 `app_id` 时发出警告。
 
-## Startup Timing and Bootstrap Gate
+建议性 `cmd package` VPN 检测仅在 `fluxd check` 中运行（`VPN_QUERY_POLL_INTERVAL = 20 ms`，输出上限 `512 KiB`）。建议性 Private DNS 检查读取 `/data/system/users/0/settings_global.xml`（`<= 4 MiB`）。
 
-`fluxd` MUST NOT wait on `sys.boot_completed` and MUST NOT make lifecycle decisions from wall-clock time (only monotonic `generation` and monotonic `Instant` are used).
+## 启动时序与引导门禁
 
-While `!ever_armed`, cold start MUST pass all bootstrap checks before writing any kernel policy rule:
+`fluxd` 禁止等待 `sys.boot_completed`，且禁止基于墙钟时间做生命周期决策（仅使用单调 `generation` 与单调 `Instant`）。
 
-1. Network namespace and live kernel/SELinux capabilities succeed.
-2. `bin/sing-box` ELF `PT_LOAD` alignment supports `sysconf(_SC_PAGESIZE)` (otherwise fail with `unsupported_page_size:<ps>`).
-3. `config/flux.toml` and `/data/system/packages.list` parse and validate.
-4. `config/sing-box.json` is present and valid (no FakeIP overlap).
+在 `!ever_armed` 的冷启动阶段，写入任何内核策略规则前必须全部通过以下引导检查：
 
-If any prerequisite fails before arming, traffic stays `direct` (`last_error = null` when `sing-box.json` is absent; explicit error otherwise). Once armed, kernel policy is installed before starting `sing-box` and remains fail-closed across runtime failures until `DesiredMode::withdraws_policy()` confirms teardown. Missing uplinks or a delayed `packages.list` at boot leave the daemon waiting cleanly on `rtnetlink` and `inotify`.
+1. 网络命名空间及实时内核 / SELinux 能力校验成功。
+2. `bin/sing-box` 的 ELF `PT_LOAD` 对齐支持 `sysconf(_SC_PAGESIZE)`（否则以 `unsupported_page_size:<ps>` 失败）。
+3. `config/flux.toml` 与 `/data/system/packages.list` 解析并校验通过。
+4. `config/sing-box.json` 存在且有效（无 FakeIP 重叠）。
 
-## Webroot Status Card and Launcher
+布防前任一前提失败时，流量保持 `direct`（`sing-box.json` 缺失时 `last_error = null`，其余情况报告明确错误）。一旦布防成功，内核策略先于 `sing-box` 启动安装，并在运行期故障中保持 fail-closed，直至 `DesiredMode::withdraws_policy()` 确认完成撤防。开机时缺少上行或 `packages.list` 延迟创建，守护进程均在 `rtnetlink` 与 `inotify` 上静默等待。
 
-`webroot/index.html` is the sole file under `module/webroot/` (zero external assets). It MUST NOT navigate the privileged manager WebView away from `https://mui.kernelsu.org` (preventing cleartext refusal and root-bridge exposure), and MUST NOT expose the controller URL or `experimental.clash_api.secret` to JavaScript, `status --json`, or `bugreport`.
+## Webroot 状态卡片与启动器
 
-Using `window.ksu.exec`, the page executes `fluxd status --json` to render a read-only status card with a `Refresh` button and zero write controls. When `status.engine.state` is `"running"`, it reveals `Open Clash UI`, which runs `fluxd open-ui`.
+`webroot/index.html` 是 `module/webroot/` 下唯一文件（零外部资源）。禁止将管理器特权 WebView 从 `https://mui.kernelsu.org` 导航至其他源（避免明文拒绝与 root 桥接暴露，Verified），也禁止将控制器 URL 或 `experimental.clash_api.secret` 暴露给 JavaScript、`status --json` 或 `bugreport`。
 
-`fluxd open-ui` resolves the configured controller URL inside Rust and runs `/system/bin/am start --user current -a android.intent.action.VIEW -d <url>`, capturing and suppressing output and checking stdout and stderr for `Error:` without echoing the URL. `fluxd ui-url` prints the URL only when invoked directly from a terminal.
+页面通过 `window.ksu.exec` 调用 `fluxd status --json` 渲染只读状态卡片并提供 `Refresh` 按钮（零写入控件）。当 `status.engine.state` 为 `"running"` 时，显示 `Open Clash UI` 按钮，点击执行 `fluxd open-ui`。
 
-| `fluxd open-ui` Exit Code | Meaning |
+`fluxd open-ui` 在 Rust 内部解析控制器 URL 并执行 `/system/bin/am start --user current -a android.intent.action.VIEW -d <url>`，捕获并抑制输出，同时检查 stdout 与 stderr 是否包含 `Error:` 且不回显 URL。`fluxd ui-url` 仅在终端直接调用时打印 URL。
+
+| `fluxd open-ui` 退出码 | 含义 |
 | --- | --- |
-| `0` | Android intent launched with no `Error:` in stdout or stderr. |
-| `1` | Activity manager launch failed or reported `Error:`. |
-| `3` | `experimental.clash_api` is not configured. |
-| `4` | `external_controller` address is invalid. |
-| `5` | No panel is served at `/ui/`. |
+| `0` | Android intent 启动成功，stdout/stderr 无 `Error:` |
+| `1` | Activity Manager 启动失败或报告 `Error:` |
+| `3` | 未配置 `experimental.clash_api` |
+| `4` | `external_controller` 地址无效 |
+| `5` | `/ui/` 未提供面板服务 |
 
-## Conditional SSID Activation
+## 条件 SSID 激活
 
-`[ssid]` performs exact UTF-8 byte-for-byte comparison with no wildcards and no case folding. Only `NL80211_IFTYPE_STATION` interfaces are inspected. When the primary Wi-Fi uplink's `ifindex` (`primary_wifi_ifindex`) is present among associated stations, only that interface's SSID is evaluated; otherwise all associated stations are evaluated.
+`[ssid]` 执行精确 UTF-8 逐字节比对，不支持通配符与大小写折叠。仅检查 `NL80211_IFTYPE_STATION` 接口：当主 Wi-Fi 上行的 `ifindex`（`primary_wifi_ifindex`）出现在已关联 station 中时，仅评估该接口的 SSID；否则评估全部已关联 station。
 
-- `blacklist` pauses if any evaluated station SSID matches a list entry.
-- `whitelist` pauses if at least one station is connected and no evaluated SSID matches a list entry.
-- When no Wi-Fi station is connected, `[ssid]` MUST NOT pause activation.
+- `blacklist`：任一被评估 station SSID 命中列表则暂停。
+- `whitelist`：至少连接一个 station 且无任一命中列表则暂停。
+- 未连接任何 Wi-Fi station 时，禁止暂停激活。
 
-Inspection uses `NETLINK_GENERIC` `nl80211` (`GENL_ID_CTRL` resolving the `mlme` multicast group), never Binder or `dumpsys`. The transport is opened only while `[ssid]` is non-empty and Flux is enabled, and MUST be closed immediately when `[ssid]` is cleared or Flux is disabled. If `nl80211` is absent, `[ssid]` remains inert (`connected: null`, `paused: false`) and remembers the setup failure for that policy until the policy changes or a retry is requested.
+传输与事件驱动规则：
 
-The `mlme` socket MUST join before the initial `NL80211_CMD_GET_INTERFACE` dump. Six `mlme` commands act as change triggers routed through `DEBOUNCE`: `NL80211_CMD_ASSOCIATE`, `NL80211_CMD_DEAUTHENTICATE`, `NL80211_CMD_DISASSOCIATE`, `NL80211_CMD_CONNECT`, `NL80211_CMD_ROAM`, and `NL80211_CMD_DISCONNECT`. A post-dump drain schedules a follow-up debounce if Wi-Fi changed during the dump.
+- 使用 `NETLINK_GENERIC` `nl80211`（`GENL_ID_CTRL` 解析 `mlme` 组播组），禁止使用 Binder 或 `dumpsys`。
+- 仅在 `[ssid]` 非空且 Flux 启用时打开传输；`[ssid]` 清空或 Flux 禁用时必须立即关闭。
+- 若内核缺少 `nl80211`，`[ssid]` 保持惰性（`connected: null`、`paused: false`），并按当前策略记住初始化失败，直至策略变更或触发重试。
+- `mlme` 套接字必须在首次 `NL80211_CMD_GET_INTERFACE` 转储前加入组播组。
+- 六条 `mlme` 命令作为变更触发器经 `DEBOUNCE` 路由：`NL80211_CMD_ASSOCIATE`、`NL80211_CMD_DEAUTHENTICATE`、`NL80211_CMD_DISASSOCIATE`、`NL80211_CMD_CONNECT`、`NL80211_CMD_ROAM`、`NL80211_CMD_DISCONNECT`。转储后排空若发现期间发生 Wi-Fi 变化，安排一次后续防抖。
 
-On a multicast event-socket read error, `SsidMonitor` MUST immediately drop the event descriptor (detaching it from `epoll` to prevent spinning) and schedule a one-shot retry after `SSID_RETRY_DELAY = 5 s`. On a transient `dump_interfaces` error, it MUST preserve the previous `paused` verdict and `matched_entry`, set `connected: null`, and schedule a one-shot retry after `SSID_RETRY_DELAY = 5 s`. All retries use one-shot timers; periodic polling is prohibited.
+错误恢复与隐私边界：
 
-Pausing withdraws kernel policy and stops the engine via the same teardown path as `disable`. Raw SSID bytes MUST NOT leave the daemon's evaluation stack frame (never emitted to `status`, `module.prop`, logs, or `bugreport`); only `connected`, `paused`, and `matched_entry` (list index) are exposed. Automatic latency-based node selection (owned by `sing-box` `urltest`) and auto-rollback network watchdogs are deliberately absent.
+- 组播事件套接字读错时，`SsidMonitor` 必须立即丢弃事件描述符（从 `epoll` 摘除以防自旋），并安排 `SSID_RETRY_DELAY = 5 s` 后的一次性重试。
+- `dump_interfaces` 瞬时失败时，必须保留先前的 `paused` 裁决与 `matched_entry`，将 `connected` 置为 `null`，并安排 `SSID_RETRY_DELAY = 5 s` 后的一次性重试。禁止周期轮询。
+- 暂停复用与 `disable` 相同的卸载路径：撤防内核策略并停止引擎。
+- 原始 SSID 字节禁止离开守护进程评估栈帧（禁止出现在 `status`、`module.prop`、日志或 `bugreport` 中）；仅暴露 `connected`、`paused` 与 `matched_entry`（列表索引）。
+- 基于延迟的自动选节点（归 `sing-box` `urltest` 负责）与自动回滚网络看门狗有意不予提供。

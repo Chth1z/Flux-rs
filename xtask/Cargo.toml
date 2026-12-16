@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-publish = false
+publish.workspace = true
 description = "Build, package and release automation. Runs on the development host only."
 
 [dependencies]
@@ -14,3 +14,6 @@ flux-core = { workspace = true }
 toml = { workspace = true }
 serde_json = { workspace = true }
 miniz_oxide = { version = "*", default-features = false, features = ["with-alloc"] }
+
+[lints]
+workspace = true

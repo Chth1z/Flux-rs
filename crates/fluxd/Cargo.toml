@@ -4,6 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
+publish.workspace = true
 description = "The Flux-rs runtime: admission routes, the steering program, reactor and engine supervisor."
 
 [[bin]]
@@ -43,5 +44,5 @@ serde_json = { workspace = true }
 [target.'cfg(any(target_os = "linux", target_os = "android"))'.dependencies]
 libc = { workspace = true }
 
-[lints.clippy]
-undocumented_unsafe_blocks = "warn"
+[lints]
+workspace = true
