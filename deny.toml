@@ -12,16 +12,12 @@ unused-ignored-advisory = "deny"
 # (unused-allowed-license = "deny"), so this list IS the license inventory of
 # the tree. Extend it only together with the dependency that needs it.
 #
-# ISC and BSD-3-Clause arrived with the subscription transport (owner-approved
-# ureq + rustls, 2026-08-30): ring is `Apache-2.0 AND ISC`, rustls-webpki and
-# untrusted are ISC, subtle is BSD-3-Clause. Zlib arrived with foldhash 0.2.0
-# via serde_json 1.0.157. None of them is avoidable inside that stack.
+# Zlib is used by foldhash 0.2.0 (pulled in by serde_json >= 1.0.157).
+# Unicode-3.0 is required by unicode-ident.
 [licenses]
 allow = [
   "Apache-2.0",
-  "BSD-3-Clause",
   "GPL-3.0-only",
-  "ISC",
   "MIT",
   "Unicode-3.0",
   "Zlib",

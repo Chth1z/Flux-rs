@@ -77,9 +77,6 @@ mod linux {
     const PROXY_ECHO_V4: Ipv4Addr = Ipv4Addr::new(203, 0, 113, 60);
     const ECHO_PORT: u16 = 9000;
 
-    const SUB_HTTP_V4: Ipv4Addr = Ipv4Addr::new(203, 0, 113, 80);
-    const SUB_HTTP_PORT: u16 = 8080;
-
     const DNS_TYPE_A: u16 = 1;
     const DNS_TYPE_AAAA: u16 = 28;
 
@@ -217,19 +214,14 @@ mod linux {
         }
 
         fn write_flux_toml(&self) {
-            let content = format!(
-                r#"[apps]
+            let content = r#"[apps]
 mode = "whitelist"
 list = ["com.test.selected"]
 
 [cidr]
 mode = "blacklist"
 list = ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "fc00::/7"]
-
-[nodes]
-list = ["socks5://{SOCKS_V4}:{SOCKS_PORT}#HK-Initial"]
-"#
-            );
+"#;
             fs::write(self.root.join("config/flux.toml"), content).unwrap();
         }
 
@@ -268,13 +260,13 @@ list = ["socks5://{SOCKS_V4}:{SOCKS_PORT}#HK-Initial"]
         "server": "dns_fakeip"
       }}
     ],
-    "final": "dns_direct",
-    "independent_cache": true
+    "final": "dns_direct"
   }},
   "outbounds": [
     {{ "type": "direct", "tag": "DIRECT" }},
-    {{ "type": "block", "tag": "BLOCK-{marker}" }},
-    {{ "type": "selector", "tag": "PROXY", "outbounds": [] }}
+    {{ "type": "socks", "tag": "HK-Initial", "server": "{SOCKS_V4}", "server_port": {SOCKS_PORT} }},
+    {{ "type": "selector", "tag": "PROXY", "outbounds": ["HK-Initial"] }},
+    {{ "type": "direct", "tag": "MARKER-{marker}" }}
   ],
   "route": {{
     "rules": [
@@ -296,7 +288,7 @@ list = ["socks5://{SOCKS_V4}:{SOCKS_PORT}#HK-Initial"]
   }}
 }}"#
             );
-            fs::write(self.root.join("config/template.json"), tpl).unwrap();
+            fs::write(self.root.join("config/sing-box.json"), tpl).unwrap();
         }
 
         fn command(&self, args: &[&str]) -> Command {
@@ -573,7 +565,6 @@ list = ["socks5://{SOCKS_V4}:{SOCKS_PORT}#HK-Initial"]
             SOCKS_V4,
             DIRECT_ECHO_V4,
             PROXY_ECHO_V4,
-            SUB_HTTP_V4,
         ] {
             run_ip(&["-4", "addr", "add", &format!("{v4}/32"), "dev", "lo"]);
         }
@@ -629,14 +620,6 @@ list = ["socks5://{SOCKS_V4}:{SOCKS_PORT}#HK-Initial"]
             let logger = Arc::clone(&logger);
             let stop = Arc::clone(&stop);
             thread::spawn(move || serve_socks5(socks, logger, stop));
-        }
-
-        // 5. Mock HTTP subscription server (203.0.113.80:8080)
-        let http = TcpListener::bind(SocketAddr::new(IpAddr::V4(SUB_HTTP_V4), SUB_HTTP_PORT))
-            .expect("bind sub http");
-        {
-            let logger = Arc::clone(&logger);
-            thread::spawn(move || serve_sub_http(http, logger));
         }
     }
 
@@ -761,53 +744,6 @@ list = ["socks5://{SOCKS_V4}:{SOCKS_PORT}#HK-Initial"]
             logger.log(&format!("ECHO_UDP:{local_ip}:{}:{body}", peer.ip()));
             let reply = format!("ECHO_UDP peer={} local={local_ip} body={body}", peer.ip());
             let _ = sock.send_to(reply.as_bytes(), peer);
-        }
-    }
-
-    fn serve_sub_http(listener: TcpListener, logger: Arc<WanLogger>) {
-        for stream in listener.incoming().flatten() {
-            let logger = Arc::clone(&logger);
-            thread::spawn(move || {
-                let Ok(peer) = stream.peer_addr() else {
-                    return;
-                };
-                let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
-                let _ = stream.set_write_timeout(Some(Duration::from_secs(3)));
-                let mut stream = stream;
-                let mut req = [0u8; 1024];
-                let mut total = 0usize;
-                while total < req.len() {
-                    match stream.read(&mut req[total..]) {
-                        Ok(0) => break,
-                        Ok(n) => {
-                            total += n;
-                            if req[..total].windows(4).any(|w| w == b"\r\n\r\n") {
-                                break;
-                            }
-                        }
-                        Err(_) => break,
-                    }
-                }
-                let peer_ip = peer.ip();
-                let response = if peer_ip == IpAddr::V4(PHONE_V4) {
-                    logger.log(&format!("HTTP_SUB:DIRECT:{peer_ip}:503"));
-                    "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-                        .to_string()
-                } else if peer_ip == IpAddr::V4(SOCKS_V4) {
-                    logger.log(&format!("HTTP_SUB:PROXIED:{peer_ip}:200"));
-                    let body = format!("socks5://{SOCKS_V4}:{SOCKS_PORT}#JP-AutoSub-Gen3\n");
-                    format!(
-                        "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                        body.len()
-                    )
-                } else {
-                    logger.log(&format!("HTTP_SUB:UNEXPECTED:{peer_ip}:403"));
-                    "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-                        .to_string()
-                };
-                let _ = stream.write_all(response.as_bytes());
-                let _ = stream.shutdown(Shutdown::Both);
-            });
         }
     }
 
@@ -1882,23 +1818,24 @@ list = ["socks5://{SOCKS_V4}:{SOCKS_PORT}#HK-Initial"]
         //   (a) schema-invalid candidate rejected by `sing-box check -c` via
         //       memfd preserves Gen 2 PID uninterrupted;
         //   (b) candidate that passes `sing-box check -c` but fails runtime
-        //       startup (`EADDRINUSE` on clash_api controller) triggers
+        //       startup (`cache_file.path` pointing at the `cache/` directory,
+        //       failing with `EISDIR` before inbound bind) triggers
         //       `StartRole::Recovery` rollback via a freshly materialized
         //       sealed memfd, keeping Active Proxied capture and 0 disk files.
         // ------------------------------------------------------------------
-        let saved_gen2_tpl =
-            fs::read_to_string(root.join("config/template.json")).expect("read gen-2 template");
+        let saved_gen2_cfg = fs::read_to_string(root.join("config/sing-box.json"))
+            .expect("read gen-2 sing-box.json");
 
         // (a) Schema-invalid candidate fails `sing-box check -c /proc/self/fd/3`.
         fs::write(
-            root.join("config/template.json"),
-            r#"{"outbounds":[{"type":"not-a-valid-singbox-outbound","tag":"DIRECT"},{"type":"selector","tag":"PROXY","outbounds":[]}]}"#,
+            root.join("config/sing-box.json"),
+            r#"{"outbounds":[{"type":"not-a-valid-singbox-outbound","tag":"DIRECT"},{"type":"selector","tag":"PROXY","outbounds":["DIRECT"]}]}"#,
         )
-        .expect("write schema-failing template");
+        .expect("write schema-failing sing-box.json");
         let (bad_check_code, _, _) = env.run(&["reload"]);
         assert_ne!(
             bad_check_code, 0,
-            "schema-invalid template must fail `fluxd reload`"
+            "schema-invalid sing-box.json must fail `fluxd reload`"
         );
         let after_bad_check = env.status();
         assert_eq!(after_bad_check.state, State::Active);
@@ -1914,23 +1851,26 @@ list = ["socks5://{SOCKS_V4}:{SOCKS_PORT}#HK-Initial"]
         );
         assert_no_disk_effective_configs(&root);
 
-        // (b) Hold a local TCP port in ns_phone so `sing-box check -c` passes
-        //     while `sing-box run` fails bind() and rolls back to Gen 2.
-        let occupied = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind occupied port");
-        let occupied_port = occupied.local_addr().expect("occupied addr").port();
-        let mut conflict_tpl: serde_json::Value =
-            serde_json::from_str(&saved_gen2_tpl).expect("parse saved gen-2 template");
-        conflict_tpl["experimental"]["clash_api"] = serde_json::json!({
-            "external_controller": format!("127.0.0.1:{occupied_port}")
+        // (b) Point `experimental.cache_file.path` at the existing `cache/`
+        //     directory so `sing-box check -c` (which only runs `box.New`)
+        //     passes while `sing-box run` deterministically fails with
+        //     `is a directory` at `box.go:603` (`internalServices`) before
+        //     `inbound` binds any socket at `box.go:619` — avoiding the
+        //     `box.go:619..659` startup-stage race with `clash_api`.
+        let mut conflict_cfg: serde_json::Value =
+            serde_json::from_str(&saved_gen2_cfg).expect("parse saved gen-2 sing-box.json");
+        conflict_cfg["experimental"]["cache_file"] = serde_json::json!({
+            "enabled": true,
+            "path": root.join("cache"),
+            "store_fakeip": true
         });
-        fs::write(root.join("config/template.json"), conflict_tpl.to_string())
-            .expect("write runtime-conflicting template");
+        fs::write(root.join("config/sing-box.json"), conflict_cfg.to_string())
+            .expect("write runtime-conflicting sing-box.json");
         let (rollback_code, rollback_out, rollback_err) = env.run(&["reload"]);
         assert_ne!(
             rollback_code, 0,
             "runtime-failing candidate must fail `fluxd reload`: stdout={rollback_out} stderr={rollback_err}"
         );
-        drop(occupied);
 
         let rolled_back = wait_active(&env, 2, Duration::from_secs(15));
         assert_eq!(
@@ -1967,20 +1907,20 @@ list = ["socks5://{SOCKS_V4}:{SOCKS_PORT}#HK-Initial"]
             "unexpected FakeIP TCP v4 reply after rollback: {tcp4_rb}"
         );
 
-        // Restore clean Gen 2 template before shutdown check.
-        fs::write(root.join("config/template.json"), saved_gen2_tpl)
-            .expect("restore clean gen-2 template");
+        // Restore clean Gen 2 config before shutdown check.
+        fs::write(root.join("config/sing-box.json"), saved_gen2_cfg)
+            .expect("restore clean gen-2 sing-box.json");
         let (restore_code, restore_out, restore_err) = env.run(&["reload"]);
         assert_eq!(
             restore_code, 0,
-            "restoring clean gen-2 template must succeed: stdout={restore_out} stderr={restore_err}"
+            "restoring clean gen-2 sing-box.json must succeed: stdout={restore_out} stderr={restore_err}"
         );
         let active_final = wait_active(&env, 2, Duration::from_secs(10));
         let final_pid = engine_pid(active_final.engine).expect("final active sing-box pid");
         supervisor_guard.set_engine_pid(final_pid);
         assert_no_disk_effective_configs(&root);
         println!(
-            "PASS [6/7] hot-reload check rejection + runtime bind-conflict rollback recovered via sealed memfd (pid {gen2_pid} -> {recovered_pid}, 0 disk configs)"
+            "PASS [6/7] hot-reload check rejection + runtime startup-failure rollback recovered via sealed memfd (pid {gen2_pid} -> {recovered_pid}, 0 disk configs)"
         );
 
         // ------------------------------------------------------------------

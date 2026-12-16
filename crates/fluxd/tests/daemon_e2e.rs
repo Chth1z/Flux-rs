@@ -77,7 +77,7 @@ mod tests {
 
     const FLUXD: &str = env!("CARGO_BIN_EXE_fluxd");
 
-    /// Stands in for a proxy credential inside template.json.
+    /// Stands in for a proxy credential inside sing-box.json.
     const CONFIG_SENTINEL: &str = "credential-sentinel-7b2b";
 
     /// Primary and secondary apps in the fixture package database.
@@ -191,13 +191,13 @@ mod tests {
         // sentinel tag stands in for proxy credentials: it must never leak
         // into a bug report.
         std::fs::write(
-            root.join("config/template.json"),
+            root.join("config/sing-box.json"),
             serde_json::json!({
                 "outbounds": [ { "type": "direct", "tag": CONFIG_SENTINEL } ]
             })
             .to_string(),
         )
-        .expect("template.json");
+        .expect("sing-box.json");
 
         std::fs::write(
             root.join("packages.list"),
@@ -233,15 +233,13 @@ mod tests {
             scenario_disable_enable(&env, full);
             scenario_decision_1a_bootstrap_direct(&env, full);
             if full {
-                scenario_bootstrap_remote_subscription_and_empty_region(&env);
+                scenario_unconfigured_absent_vs_armed_deleted_sing_box_json(&env);
                 scenario_multi_user_blacklist_and_missing_app_warning(&env);
                 scenario_reload_hot_switch(&env);
                 scenario_engine_crash_backoff(&env);
                 scenario_reactor_crash_recovery(&env, &mut daemon);
                 scenario_policy_domain_hot_reload(&env);
                 scenario_queued_reload_waits_for_convergence(&env);
-                scenario_subscription_refresh_after_failure(&env);
-                scenario_multiple_sources(&env);
                 scenario_at_file_inotify_reload(&env);
             }
             scenario_ui_url_and_open_ui(&env);
@@ -299,9 +297,11 @@ mod tests {
             "wire JSON must expose `network` instead of legacy `capture`: {status_value}"
         );
         assert!(
-            status_value.get("nodes").is_some(),
-            "wire JSON must expose `nodes` summary: {status_value}"
+            status_value.get("nodes").is_none(),
+            "wire JSON must not expose retired `nodes` field: {status_value}"
         );
+        let (sub_code, _, _) = env.run(&["subscribe"]);
+        assert_eq!(sub_code, 2, "retired `fluxd subscribe` must exit 2");
         assert!(
             status_value["engine"].get("effective_config").is_none(),
             "EngineStatus wire JSON must not expose `effective_config`: {status_value}"
@@ -533,12 +533,12 @@ mod tests {
     /// the device on a fresh or re-enabled broken config). Once repaired, it
     /// arms and proxies normally.
     fn scenario_decision_1a_bootstrap_direct(env: &Env, full: bool) {
-        let template = env.root.join("config/template.json");
-        let good = std::fs::read(&template).expect("template.json");
+        let config_path = env.root.join("config/sing-box.json");
+        let good = std::fs::read(&config_path).expect("sing-box.json");
 
         let (code, _, stderr) = env.run(&["disable"]);
         assert_eq!(code, 0, "disable: {stderr}");
-        std::fs::write(&template, "{ this is not an engine configuration").expect("break");
+        std::fs::write(&config_path, "{ this is not an engine configuration").expect("break");
         let (code, _, stderr) = env.run(&["enable"]);
         assert_eq!(code, 0, "enable persists the switch: {stderr}");
 
@@ -550,9 +550,9 @@ mod tests {
         assert_eq!(
             direct.traffic,
             Traffic::Direct,
-            "Decision 1A: invalid template before first arm must stay Direct"
+            "Decision 1A: invalid sing-box.json before first arm must stay Direct"
         );
-        let line = wait_prop(env, "[ERROR] direct · invalid template");
+        let line = wait_prop(env, "[ERROR] direct · invalid sing-box.json");
         assert!(
             !line.contains("apps offline"),
             "Direct bootstrap failure must not claim selected apps are offline: {line}"
@@ -563,13 +563,13 @@ mod tests {
         // P0-2 regression (`docs/spec/failures.md:64`): valid JSONC that fails
         // `sing-box check -c` before first arm must ALSO stay Direct.
         std::fs::write(
-            &template,
+            &config_path,
             serde_json::json!({
                 "outbounds": [{ "type": "direct", "tag": "fake-check-fail-sentinel" }]
             })
             .to_string(),
         )
-        .expect("write schema-failing template");
+        .expect("write schema-failing sing-box.json");
         let check_failed = wait_status(env, Duration::from_secs(10), |response| {
             response.last_error.as_deref() == Some("engine_check_failed")
         });
@@ -589,7 +589,7 @@ mod tests {
 
         // Repairing the file is noticed automatically, passes check -> arms C15
         // -> spawns the engine.
-        std::fs::write(&template, good).expect("repair");
+        std::fs::write(&config_path, good).expect("repair");
         let repaired = wait_status(env, Duration::from_secs(15), |response| {
             response.last_error.as_deref() != Some("engine_check_failed")
                 && (!full || response.state == State::Active)
@@ -605,107 +605,77 @@ mod tests {
         );
     }
 
-    /// Decision 1A critical edge case + C15 empty-region pruning:
-    /// On a fresh/re-enabled install with an unfilled template and a remote
-    /// subscription URL (no cache yet), the daemon MUST stay Direct while the
-    /// bootstrap subscription fetch runs, then automatically arm & activate
-    /// once fetched — pruning empty regional groups instead of falling back to
-    /// `DIRECT` and surfacing `region_empty:<tag>` as a non-fatal warning.
-    fn scenario_bootstrap_remote_subscription_and_empty_region(env: &Env) {
-        let flux_path = env.root.join("config/flux.toml");
-        let template_path = env.root.join("config/template.json");
-        let prev_flux = std::fs::read(&flux_path).expect("flux.toml");
-        let prev_template = std::fs::read(&template_path).expect("template.json");
+    /// Absent `config/sing-box.json` contract:
+    /// (a) before first arm (`!ever_armed`), stay cleanly `Inactive`/`Direct`
+    ///     with `last_error: null` and `module.prop` showing `not configured`;
+    /// (b) placing a valid `sing-box.json` transitions to `Active`/`Proxied`;
+    /// (c) deleting `sing-box.json` while armed fails closed (keeps the live
+    ///     generation and `Active`/`Proxied`, sets `engine_config_missing`,
+    ///     and fails `fluxd reload`);
+    /// (d) restoring `sing-box.json` clears the error.
+    fn scenario_unconfigured_absent_vs_armed_deleted_sing_box_json(env: &Env) {
+        let config_path = env.root.join("config/sing-box.json");
+        let good = std::fs::read(&config_path).expect("sing-box.json");
 
-        let provider = Provider::new("Tokyo JP");
-        provider
-            .delay
-            .store(1_500, std::sync::atomic::Ordering::SeqCst);
-
+        // (a) Reset `ever_armed` via disable, remove `sing-box.json`, enable.
         let (code, _, stderr) = env.run(&["disable"]);
         assert_eq!(code, 0, "disable: {stderr}");
-
-        std::fs::write(
-            &template_path,
-            serde_json::json!({
-                "outbounds": [
-                    { "type": "direct", "tag": "DIRECT" },
-                    { "type": "selector", "tag": "PROXY", "outbounds": ["HK", "JP"] },
-                    { "type": "selector", "tag": "HK", "outbounds": [] },
-                    { "type": "selector", "tag": "JP", "outbounds": [] }
-                ]
-            })
-            .to_string(),
-        )
-        .expect("write unfilled template");
-        std::fs::write(
-            &flux_path,
-            format!(
-                "[apps]\nmode = 'whitelist'\nlist = ['{SELECTED_PACKAGE}']\n\
-                 [nodes]\nsubscriptions = ['{}']\nrefresh_interval = 0\n",
-                provider.url()
-            ),
-        )
-        .expect("write remote flux.toml");
-
-        let (code, _, stderr) = env.run(&["enable"]);
-        assert_eq!(code, 0, "enable: {stderr}");
-
-        // While the delayed provider responds, the daemon must remain Direct
-        // (not bricked) and have launched the bootstrap fetch.
-        let waiting = wait_status(env, Duration::from_secs(5), |response| {
-            response.last_error.as_deref() == Some("subscription_cache_missing")
-                || response.state == State::Active
+        wait_status(env, Duration::from_secs(10), |s| {
+            s.state == State::Disabled && !engine_running(s.engine)
         });
-        if waiting.state != State::Active {
-            assert_eq!(
-                waiting.traffic,
-                Traffic::Direct,
-                "bootstrap fetch with missing cache must stay Direct: {waiting:?}"
-            );
-        }
+        std::fs::remove_file(&config_path).expect("remove sing-box.json");
+        let (code, _, stderr) = env.run(&["enable"]);
+        assert_eq!(code, 0, "enable without sing-box.json: {stderr}");
 
-        let active = wait_status(env, Duration::from_secs(15), |response| {
-            response.state == State::Active && engine_running(response.engine)
+        wait_prop(env, "not configured");
+        let unconfigured = env.status();
+        assert_eq!(unconfigured.state, State::Inactive);
+        assert_eq!(unconfigured.traffic, Traffic::Direct);
+        assert!(!engine_running(unconfigured.engine));
+        assert_eq!(unconfigured.last_error, None);
+        assert!(unconfigured.ok);
+        let (check_code, _, _) = env.run(&["check"]);
+        assert_eq!(
+            check_code, 1,
+            "`fluxd check` without sing-box.json must exit 1"
+        );
+
+        // (b) Place valid `sing-box.json` -> arms and activates automatically.
+        std::fs::write(&config_path, &good).expect("write sing-box.json");
+        let active = wait_status(env, Duration::from_secs(15), |s| {
+            s.state == State::Active && engine_running(s.engine)
         });
         assert_eq!(active.traffic, Traffic::Proxied);
-        assert!(provider.count() >= 1, "bootstrap fetch must have run");
-        assert!(
-            active
-                .warnings
-                .iter()
-                .any(|w| w.starts_with("region_empty:HK:")),
-            "empty HK region must surface region_empty:HK warning: {:?}",
-            active.warnings
-        );
-        assert_eq!(
-            active.last_error, None,
-            "region_empty is a warning, not an error"
-        );
-        wait_prop(env, "[RUNNING]");
-
-        let eff = dump_effective(env);
+        assert_eq!(active.last_error, None);
+        let gen_before = active.generation;
+        let pid_before = engine_pid(active.engine);
+        let _ = dump_effective(env);
         assert_no_disk_effective_configs(&env.root);
-        let outbounds = eff["outbounds"].as_array().expect("outbounds");
-        let proxy = outbounds
-            .iter()
-            .find(|o| o["tag"] == "PROXY")
-            .expect("PROXY group");
-        assert_eq!(
-            proxy["outbounds"],
-            serde_json::json!(["JP"]),
-            "empty HK must be pruned from PROXY instead of becoming DIRECT"
-        );
-        assert!(
-            !outbounds.iter().any(|o| o["tag"] == "HK"),
-            "unreferenced empty HK group must be removed"
-        );
 
-        std::fs::write(&flux_path, prev_flux).expect("restore flux.toml");
-        std::fs::write(&template_path, prev_template).expect("restore template.json");
-        let (code, stdout, stderr) = env.run(&["reload"]);
-        assert_eq!(code, 0, "restore reload: {stdout} {stderr}");
-        println!("PASS Decision 1A bootstrap remote fetch stayed Direct then armed with C15 empty-region pruning");
+        // (c) Delete `sing-box.json` while armed -> fail-closed.
+        std::fs::remove_file(&config_path).expect("delete sing-box.json while armed");
+        let (reload_code, _, _) = env.run(&["reload"]);
+        assert_ne!(
+            reload_code, 0,
+            "`fluxd reload` with deleted sing-box.json must exit non-zero"
+        );
+        let missing = wait_status(env, Duration::from_secs(10), |s| {
+            s.last_error.as_deref() == Some("engine_config_missing")
+        });
+        assert_eq!(missing.state, State::Active);
+        assert_eq!(missing.traffic, Traffic::Proxied);
+        assert_eq!(missing.generation, gen_before);
+        assert_eq!(engine_pid(missing.engine), pid_before);
+
+        // (d) Restore `sing-box.json` -> clears error.
+        std::fs::write(&config_path, &good).expect("restore sing-box.json");
+        let restored = wait_status(env, Duration::from_secs(10), |s| {
+            s.last_error.is_none() && s.state == State::Active && engine_running(s.engine)
+        });
+        assert_eq!(restored.traffic, Traffic::Proxied);
+        println!(
+            "PASS absent sing-box.json stays Inactive/Direct pre-arm and fails closed when deleted while armed"
+        );
     }
 
     /// Decisions 2A & 4A: multi-user bare package resolution (`FLUX_TEST_USERS=0,95`)
@@ -849,16 +819,16 @@ mod tests {
             "nor restart the engine"
         );
 
-        // A template that does generate different bytes must rotate.
+        // A config that does generate different bytes must rotate.
         std::fs::write(
-            env.root.join("config/template.json"),
+            env.root.join("config/sing-box.json"),
             serde_json::json!({
                 "outbounds": [ { "type": "direct", "tag": CONFIG_SENTINEL } ],
                 "log": { "level": "debug" }
             })
             .to_string(),
         )
-        .expect("template.json");
+        .expect("sing-box.json");
 
         let (code, stdout, stderr) = env.run(&["reload"]);
         assert_eq!(code, 0, "reload failed: {stdout} {stderr}");
@@ -1045,7 +1015,7 @@ mod tests {
         assert_eq!(engine_pid(rejected.engine), pid);
 
         std::fs::write(
-            env.root.join("config/template.json"),
+            env.root.join("config/sing-box.json"),
             serde_json::json!({
                 "outbounds": [ {
                     "type": "direct",
@@ -1099,14 +1069,14 @@ mod tests {
         // The template must actually differ, or §28.6 skips the rotation and
         // there is no switch window for this scenario to observe.
         std::fs::write(
-            env.root.join("config/template.json"),
+            env.root.join("config/sing-box.json"),
             serde_json::json!({
                 "outbounds": [ { "type": "direct", "tag": CONFIG_SENTINEL } ],
                 "log": { "level": "info" }
             })
             .to_string(),
         )
-        .expect("template.json");
+        .expect("sing-box.json");
 
         let mut first = env.command(&["reload"]).spawn().expect("first reload");
 
@@ -1126,14 +1096,14 @@ mod tests {
 
         // The queued reload needs its own distinct content for the same reason.
         std::fs::write(
-            env.root.join("config/template.json"),
+            env.root.join("config/sing-box.json"),
             serde_json::json!({
                 "outbounds": [ { "type": "direct", "tag": CONFIG_SENTINEL } ],
                 "log": { "level": "warn" }
             })
             .to_string(),
         )
-        .expect("template.json");
+        .expect("sing-box.json");
 
         let second = env.command(&["reload"]).spawn().expect("queued reload");
         let second_output = second.wait_with_output().expect("queued reload output");
@@ -1167,364 +1137,54 @@ mod tests {
         );
     }
 
-    fn scenario_subscription_refresh_after_failure(env: &Env) {
-        let config_path = env.root.join("config/flux.toml");
-        let previous = std::fs::read(&config_path).ok();
-        let log_path = env.root.join("run/fluxd.log");
-        let scheduled = || {
-            std::fs::read_to_string(&log_path)
-                .unwrap_or_default()
-                .matches("subscription fetch started (scheduled refresh)")
-                .count()
-        };
-        let baseline = scheduled();
-        // Bind and drop an ephemeral loopback listener so `connect(2)` fails
-        // immediately with ECONNREFUSED rather than stalling on port 0 for the
-        // full 10s default fetch timeout.
-        let closed_port = std::net::TcpListener::bind("127.0.0.1:0")
-            .expect("bind ephemeral port")
-            .local_addr()
-            .expect("local addr")
-            .port();
-        let closed_url = format!("http://127.0.0.1:{closed_port}");
-        std::fs::write(
-            &config_path,
-            format!(
-                "[apps]\nmode = 'whitelist'\n[nodes]\nsubscriptions = ['{closed_url}']\n\
-                 refresh_interval = 1\n"
-            ),
-        )
-        .unwrap();
-        let _ = env.run(&["reload"]);
-        let deadline = Instant::now() + Duration::from_secs(8);
-        while scheduled() < baseline + 2 && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(100));
-        }
-        assert!(
-            scheduled() >= baseline + 2,
-            "failed requests must not stop the configured refresh schedule"
-        );
-        assert!(
-            engine_running(env.status().engine),
-            "failed refresh preserves the existing generation"
-        );
-
-        std::fs::write(
-            &config_path,
-            format!(
-                "[apps]\nmode = 'whitelist'\n[nodes]\nsubscriptions = ['{closed_url}']\n\
-                 refresh_interval = 0\n"
-            ),
-        )
-        .unwrap();
-        let _ = env.run(&["reload"]);
-        let manual_only = scheduled();
-        std::thread::sleep(Duration::from_millis(1500));
-        assert_eq!(
-            scheduled(),
-            manual_only,
-            "interval zero disables scheduled refresh"
-        );
-        let _ = env.run(&["subscribe"]);
-        assert!(std::fs::read_to_string(&log_path)
-            .unwrap()
-            .contains("subscription fetch started (manual refresh)"));
-
-        match previous {
-            Some(bytes) => std::fs::write(&config_path, bytes).unwrap(),
-            None => std::fs::remove_file(&config_path).unwrap(),
-        }
-        let _ = env.run(&["reload"]);
-        println!("PASS failed subscriptions keep configured refresh, interval zero stays manual");
-    }
-
-    struct Provider {
-        address: std::net::SocketAddr,
-        body: std::sync::Arc<std::sync::Mutex<String>>,
-        requests: std::sync::Arc<std::sync::atomic::AtomicUsize>,
-        delay: std::sync::Arc<std::sync::atomic::AtomicU64>,
-        stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
-        thread: Option<std::thread::JoinHandle<()>>,
-    }
-
-    impl Provider {
-        fn new(tag: &str) -> Self {
-            use std::io::Write;
-            use std::sync::{
-                atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
-                Arc, Mutex,
-            };
-            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-            let address = listener.local_addr().unwrap();
-            let body = Arc::new(Mutex::new(String::new()));
-            let requests = Arc::new(AtomicUsize::new(0));
-            let delay = Arc::new(AtomicU64::new(0));
-            let stop = Arc::new(AtomicBool::new(false));
-            let (content, count, delay_ms, stopping) =
-                (body.clone(), requests.clone(), delay.clone(), stop.clone());
-            let thread = std::thread::spawn(move || {
-                for stream in listener.incoming() {
-                    let Ok(mut stream) = stream else { break };
-                    if stopping.load(Ordering::SeqCst) {
-                        break;
-                    }
-                    stream
-                        .set_read_timeout(Some(Duration::from_secs(3)))
-                        .unwrap();
-                    stream
-                        .set_write_timeout(Some(Duration::from_secs(3)))
-                        .unwrap();
-                    let mut request = [0; 8192];
-                    if stream.read(&mut request).unwrap_or_default() == 0 {
-                        continue;
-                    }
-                    let body = content.lock().unwrap().clone();
-                    count.fetch_add(1, Ordering::SeqCst);
-                    std::thread::sleep(Duration::from_millis(delay_ms.load(Ordering::SeqCst)));
-                    let _ = write!(
-                        stream,
-                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                        body.len()
-                    );
-                }
-            });
-            let provider = Self {
-                address,
-                body,
-                requests,
-                delay,
-                stop,
-                thread: Some(thread),
-            };
-            provider.node(tag);
-            provider
-        }
-
-        fn node(&self, tag: &str) {
-            *self.body.lock().unwrap() =
-                serde_json::json!({"outbounds": [{"type": "trojan", "tag": tag,
-                "server": "example.invalid", "server_port": 443, "password": "fixture-only"}]})
-                .to_string();
-        }
-
-        fn url(&self) -> String {
-            format!("http://{}/subscription", self.address)
-        }
-        fn count(&self) -> usize {
-            self.requests.load(std::sync::atomic::Ordering::SeqCst)
-        }
-    }
-
-    impl Drop for Provider {
-        fn drop(&mut self) {
-            self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
-            let _ = std::net::TcpStream::connect(self.address);
-            let _ = self.thread.take().unwrap().join();
-        }
-    }
-
-    fn scenario_multiple_sources(env: &Env) {
-        let first = Provider::new("duplicate");
-        let second = Provider::new("duplicate");
-        let main_path = env.root.join("config/flux.toml");
-        let template_path = env.root.join("config/template.json");
-        let previous = (
-            std::fs::read(&main_path).unwrap(),
-            std::fs::read(&template_path).unwrap(),
-        );
-        let configure = |urls: &[String]| {
-            std::fs::write(
-                &main_path,
-                format!(
-                    "[apps]\nmode = 'whitelist'\n[nodes]\nsubscriptions = {}\n\
-                     list = ['trojan://fixture-only@example.invalid:443#manual']\n\
-                     refresh_interval = 0\n",
-                    serde_json::to_string(urls).unwrap()
-                ),
-            )
-            .unwrap();
-        };
-        let current_tags = || {
-            let effective = dump_effective(env);
-            effective["outbounds"][1]["outbounds"].clone()
-        };
-        let wait = |predicate: &dyn Fn() -> bool| {
-            let deadline = Instant::now() + Duration::from_secs(12);
-            while !predicate() {
-                assert!(
-                    Instant::now() < deadline,
-                    "multi-source condition timed out: {:?}",
-                    env.status()
-                );
-                std::thread::sleep(Duration::from_millis(50));
-            }
-        };
-        std::fs::write(&template_path, r#"{"outbounds":[{"type":"direct","tag":"DIRECT"},{"type":"selector","tag":"AUTO","outbounds":[]}]}"#).unwrap();
-        configure(&[first.url(), second.url()]);
-        let _ = env.run(&["reload"]);
-        wait(&|| {
-            env.status()
-                .warnings
-                .iter()
-                .any(|warning| warning.contains("duplicate node tag"))
-        });
-        assert!(
-            first.count() > 0 && second.count() > 0,
-            "all sources attempted"
-        );
-        assert!(
-            engine_running(env.status().engine),
-            "rejected pool retains running engine"
-        );
-
-        second.node("second");
-        let _ = env.run(&["subscribe"]);
-        wait(&|| current_tags() == serde_json::json!(["duplicate", "second", "manual"]));
-        let merged = env.status();
-        assert_eq!(merged.nodes.total, 3);
-        assert_eq!(merged.nodes.subscriptions, 2);
-        assert_eq!(merged.nodes.manual, 1);
-        let (status_code, status_stdout, _) = env.run(&["status"]);
-        assert_eq!(status_code, 0);
-        assert!(
-            status_stdout.contains("nodes:      3 (2 subscriptions, 1 manual)"),
-            "human status must report merged nodes summary: {status_stdout}"
-        );
-        assert!(
-            status_stdout.contains("network:    wifi on, cellular on")
-                && !status_stdout.contains("capture:"),
-            "human status must report network policy: {status_stdout}"
-        );
-        let generation = merged.generation;
-        let _ = env.run(&["subscribe"]);
-        assert_eq!(
-            env.status().generation,
-            generation,
-            "identical accepted bytes do not rotate"
-        );
-        let counts = (first.count(), second.count());
-        configure(&[second.url(), first.url()]);
-        let _ = env.run(&["reload"]);
-        wait(&|| current_tags() == serde_json::json!(["second", "duplicate", "manual"]));
-        assert_eq!(
-            (first.count(), second.count()),
-            counts,
-            "source reordering reuses cache"
-        );
-
-        *second.body.lock().unwrap() = "invalid provider body".into();
-        let _ = env.run(&["subscribe"]);
-        let accepted_generation = env.status().generation;
-        let counts = (first.count(), second.count());
-        let _ = env.run(&["reload"]);
-        assert_eq!(
-            (first.count(), second.count()),
-            counts,
-            "interval zero does not fetch again on ordinary reload"
-        );
-        assert_eq!(
-            env.status().generation,
-            accepted_generation,
-            "invalid response preserves accepted cache"
-        );
-        assert!(env.status().last_error.is_some());
-
-        // A late response must not recreate the cache or nodes of a removed source.
-        configure(&[first.url(), second.url()]);
-        second.node("second");
-        let _ = env.run(&["reload"]);
-        first.node("late-node");
-        first.delay.store(2000, std::sync::atomic::Ordering::SeqCst);
-        let before = first.count();
-        let mut refresh = env.command(&["subscribe"]).spawn().unwrap();
-        wait(&|| first.count() > before);
-        configure(&[second.url()]);
-        let _ = env.run(&["reload"]);
-        let _ = refresh.wait();
-        wait(&|| current_tags() == serde_json::json!(["second", "manual"]));
-        let source = flux_core::subscription::RemoteSource::parse(&first.url()).unwrap();
-        assert!(!env
-            .root
-            .join(format!("cache/sources/{}.raw", source.id()))
-            .exists());
-
-        std::fs::write(&main_path, previous.0).unwrap();
-        std::fs::write(&template_path, previous.1).unwrap();
-        let _ = env.run(&["reload"]);
-        println!("PASS source collision recovery, ordered cache reuse, unchanged generation, invalid response and late removal");
-    }
-
     fn scenario_at_file_inotify_reload(env: &Env) {
         let config_dir = env.root.join("config");
         let main_path = config_dir.join("flux.toml");
-        let template_path = config_dir.join("template.json");
         let apps_file = config_dir.join("apps.txt");
-        let nodes_file = config_dir.join("nodes.txt");
-        let previous = (
-            std::fs::read(&main_path).unwrap(),
-            std::fs::read(&template_path).unwrap(),
-        );
+        let cidrs_file = config_dir.join("cidrs.txt");
+        let previous = std::fs::read(&main_path).unwrap();
 
-        std::fs::write(
-            &template_path,
-            r#"{"outbounds":[{"type":"direct","tag":"DIRECT"},{"type":"selector","tag":"AUTO","outbounds":[]}]}"#,
-        )
-        .unwrap();
         std::fs::write(&apps_file, "# empty whitelist\n").unwrap();
-        std::fs::write(
-            &nodes_file,
-            "trojan://fixture-only@example.invalid:443#node-one\n",
-        )
-        .unwrap();
+        std::fs::write(&cidrs_file, "# empty cidr list\n").unwrap();
         std::fs::write(
             &main_path,
             "[apps]\nmode = 'whitelist'\nlist = ['@apps.txt']\n\
-             [nodes]\nlist = ['@nodes.txt']\n",
+             [cidr]\nmode = 'blacklist'\nlist = ['@cidrs.txt']\n",
         )
         .unwrap();
         let _ = env.run(&["reload"]);
         let initial = wait_status(env, Duration::from_secs(10), |s| {
             s.state == State::Active && s.policy.selected() == 0 && engine_running(s.engine)
         });
-        let eff_one = dump_effective(env);
-        assert_eq!(
-            eff_one["outbounds"][1]["outbounds"],
-            serde_json::json!(["node-one"])
-        );
+        let base_cidrs_v4 = initial.policy.cidrs_v4;
+        let gen_before = initial.generation;
 
-        // Edit @apps.txt and @nodes.txt directly WITHOUT touching flux.toml or calling reload.
+        // Edit @apps.txt and @cidrs.txt directly WITHOUT touching flux.toml or calling reload.
         std::fs::write(&apps_file, format!("{SELECTED_PACKAGE}\n")).unwrap();
         wait_status(env, Duration::from_secs(10), |s| s.policy.selected() == 2);
 
-        let gen_before = initial.generation;
-        std::fs::write(
-            &nodes_file,
-            "trojan://fixture-only@example.invalid:443#node-two\n",
-        )
-        .unwrap();
-        wait_status(env, Duration::from_secs(10), |s| {
-            s.state == State::Active && s.generation > gen_before && engine_running(s.engine)
+        std::fs::write(&cidrs_file, "203.0.113.0/24\n").unwrap();
+        let after_cidr = wait_status(env, Duration::from_secs(10), |s| {
+            s.policy.cidrs_v4 == base_cidrs_v4 + 1 && s.last_error.is_none()
         });
-        let eff_two = dump_effective(env);
         assert_eq!(
-            eff_two["outbounds"][1]["outbounds"],
-            serde_json::json!(["node-two"])
+            after_cidr.generation, gen_before,
+            "policy-only @file edits must not rotate the engine generation"
         );
 
-        std::fs::write(&main_path, previous.0).unwrap();
-        std::fs::write(&template_path, previous.1).unwrap();
+        std::fs::write(&main_path, previous).unwrap();
         let _ = std::fs::remove_file(&apps_file);
-        let _ = std::fs::remove_file(&nodes_file);
+        let _ = std::fs::remove_file(&cidrs_file);
         let (code, stdout, stderr) = env.run(&["reload"]);
         assert_eq!(
             code, 0,
             "restore reload after @file test: {stdout} {stderr}"
         );
-        println!("PASS editing @apps.txt and @nodes.txt directly triggers live inotify reload");
+        println!("PASS editing @apps.txt and @cidrs.txt directly triggers live inotify reload");
     }
 
     fn scenario_ui_url_and_open_ui(env: &Env) {
-        // Default live template.json has no clash_api -> exit 3 on both subcommands.
+        // Default live sing-box.json has no clash_api -> exit 3 on both subcommands.
         for sub in ["ui-url", "open-ui"] {
             let (code, stdout, stderr) = env.run(&[sub]);
             assert_eq!(
@@ -1546,7 +1206,7 @@ mod tests {
             std::fs::set_permissions(dir, std::os::unix::fs::PermissionsExt::from_mode(0o700))
                 .expect("chmod ui-fixture");
         }
-        let tpl = ui_cfg.join("template.json");
+        let tpl = ui_cfg.join("sing-box.json");
         let run_ui = |args: &[&str]| -> (i32, String, String) {
             let out = Command::new(FLUXD)
                 .args(args)

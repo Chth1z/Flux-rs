@@ -4,20 +4,13 @@
 //! cold-start arming pause, graceful stop, readiness wait, and listener
 //! registration lives in a single [`EngineState`] variant so illegal parallel
 //! combinations are unrepresentable at compile time.
-//!
-//! Pending subscription bytes (`PendingSubBytes`) move **by ownership** into
-//! [`CandidatePlan`] when a candidate generation opens and are released
-//! automatically on any rejection, cancellation, or failure, eliminating
-//! orphaned generation locks by construction.
 
-use std::collections::BTreeMap;
 use std::io;
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::time::{Duration, Instant};
 
 use flux_core::engine_config::{self, EngineParams};
 use flux_core::runtime::Generations;
-use flux_core::subscription::RemoteSource;
 
 use crate::engine_process::{
     drain_output_head, draw_ports, generated_bytes_equal, has_exited, is_retryable,
@@ -30,23 +23,16 @@ use crate::layout::Layout;
 use crate::limits::{ENGINE_KILL_WAIT, ENGINE_POLL_INTERVAL};
 use crate::listeners::find_verified_listeners;
 
-/// Uncommitted remote subscription bytes owned by an in-flight candidate.
-pub(crate) type PendingSubBytes = BTreeMap<RemoteSource, Vec<u8>>;
-
 #[derive(Debug)]
 struct CandidatePlan {
     generation: u64,
     params: EngineParams,
     config_bytes: Vec<u8>,
     user: serde_json::Value,
-    empty_groups: Vec<String>,
     old: Option<EngineParams>,
     /// True on a cold-start (not yet armed) candidate so the reactor arms
     /// the data plane after `sing-box check -c` succeeds and before `run` spawns.
     needs_arm_before_spawn: bool,
-    /// Remote subscription bytes staged for this candidate; persisted only
-    /// when this generation reaches listener registration commit.
-    pending_sub: Option<PendingSubBytes>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -188,7 +174,6 @@ pub(crate) struct EngineSupervisor {
     line_buf: LineBuffer,
     pub generations: Generations,
     current_user: Option<serde_json::Value>,
-    current_empty_groups: Vec<String>,
     tokens: EngineTokens,
 }
 
@@ -200,7 +185,6 @@ impl EngineSupervisor {
             line_buf: LineBuffer::default(),
             generations: Generations::new(),
             current_user: None,
-            current_empty_groups: Vec::new(),
             tokens,
         })
     }
@@ -256,14 +240,6 @@ impl EngineSupervisor {
         self.current_user.as_ref()
     }
 
-    pub fn current_empty_groups(&self) -> &[String] {
-        &self.current_empty_groups
-    }
-
-    pub fn set_current_empty_groups(&mut self, empty_groups: Vec<String>) {
-        self.current_empty_groups = empty_groups;
-    }
-
     pub fn needs_switch(&self, candidate: &serde_json::Value) -> bool {
         self.has_child()
             && self
@@ -309,18 +285,6 @@ impl EngineSupervisor {
         }
     }
 
-    /// Takes ownership of the pending subscription bytes staged inside an
-    /// `AwaitingRegister` candidate right before committing to the source cache.
-    pub fn take_pending_sub_for_commit(&mut self) -> Option<PendingSubBytes> {
-        match &mut self.state {
-            EngineState::AwaitingRegister {
-                role: StartRole::Candidate(plan),
-                ..
-            } => plan.pending_sub.take(),
-            _ => None,
-        }
-    }
-
     /// Commits a child whose listeners were just registered. Returns the
     /// preserved candidate error when recovering an old generation, or `None`
     /// on a clean candidate commit / re-registration.
@@ -335,7 +299,6 @@ impl EngineSupervisor {
                 let recovered_error = match role {
                     StartRole::Candidate(plan) => {
                         self.current_user = Some(plan.user);
-                        self.current_empty_groups = plan.empty_groups;
                         log(&format!(
                             "generation {generation}: 4/4 listeners registered; selected flows are proxied"
                         ));
@@ -394,10 +357,8 @@ impl EngineSupervisor {
         spec: &EngineSpec,
         poller: &Poller,
         user: serde_json::Value,
-        empty_groups: Vec<String>,
         generation: u64,
         needs_arm_before_spawn: bool,
-        pending_sub: Option<PendingSubBytes>,
         log: &mut dyn FnMut(&str),
     ) -> EngineEvent {
         let active = match std::mem::replace(&mut self.state, EngineState::Idle) {
@@ -469,10 +430,8 @@ impl EngineSupervisor {
                 params,
                 config_bytes,
                 user,
-                empty_groups,
                 old: None,
                 needs_arm_before_spawn,
-                pending_sub,
             },
             deadline: Instant::now() + CHECK_DEADLINE,
             disposition,
@@ -515,7 +474,7 @@ impl EngineSupervisor {
             self.state = state;
             return;
         };
-        // `plan.pending_sub` and `plan.config_bytes` are dropped automatically here.
+        // `plan.config_bytes` is dropped automatically here.
         self.restore_active(active);
     }
 
@@ -1279,7 +1238,7 @@ impl EngineSupervisor {
             plan.generation,
             error.token()
         ));
-        // `plan.pending_sub` and `plan.config_bytes` are dropped when `plan` drops.
+        // `plan.config_bytes` is dropped when `plan` drops.
         let Some(old_params) = plan.old.take() else {
             return self.finish_transaction_error(error, None, false);
         };
@@ -1586,7 +1545,12 @@ mod tests {
             port_v4: 50001,
             port_v6: 50002,
         };
-        let child = spawn(&spec, br#"{"outbounds":[]}"#, params).expect("spawn child");
+        let child = spawn(
+            &spec,
+            br#"{"outbounds":[{"type":"direct","tag":"DIRECT"}]}"#,
+            params,
+        )
+        .expect("spawn child");
 
         let poller = Poller::new().unwrap();
         poller.add(child.pidfd.as_raw_fd(), 10).unwrap();
@@ -1594,9 +1558,6 @@ mod tests {
 
         let mut fsm = EngineSupervisor::new(test_tokens()).unwrap();
         let original_deadline = Instant::now() + Duration::from_secs(1);
-        let source = RemoteSource::parse("https://example.test/sub").unwrap();
-        let mut sub = PendingSubBytes::new();
-        sub.insert(source, b"nodes".to_vec());
 
         fsm.state = EngineState::Stopping {
             child,
@@ -1605,10 +1566,8 @@ mod tests {
                 params,
                 config_bytes: b"{}".to_vec(),
                 user: serde_json::json!({}),
-                empty_groups: Vec::new(),
                 old: None,
                 needs_arm_before_spawn: false,
-                pending_sub: Some(sub),
             }),
             deadline: original_deadline,
             kill_sent: true,
@@ -1646,7 +1605,7 @@ mod tests {
     }
 
     #[test]
-    fn failed_check_automatically_drops_owned_pending_subscription_and_keeps_idle() {
+    fn failed_check_drops_candidate_and_keeps_idle() {
         let mut root = std::env::temp_dir();
         // SAFETY: getpid has no preconditions and cannot fail.
         root.push(format!("flux-fsm-check-{}", unsafe { libc::getpid() }));
@@ -1660,20 +1619,14 @@ mod tests {
         let poller = Poller::new().unwrap();
         let mut fsm = EngineSupervisor::new(test_tokens()).unwrap();
 
-        let source = RemoteSource::parse("https://example.test/sub").unwrap();
-        let mut pending = PendingSubBytes::new();
-        pending.insert(source, b"vmess://raw".to_vec());
-
         let generation = fsm.generations.allocate();
         let ev = fsm.start_generation(
             &layout,
             &spec,
             &poller,
-            serde_json::json!({ "outbounds": [] }),
-            Vec::new(),
+            serde_json::json!({ "outbounds": [{ "type": "direct", "tag": "DIRECT" }] }),
             generation,
             true,
-            Some(pending),
             &mut |_| {},
         );
         assert!(matches!(ev, EngineEvent::None));
@@ -1698,10 +1651,6 @@ mod tests {
         }
         assert!(failed, "check failure must emit TransactionFailed");
         assert!(fsm.is_idle(), "FSM must return to Idle cleanly");
-        assert!(
-            fsm.take_pending_sub_for_commit().is_none(),
-            "owned pending_sub must be dropped with CandidatePlan"
-        );
         assert!(
             !layout.effective_path(generation).exists(),
             "failed candidate effective file must be removed"
@@ -1751,10 +1700,8 @@ mod tests {
                 params: params_v1,
                 config_bytes: bytes_v1,
                 user: user_v1,
-                empty_groups: Vec::new(),
                 old: None,
                 needs_arm_before_spawn: false,
-                pending_sub: None,
             }),
         };
         assert!(fsm.commit_activation(&mut |_| {}).is_none());
@@ -1783,11 +1730,9 @@ mod tests {
                 port_v6: 61_103,
             },
             config_bytes: b"{}".to_vec(),
-            user: serde_json::json!({ "outbounds": [] }),
-            empty_groups: Vec::new(),
+            user: serde_json::json!({ "outbounds": [{ "type": "direct", "tag": "DIRECT" }] }),
             old: Some(params_v1),
             needs_arm_before_spawn: false,
-            pending_sub: None,
         };
         let ev = fsm.begin_candidate_failure(
             plan_v2,
@@ -1845,11 +1790,9 @@ mod tests {
                 &layout,
                 &spec,
                 &poller,
-                serde_json::json!({ "outbounds": [] }),
-                Vec::new(),
+                serde_json::json!({ "outbounds": [{ "type": "direct", "tag": "DIRECT" }] }),
                 gen1,
                 false,
-                None,
                 &mut |_| {},
             ),
             EngineEvent::None
@@ -1909,11 +1852,9 @@ mod tests {
             &layout,
             &slow_spec,
             &poller,
-            serde_json::json!({ "outbounds": [] }),
-            Vec::new(),
+            serde_json::json!({ "outbounds": [{ "type": "direct", "tag": "DIRECT" }] }),
             gen2,
             false,
-            None,
             &mut |_| {},
         );
         fsm.cancel_work(&poller, &mut |_| {});
@@ -1976,11 +1917,9 @@ mod tests {
                 &layout,
                 &spec,
                 &poller,
-                serde_json::json!({ "outbounds": [] }),
-                Vec::new(),
+                serde_json::json!({ "outbounds": [{ "type": "direct", "tag": "DIRECT" }] }),
                 gen1,
                 false,
-                None,
                 &mut |_| {},
             ),
             EngineEvent::None

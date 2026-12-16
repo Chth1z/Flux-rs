@@ -1,9 +1,12 @@
-//! One official upstream resolution, shared by validation, packaging and source.
+//! One official upstream source resolution, shared by validation, packaging and
+//! Corresponding Source.
 //!
-//! Release metadata selects inputs once. Downloaded archives are checked against
-//! that metadata and extracted unchanged; generated evidence never selects the
-//! next operation's version (blueprint §9.7).
+//! Release metadata selects a single upstream commit once. The official source
+//! archive is verified, extracted unchanged (zero Go source patches), and built
+//! with a default-deny trimmed tag list plus verbatim upstream `release/LDFLAGS`
+//! and 16 KiB-aligned Android link flags.
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -14,26 +17,84 @@ use flux_core::{elf, sha256};
 
 const API: &str = "https://api.github.com/repos/SagerNet/sing-box";
 
+/// Tags required to be present in upstream `release/DEFAULT_BUILD_TAGS_OTHERS`.
+pub const REQUIRED_TAGS: [&str; 4] = ["with_quic", "with_wireguard", "with_utls", "with_clash_api"];
+
+/// Tags enabled if and only if present in upstream `release/DEFAULT_BUILD_TAGS_OTHERS`.
+///
+/// `with_gvisor` is needed for userspace WireGuard (`system: false`) on 1.14.x
+/// and drops automatically when upstream drops it (1.15.0+).
+pub const CONDITIONAL_TAGS: [&str; 3] = ["with_gvisor", "badlinkname", "tfogo_checklinkname0"];
+
+/// Android NDK API level matching `fluxd`.
+pub const ANDROID_API: u32 = 31;
+
+/// Linker flags for 16 KiB base-page alignment, packed RELR relocations, and
+/// deterministic output (no random ELF build-id).
+pub const ANDROID_EXTLDFLAGS: &str =
+    "-Wl,-z,max-page-size=16384 -Wl,-z,common-page-size=16384 -Wl,--pack-dyn-relocs=relr -Wl,--build-id=none";
+
+/// Pinned byte size and SHA-256 digest of the upstream source archive.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SourcePin {
+    pub size: u64,
+    pub sha256: String,
+}
+
+/// One resolved official `SagerNet/sing-box` stable release.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Release {
     pub tag: String,
     pub version: String,
     pub commit: String,
-    pub android: Asset,
-    pub host: Asset,
+    pub source: Option<SourcePin>,
 }
 
-pub struct Asset {
-    name: String,
-    url: String,
-    size: u64,
-    digest: String,
-}
-
-pub struct Artifact {
-    pub binary: PathBuf,
-    pub license: PathBuf,
-    pub evidence: toml::Value,
+/// Verified, extracted upstream source tree ready for zero-patch builds.
+pub struct PreparedSource {
+    pub dir: PathBuf,
+    pub archive_path: PathBuf,
+    pub archive_sha256: String,
+    pub archive_size: u64,
+    pub tags: Vec<String>,
+    pub upstream_default_tags: String,
+    pub upstream_ldflags: String,
+    pub license_path: PathBuf,
+    pub go_version: String,
     _extract: Extraction,
+}
+
+/// Metadata recorded for a built host or Android `sing-box` binary.
+pub struct BuiltBinary {
+    pub path: PathBuf,
+    pub sha256: String,
+    pub size: u64,
+    pub load_alignments: Vec<u64>,
+    pub max_page_size: u64,
+    pub version_output: Option<String>,
+}
+
+impl BuiltBinary {
+    fn evidence(&self) -> toml::Value {
+        let mut table = toml::Table::from_iter([
+            ("binary_sha256".into(), self.sha256.clone().into()),
+            ("binary_size".into(), (self.size as i64).into()),
+            (
+                "load_alignments".into(),
+                toml::Value::Array(
+                    self.load_alignments
+                        .iter()
+                        .map(|align| format!("{align:#x}").into())
+                        .collect(),
+                ),
+            ),
+            ("max_page_size".into(), (self.max_page_size as i64).into()),
+        ]);
+        if let Some(version_output) = &self.version_output {
+            table.insert("version_output".into(), version_output.clone().into());
+        }
+        toml::Value::Table(table)
+    }
 }
 
 struct Extraction(PathBuf);
@@ -48,6 +109,105 @@ impl Drop for Extraction {
             );
         }
     }
+}
+
+/// Select the deterministic trimmed tag set from upstream
+/// `release/DEFAULT_BUILD_TAGS_OTHERS` using default-deny filtering.
+pub fn select_build_tags(upstream_default_tags: &str) -> Result<Vec<String>, String> {
+    let available: BTreeSet<&str> = upstream_default_tags
+        .split(|c: char| c == ',' || c.is_ascii_whitespace())
+        .filter(|tag| !tag.is_empty())
+        .collect();
+    if available.is_empty() {
+        return Err("upstream release/DEFAULT_BUILD_TAGS_OTHERS is empty".into());
+    }
+    let mut selected = Vec::with_capacity(REQUIRED_TAGS.len() + CONDITIONAL_TAGS.len());
+    for required in REQUIRED_TAGS {
+        if !available.contains(required) {
+            return Err(format!(
+                "upstream release/DEFAULT_BUILD_TAGS_OTHERS is missing required tag `{required}`"
+            ));
+        }
+        selected.push(required.to_string());
+    }
+    for conditional in CONDITIONAL_TAGS {
+        if available.contains(conditional) {
+            selected.push(conditional.to_string());
+        }
+    }
+    Ok(selected)
+}
+
+/// Return the trimmed first line of `go version`.
+pub fn go_version_line() -> Result<String, String> {
+    let output = Command::new("go")
+        .arg("version")
+        .output()
+        .map_err(|error| format!("run `go version`: {error}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "`go version` failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    let line = String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+    if line.is_empty() {
+        return Err("`go version` produced empty output".into());
+    }
+    Ok(line)
+}
+
+/// Extract the version token (e.g. `go1.26.11`) from `go version` output.
+pub fn parse_go_version_token(line: &str) -> Result<String, String> {
+    let mut parts = line.split_whitespace();
+    if parts.next() != Some("go") || parts.next() != Some("version") {
+        return Err(format!("unexpected `go version` output: `{line}`"));
+    }
+    let token = parts
+        .next()
+        .filter(|token| token.starts_with("go") && token.len() > 2)
+        .ok_or_else(|| format!("`go version` output has no version token: `{line}`"))?;
+    Ok(token.to_string())
+}
+
+/// Verify that `sing-box version` reports the exact version and exact tag set.
+pub fn verify_version_output(
+    stdout: &str,
+    expected_version: &str,
+    expected_tags: &[String],
+) -> Result<(), String> {
+    let expected_header = format!("sing-box version {expected_version}");
+    if !stdout.lines().any(|line| line.trim() == expected_header) {
+        return Err(format!(
+            "sing-box version output does not contain `{expected_header}`:\n{}",
+            stdout.trim()
+        ));
+    }
+    let tags_line = stdout
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("Tags:"))
+        .ok_or_else(|| {
+            format!(
+                "sing-box version output has no `Tags:` line:\n{}",
+                stdout.trim()
+            )
+        })?;
+    let actual: BTreeSet<&str> = tags_line
+        .split(|c: char| c == ',' || c.is_ascii_whitespace())
+        .filter(|tag| !tag.is_empty())
+        .collect();
+    let expected: BTreeSet<&str> = expected_tags.iter().map(String::as_str).collect();
+    if actual != expected {
+        return Err(format!(
+            "sing-box version reported tags {actual:?}, expected {expected:?}"
+        ));
+    }
+    Ok(())
 }
 
 impl Release {
@@ -74,34 +234,11 @@ impl Release {
         if version.is_empty() || !version.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
             return Err("official stable release tag is not a numeric version".into());
         }
-        let assets = metadata["assets"]
-            .as_array()
-            .ok_or("official release has no assets")?;
-        let asset = |platform: &str| -> Result<Asset, String> {
-            let name = format!("sing-box-{version}-{platform}.tar.gz");
-            let value = assets
-                .iter()
-                .find(|asset| asset["name"] == name)
-                .ok_or_else(|| format!("official release {tag} has no {name} asset"))?;
-            let digest = string(value, "digest")?
-                .strip_prefix("sha256:")
-                .filter(|value| value.len() == 64 && value.bytes().all(|b| b.is_ascii_hexdigit()))
-                .ok_or_else(|| format!("official asset {name} has no published SHA-256 digest"))?;
-            Ok(Asset {
-                name,
-                url: string(value, "browser_download_url")?.to_string(),
-                size: value["size"]
-                    .as_u64()
-                    .ok_or("official asset has no byte size")?,
-                digest: digest.to_ascii_lowercase(),
-            })
-        };
         Ok(Self {
             tag: tag.to_string(),
             version: version.to_string(),
-            commit: commit.to_string(),
-            android: asset("android-arm64")?,
-            host: asset("linux-amd64")?,
+            commit: commit.to_ascii_lowercase(),
+            source: None,
         })
     }
 
@@ -110,34 +247,57 @@ impl Release {
     pub fn from_freeze(engine: &toml::Value) -> Result<Self, String> {
         let tag = freeze_string(engine, "tag")?;
         let version = freeze_string(engine, "version")?;
-        let commit = freeze_string(engine, "commit")?;
+        let commit = freeze_string(engine, "commit")?.to_ascii_lowercase();
         if commit.len() != 40 || !commit.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Err("freeze engine commit is not a 40-character SHA".into());
+        }
+        if let Some(url) = engine.get("source_url").and_then(toml::Value::as_str) {
+            if url.contains("/releases/latest") {
+                return Err("freeze engine source_url still names /releases/latest".into());
+            }
+        }
+        let sha256 = freeze_string(engine, "source_sha256")?.to_ascii_lowercase();
+        if sha256.len() != 64 || !sha256.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err("freeze engine source_sha256 is not 64 hex digits".into());
+        }
+        let size = engine
+            .get("source_size")
+            .and_then(toml::Value::as_integer)
+            .ok_or("freeze engine has no integer source_size")?;
+        if size <= 0 {
+            return Err("freeze engine source_size must be positive".into());
         }
         Ok(Self {
             tag: tag.to_string(),
             version: version.to_string(),
-            commit: commit.to_string(),
-            android: Asset::from_freeze(
-                engine
-                    .get("android")
-                    .ok_or("freeze engine has no android asset")?,
-            )?,
-            host: Asset::from_freeze(
-                engine
-                    .get("host")
-                    .ok_or("freeze engine has no host asset")?,
-            )?,
+            commit,
+            source: Some(SourcePin {
+                size: size as u64,
+                sha256,
+            }),
         })
     }
 
-    pub fn freeze_table(&self) -> toml::Value {
+    pub fn freeze_table(&self, source: &PreparedSource) -> toml::Value {
         toml::Value::Table(toml::Table::from_iter([
             ("tag".into(), self.tag.clone().into()),
             ("version".into(), self.version.clone().into()),
             ("commit".into(), self.commit.clone().into()),
-            ("android".into(), self.android.freeze_table()),
-            ("host".into(), self.host.freeze_table()),
+            ("source_url".into(), self.source_url().into()),
+            ("source_sha256".into(), source.archive_sha256.clone().into()),
+            ("source_size".into(), (source.archive_size as i64).into()),
+            (
+                "build_tags".into(),
+                toml::Value::Array(source.tags.iter().cloned().map(Into::into).collect()),
+            ),
+            (
+                "upstream_default_tags".into(),
+                source.upstream_default_tags.clone().into(),
+            ),
+            (
+                "upstream_ldflags".into(),
+                source.upstream_ldflags.clone().into(),
+            ),
         ]))
     }
 
@@ -148,165 +308,315 @@ impl Release {
         )
     }
 
-    pub fn corresponding_source(
-        &self,
-        cache: &Path,
-        destination: &Path,
-    ) -> Result<(PathBuf, [u8; 32]), String> {
-        let cached = cache.join(format!("{}.tar.gz", self.commit));
-        download(&self.source_url(), &cached)?;
+    /// Download (if uncached), verify, and extract the official upstream source
+    /// archive into an exclusively owned directory.
+    pub fn acquire_source(&self, cache: &Path) -> Result<PreparedSource, String> {
+        let archive_path = cache.join(format!("{}.tar.gz", self.commit));
+        download(&self.source_url(), &archive_path)?;
+        let bytes = util::read_bytes(&archive_path)?;
+        let archive_size = bytes.len() as u64;
+        let archive_sha256 = sha256::hex(&sha256::digest(&bytes));
+        if let Some(pin) = &self.source {
+            if archive_size != pin.size {
+                return Err(format!(
+                    "{} size ({archive_size}) does not match frozen source_size ({})",
+                    archive_path.display(),
+                    pin.size
+                ));
+            }
+            if archive_sha256 != pin.sha256 {
+                return Err(format!(
+                    "{} SHA-256 ({archive_sha256}) does not match frozen source_sha256 ({})",
+                    archive_path.display(),
+                    pin.sha256
+                ));
+            }
+        }
         let listing = Command::new("tar")
             .arg("-tzf")
-            .arg(&cached)
+            .arg(&archive_path)
             .output()
-            .map_err(|error| format!("inspect Corresponding Source archive: {error}"))?;
+            .map_err(|error| format!("inspect sing-box source archive: {error}"))?;
         if !listing.status.success() {
-            return Err("Corresponding Source is not a readable tar archive".into());
+            return Err("sing-box source archive is not a readable tar archive".into());
         }
         validate_source_members(&String::from_utf8_lossy(&listing.stdout), &self.commit)?;
-        let bytes = util::read_bytes(&cached)?;
-        let output = destination.join(format!("sing-box-v{}-source.tar.gz", self.version));
-        util::write_bytes(&output, &bytes)?;
-        Ok((output, sha256::digest(&bytes)))
-    }
 
-    pub fn evidence(&self, android: &Artifact, host: &Artifact) -> toml::Value {
-        toml::Value::Table(toml::Table::from_iter([
-            ("tag".into(), self.tag.clone().into()),
-            ("version".into(), self.version.clone().into()),
-            ("upstream_commit".into(), self.commit.clone().into()),
-            ("source_archive_url".into(), self.source_url().into()),
-            ("android".into(), android.evidence.clone()),
-            ("host_check".into(), host.evidence.clone()),
-        ]))
-    }
-}
-
-impl Asset {
-    pub fn acquire(&self, cache: &Path) -> Result<Artifact, String> {
-        let archive_path = cache.join(&self.digest).join(&self.name);
-        download(&self.url, &archive_path)?;
-        let bytes = util::read_bytes(&archive_path)?;
-        self.verify(&bytes)?;
-        // Extract each operation from the verified archive. A cached extracted
-        // binary is not an independent trusted input now that hashes are evidence.
-        let extract = Extraction(util::work_dir(cache, "extract")?);
-        let directory = self
-            .name
-            .strip_suffix(".tar.gz")
-            .expect("asset selection fixes suffix");
-        let binary_member = format!("{directory}/sing-box");
-        let license_member = format!("{directory}/LICENSE");
+        let extract = Extraction(util::work_dir(cache, "source-extract")?);
         util::run(
             Command::new("tar")
                 .arg("-xzf")
                 .arg(&archive_path)
                 .arg("-C")
-                .arg(&extract.0)
-                .arg(&binary_member)
-                .arg(&license_member),
-            "official engine extraction",
+                .arg(&extract.0),
+            "sing-box source extraction",
         )?;
-        let binary = extract.0.join(&binary_member);
-        let binary_bytes = util::read_bytes(&binary)?;
-        let aligns = elf::load_aligns(&binary_bytes)?;
-        let max_page_size = elf::max_supported_page_size(&binary_bytes)?;
-        let evidence = toml::Value::Table(toml::Table::from_iter([
-            ("asset".into(), self.name.clone().into()),
-            ("archive_url".into(), self.url.clone().into()),
-            ("archive_sha256".into(), self.digest.clone().into()),
-            ("archive_size".into(), (bytes.len() as i64).into()),
-            (
-                "binary_sha256".into(),
-                sha256::hex(&sha256::digest(&binary_bytes)).into(),
-            ),
-            ("binary_size".into(), (binary_bytes.len() as i64).into()),
-            (
-                "load_alignments".into(),
-                toml::Value::Array(
-                    aligns
-                        .iter()
-                        .map(|align| format!("{align:#x}").into())
-                        .collect(),
-                ),
-            ),
-            ("max_page_size".into(), (max_page_size as i64).into()),
-        ]));
+        let dir = extract.0.join(format!("sing-box-{}", self.commit));
+        let upstream_default_tags =
+            util::read_text(&dir.join("release/DEFAULT_BUILD_TAGS_OTHERS"))?
+                .trim()
+                .to_string();
+        let upstream_ldflags = util::read_text(&dir.join("release/LDFLAGS"))?
+            .trim()
+            .to_string();
+        let tags = select_build_tags(&upstream_default_tags)?;
+        let license_path = dir.join("LICENSE");
+        let go_version = parse_go_version_token(&go_version_line()?)?;
         println!(
-            "engine: {} verified, ELF LOAD alignments {aligns:x?}, max supported page size {max_page_size:#x}",
-            self.name
+            "engine: source {} ({archive_size} B, sha256 {archive_sha256}), tags: {}",
+            self.tag,
+            tags.join(",")
         );
-        Ok(Artifact {
-            binary,
-            license: extract.0.join(license_member),
-            evidence,
+        Ok(PreparedSource {
+            dir,
+            archive_path,
+            archive_sha256,
+            archive_size,
+            tags,
+            upstream_default_tags,
+            upstream_ldflags,
+            license_path,
+            go_version,
             _extract: extract,
         })
     }
 
-    fn verify(&self, bytes: &[u8]) -> Result<(), String> {
-        if bytes.len() as u64 != self.size {
-            return Err(format!(
-                "{} size does not match official release metadata",
-                self.name
-            ));
-        }
-        if sha256::hex(&sha256::digest(bytes)) != self.digest {
-            return Err(format!(
-                "{} SHA-256 does not match official release metadata",
-                self.name
-            ));
-        }
-        Ok(())
-    }
+    /// Build a trimmed `CGO_ENABLED=0` host `sing-box` binary and verify its
+    /// reported version and exact tag set.
+    pub fn build_host(
+        &self,
+        source: &PreparedSource,
+        out_dir: &Path,
+        gocache: &Path,
+        gomodcache: &Path,
+    ) -> Result<BuiltBinary, String> {
+        std::fs::create_dir_all(out_dir)
+            .map_err(|error| format!("create {}: {error}", out_dir.display()))?;
+        let name = if cfg!(windows) {
+            "sing-box.exe"
+        } else {
+            "sing-box"
+        };
+        let path = out_dir.join(name);
+        let tags_csv = source.tags.join(",");
+        let ldflags = build_ldflags(&self.version, &source.upstream_ldflags, None);
+        let mut cmd = Command::new("go");
+        cmd.current_dir(&source.dir)
+            .args([
+                "build",
+                "-mod=readonly",
+                "-trimpath",
+                "-buildvcs=false",
+                "-tags",
+                &tags_csv,
+                "-ldflags",
+                &ldflags,
+                "-o",
+            ])
+            .arg(&path)
+            .arg("./cmd/sing-box")
+            .env("CGO_ENABLED", "0")
+            .env("GOTOOLCHAIN", "local")
+            .env("GOCACHE", gocache)
+            .env("GOMODCACHE", gomodcache)
+            .env_remove("GOOS")
+            .env_remove("GOARCH")
+            .env_remove("GOARM64");
+        println!(
+            "engine: building host sing-box {} (tags: {tags_csv})",
+            self.version
+        );
+        util::run(&mut cmd, "host sing-box build")?;
 
-    pub(crate) fn freeze_table(&self) -> toml::Value {
-        toml::Value::Table(toml::Table::from_iter([
-            ("name".into(), self.name.clone().into()),
-            ("url".into(), self.url.clone().into()),
-            ("size".into(), (self.size as i64).into()),
-            ("sha256".into(), self.digest.clone().into()),
-        ]))
-    }
-
-    pub(crate) fn from_freeze(value: &toml::Value) -> Result<Self, String> {
-        let name = freeze_string(value, "name")?.to_string();
-        let url = freeze_string(value, "url")?.to_string();
-        if url.contains("/releases/latest") {
+        let version_out = Command::new(&path)
+            .arg("version")
+            .output()
+            .map_err(|error| format!("run `{} version`: {error}", path.display()))?;
+        if !version_out.status.success() {
             return Err(format!(
-                "freeze asset {name} still names /releases/latest; freeze must pin a download URL"
+                "`{} version` exited with {}: {}",
+                path.display(),
+                version_out.status,
+                String::from_utf8_lossy(&version_out.stderr).trim()
             ));
         }
-        let digest = freeze_string(value, "sha256")?.to_ascii_lowercase();
-        if digest.len() != 64 || !digest.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return Err(format!("freeze asset {name} SHA-256 is not 64 hex digits"));
-        }
-        let size = value
-            .get("size")
-            .and_then(toml::Value::as_integer)
-            .ok_or_else(|| format!("freeze asset {name} has no integer size"))?;
-        if size < 0 {
-            return Err(format!("freeze asset {name} size is negative"));
-        }
-        Ok(Self {
-            name,
-            url,
-            size: size as u64,
-            digest,
+        let stdout = String::from_utf8(version_out.stdout)
+            .map_err(|_| "sing-box version output is not UTF-8".to_string())?;
+        verify_version_output(&stdout, &self.version, &source.tags)?;
+
+        let bytes = util::read_bytes(&path)?;
+        let (load_alignments, max_page_size) = if bytes.starts_with(b"\x7fELF") {
+            (
+                elf::load_aligns(&bytes)?,
+                elf::max_supported_page_size(&bytes)?,
+            )
+        } else {
+            (Vec::new(), 0)
+        };
+        let digest = sha256::hex(&sha256::digest(&bytes));
+        Ok(BuiltBinary {
+            path,
+            sha256: digest,
+            size: bytes.len() as u64,
+            load_alignments,
+            max_page_size,
+            version_output: Some(stdout.trim_end().to_string()),
         })
     }
+
+    /// Cross-build a trimmed 16 KiB-aligned Android arm64 `sing-box` binary.
+    pub fn build_android(
+        &self,
+        source: &PreparedSource,
+        out_dir: &Path,
+        gocache: &Path,
+        gomodcache: &Path,
+        clang_path: &Path,
+    ) -> Result<BuiltBinary, String> {
+        std::fs::create_dir_all(out_dir)
+            .map_err(|error| format!("create {}: {error}", out_dir.display()))?;
+        let path = out_dir.join("sing-box");
+        let tags_csv = source.tags.join(",");
+        let ldflags = build_ldflags(
+            &self.version,
+            &source.upstream_ldflags,
+            Some(ANDROID_EXTLDFLAGS),
+        );
+        let mut cmd = Command::new("go");
+        cmd.current_dir(&source.dir)
+            .args([
+                "build",
+                "-mod=readonly",
+                "-trimpath",
+                "-buildvcs=false",
+                "-tags",
+                &tags_csv,
+                "-ldflags",
+                &ldflags,
+                "-o",
+            ])
+            .arg(&path)
+            .arg("./cmd/sing-box")
+            .env("CGO_ENABLED", "1")
+            .env("GOOS", "android")
+            .env("GOARCH", "arm64")
+            .env("GOARM64", "v8.0")
+            .env("CC", clang_path)
+            .env("GOTOOLCHAIN", "local")
+            .env("GOCACHE", gocache)
+            .env("GOMODCACHE", gomodcache);
+        println!(
+            "engine: cross-building android-arm64 sing-box {} (tags: {tags_csv})",
+            self.version
+        );
+        util::run(&mut cmd, "android sing-box build")?;
+
+        let bytes = util::read_bytes(&path)?;
+        let load_alignments = elf::load_aligns(&bytes)?;
+        let max_page_size = elf::max_supported_page_size(&bytes)?;
+        let digest = sha256::hex(&sha256::digest(&bytes));
+        println!(
+            "engine: android-arm64 built ({} B, sha256 {digest}), ELF LOAD alignments {load_alignments:x?}, max supported page size {max_page_size:#x}",
+            bytes.len()
+        );
+        Ok(BuiltBinary {
+            path,
+            sha256: digest,
+            size: bytes.len() as u64,
+            load_alignments,
+            max_page_size,
+            version_output: None,
+        })
+    }
+
+    /// Copy the already-verified upstream source archive into `destination` as
+    /// Corresponding Source for release distribution.
+    pub fn corresponding_source(
+        &self,
+        source: &PreparedSource,
+        destination: &Path,
+    ) -> Result<(PathBuf, [u8; 32]), String> {
+        let bytes = util::read_bytes(&source.archive_path)?;
+        let digest = sha256::digest(&bytes);
+        if sha256::hex(&digest) != source.archive_sha256 {
+            return Err(format!(
+                "verified source archive {} changed on disk",
+                source.archive_path.display()
+            ));
+        }
+        let output = destination.join(format!("sing-box-v{}-source.tar.gz", self.version));
+        util::write_bytes(&output, &bytes)?;
+        Ok((output, digest))
+    }
+
+    pub fn evidence(
+        &self,
+        source: &PreparedSource,
+        android: &BuiltBinary,
+        host: &BuiltBinary,
+    ) -> toml::Value {
+        toml::Value::Table(toml::Table::from_iter([
+            ("tag".into(), self.tag.clone().into()),
+            ("version".into(), self.version.clone().into()),
+            ("upstream_commit".into(), self.commit.clone().into()),
+            ("source_archive_url".into(), self.source_url().into()),
+            ("source_sha256".into(), source.archive_sha256.clone().into()),
+            ("source_size".into(), (source.archive_size as i64).into()),
+            ("zero_patch".into(), true.into()),
+            (
+                "build_tags".into(),
+                toml::Value::Array(source.tags.iter().cloned().map(Into::into).collect()),
+            ),
+            (
+                "upstream_default_tags".into(),
+                source.upstream_default_tags.clone().into(),
+            ),
+            (
+                "upstream_ldflags".into(),
+                source.upstream_ldflags.clone().into(),
+            ),
+            ("android_extldflags".into(), ANDROID_EXTLDFLAGS.into()),
+            ("go_version".into(), source.go_version.clone().into()),
+            ("android_api".into(), (ANDROID_API as i64).into()),
+            ("android".into(), android.evidence()),
+            ("host_check".into(), host.evidence()),
+        ]))
+    }
+}
+
+fn build_ldflags(version: &str, upstream_ldflags: &str, extldflags: Option<&str>) -> String {
+    let mut flags = String::new();
+    if !upstream_ldflags.is_empty() {
+        flags.push_str(upstream_ldflags);
+        flags.push(' ');
+    }
+    flags.push_str(&format!(
+        "-X 'github.com/sagernet/sing-box/constant.Version={version}' -s -w -buildid="
+    ));
+    if let Some(ext) = extldflags {
+        flags.push_str(&format!(" -extldflags '{ext}'"));
+    }
+    flags
 }
 
 fn validate_source_members(listing: &str, commit: &str) -> Result<(), String> {
     let prefix = format!("sing-box-{commit}/");
     let members = listing.lines().collect::<Vec<_>>();
-    if members
-        .iter()
-        .any(|name| !name.starts_with(&prefix) || name.split('/').any(|part| part == ".."))
+    if members.is_empty()
+        || members
+            .iter()
+            .any(|name| !name.starts_with(&prefix) || name.split('/').any(|part| part == ".."))
     {
         return Err("Corresponding Source archive does not have the resolved commit root".into());
     }
-    for required in ["Makefile", "go.mod", "go.sum", "LICENSE"] {
+    for required in [
+        "Makefile",
+        "go.mod",
+        "go.sum",
+        "LICENSE",
+        "release/DEFAULT_BUILD_TAGS_OTHERS",
+        "release/LDFLAGS",
+    ] {
         if !members.contains(&format!("{prefix}{required}").as_str()) {
             return Err(format!(
                 "Corresponding Source archive is missing {required}"
@@ -329,7 +639,7 @@ fn string<'a>(value: &'a Value, key: &str) -> Result<&'a str, String> {
         .ok_or_else(|| format!("official release metadata has no string {key}"))
 }
 
-pub(crate) fn api_json(url: &str) -> Result<Value, String> {
+fn api_json(url: &str) -> Result<Value, String> {
     let mut command = Command::new("curl");
     command.args([
         "-fsSL",
@@ -364,14 +674,21 @@ fn download(url: &str, path: &Path) -> Result<(), String> {
     std::fs::create_dir_all(path.parent().ok_or("download has no parent directory")?)
         .map_err(|error| format!("create download directory: {error}"))?;
     let partial = path.with_extension(format!("partial-{}", std::process::id()));
-    util::run(
+    if let Err(error) = util::run(
         Command::new("curl")
             .args(["-fsSL", "--retry", "3", "-o"])
             .arg(&partial)
             .arg(url),
         "official engine download",
-    )?;
-    std::fs::rename(&partial, path).map_err(|error| format!("commit engine download: {error}"))
+    ) {
+        let _ = std::fs::remove_file(&partial);
+        return Err(error);
+    }
+    if let Err(error) = std::fs::rename(&partial, path) {
+        let _ = std::fs::remove_file(&partial);
+        return Err(format!("commit engine download: {error}"));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -379,50 +696,128 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    fn metadata() -> Value {
-        let asset = |platform| {
-            json!({"name":format!("sing-box-1.2.3-{platform}.tar.gz"),
-            "browser_download_url":format!("https://example.invalid/{platform}"), "size":3,
-            "digest":format!("sha256:{}", sha256::hex(&sha256::digest(b"abc")))})
-        };
-        json!({"tag_name":"v1.2.3","target_commitish":"moving-branch","draft":false,"prerelease":false,
-            "assets":[asset("android-arm64"),asset("linux-amd64")]})
-    }
-
     #[test]
-    fn one_resolution_binds_both_assets_and_source_to_the_resolved_commit() {
-        let mut metadata = metadata();
-        let commit = "0123456789abcdef0123456789abcdef01234567";
+    fn one_resolution_binds_source_to_the_resolved_commit() {
+        let mut metadata = json!({
+            "tag_name": "v1.14.9",
+            "target_commitish": "moving-branch",
+            "draft": false,
+            "prerelease": false,
+        });
+        let commit = "45705f2fd5aaece9b64ee55802b5ec04e658c6a0";
         let release = Release::from_metadata(&metadata, commit).unwrap();
         metadata["tag_name"] = "v9.9.9".into();
-        assert!(release.android.name.contains(&release.version));
-        assert!(release.host.name.contains(&release.version));
+        assert_eq!(release.tag, "v1.14.9");
+        assert_eq!(release.version, "1.14.9");
         assert!(release.source_url().contains(commit));
         assert!(!release.source_url().contains("moving-branch"));
-        assert_eq!(release.tag, "v1.2.3");
-        release.android.verify(b"abc").unwrap();
-        assert!(release.android.verify(b"abd").is_err());
-        assert!(release.android.verify(b"ab").is_err());
+        assert!(release.source.is_none());
+
+        let prerelease = json!({
+            "tag_name": "v1.15.0",
+            "draft": false,
+            "prerelease": true,
+        });
+        assert!(Release::from_metadata(&prerelease, commit).is_err());
     }
 
     #[test]
-    fn absent_asset_digest_is_an_error_instead_of_an_unverified_download() {
-        let mut metadata = metadata();
-        metadata["assets"][0]["digest"] = Value::Null;
-        assert!(
-            Release::from_metadata(&metadata, "0123456789abcdef0123456789abcdef01234567").is_err()
+    fn select_build_tags_handles_1_14_1_15_and_missing_required() {
+        let v14 = "with_gvisor,with_quic,with_dhcp,with_wireguard,with_utls,with_acme,\
+                   with_clash_api,with_tailscale,with_ccm,with_ocm,with_cloudflared,\
+                   with_usbip,with_openvpn,with_openconnect,badlinkname,tfogo_checklinkname0";
+        assert_eq!(
+            select_build_tags(v14).unwrap(),
+            vec![
+                "with_quic",
+                "with_wireguard",
+                "with_utls",
+                "with_clash_api",
+                "with_gvisor",
+                "badlinkname",
+                "tfogo_checklinkname0",
+            ]
         );
+
+        let v15 = "with_quic, with_wireguard, with_utls, with_clash_api, with_ikev2, \
+                   with_naive_outbound, with_purego, badlinkname\n";
+        assert_eq!(
+            select_build_tags(v15).unwrap(),
+            vec![
+                "with_quic",
+                "with_wireguard",
+                "with_utls",
+                "with_clash_api",
+                "badlinkname",
+            ]
+        );
+
+        let missing = "with_quic,with_utls,with_clash_api,with_gvisor";
+        let err = select_build_tags(missing).unwrap_err();
+        assert!(err.contains("with_wireguard"), "{err}");
+    }
+
+    #[test]
+    fn verify_version_output_checks_exact_version_and_tag_set() {
+        let expected: Vec<String> = [
+            "with_quic",
+            "with_wireguard",
+            "with_utls",
+            "with_clash_api",
+            "with_gvisor",
+        ]
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+        let stdout = "sing-box version 1.14.9\n\n\
+                      Environment: go1.26.11 linux/amd64\n\
+                      Tags: with_gvisor,with_clash_api,with_quic,with_utls,with_wireguard\n\
+                      CGO: disabled\n";
+        verify_version_output(stdout, "1.14.9", &expected).unwrap();
+        assert!(verify_version_output(stdout, "1.14.8", &expected).is_err());
+
+        let extra = stdout.replace("with_gvisor,", "with_gvisor,with_tailscale,");
+        assert!(verify_version_output(&extra, "1.14.9", &expected).is_err());
+
+        let missing = stdout.replace(",with_wireguard", "");
+        assert!(verify_version_output(&missing, "1.14.9", &expected).is_err());
+
+        let no_tags = "sing-box version 1.14.9\nCGO: disabled\n";
+        assert!(verify_version_output(no_tags, "1.14.9", &expected).is_err());
+    }
+
+    #[test]
+    fn parse_go_version_token_extracts_version() {
+        assert_eq!(
+            parse_go_version_token("go version go1.26.11 linux/amd64").unwrap(),
+            "go1.26.11"
+        );
+        assert!(parse_go_version_token("rustc 1.85.0").is_err());
+        assert!(parse_go_version_token("go version").is_err());
     }
 
     #[test]
     fn corresponding_source_requires_the_commit_root_and_build_inputs() {
         let commit = "0123456789abcdef0123456789abcdef01234567";
-        let listing = ["Makefile", "go.mod", "go.sum", "LICENSE"]
-            .map(|file| format!("sing-box-{commit}/{file}\n"))
-            .concat();
+        let listing = [
+            "Makefile",
+            "go.mod",
+            "go.sum",
+            "LICENSE",
+            "release/DEFAULT_BUILD_TAGS_OTHERS",
+            "release/LDFLAGS",
+        ]
+        .map(|file| format!("sing-box-{commit}/{file}\n"))
+        .concat();
         validate_source_members(&listing, commit).unwrap();
+        assert!(validate_source_members("", commit).is_err());
         assert!(validate_source_members("not a source archive", commit).is_err());
         assert!(validate_source_members(&listing.replace("go.mod", "missing"), commit).is_err());
+        assert!(validate_source_members(
+            &listing.replace("release/LDFLAGS", "release/OTHER"),
+            commit
+        )
+        .is_err());
         assert!(
             validate_source_members(&format!("{listing}sing-box-{commit}/../other\n"), commit)
                 .is_err()
@@ -430,26 +825,37 @@ mod tests {
     }
 
     #[test]
-    fn freeze_reconstructs_the_release_and_rejects_latest() {
+    fn freeze_reconstructs_the_release_and_rejects_bad_pins() {
         let commit = "0123456789abcdef0123456789abcdef01234567";
         let digest = sha256::hex(&sha256::digest(b"abc"));
         let engine: toml::Value = toml::from_str(&format!(
-            "tag = \"v1.2.3\"\nversion = \"1.2.3\"\ncommit = \"{commit}\"\n\
-             [android]\nname = \"sing-box-1.2.3-android-arm64.tar.gz\"\n\
-             url = \"https://example.invalid/android.tar.gz\"\nsize = 3\nsha256 = \"{digest}\"\n\
-             [host]\nname = \"sing-box-1.2.3-linux-amd64.tar.gz\"\n\
-             url = \"https://example.invalid/host.tar.gz\"\nsize = 3\nsha256 = \"{digest}\"\n"
+            "tag = \"v1.14.9\"\nversion = \"1.14.9\"\ncommit = \"{commit}\"\n\
+             source_url = \"https://github.com/SagerNet/sing-box/archive/{commit}.tar.gz\"\n\
+             source_size = 3\nsource_sha256 = \"{digest}\"\n"
         ))
         .unwrap();
         let release = Release::from_freeze(&engine).unwrap();
-        assert_eq!(release.tag, "v1.2.3");
-        assert!(release.source_url().contains(commit));
-        release.android.verify(b"abc").unwrap();
+        assert_eq!(release.tag, "v1.14.9");
+        assert_eq!(
+            release.source,
+            Some(SourcePin {
+                size: 3,
+                sha256: digest,
+            })
+        );
 
         let mut latest = engine.clone();
-        latest["android"]["url"] =
+        latest["source_url"] =
             toml::Value::String("https://github.com/SagerNet/sing-box/releases/latest".into());
         assert!(Release::from_freeze(&latest).is_err());
+
+        let mut bad_sha = engine.clone();
+        bad_sha["source_sha256"] = toml::Value::String("not-a-sha".into());
+        assert!(Release::from_freeze(&bad_sha).is_err());
+
+        let mut zero_size = engine.clone();
+        zero_size["source_size"] = toml::Value::Integer(0);
+        assert!(Release::from_freeze(&zero_size).is_err());
     }
 
     #[test]

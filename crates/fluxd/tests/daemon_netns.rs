@@ -105,7 +105,7 @@ mod linux {
   }}
 }}"#
             );
-            fs::write(root.join("config/template.json"), tpl).unwrap();
+            fs::write(root.join("config/sing-box.json"), tpl).unwrap();
         }
 
         fn command(&self, args: &[&str]) -> Command {

@@ -1,0 +1,201 @@
+// Flux-rs reference sing-box 1.14+ configuration (blueprint §9.6, §27.2.3).
+//
+// Fresh installs do NOT copy this file into /data/adb/flux-rs/config/ -- Flux
+// stays Direct until you place your own complete sing-box JSONC configuration
+// at /data/adb/flux-rs/config/sing-box.json. To start from this file:
+//
+//   1. Copy it to /data/adb/flux-rs/config/sing-box.json (mode 0600).
+//   2. Replace EXAMPLE-NODE below with your real proxy outbound(s) (or replace
+//      the entire file with any complete sing-box 1.14+ config).
+//   3. Run `fluxd check`; fluxd validates and activates automatically on save.
+//
+// Key contract requirements and intentional defaults:
+//
+//   * no "inbounds": Flux injects its own two tproxy inbounds (flux-in-v4 and
+//     flux-in-v6) into an immutable per-generation copy; any user inbound is
+//     rejected so it cannot compete for the listener (blueprint §9.1);
+//   * no active "experimental.clash_api": it ships commented out at the bottom
+//     because on Android 127.0.0.1 is reachable by every app holding INTERNET
+//     (§27.2.3, C10);
+//   * no "log.output": fluxd captures sing-box stdout and stderr into
+//     fluxd.log so output is not split across two files (§13.3);
+//   * IPv6 fakeip uses 2001:db8:f::/48 instead of fc00::/18, because the
+//     default flux.toml leaves fc00::/7 (ULA) direct and `fluxd check` rejects
+//     any overlap between fakeip and the direct bypass set (D21, §9.0.1);
+//   * explicit "http_clients" + "route.default_http_client" (required in
+//     sing-box 1.14+ to avoid the deprecated implicit HTTP client) and official
+//     upstream SagerNet rule-set URLs.
+//
+// Flux never rewrites /data/adb/flux-rs/config/sing-box.json. For an optional
+// standalone script that downloads a sing-box JSON subscription into that path,
+// see /data/adb/modules/flux-rs/etc/update-subscription.sh.
+{
+  "log": {
+    "level": "error",
+    "timestamp": true
+  },
+  "http_clients": [
+    {
+      "tag": "ruleset_http",
+      "detour": "PROXY"
+    }
+  ],
+  "dns": {
+    "servers": [
+      {
+        "type": "https",
+        "tag": "dns_proxy",
+        "server": "1.1.1.1",
+        "detour": "PROXY"
+      },
+      {
+        "type": "https",
+        "tag": "dns_direct",
+        "server": "223.5.5.5"
+      },
+      {
+        "type": "fakeip",
+        "tag": "dns_fakeip",
+        "inet4_range": "198.18.0.0/15",
+        "inet6_range": "2001:db8:f::/48"
+      }
+    ],
+    "rules": [
+      {
+        "clash_mode": "Direct",
+        "server": "dns_direct"
+      },
+      {
+        "clash_mode": "Global",
+        "server": "dns_proxy"
+      },
+      {
+        "rule_set": "cn",
+        "server": "dns_direct"
+      },
+      {
+        "query_type": [
+          "A",
+          "AAAA"
+        ],
+        "rule_set": "proxy",
+        "server": "dns_fakeip"
+      }
+    ],
+    "final": "dns_proxy",
+    "strategy": "prefer_ipv4"
+  },
+  "outbounds": [
+    {
+      "type": "direct",
+      "tag": "DIRECT"
+    },
+    {
+      "type": "selector",
+      "tag": "PROXY",
+      "outbounds": [
+        "EXAMPLE-NODE"
+      ],
+      "interrupt_exist_connections": true
+    },
+    // RFC 5737 TEST-NET-1 placeholder -- replace with your real outbound node(s)
+    // and list their tags in PROXY (or your own selector/urltest groups).
+    {
+      "type": "socks",
+      "tag": "EXAMPLE-NODE",
+      "server": "192.0.2.1",
+      "server_port": 1080
+    }
+  ],
+  "route": {
+    "rules": [
+      {
+        "action": "sniff"
+      },
+      {
+        "protocol": "dns",
+        "action": "hijack-dns"
+      },
+      {
+        "clash_mode": "Direct",
+        "outbound": "DIRECT"
+      },
+      {
+        "clash_mode": "Global",
+        "outbound": "PROXY"
+      },
+      {
+        "rule_set": "cn",
+        "outbound": "DIRECT"
+      },
+      {
+        "rule_set": "cnip",
+        "outbound": "DIRECT"
+      },
+      {
+        "ip_is_private": true,
+        "outbound": "DIRECT"
+      }
+    ],
+    "rule_set": [
+      {
+        "type": "remote",
+        "tag": "proxy",
+        "format": "binary",
+        "url": "https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set/geosite-geolocation-!cn.srs",
+        "update_interval": "1d"
+      },
+      {
+        "type": "remote",
+        "tag": "cn",
+        "format": "binary",
+        "url": "https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set/geosite-cn.srs",
+        "update_interval": "1d"
+      },
+      {
+        "type": "remote",
+        "tag": "cnip",
+        "format": "binary",
+        "url": "https://raw.githubusercontent.com/SagerNet/sing-geoip/rule-set/geoip-cn.srs",
+        "update_interval": "1d"
+      }
+    ],
+    "final": "PROXY",
+    "auto_detect_interface": true,
+    "default_domain_resolver": {
+      "server": "dns_direct"
+    },
+    "default_http_client": "ruleset_http"
+  },
+  "experimental": {
+    "cache_file": {
+      "enabled": true,
+      "store_fakeip": true
+    }
+
+    // Optional Clash-compatible control panel, inert until you uncomment it.
+    // Two things to know before enabling it:
+    //
+    //   * on Android 127.0.0.1 is not a trust boundary. Every app holding
+    //     INTERNET can reach this port, so an empty "secret" lets any of them
+    //     read your traffic stats and switch your outbound. Set a non-empty
+    //     secret before enabling it; `fluxd check` warns if it is empty.
+    //   * "external_ui_download_url" makes sing-box fetch a zip at run time
+    //     and unpack it with no digest check, through the detour below. It
+    //     lands in /data/adb/flux-rs/zashboard (the engine's working
+    //     directory). Downloading the zip yourself and pointing "external_ui"
+    //     at it avoids the unverified download.
+    //
+    // Fill in a non-empty secret, run `fluxd check`, then tap "Open Clash UI"
+    // in the manager WebUI, which runs `fluxd open-ui` to open your browser.
+    //
+    // ,"clash_api": {
+    //   "external_controller": "127.0.0.1:9090",
+    //   "secret": "",
+    //   "external_ui": "./zashboard",
+    //   "external_ui_download_url": "https://github.com/Zephyruso/zashboard/releases/latest/download/dist.zip",
+    //   "external_ui_download_detour": "PROXY",
+    //   "default_mode": "Rule"
+    // }
+  }
+}

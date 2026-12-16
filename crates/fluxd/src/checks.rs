@@ -9,7 +9,6 @@
 //! effective config for the engine check, which lands in a fresh temp path
 //! and is removed before returning.
 
-use std::collections::BTreeMap;
 use std::io::{self, Read};
 use std::path::Path;
 
@@ -17,14 +16,11 @@ use crate::configuration::describe_flux_error;
 use flux_core::admission::UidRange;
 use flux_core::cidr::{Ipv4Cidr, Ipv6Cidr, PRIVATE_PREFIXES};
 use flux_core::config::{ConfigError, FluxConfig, ListMode};
-use flux_core::control_wire::NodesStatus;
-use flux_core::engine_config::{self, EngineParams, GeneratedConfig, MAX_ENGINE_CONFIG_BYTES};
+use flux_core::engine_config::{self, EngineParams, Value, MAX_ENGINE_CONFIG_BYTES};
 use flux_core::selector::{AppSelectionSummary, PackageIndex};
-use flux_core::subscription::{NodeSource, RemoteSource};
 
 use crate::engine_process::{self as engine, EngineSpec};
 use crate::layout::{read_capped, Layout};
-use crate::subscription::{source_snapshots, subscription_error_status};
 
 /// Canonical warning emitted when `route.rules` lacks a `hijack-dns` action.
 pub(crate) const NO_HIJACK_DNS_WARNING: &str =
@@ -72,7 +68,7 @@ pub fn full_check_with_dump(
 }
 
 /// The bounded-time check: `flux.toml`, `packages.list` resolution,
-/// `template.json` generation and §9 constraints, clash_api hardening
+/// `sing-box.json` validation and §9 constraints, clash_api hardening
 /// (`docs/spec/interaction.md` §27.2.4), Binder-free Private DNS detection
 /// (§1.3.3 ①, §24.3), engine binary presence, and whether this kernel accepts
 /// the data plane. No subprocesses.
@@ -86,7 +82,7 @@ fn quick_check_inner(
 ) -> (CheckReport, Option<FluxConfig>, Option<serde_json::Value>) {
     let mut report = CheckReport::default();
     let flux = check_flux_toml(layout, &mut report);
-    let generated = check_template_json(layout, flux.as_ref(), &mut report);
+    let generated = check_sing_box_json(layout, flux.as_ref(), &mut report);
     if let (Some(flux), Some(generated)) = (flux.as_ref(), generated.as_ref()) {
         report
             .warnings
@@ -367,79 +363,27 @@ fn resolve_app_policy_with_index(
     Ok((resolved.ranges, resolved.summary, warnings))
 }
 
-/// Builds [`NodesStatus`] counts for a node configuration and assembled node total.
-pub(crate) fn nodes_status_for(
-    nodes_cfg: &flux_core::config::NodeConfig,
-    total: usize,
-) -> NodesStatus {
-    let subscriptions = u32::try_from(nodes_cfg.remote_sources().count()).unwrap_or(u32::MAX);
-    let manual = u32::try_from(
-        nodes_cfg
-            .sources
-            .iter()
-            .filter(|source| matches!(source, NodeSource::Manual { .. }))
-            .count(),
-    )
-    .unwrap_or(u32::MAX);
-    NodesStatus {
-        total: u32::try_from(total).unwrap_or(u32::MAX),
-        subscriptions,
-        manual,
-        refresh_interval: nodes_cfg.fetch.interval,
-    }
-}
-
-/// Output of [`compile_engine_candidate`], the single compilation path shared
-/// by `fluxd check` and the daemon reactor.
-pub(crate) struct CompiledCandidate {
-    pub generated: GeneratedConfig,
-    pub nodes: NodesStatus,
-    pub source_warnings: Vec<String>,
-}
-
-/// Error returned by [`compile_engine_candidate`], carrying any source/cache
-/// warnings gathered before compilation failed so corrupt-cache diagnostics
-/// remain visible alongside errors like `subscription_cache_missing`.
-pub(crate) struct CompileError {
-    pub token: String,
-    pub detail: Option<String>,
-    pub source_warnings: Vec<String>,
-}
-
-impl CompileError {
-    fn new(token: impl Into<String>, detail: Option<String>, source_warnings: Vec<String>) -> Self {
-        Self {
-            token: token.into(),
-            detail,
-            source_warnings,
-        }
-    }
-}
-
-/// Compiles `template.json` + node sources into a structurally validated
-/// engine configuration candidate, verifying UTF-8, JSONC, remote snapshots,
-/// group fill, `cache_file.path` completion, §9.1/§9.6 `build_effective`
-/// invariants, and §9.0 `fakeip`/bypass non-overlap.
+/// Reads and validates `config/sing-box.json`, verifying UTF-8, JSONC,
+/// `cache_file.path` completion, §9.1/§9.6 `build_effective` invariants, and
+/// §9.0 `fakeip`/bypass non-overlap.
 ///
-/// Shared by both `fluxd check` and `reactor::read_engine_config` so `ArmGate`
-/// and CLI checks can never disagree on whether a candidate is legal.
+/// Shared by both `fluxd check` and `reactor::reconcile` so `ArmGate` and CLI
+/// checks can never disagree on whether a candidate is legal.
 pub(crate) fn compile_engine_candidate(
     layout: &Layout,
     flux: Option<&FluxConfig>,
-    pending_raw: Option<&BTreeMap<RemoteSource, Vec<u8>>>,
-) -> Result<CompiledCandidate, CompileError> {
-    let path = layout.template_json();
+) -> Result<Value, (String, Option<String>)> {
+    let path = layout.sing_box_json();
     let bytes = match read_capped(&path, MAX_ENGINE_CONFIG_BYTES + 1) {
         Ok(bytes) => bytes,
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            return Err(CompileError::new(
-                "engine_config_missing",
+            return Err((
+                "engine_config_missing".to_string(),
                 Some(format!("{} does not exist", path.display())),
-                Vec::new(),
             ));
         }
         Err(e) => {
-            return Err(CompileError::new(
+            return Err((
                 format!(
                     "engine_config_unreadable:{}",
                     e.raw_os_error()
@@ -447,159 +391,82 @@ pub(crate) fn compile_engine_candidate(
                         .unwrap_or_else(|| format!("{:?}", e.kind()))
                 ),
                 Some(format!(
-                    "template.json unreadable: {e} ({})",
+                    "sing-box.json unreadable: {e} ({})",
                     path.display()
                 )),
-                Vec::new(),
             ));
         }
     };
     if bytes.len() > MAX_ENGINE_CONFIG_BYTES {
-        return Err(CompileError::new(
-            "engine_config_too_large",
+        return Err((
+            "engine_config_too_large".to_string(),
             Some(format!("{} exceeds the 8 MiB limit", path.display())),
-            Vec::new(),
         ));
     }
     let text = String::from_utf8(bytes).map_err(|_| {
-        CompileError::new(
-            "engine_config_invalid",
-            Some("template.json is not UTF-8".to_string()),
-            Vec::new(),
+        (
+            "engine_config_invalid".to_string(),
+            Some("sing-box.json is not UTF-8".to_string()),
         )
     })?;
-    let template = engine_config::parse_jsonc(&text).map_err(|e| {
-        CompileError::new(
-            "engine_config_invalid",
-            Some(format!("template.json: {e}")),
-            Vec::new(),
+    let mut user = engine_config::parse_jsonc(&text).map_err(|e| {
+        (
+            "engine_config_invalid".to_string(),
+            Some(format!("sing-box.json: {e}")),
         )
     })?;
 
-    let mut source_warnings = Vec::new();
-    let mut snapshots_available = 0usize;
-    let nodes = match flux {
-        Some(flux) => {
-            let snapshots = source_snapshots(layout, &flux.nodes, pending_raw);
-            snapshots_available = snapshots.raw.len();
-            source_warnings.extend(snapshots.warnings);
-            let assembled =
-                match flux_core::subscription::assemble_nodes_with_warnings(&flux.nodes, |source| {
-                    snapshots.raw.get(source).map(|raw| raw.as_ref())
-                }) {
-                    Ok(assembled) => assembled,
-                    Err(error) => {
-                        let (token, detail) = subscription_error_status(&error);
-                        return Err(CompileError::new(token, Some(detail), source_warnings));
-                    }
-                };
-            source_warnings.extend(assembled.warnings);
-            assembled.nodes
-        }
-        None => Vec::new(),
-    };
+    engine_config::complete_cache_path(&mut user, &layout.engine_cache().to_string_lossy());
 
-    let nodes_status = flux.map_or_else(NodesStatus::default, |flux| {
-        nodes_status_for(&flux.nodes, nodes.len())
-    });
-
-    let mut generated = match engine_config::generate_from_template(&template, &nodes) {
-        Ok(generated) => generated,
-        Err(error) => {
-            if matches!(error, engine_config::EngineConfigError::UnfilledGroups(_))
-                && flux.is_some_and(|f| snapshots_available < f.nodes.remote_sources().count())
-            {
-                return Err(CompileError::new(
-                    "subscription_cache_missing",
-                    Some(
-                        "no available input fills the template groups; waiting for the configured subscription"
-                            .to_string(),
-                    ),
-                    source_warnings,
-                ));
-            }
-            let token = match error {
-                engine_config::EngineConfigError::UnfilledGroups(_) => "engine_config_unfilled",
-                _ => "engine_config_invalid",
-            };
-            return Err(CompileError::new(
-                token,
-                Some(engine::describe_config_error(&error)),
-                source_warnings,
-            ));
-        }
-    };
-
-    engine_config::complete_cache_path(
-        &mut generated.value,
-        &layout.engine_cache().to_string_lossy(),
-    );
-
-    // Enforce §9.1/§9.6 structural constraints (no user-supplied inbounds, no
-    // reserved inbound tags) BEFORE ArmGate or `sing-box check -c`.
+    // Enforce §9.1/§9.6 structural constraints (no user-supplied inbounds,
+    // non-empty outbounds, no reserved inbound tags) BEFORE ArmGate or
+    // `sing-box check -c`.
     let dummy_params = EngineParams {
         generation: 0,
         port_v4: flux_core::engine_config::LISTEN_PORT_MIN,
         port_v6: flux_core::engine_config::LISTEN_PORT_MIN + 1,
     };
-    if let Err(e) = engine_config::build_effective(&generated.value, &dummy_params) {
-        return Err(CompileError::new(
-            "engine_config_invalid",
+    if let Err(e) = engine_config::build_effective(&user, &dummy_params) {
+        return Err((
+            "engine_config_invalid".to_string(),
             Some(engine::describe_config_error(&e)),
-            source_warnings,
         ));
     }
 
     if let Some(flux) = flux {
-        if let Err(error) = validate_fakeip_bypass(flux, &generated.value) {
-            return Err(CompileError::new(
-                "fakeip_bypass_overlap",
-                Some(error),
-                source_warnings,
-            ));
+        if let Err(error) = validate_fakeip_bypass(flux, &user) {
+            return Err(("fakeip_bypass_overlap".to_string(), Some(error)));
         }
     }
 
-    Ok(CompiledCandidate {
-        generated,
-        nodes: nodes_status,
-        source_warnings,
-    })
+    Ok(user)
 }
 
-fn check_template_json(
+fn check_sing_box_json(
     layout: &Layout,
     flux: Option<&FluxConfig>,
     report: &mut CheckReport,
 ) -> Option<serde_json::Value> {
-    let compiled = match compile_engine_candidate(layout, flux, None) {
-        Ok(compiled) => compiled,
-        Err(err) => {
-            report.warnings.extend(err.source_warnings);
-            match err.detail {
-                Some(detail) if detail.starts_with(&err.token) => report.errors.push(detail),
-                Some(detail) => report.errors.push(format!("{}: {detail}", err.token)),
-                None => report.errors.push(err.token),
+    let user = match compile_engine_candidate(layout, flux) {
+        Ok(user) => user,
+        Err((token, detail)) => {
+            match detail {
+                Some(detail) if detail.starts_with(&token) => report.errors.push(detail),
+                Some(detail) => report.errors.push(format!("{token}: {detail}")),
+                None => report.errors.push(token),
             }
             return None;
         }
     };
-    report.warnings.extend(compiled.source_warnings);
-    for tag in &compiled.generated.empty_groups {
-        report.warnings.push(format!(
-            "region_empty:{tag}: no nodes matched regional group `{tag}`; pruned from parent selectors or bound to block"
-        ));
-    }
-    let generated = compiled.generated.value;
-    if !engine_config::has_dns_hijack_rule(&generated) {
+    if !engine_config::has_dns_hijack_rule(&user) {
         report.warnings.push(NO_HIJACK_DNS_WARNING.to_string());
     }
-    let insecure_count = engine_config::count_insecure_tls_outbounds(&generated);
+    let insecure_count = engine_config::count_insecure_tls_outbounds(&user);
     if insecure_count > 0 {
         report.warnings.push(insecure_tls_warning(insecure_count));
     }
-    report.warnings.extend(sing_box_warnings(&generated));
-    Some(generated)
+    report.warnings.extend(sing_box_warnings(&user));
+    Some(user)
 }
 
 /// Warnings required on both `check` and the normal status surface. These are
@@ -614,16 +481,7 @@ pub fn sing_box_warnings(user: &serde_json::Value) -> Vec<String> {
             found_bind |= object.contains_key("bind_interface");
         });
     }
-    let unreferenced = engine_config::unreferenced_node_tags(user);
     let mut warnings = Vec::new();
-    if !unreferenced.is_empty() {
-        warnings.push(format!(
-            "nodes_unreferenced: {} node(s) are in the configuration but no group selects them, \
-             starting with `{}`; those nodes are unused until a group selects them",
-            unreferenced.len(),
-            unreferenced[0]
-        ));
-    }
     if found_mark {
         warnings.push(
             "outbound routing_mark is user-controlled: Android may interpret it as a netId/fwmark and reject the route"
@@ -647,7 +505,7 @@ pub fn sing_box_warnings(user: &serde_json::Value) -> Vec<String> {
             .is_none_or(str::is_empty)
         {
             warnings.push(
-                "clash_api_secret_missing: clash_api secret is empty: any app on this device can reconfigure the proxy. Set experimental.clash_api.secret in config/template.json."
+                "clash_api_secret_missing: clash_api secret is empty: any app on this device can reconfigure the proxy. Set experimental.clash_api.secret in config/sing-box.json."
                     .to_string(),
             );
         }
@@ -680,8 +538,8 @@ pub fn sing_box_warnings(user: &serde_json::Value) -> Vec<String> {
 ///
 /// Private space is direct only where `[cidr]` lists it, as the shipped
 /// default does (§11.2.3). Off that list it is a destination like any other
-/// and the engine's rules decide; the shipped template sends it direct. A
-/// template that never mentions it sends it wherever `route.final` points,
+/// and the engine's rules decide; the shipped example sends it direct. A
+/// config that never mentions it sends it wherever `route.final` points,
 /// which is a consequence the user may want and should be told of.
 pub fn private_space_warning(flux: &FluxConfig, user: &serde_json::Value) -> Option<String> {
     if flux.cidr_mode != ListMode::Blacklist {
@@ -702,7 +560,7 @@ pub fn private_space_warning(flux: &FluxConfig, user: &serde_json::Value) -> Opt
     }
     Some(
         "private_follows_final: private address space is not listed as direct in [cidr] and \
-         template.json has no ip_is_private rule; a selected app's local-network traffic \
+         sing-box.json has no ip_is_private rule; a selected app's local-network traffic \
          follows the engine's final outbound"
             .to_string(),
     )
@@ -910,65 +768,15 @@ mod tests {
     }
 
     #[test]
-    fn manual_candidate_works_without_remote_cache_and_merges_only_matching_cache() {
-        let layout = tmp_layout("manual-pool");
-        std::fs::write(
-            layout.template_json(),
-            r#"{"outbounds":[{"type":"selector","tag":"PROXY","outbounds":[]}]}"#,
-        )
-        .unwrap();
-        let flux = FluxConfig::parse(b"[nodes]\nsubscriptions = ['https://example.invalid/sub']\nlist = ['trojan://placeholder@example.invalid:443#manual']\n").unwrap();
+    fn empty_outbounds_is_rejected_by_check() {
+        let layout = tmp_layout("empty-outbounds");
+        std::fs::write(layout.sing_box_json(), r#"{"outbounds":[]}"#).unwrap();
         let mut report = CheckReport::default();
-        let generated = check_template_json(&layout, Some(&flux), &mut report).unwrap();
-        assert!(report.errors.is_empty());
-        assert_eq!(
-            generated["outbounds"][0]["outbounds"],
-            serde_json::json!(["manual"])
-        );
-        layout.ensure_source_cache().unwrap();
-        for (url, expected) in [
-            ("https://example.invalid/old", vec!["manual"]),
-            ("https://example.invalid/sub", vec!["remote", "manual"]),
-        ] {
-            let source = flux_core::subscription::RemoteSource::parse(url).unwrap();
-            std::fs::write(layout.source_cache(&source), br#"{"outbounds":[{"type":"trojan","tag":"remote","server":"example.invalid","server_port":443,"password":"placeholder"}]}"#).unwrap();
-            let generated =
-                check_template_json(&layout, Some(&flux), &mut CheckReport::default()).unwrap();
-            assert_eq!(
-                generated["outbounds"][0]["outbounds"],
-                serde_json::json!(expected)
-            );
-        }
-        std::fs::remove_dir_all(layout.root()).unwrap();
-    }
-
-    #[test]
-    fn pending_response_bypasses_broken_old_cache_and_cache_errors_keep_their_token() {
-        let layout = tmp_layout("pending-cache");
-        let flux = FluxConfig::parse(b"[nodes]\nsubscriptions = ['https://example.invalid/sub']\n")
-            .unwrap();
-        layout.ensure_source_cache().unwrap();
-        let source = flux.nodes.remote_sources().next().unwrap().clone();
-        let path = layout.source_cache(&source);
-        std::fs::create_dir(&path).unwrap();
-        assert!(source_snapshots(&layout, &flux.nodes, None).warnings[0]
-            .contains("subscription_fetch_failed:cache_read"));
-        let pending = std::collections::BTreeMap::from([(source, br#"{"outbounds":[{"type":"trojan","tag":"JP node","server":"example.invalid","server_port":443,"password":"placeholder"}]}"#.to_vec())]);
-        let snapshots = source_snapshots(&layout, &flux.nodes, Some(&pending));
-        assert!(snapshots.warnings.is_empty());
-        let pool = flux_core::subscription::assemble_nodes(&flux.nodes, |source| {
-            snapshots.raw.get(source).map(|raw| raw.as_ref())
-        })
-        .unwrap();
-        assert_eq!(pool[0].outbound["tag"], "JP node");
-        std::fs::remove_dir(&path).unwrap();
-        std::fs::write(
-            &path,
-            vec![b'x'; crate::subscription::MAX_SUBSCRIPTION_BYTES + 1],
-        )
-        .unwrap();
-        assert!(source_snapshots(&layout, &flux.nodes, None).warnings[0]
-            .contains("subscription_fetch_failed:too_large"));
+        assert!(check_sing_box_json(&layout, None, &mut report).is_none());
+        assert!(report
+            .errors
+            .iter()
+            .any(|e| e.starts_with("engine_config_invalid")));
         std::fs::remove_dir_all(layout.root()).unwrap();
     }
 
@@ -981,9 +789,9 @@ mod tests {
         )
         .unwrap();
         std::fs::write(
-            layout.template_json(),
+            layout.sing_box_json(),
             serde_json::json!({
-                "outbounds": [],
+                "outbounds": [{ "type": "direct", "tag": "DIRECT" }],
                 "experimental": { "clash_api": {
                     "external_controller": "0.0.0.0:9090",
                     "secret": ""
@@ -1069,7 +877,11 @@ mod tests {
             "[apps]\nmode = \"whitelist\"\nlist = [\"@missing.txt\"]\n",
         )
         .unwrap();
-        std::fs::write(layout.template_json(), "{\"outbounds\": []}\n").unwrap();
+        std::fs::write(
+            layout.sing_box_json(),
+            "{\"outbounds\": [{\"type\": \"direct\", \"tag\": \"DIRECT\"}]}\n",
+        )
+        .unwrap();
         let engine = layout.root().join("engine");
         std::fs::write(&engine, "#!/bin/sh\nexit 0\n").unwrap();
 
@@ -1357,56 +1169,16 @@ com.example.beta 10200 0 /data/user/0/com.example.beta\n";
     }
 
     #[test]
-    fn empty_regional_groups_emit_region_empty_warnings_without_direct_fallback() {
-        let layout = tmp_layout("region-empty");
-        std::fs::write(
-            layout.template_json(),
-            r#"{
-                "outbounds": [
-                    { "type": "direct", "tag": "DIRECT" },
-                    { "type": "selector", "tag": "PROXY", "outbounds": ["JP", "US"] },
-                    { "type": "urltest", "tag": "JP", "outbounds": [] },
-                    { "type": "urltest", "tag": "US", "outbounds": [] }
-                ]
-            }"#,
-        )
-        .unwrap();
-        let flux = FluxConfig::parse(
-            b"[nodes]\nlist = ['trojan://placeholder@example.invalid:443#JP-01']\n",
-        )
-        .unwrap();
-        let mut report = CheckReport::default();
-        let generated = check_template_json(&layout, Some(&flux), &mut report).unwrap();
-        assert!(report.errors.is_empty(), "{:?}", report.errors);
-        assert!(
-            report
-                .warnings
-                .iter()
-                .any(|w| w.starts_with("region_empty:US:")),
-            "{:?}",
-            report.warnings
-        );
-        assert_eq!(
-            generated["outbounds"][1]["outbounds"],
-            serde_json::json!(["JP"])
-        );
-        std::fs::remove_dir_all(layout.root()).unwrap();
-    }
-
-    #[test]
     fn insecure_tls_outbound_emits_explicit_warning_on_check() {
         let layout = tmp_layout("insecure-tls");
         std::fs::write(
-            layout.template_json(),
-            r#"{"outbounds":[{"type":"selector","tag":"PROXY","outbounds":[]}]}"#,
+            layout.sing_box_json(),
+            r#"{"outbounds":[{"type":"trojan","tag":"Node1","server":"example.invalid","server_port":443,"password":"pw","tls":{"enabled":true,"insecure":true}}]}"#,
         )
         .unwrap();
-        let flux = FluxConfig::parse(
-            b"[nodes]\nlist = ['trojan://pw@example.invalid:443?allowInsecure=1#Node1']\n",
-        )
-        .unwrap();
+        let flux = FluxConfig::parse(b"").unwrap();
         let mut report = CheckReport::default();
-        let _ = check_template_json(&layout, Some(&flux), &mut report).unwrap();
+        let _ = check_sing_box_json(&layout, Some(&flux), &mut report).unwrap();
         assert!(
             report
                 .warnings

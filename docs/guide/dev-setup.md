@@ -8,8 +8,8 @@
 
 | 层 | 能跑 | 跑不了 |
 |---|---|---|
-| Windows 主机 | `cargo fmt`、`flux-core` 与 `xtask` 的全部单测、`fluxd --bin` 的宿主安全子集、`cargo xtask doc-check` | 任何 `fluxd` 的 Linux 代码、集成测试、aarch64 类型检查（`ring` 要交叉编译器） |
-| WSL / Linux | 上面全部，加 `cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`（含无特权 `daemon_e2e` 集成套件）、**以 root 在网络命名空间里跑真实数据面与守护进程**（`plane`、`daemon_netns` 及真实官方引擎 `singbox_netns`）、aarch64 clippy、`template-check`、`verify-package`、shellcheck、模块生命周期测试 | 5.15 的 verifier、Android 的 netd 与 SELinux、nl80211 路径（WSL 内核没有 cfg80211） |
+| Windows 主机 | `cargo fmt`、`flux-core` 与 `xtask` 的全部单测、`fluxd --bin` 的宿主安全子集、`cargo xtask doc-check` | 任何 `fluxd` 的 Linux 代码、集成测试、aarch64 链接（需要 NDK linker） |
+| WSL / Linux | 上面全部，加 `cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`（含无特权 `daemon_e2e` 集成套件）、**以 root 在网络命名空间里跑真实数据面与守护进程**（`plane`、`daemon_netns` 及真实官方引擎 `singbox_netns`）、aarch64 clippy、`engine-check`、`verify-package`、shellcheck、模块生命周期测试 | 5.15 的 verifier、Android 的 netd 与 SELinux、nl80211 路径（WSL 内核没有 cfg80211） |
 | 真机（adb + root） | `plane` 与 `daemon_device` 两个设备套件，官方 sing-box | — |
 
 **Windows 的绿色不能替代 Linux CI，两者都不能替代真机**（§15.1）。数据面尤其如此：导向程序在 6.x 内核上通过 verifier，不代表它在 5.15 上通过（§7.5.1 第 9 条）。
@@ -37,12 +37,14 @@ cargo xtask doc-check
 # Rust：与 Windows 侧同一份 rust-toolchain.toml 生效
 curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
 # 其余门禁工具
-sudo apt-get install -y shellcheck unzip curl iproute2
+sudo apt-get install -y shellcheck unzip curl jq iproute2
+# Go（用于 engine-check / verify-package 零补丁裁剪编译官方 sing-box）
+sh tools/ci/setup-go.sh
 ```
 
-**不需要 clang、libbpf 或 bpftool。** 构建里没有 C：导向程序是 `flux-core` 用 Rust 逐条指令组出来的（§12），宿主测试用同一个 crate 里的解释器检查它，真实内核里的 verifier 由 `plane` 套件去碰。
+**`fluxd` 不需要 clang、libbpf 或 bpftool。** `fluxd` 构建里没有 C（不再依赖 `ring`）：导向程序是 `flux-core` 用 Rust 逐条指令组出来的（§12），宿主测试用同一个 crate 里的解释器检查它，真实内核里的 verifier 由 `plane` 套件去碰。`engine-check` 与 `verify-package` 使用 `tools/ci/setup-go.sh` 提供的 Go 工具链从官方 `sing-box` 源码 tarball 零补丁编译（`GOTOOLCHAIN=local`）。
 
-**NDK**：Android 交叉构建使用 `ANDROID_NDK_HOME` 指向的安装，需提供 API 31 的 arm64 编译器（`ring` 要编译器，Rust 要 linker）；不检查固定修订号。开发 CI 获取最新稳定版；发行 CI 使用 freeze 清单里的修订。本机使用自己安装的版本。例如本机已有目录如下，按实际安装路径修改：
+**NDK**：Android 交叉构建使用 `ANDROID_NDK_HOME` 指向的安装，需提供 API 31 的 arm64 编译器/链接器（`fluxd` 用作 linker，`sing-box` Android `CGO_ENABLED=1` 交叉编译用作 `CC` 并传入 16 KiB 对齐与 `DT_RELR` 链接参数）；不检查固定修订号。开发 CI 获取最新稳定版；发行 CI 使用 freeze 清单里的修订。本机使用自己安装的版本。例如本机已有目录如下，按实际安装路径修改：
 
 ```sh
 export ANDROID_NDK_HOME=$HOME/Android/Sdk/ndk/27.3.13750724
@@ -74,7 +76,7 @@ CARGO_TARGET_DIR=/tmp/flux-linux   sh tools/phase8/module_lifecycle_test.sh
 CARGO_TARGET_DIR=/tmp/flux-linux cargo test -p fluxd --test plane --test daemon_netns --test singbox_netns --no-run
 sudo env FLUX_PLANE_TEST=netns /tmp/flux-linux/debug/deps/plane-<hash>
 sudo env FLUX_PLANE_TEST=netns /tmp/flux-linux/debug/deps/daemon_netns-<hash>
-# 可选：复用 template-check 缓存的官方 linux-amd64 sing-box 跑零外网全链路端到端套件
+# 可选：复用 engine-check 编译出的宿主 linux-amd64 sing-box 跑零外网全链路端到端套件
 # sudo env FLUX_PLANE_TEST=netns FLUX_SING_BOX_BIN=/path/to/sing-box /tmp/flux-linux/debug/deps/singbox_netns-<hash>
 ```
 
@@ -83,12 +85,12 @@ sudo env FLUX_PLANE_TEST=netns /tmp/flux-linux/debug/deps/daemon_netns-<hash>
 其余任务：
 
 ```sh
-cargo xtask template-check   # 官方 sing-box 校验默认模板
-cargo xtask freeze           # 写出 dist/freeze/；发行重建只消费这份清单
-cargo xtask verify-package   # 两次干净交叉构建，字节一致才算过；产物在 dist/
+cargo xtask engine-check     # 零补丁编译宿主 sing-box 并校验 module/sing-box.example.json（零弃用警告）
+cargo xtask freeze           # 写出 dist/freeze/（含 source_sha256、go-version、NDK）；发行重建只消费这份清单
+cargo xtask verify-package   # 两次干净交叉构建（fluxd + 16 KiB sing-box），字节一致才算过；产物在 dist/
 ```
 
-`verify-package` 每次顶层操作解析一次官方 sing-box 最新稳定发布，两次干净构建共用这次解析。下载按实际发布缓存；包内 `build-info.toml` 记录引擎来源、摘要和构建工具，`licenses/DEPENDENCIES.md` 记录本次 Rust 依赖。不同时间解析到不同上游版本时，产物不要求相同；验证的是同样输入的可复现性。`cargo xtask release` 不走这条路：它只消费 `dist/freeze/`。
+`verify-package` 每次顶层操作解析一次官方 `sing-box` 最新稳定版源码 tarball，两次干净构建（各自独立 `GOCACHE`，共享 `GOMODCACHE`）共用这次解析并强制检查 16 KiB ELF 对齐。下载按实际 commit 缓存；包内 `build-info.toml` 记录引擎来源、源码摘要、构建标签、Go 版本与构建工具，`licenses/DEPENDENCIES.md` 记录本次 Rust 依赖。不同时间解析到不同上游版本时，产物不要求相同；验证的是同样输入的可复现性。`cargo xtask release` 不走这条路：它只消费 `dist/freeze/`。
 
 ## 真机
 

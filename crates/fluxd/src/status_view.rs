@@ -8,8 +8,8 @@ use std::fs;
 
 use flux_core::config::NetworkPolicy;
 use flux_core::control_wire::{
-    counter_hints, Counters, EngineStatus, NodesStatus, PolicyCounts, Response, RootManagerStatus,
-    Traffic, UplinkStatus,
+    counter_hints, Counters, EngineStatus, PolicyCounts, Response, RootManagerStatus, Traffic,
+    UplinkStatus,
 };
 use flux_core::runtime::{CommittedView, DisplayKind};
 use flux_core::selector::AppSelectionSummary;
@@ -51,7 +51,6 @@ pub(crate) struct StatusInputs<'a> {
     pub root_manager: &'a RootManagerStatus,
     pub view: CommittedView,
     pub traffic: Traffic,
-    pub nodes: NodesStatus,
     pub counter_baseline: Counters,
     pub backoff_seconds: u64,
     pub withdraw_pending: bool,
@@ -70,15 +69,13 @@ fn human_error(token: &str) -> std::borrow::Cow<'static, str> {
     match token {
         "flux_config_invalid" => Cow::Borrowed("invalid config"),
         "flux_config_unreadable" => Cow::Borrowed("config unreadable"),
-        "engine_config_unfilled" => Cow::Borrowed("no nodes configured"),
-        "engine_config_invalid" => Cow::Borrowed("invalid template"),
+        "engine_config_missing" => Cow::Borrowed("missing sing-box.json"),
+        "engine_config_invalid" => Cow::Borrowed("invalid sing-box.json"),
         "engine_check_failed" => Cow::Borrowed("engine check failed"),
         "engine_check_timeout" | "engine_check_timed_out" => {
             Cow::Borrowed("engine check timed out")
         }
         "engine_spawn_failed" | "engine_start_failed" => Cow::Borrowed("engine start failed"),
-        "subscription_empty" => Cow::Borrowed("no nodes in subscription"),
-        "subscription_cache_missing" => Cow::Borrowed("waiting for subscription"),
         "withdraw_incomplete" => Cow::Borrowed("teardown incomplete"),
         "capability_missing" => Cow::Borrowed("unsupported kernel"),
         t if t == "engine_not_ready" || t.starts_with("engine_not_ready:") => {
@@ -86,9 +83,6 @@ fn human_error(token: &str) -> std::borrow::Cow<'static, str> {
         }
         t if t == "engine_exited" || t.starts_with("engine_exited:") => {
             Cow::Borrowed("engine exited")
-        }
-        t if t.starts_with("subscription_fetch_failed") => {
-            Cow::Borrowed("subscription fetch failed")
         }
         other => Cow::Owned(other.replace('_', " ")),
     }
@@ -109,7 +103,6 @@ pub(crate) fn active_warning_count(
     dataplane_warnings
         + diag.probe_warnings.len()
         + diag.config_warnings.len()
-        + diag.source_warnings.len()
         + ssid_warnings
         + usize::from(private_dns_warning)
 }
@@ -128,6 +121,7 @@ pub(crate) fn module_prop_line(
     stopping_reason: StoppingReason,
     ssid_whitelist: bool,
     withdraw_pending: bool,
+    unconfigured: bool,
     diag: &DomainDiagnostics,
     selection: AppSelectionSummary,
     network: NetworkPolicy,
@@ -161,19 +155,17 @@ pub(crate) fn module_prop_line(
             }
         }
         DisplayKind::Failed => {
-            if traffic == Traffic::Direct && error == Some("engine_config_unfilled") {
-                "🥱 [IDLE] direct · no nodes configured".into()
+            let token = error.unwrap_or("unknown_error");
+            if traffic == Traffic::Held {
+                format!("🤯 [ERROR] held · {} (apps offline)", human_error(token))
             } else {
-                let token = error.unwrap_or("unknown_error");
-                if traffic == Traffic::Held {
-                    format!("🤯 [ERROR] held · {} (apps offline)", human_error(token))
-                } else {
-                    format!("🤯 [ERROR] {t} · {}", human_error(token))
-                }
+                format!("🤯 [ERROR] {t} · {}", human_error(token))
             }
         }
         DisplayKind::Starting => {
-            if traffic == Traffic::Held {
+            if unconfigured && traffic == Traffic::Direct {
+                "🥱 [IDLE] direct · not configured".into()
+            } else if traffic == Traffic::Held {
                 "🤔 [STARTING] held · reloading".into()
             } else {
                 format!("🤔 [STARTING] {t} · applying config")
@@ -321,7 +313,6 @@ pub(crate) fn build_status(
     warnings.extend(inputs.ssid.warnings(disabled));
     if !disabled {
         warnings.extend(inputs.diag.config_warnings.iter().cloned());
-        warnings.extend(inputs.diag.source_warnings.iter().cloned());
         if let Some(warning) = private_dns.warning() {
             warnings.push(warning);
         }
@@ -369,7 +360,6 @@ pub(crate) fn build_status(
         root_manager: inputs.root_manager.clone(),
         engine: engine_status,
         policy,
-        nodes: inputs.nodes,
         ssid: inputs.ssid.status(),
         network: dataplane.network,
         uplinks: dataplane.uplinks.clone(),
@@ -490,6 +480,7 @@ mod tests {
                 StoppingReason::Reloading,
                 false,
                 false,
+                false,
                 &diag,
                 bl_all,
                 on,
@@ -504,6 +495,7 @@ mod tests {
                 Traffic::Proxied,
                 Presence::Absent,
                 StoppingReason::Reloading,
+                false,
                 false,
                 false,
                 &diag,
@@ -522,6 +514,7 @@ mod tests {
                 StoppingReason::Reloading,
                 false,
                 false,
+                false,
                 &diag,
                 wl_one,
                 on,
@@ -536,6 +529,7 @@ mod tests {
                 Traffic::Proxied,
                 Presence::Absent,
                 StoppingReason::Reloading,
+                false,
                 false,
                 false,
                 &diag,
@@ -554,6 +548,7 @@ mod tests {
                 StoppingReason::Reloading,
                 false,
                 false,
+                false,
                 &diag,
                 wl_seventeen,
                 on,
@@ -568,6 +563,7 @@ mod tests {
                 Traffic::Direct,
                 Presence::Absent,
                 StoppingReason::Reloading,
+                false,
                 false,
                 false,
                 &diag,
@@ -591,6 +587,7 @@ mod tests {
                 StoppingReason::Reloading,
                 false,
                 false,
+                false,
                 &diag_err,
                 wl_seventeen,
                 on,
@@ -605,6 +602,7 @@ mod tests {
                 Traffic::Direct,
                 Presence::Absent,
                 StoppingReason::Reloading,
+                false,
                 false,
                 false,
                 &diag,
@@ -626,6 +624,7 @@ mod tests {
                 StoppingReason::Reloading,
                 false,
                 false,
+                false,
                 &diag,
                 wl_seventeen,
                 NetworkPolicy {
@@ -643,6 +642,7 @@ mod tests {
                 Traffic::Direct,
                 Presence::Absent,
                 StoppingReason::Reloading,
+                false,
                 false,
                 false,
                 &diag,
@@ -664,6 +664,7 @@ mod tests {
                 StoppingReason::Reloading,
                 false,
                 false,
+                false,
                 &diag,
                 wl_seventeen,
                 on,
@@ -673,25 +674,43 @@ mod tests {
             "😴 [PAUSED] direct · network excluded"
         );
 
-        let diag_unfilled = DomainDiagnostics {
-            engine_error: Some(("engine_config_unfilled".into(), None)),
-            ..Default::default()
-        };
         assert_eq!(
             module_prop_line(
-                view(DisplayKind::Failed),
+                view(DisplayKind::Starting),
                 Traffic::Direct,
                 Presence::Absent,
                 StoppingReason::Reloading,
                 false,
                 false,
-                &diag_unfilled,
+                true,
+                &diag,
                 bl_all,
                 on,
                 &[],
                 0,
             ),
-            "🥱 [IDLE] direct · no nodes configured"
+            "🥱 [IDLE] direct · not configured"
+        );
+        let diag_missing = DomainDiagnostics {
+            engine_error: Some(("engine_config_missing".into(), None)),
+            ..Default::default()
+        };
+        assert_eq!(
+            module_prop_line(
+                view(DisplayKind::Failed),
+                Traffic::Held,
+                Presence::Absent,
+                StoppingReason::Reloading,
+                false,
+                false,
+                false,
+                &diag_missing,
+                bl_all,
+                on,
+                &[],
+                0,
+            ),
+            "🤯 [ERROR] held · missing sing-box.json (apps offline)"
         );
         let diag_exit = DomainDiagnostics {
             engine_error: Some(("engine_exited:signal=9".into(), None)),
@@ -703,6 +722,7 @@ mod tests {
                 Traffic::Held,
                 Presence::Absent,
                 StoppingReason::Reloading,
+                false,
                 false,
                 false,
                 &diag_exit,
@@ -721,6 +741,7 @@ mod tests {
                 StoppingReason::Reloading,
                 false,
                 false,
+                false,
                 &diag_err,
                 bl_all,
                 on,
@@ -735,6 +756,7 @@ mod tests {
                 Traffic::Held,
                 Presence::Absent,
                 StoppingReason::Reloading,
+                false,
                 false,
                 false,
                 &diag,
@@ -753,6 +775,7 @@ mod tests {
                 StoppingReason::Reloading,
                 false,
                 false,
+                false,
                 &diag,
                 bl_all,
                 on,
@@ -767,6 +790,7 @@ mod tests {
                 Traffic::Direct,
                 Presence::Absent,
                 StoppingReason::Pausing,
+                false,
                 false,
                 false,
                 &diag,
@@ -785,6 +809,7 @@ mod tests {
                 StoppingReason::Pausing,
                 true,
                 false,
+                false,
                 &diag,
                 bl_all,
                 on,
@@ -801,6 +826,7 @@ mod tests {
                 StoppingReason::Disabling,
                 false,
                 true,
+                false,
                 &diag,
                 bl_all,
                 on,
@@ -832,6 +858,7 @@ mod tests {
                     reason,
                     false,
                     false,
+                    false,
                     &diag,
                     bl_all,
                     on,
@@ -847,6 +874,7 @@ mod tests {
                 Traffic::Direct,
                 Presence::Present,
                 StoppingReason::Disabling,
+                false,
                 false,
                 false,
                 &diag,
@@ -865,6 +893,7 @@ mod tests {
                 StoppingReason::Disabling,
                 false,
                 false,
+                false,
                 &diag,
                 bl_all,
                 on,
@@ -879,6 +908,7 @@ mod tests {
                 Traffic::Direct,
                 Presence::Absent,
                 StoppingReason::ShuttingDown,
+                false,
                 false,
                 false,
                 &diag,
@@ -899,8 +929,12 @@ mod tests {
             "engine not ready"
         );
         assert_eq!(
-            human_error("subscription_fetch_failed:dns"),
-            "subscription fetch failed"
+            human_error("engine_config_missing"),
+            "missing sing-box.json"
+        );
+        assert_eq!(
+            human_error("engine_config_invalid"),
+            "invalid sing-box.json"
         );
         assert_eq!(human_error("some_custom_token"), "some custom token");
     }
@@ -980,6 +1014,7 @@ mod tests {
                 StoppingReason::Reloading,
                 false,
                 false,
+                false,
                 &diag,
                 wl_policy.selection,
                 wl_policy.network,
@@ -1022,6 +1057,7 @@ mod tests {
                 StoppingReason::Reloading,
                 false,
                 false,
+                false,
                 &diag,
                 bl_policy.selection,
                 bl_policy.network,
@@ -1040,6 +1076,7 @@ mod tests {
                 airplane_traffic,
                 Presence::Absent,
                 StoppingReason::Reloading,
+                false,
                 false,
                 false,
                 &diag,
@@ -1061,6 +1098,7 @@ mod tests {
                 StoppingReason::Disabling,
                 false,
                 false,
+                false,
                 &diag,
                 bl_policy.selection,
                 bl_policy.network,
@@ -1077,6 +1115,7 @@ mod tests {
                 StoppingReason::Disabling,
                 false,
                 true,
+                false,
                 &diag,
                 bl_policy.selection,
                 bl_policy.network,
@@ -1095,6 +1134,7 @@ mod tests {
                 Traffic::Direct,
                 Presence::Absent,
                 StoppingReason::ShuttingDown,
+                false,
                 false,
                 false,
                 &diag,

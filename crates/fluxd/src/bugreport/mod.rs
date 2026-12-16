@@ -7,7 +7,7 @@
 //!   `--raw` disables them.
 //! * `logcat` is NEVER captured by default — it contains other apps' output.
 //!   `--with-logcat` opts in, filtered to Flux-related lines only.
-//! * Raw configuration files are never included: `template.json` carries
+//! * Raw configuration files are never included: `sing-box.json` carries
 //!   proxy credentials. The check output and status JSON describe the config
 //!   without quoting it.
 //!
@@ -447,7 +447,7 @@ fn readme_text(options: &BugreportOptions) -> String {
         "flux-rs bug report\n\
          ==================\n\n\
          Contents are read-only diagnostics. Raw configuration files\n\
-         (template.json, flux.toml) are NEVER included: they may contain\n\
+         (sing-box.json, flux.toml) are NEVER included: they may contain\n\
          proxy server credentials. check.txt describes their validity.\n\n",
     );
     text.push_str(if options.raw {

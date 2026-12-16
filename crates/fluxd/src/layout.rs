@@ -259,23 +259,14 @@ impl Layout {
         self.config_dir().join("flux.toml")
     }
 
-    /// The user-owned sing-box template. The daemon only reads this path.
-    pub fn template_json(&self) -> PathBuf {
-        self.config_dir().join("template.json")
+    /// The user-owned sing-box configuration. The daemon only reads this path.
+    pub fn sing_box_json(&self) -> PathBuf {
+        self.config_dir().join("sing-box.json")
     }
 
-    /// Root of persistent daemon and engine caches (`/data/adb/flux-rs/cache`).
+    /// Root of persistent engine caches (`/data/adb/flux-rs/cache`).
     pub fn cache_dir(&self) -> PathBuf {
         self.root.join("cache")
-    }
-
-    /// Source-addressed raw response caches (§28.5).
-    pub fn source_cache_dir(&self) -> PathBuf {
-        self.cache_dir().join("sources")
-    }
-
-    pub fn source_cache(&self, source: &flux_core::subscription::RemoteSource) -> PathBuf {
-        self.source_cache_dir().join(format!("{}.raw", source.id()))
     }
 
     pub fn engine_cache(&self) -> PathBuf {
@@ -316,12 +307,6 @@ impl Layout {
             self.config_dir(),
             self.cache_dir(),
         ])
-    }
-
-    pub fn ensure_source_cache(&self) -> io::Result<()> {
-        Self::ensure_directories([self.source_cache_dir()])
-            .map(|_| ())
-            .map_err(|error| io::Error::other(error.to_string()))
     }
 
     fn ensure_directories(
@@ -455,12 +440,7 @@ impl Layout {
         // SAFETY: geteuid has no preconditions and cannot fail.
         let own_uid = unsafe { libc::geteuid() };
         let mut removed = Vec::new();
-        for dir in [
-            self.run_dir(),
-            self.source_cache_dir(),
-            self.config_dir(),
-            self.module_dir.clone(),
-        ] {
+        for dir in [self.run_dir(), self.config_dir(), self.module_dir.clone()] {
             let entries = match fs::read_dir(&dir) {
                 Ok(entries) => entries,
                 Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
@@ -839,16 +819,12 @@ mod tests {
         let layout = tmp_layout("ensure");
         layout.ensure().expect("create");
         assert_eq!(
-            layout.template_json(),
-            layout.config_dir().join("template.json")
+            layout.sing_box_json(),
+            layout.config_dir().join("sing-box.json")
         );
         assert_eq!(layout.log_file(), layout.run_dir().join("fluxd.log"));
         assert_eq!(layout.service_log(), layout.run_dir().join("service.log"));
         assert_eq!(layout.cache_dir(), layout.root().join("cache"));
-        assert_eq!(
-            layout.source_cache_dir(),
-            layout.cache_dir().join("sources")
-        );
         assert_eq!(
             layout.engine_cache(),
             layout.cache_dir().join("sing-box.db")

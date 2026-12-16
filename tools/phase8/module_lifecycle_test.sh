@@ -52,6 +52,7 @@ printf '%s\n' "$service_body" | grep -Eq '(^|[[:space:]])(while|sleep)([[:space:
 # fluxd reacts to it through inotify (C9).
 [ ! -e "$ROOT/module/action.sh" ] || fail 'action.sh is forbidden; the switch is the manager toggle'
 [ ! -e "$ROOT/module/advanced.toml" ] || fail 'module/advanced.toml was retired into single-file flux.toml'
+[ ! -e "$ROOT/module/template.json" ] || fail 'module/template.json was retired; use sing-box.example.json'
 
 # Exercise selective extraction and the real Rust install operation.
 # Installation never arms capture and never starts an engine.
@@ -87,7 +88,8 @@ with zipfile.ZipFile(target, "w", compression=zipfile.ZIP_DEFLATED) as archive:
     archive.writestr("bin/sing-box", "#!/bin/sh\nexit 97\n")
     for source, destination in (
         ("flux.toml", "default-flux.toml"),
-        ("template.json", "default-template.json"),
+        ("sing-box.example.json", "sing-box.example.json"),
+        ("update-subscription.sh", "update-subscription.sh"),
     ):
         archive.write(root / "module" / source, "etc/" + destination)
     archive.writestr("build-info.toml", 'kind = "host lifecycle fixture"\n')
@@ -96,7 +98,7 @@ with zipfile.ZipFile(target, "w", compression=zipfile.ZIP_DEFLATED) as archive:
     archive.writestr("licenses/sing-box-LICENSE", "host fixture engine licence\n")
     archive.writestr("licenses/DEPENDENCIES.md", "host fixture inventory\n")
     names = archive.namelist()
-    assert len(names) == 15, f"expected 15 allowlisted ZIP items, got {len(names)}: {names}"
+    assert len(names) == 16, f"expected 16 allowlisted ZIP items, got {len(names)}: {names}"
 
 # A repacked archive may carry anything. Only what the installer names is
 # extracted; foreign entries must never land on the device.
@@ -135,11 +137,22 @@ install_module() {
 			}
 			. "$MODPATH/customize.sh"
 		' || return $?
-	for present in skip_mount LICENSE THIRD_PARTY_NOTICES.md licenses/sing-box-LICENSE licenses/DEPENDENCIES.md; do
+	for present in \
+		skip_mount \
+		etc/sing-box.example.json \
+		etc/update-subscription.sh \
+		LICENSE \
+		THIRD_PARTY_NOTICES.md \
+		licenses/sing-box-LICENSE \
+		licenses/DEPENDENCIES.md; do
 		[ -e "$dest/$present" ] || fail "missing installed payload: $present"
 	done
+	for ref_file in etc/sing-box.example.json etc/update-subscription.sh; do
+		mode_str=$(python3 -c 'import os,sys; print(oct(os.stat(sys.argv[1]).st_mode & 0o777)[2:])' "$dest/$ref_file")
+		[ "$mode_str" = '644' ] || fail "$ref_file mode: $mode_str != 644"
+	done
 	[ -x "$dest/service.sh" ] || fail 'service.sh is not executable'
-	for absent in etc kmod .install-defaults; do
+	for absent in etc/default-flux.toml etc/default-advanced.toml kmod .install-defaults; do
 		[ ! -e "$dest/$absent" ] || fail "unexpected installed payload: $absent"
 	done
 }
@@ -155,10 +168,10 @@ fi
 FRESH="$WORK/fresh"
 FRESH_RUNTIME="$WORK/fresh-runtime"
 install_module "$FRESH" "$FRESH_RUNTIME"
-[ ! -e "$FRESH/disable" ] || fail 'fresh install should stay enabled (ArmGate stays Direct until nodes are configured)'
+[ ! -e "$FRESH/disable" ] || fail 'fresh install should stay enabled (ArmGate stays Direct until sing-box.json is placed)'
 [ ! -e "$FRESH_RUNTIME/disable" ] || fail 'the runtime root must not hold a second switch'
 [ -f "$FRESH_RUNTIME/config/flux.toml" ] || fail 'fresh install did not seed flux.toml'
-[ -f "$FRESH_RUNTIME/config/template.json" ] || fail 'fresh install did not seed template.json'
+[ ! -e "$FRESH_RUNTIME/config/sing-box.json" ] || fail 'fresh install must not seed sing-box.json'
 [ -d "$FRESH_RUNTIME/cache" ] || fail 'fresh install did not create cache/'
 [ ! -e "$FRESH_RUNTIME/run/cache" ] || fail 'fresh install created legacy run/cache/'
 [ ! -e "$FRESH_RUNTIME/backups" ] || fail 'fresh install unexpectedly pre-created backups/'
@@ -170,7 +183,6 @@ for leftover_tmp in "$SERVICE_D"/flux-rs.sh.tmp.*; do
 	[ ! -e "$leftover_tmp" ] || fail "atomic launcher left temporary file: $leftover_tmp"
 done
 cmp "$ROOT/module/flux.toml" "$FRESH_RUNTIME/config/flux.toml" || fail 'flux.toml bootstrap bytes changed'
-cmp "$ROOT/module/template.json" "$FRESH_RUNTIME/config/template.json" || fail 'template bootstrap bytes changed'
 
 # Selective extraction ignores foreign repacked entries.
 install_module "$WORK/repacked" "$WORK/repacked-runtime" enabled "$REPACKED_ZIP"
@@ -178,15 +190,15 @@ install_module "$WORK/repacked" "$WORK/repacked-runtime" enabled "$REPACKED_ZIP"
 
 # An upgrade must never re-disable a module the user turned on, and must never
 # replace either user-owned configuration file.
-printf '# user formatting\n[apps]\nmode="whitelist"\nlist=[]\n[nodes]\nsubscriptions=[]\nlist=[]\n[log]\nlevel="warn"\n' >"$FRESH_RUNTIME/config/flux.toml"
-echo '{ "user": "template" }' >"$FRESH_RUNTIME/config/template.json"
+printf '# user formatting\n[apps]\nmode="whitelist"\nlist=[]\n[log]\nlevel="warn"\n' >"$FRESH_RUNTIME/config/flux.toml"
+echo '{ "user": "sing-box" }' >"$FRESH_RUNTIME/config/sing-box.json"
 cp "$FRESH_RUNTIME/config/flux.toml" "$WORK/expected-flux.toml"
 UPGRADE="$WORK/upgrade"
 install_module "$UPGRADE" "$FRESH_RUNTIME"
 [ ! -e "$UPGRADE/disable" ] || fail 'upgrade must preserve the user switch, not force disable'
 cmp "$WORK/expected-flux.toml" "$FRESH_RUNTIME/config/flux.toml" || fail 'upgrade overwrote flux.toml'
-[ "$(cat "$FRESH_RUNTIME/config/template.json")" = '{ "user": "template" }' ] || \
-	fail 'upgrade overwrote template.json'
+[ "$(cat "$FRESH_RUNTIME/config/sing-box.json")" = '{ "user": "sing-box" }' ] || \
+	fail 'upgrade overwrote sing-box.json'
 
 # A disable marker carried by the manager or currently installed module survives upgrade.
 install_module "$WORK/disabled-upgrade" "$FRESH_RUNTIME" disabled
@@ -197,13 +209,13 @@ install_module "$WORK/disabled-current-upgrade" "$FRESH_RUNTIME"
 [ -f "$WORK/disabled-current-upgrade/disable" ] || fail 'upgrade lost existing flux-rs disable marker'
 rm -rf "$MODULES_ROOT/flux-rs"
 
-# A config-only installation receives its missing template.json without overwriting flux.toml.
+# A config-only installation preserves flux.toml and leaves sing-box.json absent.
 CONFIG_ONLY="$WORK/config-only-runtime"
 mkdir -p "$CONFIG_ONLY/config"
 cp "$WORK/expected-flux.toml" "$CONFIG_ONLY/config/flux.toml"
 install_module "$WORK/config-only-module" "$CONFIG_ONLY"
 [ ! -e "$WORK/config-only-module/disable" ] || fail 'config-only upgrade was treated as fresh'
-[ -f "$CONFIG_ONLY/config/template.json" ] || fail 'config-only upgrade did not seed missing template.json'
+[ ! -e "$CONFIG_ONLY/config/sing-box.json" ] || fail 'config-only upgrade unexpectedly seeded sing-box.json'
 cmp "$WORK/expected-flux.toml" "$CONFIG_ONLY/config/flux.toml" || fail 'config-only upgrade rewrote main'
 
 # Invalid user input aborts without replacing it or seeding sibling files.
@@ -214,7 +226,7 @@ if install_module "$WORK/invalid-module" "$INVALID"; then
 	fail 'invalid user configuration unexpectedly installed'
 fi
 [ "$(cat "$INVALID/config/flux.toml")" = 'not valid TOML' ] || fail 'invalid input was replaced'
-[ ! -e "$INVALID/config/template.json" ] || fail 'failed preparation published template'
+[ ! -e "$INVALID/config/sing-box.json" ] || fail 'failed preparation published sing-box.json'
 
 # Uninstalling removes service.d launcher and runtime root even if `fluxd stop`
 # returns non-zero (managers delete $MODDIR regardless of exit code, so

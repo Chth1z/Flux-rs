@@ -33,7 +33,6 @@ pub mod sha256;
 pub mod snapshot;
 pub mod ssid;
 pub mod steer;
-pub mod subscription;
 pub mod version;
 pub mod zip;
 

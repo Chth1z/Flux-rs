@@ -939,7 +939,7 @@ mod tests {
 
     #[test]
     fn redaction_masks_addresses_but_not_timestamps() {
-        let input = "peer 192.168.1.5:8443 via fe80::1 mac aa:bb:cc:dd:ee:11 cookie \"123456789: at 12:34:56 host api.example.com package com.example.app template.json\n\
+        let input = "peer 192.168.1.5:8443 via fe80::1 mac aa:bb:cc:dd:ee:11 cookie \"123456789: at 12:34:56 host api.example.com package com.example.app sing-box.json\n\
                      plain 10.0.0.1 and version 1.2.3 and 300.1.2.3 stay sane\n\
                      trailing 192.168.1.5. and fe80::1: and 240e:390:abcd::/64 and 2001:db8::/32 and fe80::/64 and 2001:db8::: plus packages.list control.sock daemon.lock sing-box.db module.prop\n";
         let out = redact(input);
@@ -968,7 +968,7 @@ mod tests {
         assert!(!out.contains("api.example.com"), "{out}");
         assert!(!out.contains("com.example.app"), "{out}");
         for keep in [
-            "template.json",
+            "sing-box.json",
             "packages.list",
             "control.sock",
             "daemon.lock",

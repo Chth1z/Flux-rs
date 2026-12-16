@@ -170,7 +170,7 @@ mod tests {
         let mut old_server = accept_until(&listener, Duration::from_secs(8));
         round_trip(&mut old_client, &mut old_server, b"old-generation");
 
-        let engine_path = daemon.root.join("config/template.json");
+        let engine_path = daemon.root.join("config/sing-box.json");
         let mut user: serde_json::Value = serde_json::from_str(
             &fs::read_to_string(&engine_path).expect("read the engine template"),
         )
@@ -461,7 +461,7 @@ mod tests {
             ),
         )
         .expect("write the policy");
-        let engine_path = root.join("config/template.json");
+        let engine_path = root.join("config/sing-box.json");
         fs::write(&engine_path, engine.to_string()).expect("write the engine template");
         for path in [policy_path, engine_path] {
             fs::set_permissions(path, fs::Permissions::from_mode(0o600))

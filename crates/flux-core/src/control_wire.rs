@@ -80,7 +80,7 @@ impl Traffic {
 
 /// A command from a client to the daemon.
 ///
-/// All seven commands are idempotent by construction (blueprint §10.3), so the
+/// All six commands are idempotent by construction (blueprint §10.3), so the
 /// protocol needs no request-id de-duplication. New commands must preserve that
 /// property.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -97,8 +97,6 @@ pub enum Request {
     Disable,
     /// Re-read configuration and converge.
     Reload,
-    /// Fetch the configured subscription once and rotate only if output changes.
-    Subscribe,
     /// Take the policy out of the kernel, stop the engine, and exit zero.
     Stop,
 }
@@ -118,20 +116,6 @@ pub enum EngineStatus {
         /// four means readiness did not close (blueprint §9.5).
         sockets_verified: u8,
     },
-}
-
-/// Summary of configured node sources (blueprint §24.1).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(default)]
-pub struct NodesStatus {
-    /// Total assembled node count.
-    pub total: u32,
-    /// Number of configured remote subscription sources.
-    pub subscriptions: u32,
-    /// Number of configured manual node sources.
-    pub manual: u32,
-    /// Configured subscription refresh interval in seconds (`0` disables scheduled refresh).
-    pub refresh_interval: u64,
 }
 
 /// Policy population counts (blueprint §24.1).
@@ -372,9 +356,6 @@ pub struct Response {
     pub engine: EngineStatus,
     /// Policy population counts.
     pub policy: PolicyCounts,
-    /// Configured node source counts and refresh interval.
-    #[serde(default)]
-    pub nodes: NodesStatus,
     /// Conditional Wi-Fi activation status; null when `[ssid]` is empty.
     #[serde(default)]
     pub ssid: Option<SsidStatus>,
@@ -418,7 +399,6 @@ mod tests {
             Request::Enable,
             Request::Disable,
             Request::Reload,
-            Request::Subscribe,
             Request::Stop,
         ] {
             let line = to_line(&request).expect("serialise");
@@ -432,6 +412,7 @@ mod tests {
     #[test]
     fn unknown_request_op_is_rejected() {
         assert!(from_line::<Request>(r#"{"op":"nuke"}"#).is_err());
+        assert!(from_line::<Request>(r#"{"op":"subscribe"}"#).is_err());
     }
 
     #[test]
@@ -470,12 +451,6 @@ mod tests {
                 cidrs_v6: 6,
                 self_addresses: 4,
             },
-            nodes: NodesStatus {
-                total: 10,
-                subscriptions: 1,
-                manual: 2,
-                refresh_interval: 86_400,
-            },
             ssid: Some(SsidStatus {
                 connected: Some(true),
                 paused: false,
@@ -512,10 +487,6 @@ mod tests {
         assert_eq!(response, back);
         assert_eq!(back.policy.apps_mode(), ListMode::Whitelist);
         assert_eq!(back.policy.selected(), 3);
-        let mut without_nodes: serde_json::Value = serde_json::from_str(&line).unwrap();
-        without_nodes.as_object_mut().unwrap().remove("nodes");
-        let decoded_without_nodes: Response = serde_json::from_value(without_nodes).unwrap();
-        assert_eq!(decoded_without_nodes.nodes, NodesStatus::default());
         assert_eq!(
             to_line(&EngineStatus::default()).unwrap(),
             r#"{"state":"stopped"}"#

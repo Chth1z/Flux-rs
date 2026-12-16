@@ -11,7 +11,7 @@
 //! * Unknown keys, non-canonical values, duplicates and capacity overruns reject
 //!   the whole candidate; nothing is truncated or partially applied (§11.2.3).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 use serde::{Deserialize, Serialize};
 
@@ -21,7 +21,6 @@ use crate::selector::{
     compose_uid, is_system_app_id, AppSelectionSummary, AppSelector, PackageIndex, ResolvedApps,
     SelectionWarning, SelectorError, UidRange, UserScope, APP_ID_MAX, APP_ID_MIN, USER_ID_MAX,
 };
-use crate::subscription::{NodePolicy, NodeSource, RemoteSource};
 
 /// Largest accepted `flux.toml` or referenced list file, in bytes (§11.2.3).
 pub const MAX_CONFIG_BYTES: usize = 256 * 1024;
@@ -34,24 +33,9 @@ const DEFAULT_CAPTIVE_PORTAL_PACKAGES: [&str; 2] = [
     "com.android.captiveportallogin",
 ];
 
-/// Default per-attempt subscription fetch timeout in seconds.
-pub const DEFAULT_FETCH_TIMEOUT_SECS: u64 = 10;
-/// Default number of retries after a retryable subscription fetch failure.
-pub const DEFAULT_FETCH_RETRIES: u32 = 2;
-
-const TOP_LEVEL_KEYS: &[&str] = &["apps", "cidr", "ssid", "network", "nodes", "log"];
+const TOP_LEVEL_KEYS: &[&str] = &["apps", "cidr", "ssid", "network", "log"];
 const NETWORK_KEYS: &[&str] = &["wifi", "cellular"];
 const DIMENSION_KEYS: &[&str] = &["mode", "list"];
-const NODES_KEYS: &[&str] = &[
-    "subscriptions",
-    "list",
-    "refresh_interval",
-    "user_agent",
-    "refine",
-    "groups",
-];
-const REFINEMENT_KEYS: &[&str] = &["exclude_pattern", "rename", "strip_emoji", "max_tag_length"];
-const RENAME_KEYS: &[&str] = &["match", "replace"];
 const LOG_KEYS: &[&str] = &["level"];
 
 /// The two directions shared by every list dimension (§11.2).
@@ -79,54 +63,6 @@ impl ListMode {
             Self::Whitelist => listed,
             Self::Blacklist => !listed,
         }
-    }
-}
-
-/// One tag rewrite performed during subscription refinement (§28.2.1).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RenameRule {
-    /// Pattern matched against the node tag.
-    pub match_pattern: String,
-    /// Replacement text.
-    pub replace: String,
-}
-
-/// Shared acquisition policy for remote node subscriptions (§11.2.4).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct FetchConfig {
-    /// Seconds between refreshes; zero disables scheduled refresh.
-    pub interval: u64,
-    /// Empty selects the built-in versioned user agent.
-    pub user_agent: String,
-}
-
-impl Default for FetchConfig {
-    fn default() -> Self {
-        Self {
-            interval: 86_400,
-            user_agent: String::new(),
-        }
-    }
-}
-
-/// One immutable, ordered node-source candidate (§28.2).
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub struct NodeConfig {
-    /// Sources in configuration order; repeated remote URLs occur only once.
-    pub sources: Vec<NodeSource>,
-    /// Acquisition policy shared by all remote sources.
-    pub fetch: FetchConfig,
-    /// Compiled provider refinement and group membership policy.
-    pub policy: NodePolicy,
-}
-
-impl NodeConfig {
-    /// Distinct remote sources, preserving configured order.
-    pub fn remote_sources(&self) -> impl Iterator<Item = &RemoteSource> {
-        self.sources.iter().filter_map(|source| match source {
-            NodeSource::Remote { source, .. } => Some(source),
-            NodeSource::Manual { .. } => None,
-        })
     }
 }
 
@@ -202,42 +138,6 @@ impl Default for NetworkPolicy {
 
 const fn default_true() -> bool {
     true
-}
-
-/// Provider-specific node cleanup (§28.4).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RefinementConfig {
-    /// Pattern used to discard provider announcements.
-    pub exclude_pattern: String,
-    /// Ordered tag rewrite rules.
-    pub rename: Vec<RenameRule>,
-    /// Whether emoji are stripped from refined tags.
-    pub strip_emoji: bool,
-    /// Maximum refined tag length.
-    pub max_tag_length: usize,
-}
-
-impl Default for RefinementConfig {
-    fn default() -> Self {
-        Self {
-            exclude_pattern: concat!(
-                "(expire|traffic|",
-                "\u{5b98}\u{7f51}|\u{5230}\u{671f}|\u{6d41}\u{91cf}|",
-                "\u{5269}\u{4f59}|\u{5957}\u{9910}|\u{91cd}\u{7f6e}|",
-                "\u{8054}\u{7cfb}|\u{7fa4}\u{7ec4}|\u{901a}\u{77e5}|",
-                "\u{5e73}\u{53f0}|\u{7f51}\u{7ad9}|\u{65f6}\u{95f4}|",
-                "\u{5efa}\u{8bae}|\u{53cd}\u{9988}|\u{7248}\u{672c}|",
-                "\u{66f4}\u{65b0})"
-            )
-            .to_string(),
-            rename: vec![RenameRule {
-                match_pattern: "【(亚洲|北美洲|欧洲|南美洲|非洲|大洋洲|南极洲)】".to_string(),
-                replace: String::new(),
-            }],
-            strip_emoji: true,
-            max_tag_length: 32,
-        }
-    }
 }
 
 /// Why a configuration was rejected.
@@ -337,9 +237,7 @@ pub struct FluxConfig {
     pub ssids: Vec<String>,
     /// Two `[network]` role booleans (`wifi`, `cellular`). Absent table = on/on.
     pub network: NetworkPolicy,
-    /// Ordered sources with compiled fetch, refinement and grouping policy.
-    pub nodes: NodeConfig,
-    /// Daemon log retention.
+    /// Daemon log verbosity.
     pub log: LogConfig,
 }
 
@@ -354,7 +252,6 @@ impl Default for FluxConfig {
             ssid_mode: ListMode::Blacklist,
             ssids: Vec::new(),
             network: NetworkPolicy::default(),
-            nodes: NodeConfig::default(),
             log: LogConfig::default(),
         }
     }
@@ -385,7 +282,6 @@ impl FluxConfig {
         let (ssid_mode, raw_ssids) = dimension(table, "ssid", ListMode::Blacklist, &mut read_file)?;
         let (bypass_v4, bypass_v6) = parse_cidrs(&raw_cidrs)?;
         let network = parse_network(table)?;
-        let nodes = parse_nodes(table, &mut read_file)?;
         let log = parse_log(table)?;
 
         Ok(Self {
@@ -397,7 +293,6 @@ impl FluxConfig {
             ssid_mode,
             ssids: deduplicate_strings(&raw_ssids)?,
             network,
-            nodes,
             log,
         })
     }
@@ -739,16 +634,16 @@ fn parse_network(table: &toml::value::Table) -> Result<NetworkPolicy, ConfigErro
     })
 }
 
-/// Parses TOML without returning source lines or embedded credentials in errors.
-pub(crate) fn parse_document(bytes: &[u8]) -> Result<toml::Value, ConfigError> {
+/// Parses TOML without returning source lines in syntax errors.
+fn parse_document(bytes: &[u8]) -> Result<toml::Value, ConfigError> {
     if bytes.len() > MAX_CONFIG_BYTES {
         return Err(ConfigError::TooLarge(bytes.len()));
     }
     let text = std::str::from_utf8(bytes)
         .map_err(|_| ConfigError::Syntax("configuration is not valid UTF-8".to_string()))?;
     let value: toml::Value = toml::from_str(text).map_err(|error: toml::de::Error| {
-        // TOML's Display includes the source line, which may be a complete
-        // node URI or subscription credential. Diagnose at this boundary.
+        // TOML's Display includes the raw source line, which may hold private
+        // SSIDs or other user data. Report only line and column.
         let location = error
             .span()
             .map(|span| {
@@ -780,156 +675,6 @@ fn optional_table<'a>(
         .transpose()
 }
 
-fn parse_nodes(
-    top: &toml::value::Table,
-    read_file: &mut impl FnMut(&str) -> Result<Vec<u8>, String>,
-) -> Result<NodeConfig, ConfigError> {
-    let Some(table) = optional_table(top, "nodes", "")? else {
-        return Ok(NodeConfig::default());
-    };
-    reject_unknown_keys(table, "nodes", NODES_KEYS)?;
-
-    let mut fetch_policy = FetchConfig::default();
-    fetch_policy.interval =
-        optional_u64(table, "refresh_interval", fetch_policy.interval, "nodes")?;
-    fetch_policy.user_agent = optional_string(table, "user_agent", "", "nodes")?;
-    if fetch_policy
-        .user_agent
-        .bytes()
-        .any(|byte| byte < 0x20 || byte == 0x7f)
-    {
-        return Err(ConfigError::InvalidValue(
-            "nodes.user_agent contains a control character".into(),
-        ));
-    }
-
-    let mut groups = BTreeMap::new();
-    if let Some(group_table) = optional_table(table, "groups", "nodes.")? {
-        for (name, value) in group_table {
-            if matches!(name.as_str(), "PROXY" | "GLOBAL" | "AUTO") || name.is_empty() {
-                return Err(ConfigError::InvalidValue(
-                    "nodes.groups cannot redefine an all-node selector or empty tag".into(),
-                ));
-            }
-            let pattern = value.as_str().ok_or_else(|| {
-                ConfigError::WrongType("nodes.groups values must be strings".into())
-            })?;
-            groups.insert(name.clone(), pattern.to_owned());
-        }
-    }
-
-    let refinement = parse_refinement(table)?;
-    let policy = NodePolicy::compile(refinement, &groups)
-        .map_err(|error| ConfigError::InvalidValue(error.to_string()))?;
-
-    let sources = parse_node_sources(table, &policy, read_file)?;
-    Ok(NodeConfig {
-        sources,
-        fetch: fetch_policy,
-        policy,
-    })
-}
-
-fn parse_node_sources(
-    table: &toml::value::Table,
-    policy: &NodePolicy,
-    read_file: &mut impl FnMut(&str) -> Result<Vec<u8>, String>,
-) -> Result<Vec<NodeSource>, ConfigError> {
-    let mut sources = Vec::new();
-    let mut seen = BTreeSet::new();
-
-    if let Some(entries) = table.get("subscriptions") {
-        let entries = entries
-            .as_array()
-            .ok_or_else(|| ConfigError::WrongType("nodes.subscriptions must be an array".into()))?;
-        for (index, entry) in entries.iter().enumerate() {
-            let position = format!("nodes.subscriptions entry {}", index + 1);
-            let uri = entry.as_str().ok_or_else(|| {
-                ConfigError::WrongType(format!("{position} must be an http:// or https:// URL"))
-            })?;
-            if uri.starts_with('@') {
-                return Err(ConfigError::InvalidValue(format!(
-                    "{position}: @file references are not allowed in nodes.subscriptions"
-                )));
-            }
-            let scheme = uri.split_once(':').map(|(scheme, _)| scheme);
-            if !scheme.is_some_and(|scheme| {
-                scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https")
-            }) {
-                return Err(ConfigError::InvalidValue(format!(
-                    "{position}: nodes.subscriptions only accepts http:// or https:// URLs"
-                )));
-            }
-            let source = RemoteSource::parse(uri)
-                .map_err(|reason| ConfigError::InvalidValue(format!("{position}: {reason}")))?;
-            if seen.insert(source.clone()) {
-                sources.push(NodeSource::Remote { source, position });
-            }
-        }
-    }
-
-    if let Some(entries) = table.get("list") {
-        let entries = entries
-            .as_array()
-            .ok_or_else(|| ConfigError::WrongType("nodes.list must be an array".into()))?;
-        for (index, entry) in entries.iter().enumerate() {
-            let position = format!("nodes.list entry {}", index + 1);
-            let uri = entry.as_str().ok_or_else(|| {
-                ConfigError::WrongType(format!(
-                    "{position} must be a string (manual node URI or @file)"
-                ))
-            })?;
-            if let Some(path) = uri.strip_prefix('@') {
-                validate_list_path(path)?;
-                let bytes = read_file(path).map_err(|detail| ConfigError::ListFileUnreadable {
-                    path: path.into(),
-                    detail,
-                })?;
-                if bytes.len() > MAX_CONFIG_BYTES {
-                    return Err(ConfigError::ListFileTooLarge {
-                        path: path.into(),
-                        size: bytes.len(),
-                    });
-                }
-                let text = std::str::from_utf8(&bytes)
-                    .map_err(|_| ConfigError::ListFileNotUtf8(path.into()))?;
-                for (line, uri) in text.lines().enumerate() {
-                    let uri = uri.trim();
-                    if uri.is_empty() || uri.starts_with('#') {
-                        continue;
-                    }
-                    if uri.starts_with('@') {
-                        return Err(ConfigError::RecursiveListReference {
-                            path: path.into(),
-                            line: line + 1,
-                        });
-                    }
-                    sources.push(manual_source(
-                        uri,
-                        format!("{position}, line {}", line + 1),
-                        policy,
-                    )?);
-                }
-                continue;
-            }
-            sources.push(manual_source(uri, position, policy)?);
-        }
-    }
-
-    Ok(sources)
-}
-
-fn manual_source(
-    uri: &str,
-    position: String,
-    policy: &NodePolicy,
-) -> Result<NodeSource, ConfigError> {
-    let node = policy
-        .manual(uri)
-        .map_err(|reason| ConfigError::InvalidValue(format!("{position}: {reason}")))?;
-    Ok(NodeSource::Manual { node, position })
-}
-
 fn parse_log(top: &toml::value::Table) -> Result<LogConfig, ConfigError> {
     let mut log = LogConfig::default();
     let Some(table) = optional_table(top, "log", "")? else {
@@ -947,114 +692,6 @@ fn parse_log(top: &toml::value::Table) -> Result<LogConfig, ConfigError> {
         })?;
     }
     Ok(log)
-}
-
-fn parse_refinement(nodes: &toml::value::Table) -> Result<RefinementConfig, ConfigError> {
-    let Some(value) = nodes.get("refine") else {
-        return Ok(RefinementConfig::default());
-    };
-    let table = value
-        .as_table()
-        .ok_or_else(|| ConfigError::WrongType("nodes.refine must be a table".to_string()))?;
-    reject_unknown_keys(table, "nodes.refine", REFINEMENT_KEYS)?;
-    let defaults = RefinementConfig::default();
-    let max_tag_length = usize::try_from(optional_u64(
-        table,
-        "max_tag_length",
-        defaults.max_tag_length as u64,
-        "nodes.refine",
-    )?)
-    .map_err(|_| {
-        ConfigError::InvalidValue("nodes.refine.max_tag_length exceeds usize".to_string())
-    })?;
-    if max_tag_length == 0 {
-        return Err(ConfigError::InvalidValue(
-            "nodes.refine.max_tag_length must be greater than zero".to_string(),
-        ));
-    }
-    let rename = match table.get("rename") {
-        None => defaults.rename,
-        Some(toml::Value::Array(rules)) => rules
-            .iter()
-            .enumerate()
-            .map(|(index, value)| parse_rename_rule(value, index))
-            .collect::<Result<Vec<_>, _>>()?,
-        Some(_) => {
-            return Err(ConfigError::WrongType(
-                "nodes.refine.rename must be an array of tables".to_string(),
-            ))
-        }
-    };
-    Ok(RefinementConfig {
-        exclude_pattern: optional_string(
-            table,
-            "exclude_pattern",
-            &defaults.exclude_pattern,
-            "nodes.refine",
-        )?,
-        rename,
-        strip_emoji: optional_bool(table, "strip_emoji", defaults.strip_emoji, "nodes.refine")?,
-        max_tag_length,
-    })
-}
-
-fn parse_rename_rule(value: &toml::Value, index: usize) -> Result<RenameRule, ConfigError> {
-    let table = value.as_table().ok_or_else(|| {
-        ConfigError::WrongType(format!("nodes.refine.rename[{index}] must be a table"))
-    })?;
-    let prefix = format!("nodes.refine.rename[{index}]");
-    reject_unknown_keys(table, &prefix, RENAME_KEYS)?;
-    Ok(RenameRule {
-        match_pattern: required_string(table, "match", &prefix)?,
-        replace: required_string(table, "replace", &prefix)?,
-    })
-}
-
-fn optional_string(
-    table: &toml::value::Table,
-    key: &str,
-    default: &str,
-    prefix: &str,
-) -> Result<String, ConfigError> {
-    match table.get(key) {
-        None => Ok(default.to_string()),
-        Some(toml::Value::String(value)) => Ok(value.clone()),
-        Some(_) => Err(ConfigError::WrongType(format!(
-            "{prefix}.{key} must be a string"
-        ))),
-    }
-}
-
-fn required_string(
-    table: &toml::value::Table,
-    key: &str,
-    prefix: &str,
-) -> Result<String, ConfigError> {
-    match table.get(key) {
-        Some(toml::Value::String(value)) => Ok(value.clone()),
-        Some(_) => Err(ConfigError::WrongType(format!(
-            "{prefix}.{key} must be a string"
-        ))),
-        None => Err(ConfigError::InvalidValue(format!(
-            "{prefix}.{key} is required"
-        ))),
-    }
-}
-
-fn optional_u64(
-    table: &toml::value::Table,
-    key: &str,
-    default: u64,
-    prefix: &str,
-) -> Result<u64, ConfigError> {
-    match table.get(key) {
-        None => Ok(default),
-        Some(toml::Value::Integer(value)) => u64::try_from(*value)
-            .map_err(|_| ConfigError::InvalidValue(format!("{prefix}.{key} must be non-negative"))),
-        Some(_) => Err(ConfigError::WrongType(format!(
-            "{prefix}.{key} must be an integer"
-        ))),
-    }
 }
 
 fn optional_bool(
@@ -1123,50 +760,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn unified_flux_toml_parses_sources_groups_refinement_and_log() {
-        let source = br#"[nodes]
-subscriptions = ["https://example.invalid/sub", "https://example.invalid/sub"]
-list = ["http://user:password@example.invalid:8080#custom", "@nodes.txt"]
-[nodes.groups]
-CUSTOM = "custom"
-[nodes.refine]
-rename = [{match = "provider", replace = "custom remote"}]
-[log]
-level = "warn"
-"#;
-        let config = FluxConfig::parse_with_list_files(source, |_| {
-            Ok(b"# comment\nhttps://user:password@example.invalid:8443#local\n".to_vec())
-        })
-        .unwrap();
-        assert_eq!(config.apps_mode, ListMode::Blacklist);
-        assert_eq!(config.nodes.remote_sources().count(), 1);
-        assert_eq!(config.log.level, LogLevel::Warn);
-        let raw = br#"{"outbounds":[{"type":"trojan","tag":"provider","server":"example.invalid","server_port":443,"password":"placeholder"}]}"#;
-        let nodes =
-            crate::subscription::assemble_nodes(&config.nodes, |_| Some(raw.as_slice())).unwrap();
-        assert_eq!(
-            nodes
-                .iter()
-                .map(|node| node.outbound["tag"].as_str().unwrap())
-                .collect::<Vec<_>>(),
-            ["custom remote", "custom", "local"]
-        );
-        assert!(nodes[..2]
-            .iter()
-            .all(|node| node.groups.iter().any(|tag| tag == "CUSTOM")));
-        assert!(crate::subscription::assemble_nodes(&config.nodes, |_| None).is_ok());
-
+    fn retired_tables_and_unknown_log_keys_are_rejected() {
         for bad in [
-            b"[nodes.groups]\nCUSTOM = '['".as_slice(),
-            b"[nodes.refine]\nexclude_pattern = '['",
-            b"[nodes.fetch]\ntimeout = 0",
+            b"[nodes]\nsubscriptions = []".as_slice(),
+            b"[nodes.groups]\nCUSTOM = 'x'",
+            b"[subscription]\nstrip_emoji = false",
             b"[log]\nmax_size_mib = 1",
             b"[log]\nretain = 0",
             b"[log]\nlevel = 'verbose'",
-            b"[nodes]\nsources = []",
-            b"[nodes]\nsubscriptions = ['@subs.txt']",
-            b"[nodes]\nsubscriptions = ['trojan://pw@example.invalid:443#n']",
-            b"[nodes]\nlist = [{node = 'http://u:p@example.invalid:8080#h'}]",
         ] {
             assert!(
                 FluxConfig::parse(bad).is_err(),
@@ -1174,46 +775,24 @@ level = "warn"
                 String::from_utf8_lossy(bad)
             );
         }
-    }
-
-    #[test]
-    fn manual_nodes_expand_files_without_provider_cleanup() {
-        let config = FluxConfig::parse_with_list_files(
-            b"[nodes]\nlist = ['trojan://placeholder@example.invalid:443#traffic', '@nodes.txt']\n\
-              [nodes.refine]\nmax_tag_length = 2\n",
-            |path| {
-                assert_eq!(path, "nodes.txt");
-                Ok(
-                    b"# whole-line comment\nhy2://user%3Asecret@example.invalid:443#my%20node\n"
-                        .to_vec(),
-                )
-            },
-        )
-        .unwrap();
-        let nodes = crate::subscription::assemble_nodes(&config.nodes, |_| None).unwrap();
-        assert_eq!(nodes[0].outbound["tag"], "traffic");
-        assert_eq!(nodes[1].outbound["tag"], "my node");
-        assert_eq!(nodes[1].outbound["password"], "user:secret");
-        assert!(config.nodes.remote_sources().next().is_none());
-    }
-
-    #[test]
-    fn manual_uri_errors_identify_entry_without_credentials() {
-        let malformed = FluxConfig::parse(
-            b"[nodes]\nlist = ['hy2://placeholder-secret@example.invalid:443' unexpected]\n",
-        )
-        .unwrap_err();
-        assert!(matches!(malformed, ConfigError::Syntax(ref detail)
-            if detail.contains("line 2") && !detail.contains("placeholder-secret") && !detail.contains("hy2://")));
-        let error = FluxConfig::parse(
-            b"[nodes]\nlist = ['vless://private-placeholder@example.invalid:443?type=xhttp']\n",
-        )
-        .unwrap_err();
-        assert!(matches!(error, ConfigError::InvalidValue(ref detail)
-            if detail.contains("entry 1") && detail.contains("transport") && !detail.contains("private-placeholder")));
+        assert!(matches!(
+            FluxConfig::parse(b"[nodes]\nlist = []\n"),
+            Err(ConfigError::UnknownKey { ref key, .. }) if key == "nodes"
+        ));
         assert!(matches!(
             FluxConfig::parse(b"[subscription]\nstrip_emoji = false\n"),
-            Err(ConfigError::UnknownKey { .. })
+            Err(ConfigError::UnknownKey { ref key, .. }) if key == "subscription"
+        ));
+    }
+
+    #[test]
+    fn syntax_errors_report_location_without_echoing_source_line() {
+        let malformed =
+            FluxConfig::parse(b"[ssid]\nlist = ['private-home-wifi' unexpected]\n").unwrap_err();
+        assert!(matches!(
+            malformed,
+            ConfigError::Syntax(ref detail)
+                if detail.contains("line 2") && !detail.contains("private-home-wifi")
         ));
     }
 
@@ -1229,14 +808,8 @@ list = ["192.0.2.0/24", "2001:db8:10::/48"]
 [ssid]
 mode = "whitelist"
 list = ["Office"]
-[nodes]
-refresh_interval = 0
-user_agent = "custom-ua/1.0"
-[nodes.refine]
-exclude_pattern = "announcement"
-rename = [{ match = "old", replace = "new" }]
-strip_emoji = false
-max_tag_length = 48
+[log]
+level = "warn"
 "#;
         let config = FluxConfig::parse(source).unwrap();
         assert_eq!(config.apps[0].canonical(), "0:com.example.browser");
@@ -1245,8 +818,7 @@ max_tag_length = 48
         assert_eq!(config.bypass_v6[0].to_string(), "2001:db8:10::/48");
         assert_eq!(config.ssid_mode, ListMode::Whitelist);
         assert_eq!(config.network, NetworkPolicy::default());
-        assert_eq!(config.nodes.fetch.interval, 0);
-        assert_eq!(config.nodes.fetch.user_agent, "custom-ua/1.0");
+        assert_eq!(config.log.level, LogLevel::Warn);
         assert_eq!(FluxConfig::parse(b"").unwrap(), FluxConfig::default());
         assert!(matches!(
             FluxConfig::parse(b"[interfaces]\nlist = [\"tun0\"]\n"),

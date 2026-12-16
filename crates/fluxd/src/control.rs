@@ -32,12 +32,10 @@ pub const CONTROL_TIMEOUT: Duration = Duration::from_secs(2);
 /// daemon returns an honest intermediate status instead of letting the client
 /// mistake a live daemon for a missing one.
 pub const CONTROL_CONVERGE_TIMEOUT: Duration = Duration::from_secs(20);
-/// Bound a `subscribe` request while a fetch + engine switch runs.
-pub const CONTROL_SUBSCRIBE_TIMEOUT: Duration = crate::limits::CONTROL_SUBSCRIBE_TIMEOUT;
 /// Cap on simultaneous pending control clients.
 pub const MAX_CONTROL_CONNECTIONS: usize = 32;
-/// Cap on simultaneous parked `Converging`/`Subscribing` clients so long-lived
-/// waiters can never starve immediate `status`/`stop`/`disable` control calls.
+/// Cap on simultaneous parked `Converging` clients so long-lived waiters can
+/// never starve immediate `status`/`stop`/`disable` control calls.
 pub const MAX_WAITING_CONNECTIONS: usize = 24;
 
 /// Upper bound for one response frame. Responses carry per-interface tables
@@ -275,10 +273,6 @@ pub(crate) enum PendingControl {
         conn: ControlConn,
         deadline: Instant,
     },
-    Subscribing {
-        conn: ControlConn,
-        deadline: Instant,
-    },
     /// A `stop` client waiting for the engine to confirm exit before receiving
     /// the final reply.
     Stopping {
@@ -293,7 +287,6 @@ impl PendingControl {
             Self::Reading { deadline, .. }
             | Self::Writing { deadline, .. }
             | Self::Converging { deadline, .. }
-            | Self::Subscribing { deadline, .. }
             | Self::Stopping { deadline, .. } => *deadline,
         }
     }
@@ -308,8 +301,6 @@ pub(crate) enum DispatchOutcome {
     },
     /// Hold the connection until the current engine/policy convergence closes.
     WaitConverge,
-    /// Hold the connection until the subscription fetch + convergence closes.
-    WaitSubscribe,
     /// Hold a `stop` connection until the engine exits cleanly.
     WaitStop,
 }
@@ -318,7 +309,6 @@ pub(crate) enum DispatchOutcome {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum TimeoutKind {
     Converging,
-    Subscribing,
     Stopping,
 }
 
@@ -391,35 +381,22 @@ impl ControlPool {
             .any(|pending| matches!(pending, PendingControl::Converging { .. }))
     }
 
-    pub fn has_subscribing_peers(&self) -> bool {
-        self.conns
-            .values()
-            .any(|pending| matches!(pending, PendingControl::Subscribing { .. }))
-    }
-
     pub fn has_waiting_peers(&self) -> bool {
         self.conns.values().any(|pending| {
             matches!(
                 pending,
-                PendingControl::Converging { .. }
-                    | PendingControl::Subscribing { .. }
-                    | PendingControl::Stopping { .. }
+                PendingControl::Converging { .. } | PendingControl::Stopping { .. }
             )
         })
     }
 
-    /// Whether another `Converging`/`Subscribing` client may park without
-    /// consuming the slots reserved for immediate `status`/`stop`/`disable`.
+    /// Whether another `Converging` client may park without consuming the slots
+    /// reserved for immediate `status`/`stop`/`disable`.
     pub fn can_park_waiting(&self) -> bool {
         let parked = self
             .conns
             .values()
-            .filter(|pending| {
-                matches!(
-                    pending,
-                    PendingControl::Converging { .. } | PendingControl::Subscribing { .. }
-                )
-            })
+            .filter(|pending| matches!(pending, PendingControl::Converging { .. }))
             .count();
         parked < MAX_WAITING_CONNECTIONS
     }
@@ -557,13 +534,6 @@ impl ControlPool {
                 }
                 ControlEvent::None
             }
-            PendingControl::Subscribing { conn, deadline } => {
-                if !hangup {
-                    self.conns
-                        .insert(token, PendingControl::Subscribing { conn, deadline });
-                }
-                ControlEvent::None
-            }
             PendingControl::Stopping { conn, deadline } => {
                 if !hangup {
                     self.conns
@@ -577,7 +547,7 @@ impl ControlPool {
     }
 
     /// Completes a decoded request with a reply or parks it waiting on
-    /// convergence/subscription/stop. Returns `true` when a `stop` reply finished.
+    /// convergence/stop. Returns `true` when a `stop` reply finished.
     pub fn reply(
         &mut self,
         token: u64,
@@ -596,18 +566,6 @@ impl ControlPool {
                         PendingControl::Converging {
                             conn,
                             deadline: Instant::now() + CONTROL_CONVERGE_TIMEOUT,
-                        },
-                    );
-                }
-                false
-            }
-            DispatchOutcome::WaitSubscribe => {
-                if poller.mod_events(conn.as_raw_fd(), token, 0).is_ok() {
-                    self.conns.insert(
-                        token,
-                        PendingControl::Subscribing {
-                            conn,
-                            deadline: Instant::now() + CONTROL_SUBSCRIBE_TIMEOUT,
                         },
                     );
                 }
@@ -645,7 +603,7 @@ impl ControlPool {
     }
 
     /// Expires connections whose deadline elapsed, replying with an honest
-    /// intermediate status for converging/subscribing/stopping clients.
+    /// intermediate status for converging/stopping clients.
     pub fn expire_timeouts<F>(
         &mut self,
         poller: &Poller,
@@ -667,7 +625,6 @@ impl ControlPool {
             };
             let (conn, kind, stop_after) = match pending {
                 PendingControl::Converging { conn, .. } => (conn, TimeoutKind::Converging, false),
-                PendingControl::Subscribing { conn, .. } => (conn, TimeoutKind::Subscribing, false),
                 PendingControl::Stopping { conn, .. } => (conn, TimeoutKind::Stopping, true),
                 _ => continue,
             };
@@ -688,27 +645,16 @@ impl ControlPool {
         self.rearm_timer();
     }
 
-    /// Completes waiting `Converging` (`subscription == false`) or `Subscribing`
-    /// (`subscription == true`) peers with a freshly built response.
-    pub fn complete_waiting<F>(
-        &mut self,
-        subscription: bool,
-        poller: &Poller,
-        logger: &mut Logger,
-        mut build: F,
-    ) where
+    /// Completes waiting `Converging` peers with a freshly built response.
+    pub fn complete_waiting<F>(&mut self, poller: &Poller, logger: &mut Logger, mut build: F)
+    where
         F: FnMut() -> Response,
     {
         let tokens: Vec<u64> = self
             .conns
             .iter()
             .filter_map(|(token, pending)| {
-                let matches = if subscription {
-                    matches!(pending, PendingControl::Subscribing { .. })
-                } else {
-                    matches!(pending, PendingControl::Converging { .. })
-                };
-                matches.then_some(*token)
+                matches!(pending, PendingControl::Converging { .. }).then_some(*token)
             })
             .collect();
         if tokens.is_empty() {
@@ -719,10 +665,8 @@ impl ControlPool {
             let Some(pending) = self.conns.remove(&token) else {
                 continue;
             };
-            let conn = match pending {
-                PendingControl::Converging { conn, .. }
-                | PendingControl::Subscribing { conn, .. } => conn,
-                _ => continue,
+            let PendingControl::Converging { conn, .. } = pending else {
+                continue;
             };
             let _ = self.send_or_queue(
                 token,
@@ -740,19 +684,15 @@ impl ControlPool {
     }
 
     /// Sends a best-effort reply (such as `daemon_stopping`) to every parked
-    /// `Converging` and `Subscribing` peer on shutdown, removing and closing
-    /// them instead of dropping them silently. `Stopping` peers stay parked
-    /// for [`Self::complete_stopping`].
+    /// `Converging` peer on shutdown, removing and closing them instead of
+    /// dropping them silently. `Stopping` peers stay parked for
+    /// [`Self::complete_stopping`].
     pub fn reply_all_waiters(&mut self, response: &Response) {
         let tokens: Vec<u64> = self
             .conns
             .iter()
             .filter_map(|(token, pending)| {
-                matches!(
-                    pending,
-                    PendingControl::Converging { .. } | PendingControl::Subscribing { .. }
-                )
-                .then_some(*token)
+                matches!(pending, PendingControl::Converging { .. }).then_some(*token)
             })
             .collect();
         if tokens.is_empty() {
@@ -763,9 +703,7 @@ impl ControlPool {
             let Some(pending) = self.conns.remove(&token) else {
                 continue;
             };
-            let (PendingControl::Converging { conn, .. }
-            | PendingControl::Subscribing { conn, .. }) = pending
-            else {
+            let PendingControl::Converging { conn, .. } = pending else {
                 continue;
             };
             if let Some(line) = &encoded {
@@ -1162,7 +1100,7 @@ mod tests {
         );
 
         let expected = sample_response();
-        pool.complete_waiting(false, &poller, &mut logger, || expected.clone());
+        pool.complete_waiting(&poller, &mut logger, || expected.clone());
 
         let mut buf = vec![0u8; MAX_RESPONSE_BYTES];
         let n = recv_once(&client_fd, &mut buf).expect("client receives reply");
@@ -1195,12 +1133,12 @@ mod tests {
             let rc =
                 unsafe { libc::connect(cfd.as_raw_fd(), std::ptr::addr_of!(addr).cast(), len) };
             assert_eq!(rc, 0);
-            send_once(&cfd, br#"{"op":"subscribe"}"#).expect("send subscribe");
+            send_once(&cfd, br#"{"op":"reload"}"#).expect("send reload");
             let ready = pool.accept_ready(&poller, &mut logger);
             assert_eq!(ready.len(), 1);
             assert!(!pool.reply(
                 ready[0].0,
-                DispatchOutcome::WaitSubscribe,
+                DispatchOutcome::WaitConverge,
                 &poller,
                 &mut logger
             ));
@@ -1248,7 +1186,7 @@ mod tests {
     }
 
     #[test]
-    fn reply_all_waiters_notifies_converging_and_subscribing_but_keeps_stopping() {
+    fn reply_all_waiters_notifies_converging_but_keeps_stopping() {
         let path = tmp_socket("waiters");
         let root = std::env::temp_dir().join(format!("flux-ctl-waiters-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
@@ -1272,7 +1210,7 @@ mod tests {
             cfd
         };
         let conv_fd = park(br#"{"op":"reload"}"#, DispatchOutcome::WaitConverge);
-        let sub_fd = park(br#"{"op":"subscribe"}"#, DispatchOutcome::WaitSubscribe);
+        let conv_fd_2 = park(br#"{"op":"reload"}"#, DispatchOutcome::WaitConverge);
         let _stop_fd = park(br#"{"op":"stop"}"#, DispatchOutcome::WaitStop);
 
         let mut stopping = sample_response();
@@ -1281,10 +1219,9 @@ mod tests {
         pool.reply_all_waiters(&stopping);
 
         assert!(!pool.has_converging_peers());
-        assert!(!pool.has_subscribing_peers());
         assert!(pool.has_stopping_peers());
         let mut buf = vec![0u8; MAX_RESPONSE_BYTES];
-        for fd in [&conv_fd, &sub_fd] {
+        for fd in [&conv_fd, &conv_fd_2] {
             let n = recv_once(fd, &mut buf).expect("waiter reply");
             let got: Response = control_wire::from_line(std::str::from_utf8(&buf[..n]).unwrap())
                 .expect("decode waiter reply");
@@ -1309,7 +1246,6 @@ mod tests {
             root_manager: RootManagerStatus::default(),
             engine: EngineStatus::Stopped,
             policy: PolicyCounts::default(),
-            nodes: Default::default(),
             ssid: None,
             network: Default::default(),
             uplinks: vec![],

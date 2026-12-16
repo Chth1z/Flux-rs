@@ -34,7 +34,7 @@
 └───────────────────────────┬──────────────────────────────────┘
                             │
 ┌───────────────────────────▼──────────────────────────────────┐
-│ sing-box tproxy inbound（官方二进制，IP_TRANSPARENT）           │
+│ sing-box tproxy inbound（零补丁裁剪官方构建，IP_TRANSPARENT）  │
 └──────────────────────────────────────────────────────────────┘
 ```
 
@@ -66,42 +66,35 @@
 
 | crate | 内容 | 约束 |
 |---|---|---|
-| `flux-core` | 统一配置解析、多用户范围减法 selector 与去重应用计数（`AppSelectionSummary`）、CIDR 最小前缀覆盖与保留集、**`FR_ACT_GOTO` 准入规划 + 加权双色 ORTC 最小路由覆盖 + 排序双指针归并 diff（`admission`）、107 槽导向程序与宿主解释器（`steer`、`bpf`）、动态 ELF 页校验（`elf`）、Android 诊断解析（`android`）**、出口分类、wire 类型、版本算术与 `module.prop` 投影、零依赖 RFC 3986 订阅解析与单遍地区精修（`subscription/{mod,uri,refine}`）、模板填充/统一 FakeIP 校验/空组修剪（`engine_config`）、SSID 判定、§26 目标模式/相位投影与冷启动门控（`runtime::DesiredMode`、`Phase::observe`、`ArmGate`） | 无 `libc`、无系统调用、`unsafe` 禁止。测试在任何主机上跑 |
-| `fluxd` | 水平触发对账 reactor + `converge`/`status_view`/`epoll`/`ssid`/`limits` 模块、流式零分配 netlink、`bpf(2)`、`pidfd_getfd` 监听核验（`listeners`）、stat 缓存的 `PackagesCache`/`PrivateDnsCache`、分模块的跨进程隔离探针与数据面唯一写入者（`dataplane/{mod,anchor,probe,steer}`，含 3 步 `self_addr` 同步）、密封匿名 `memfd_create` 零落盘配置交付与代数引擎状态机（`engine_process`/`engine_fsm`）、带 5 跳 SSRF 重定向核验的直接抓取（`subscription/`）、零分配诊断打包与脱敏（`bugreport/{mod,redact}`）、持 `supervisor.lock` 的监督进程 | 唯一碰内核的 crate |
+| `flux-core` | 统一配置解析（5 张扁平表）、多用户范围减法 selector 与去重应用计数（`AppSelectionSummary`）、CIDR 最小前缀覆盖与保留集、**`FR_ACT_GOTO` 准入规划 + 加权双色 ORTC 最小路由覆盖 + 排序双指针归并 diff（`admission`）、107 槽导向程序与宿主解释器（`steer`、`bpf`）、动态 ELF 页校验（`elf`）、Android 诊断解析（`android`）**、出口分类、wire 类型、版本算术与 `module.prop` 投影、JSONC 解析/入站注入/统一 FakeIP 与 `outbounds` 校验（`engine_config`）、SSID 判定、§26 目标模式/相位投影与冷启动门控（`runtime::DesiredMode`、`Phase::observe`、`ArmGate`） | 无 `libc`、无系统调用、`unsafe` 禁止。测试在任何主机上跑 |
+| `fluxd` | 水平触发对账 reactor + `converge`/`status_view`/`epoll`/`ssid`/`limits` 模块、流式零分配 netlink、`bpf(2)`、`pidfd_getfd` 监听核验（`listeners`）、stat 缓存的 `PackagesCache`/`PrivateDnsCache`、分模块的跨进程隔离探针与数据面唯一写入者（`dataplane/{mod,anchor,probe,steer}`，含 3 步 `self_addr` 同步）、密封匿名 `memfd_create` 零落盘配置交付与代数引擎状态机（`engine_process`/`engine_fsm`）、零分配诊断打包与脱敏（`bugreport/{mod,redact}`）、持 `supervisor.lock` 的监督进程 | 唯一碰内核的 crate；无 HTTP/TLS 客户端或 C/asm 加密依赖 |
 | `xtask` | 构建、打包、冻结清单、发布、文档机检 | 只在开发主机上跑，不发布 |
 
-`fluxd → flux-core`，`xtask → flux-core`，永不反向。构建里没有一行 C。没有 platform、testkit、backend-registry 这类 crate，也没有为单一实现准备的 trait 抽象层。
+`fluxd → flux-core`，`xtask → flux-core`，永不反向。`fluxd` 构建里没有一行 C。没有 platform、testkit、backend-registry 这类 crate，也没有为单一实现准备的 trait 抽象层。
 
 **纯逻辑与内核之间的那条线是承重的。** 「应该存在哪些规则和路由」（`admission::plan`）与「按什么顺序写才不会让任何一条流得到第三种判决」（`admission::transition`）是纯函数，在宿主上用性质测试检查；导向程序的每一条指令由 `steer::program` 生成，宿主上的解释器对寄存器、指针和 socket 引用的要求与 verifier 一样严。`fluxd` 只负责把计划变成 netlink 报文和 `bpf(2)` 调用：原始 netlink 报文的构造只在 `fluxd/src/netlink/`，原始 `bpf(2)` 只在 `fluxd/src/bpf.rs`。
 
 **数据面只有一个写入者，也只有一个函数。** `dataplane::Manager::reconcile` 读出内核里带 Flux 标记的全部对象，算出应该存在的，写入差异。冷启动、改策略、换网络、让策略生效、撤回、被别人 flush 之后的修复，都是这同一个函数——没有第二条需要保持正确的拆除路径（§8.7）。它对外只有两个动作：`enforce`（让一份策略生效）和 `withdraw`（把 Flux 从内核里拿出来）。出错不会触发后者。
 
-## 节点来源共享一条生成路径
+## 配置边界与生效注入
 
 ```mermaid
 flowchart LR
-    C[单一 flux.toml] --> P[一次解析的不可变候选]
-    P --> M[有序手工节点与远端来源]
-    F[单个抓取 worker] --> R[待验证响应]
-    K[来源标识对应的原始缓存] --> R
-    M --> N[统一节点池]
-    R --> N
-    N --> T[模板填充 / 空组修剪或 block]
-    T --> E[现有 engine 检查和激活事务]
-    E --> K
+    C[config/flux.toml] --> P[策略候选（5 张扁平表）]
+    S[config/sing-box.json] --> V[JSONC 解析 / 边界校验]
+    V --> I[注入 flux-in-v4 / flux-in-v6 与默认 cache 路径]
+    I --> E[密封 memfd 交付 check / run 事务]
 ```
 
-来源类型在解析边界决定：`[nodes] subscriptions` 仅接收 HTTP(S) 远端订阅 URL（由 `fluxd` 直接拉取，超时固定 10s、重试 2 次，不支持 `@文件`），`[nodes] list` 接收手工分享 URI（含 `http(s)://`，无需包装表）与 `config/` 下的 `@文件` 引用。`refresh_interval`、`user_agent`、可选 `[nodes.refine]`、`[nodes.groups]` 及 `[log] level` 直接写在 `flux.toml` 内。清洗与分组正则随候选编译，手工名保留。存在可用节点但个别地区组为空时，优先从父选择器修剪该组，仍被直接引用的组回落内部 `flux-empty-group`（`block`），绝不静默回落 `DIRECT`。
+`fluxd` **不**内置订阅拉取、URI 解析、节点精修或模板空组填充。`config/flux.toml` 只含 5 张扁平表（`[apps]`、`[cidr]`、`[ssid]`、`[network]`、`[log]`）；`config/sing-box.json` 由用户直接提供（完整 `sing-box` JSONC、不含 `inbounds`、非空 `outbounds`）。需要订阅转换或定时更新的用户可使用外部工具或模块附带的可选独立示例脚本 `/data/adb/modules/flux-rs/etc/update-subscription.sh`（不被 `fluxd` 运行或调度）。
 
-`configuration` 是运行、诊断和安装共用的配置读取边界。`subscription` 管理有界的单个直接抓取批次和候选快照（批次墙钟 60s、总正文 8 MiB，不是每源 8 MiB）；reactor 只协调一次引擎事务。迟到结果按 fetch epoch 丢弃。原始响应缓存在 `cache/sources/<sha256>.raw`，以准确 URL 的 SHA-256 命名，移除正文与 URL 标记的双文件一致性问题。只有接受后的原始响应才持久化，没有缓存索引或精修缓存。
+`configuration` 是运行、诊断和安装共用的配置读取边界。`logger` 按 `[log] level`（`off | error | warn | info | debug`）过滤并在首次实际写入时惰性创建 `run/fluxd.log`（`off` 不创建或写入文件，固定 4 MiB 轮转并保留 1 份）。`layout` 统一私有路径（`/data/adb/modules/flux-rs`、`config/`、`cache/`、`run/`）和原子替换。安装器（`fluxd install`）停止旧进程并清扫内核标记对象、初始化目录、仅在缺失时写入默认 `flux.toml`（**不**预写 `sing-box.json`），并直接校验现有 `flux.toml`，不维护历史配置迁移层。
 
-`logger` 按 `[log] level`（`off | error | warn | info | debug`）过滤并在首次实际写入时惰性创建 `run/fluxd.log`（`off` 不创建或写入文件，固定 4 MiB 轮转并保留 1 份）。`layout` 统一私有路径（`/data/adb/modules/flux-rs`、`config/`、`cache/`、`run/`）和原子替换。安装器（`fluxd install`）停止旧进程并清扫内核标记对象、初始化目录、仅在缺失时写入默认 `flux.toml` 与 `template.json`，并直接校验现有 `flux.toml`，不维护历史配置迁移层。
-
-`cache/` 与 `run/` 跨重启保留，分别存放持久化缓存（`cache/sing-box.db`、`cache/sources/`）与运行期锁/日志/IPC。生效配置全程在内存组装后通过密封匿名内存描述符 `memfd_create`（`-c /proc/self/fd/3`）交给 `sing-box check` 与 `sing-box run`，**绝不在磁盘写出含节点凭据的生成文件**（调试可用 `fluxd check --dump` 在 stdout 查看；冷启动仅清扫旧版升级遗留的 `sing-box.<u64>.json`）。`webroot/index.html` 驻留管理器原域展示实时状态卡片并通过 `fluxd open-ui` 拉起外部浏览器，绝不在特权 WebView 内跳转明文 `http://` 或读取凭据。sing-box 的工作目录仍是数据根；`check` 与 `run` 共用这份 cwd，只为未明确指定的已启用缓存补全 `cache/sing-box.db`，避免改变用户原有相对路径的意义。
+`cache/` 与 `run/` 跨重启保留，分别存放持久化引擎缓存（`cache/sing-box.db` 与 rule-set 缓存，无 `cache/sources/`）与运行期锁/日志/IPC。生效配置全程在内存组装后通过密封匿名内存描述符 `memfd_create`（优先 `MFD_NOEXEC_SEAL`，`EINVAL` 回退；`-c /proc/self/fd/3`）交给 `sing-box check` 与 `sing-box run`，**绝不在磁盘写出含节点凭据的生成文件**（调试可用 `fluxd check --dump` 在 stdout 查看；冷启动仅清扫旧版升级遗留的 `sing-box.<u64>.json`）。`webroot/index.html` 驻留管理器原域展示实时状态卡片并通过 `fluxd open-ui` 拉起外部浏览器，绝不在特权 WebView 内跳转明文 `http://` 或读取凭据。sing-box 的工作目录仍是数据根；`check` 与 `run` 共用这份 cwd，只为未明确指定的已启用缓存补全 `cache/sing-box.db`，避免改变用户原有相对路径的意义。
 
 CLI 退出码把三件事拆开（`docs/spec/interaction.md` §27.3.4）：请求未送达、权威开关文件已写、运行态已达目标。`stop` 仅在 `daemon.lock` 未持有时把通信失败当成幂等成功，并在那时自己清掉被杀的 daemon 留在内核里的规则与路由。
 
-开发打包仍解析当前官方 engine；候选/发行先 `cargo xtask freeze` 再构建，`release` 不在 job 里选 latest（§13.5）。
+开发打包解析当前官方 `sing-box` 稳定版源码 tarball 并以白名单标签零补丁重编（§9.7）；候选/发行先 `cargo xtask freeze`（锁定 `source_sha256`、`go-version`、NDK 与 `Cargo.lock`）再构建，`release` 不在 job 里选 latest（§13.5）。
 
 ## 两个进程
 
@@ -111,7 +104,7 @@ CLI 退出码把三件事拆开（`docs/spec/interaction.md` §27.3.4）：请�
 
 整个系统最重要的一条规则（§2.2、C15、C17）：**冷启动能力/引导门控直连，武装之后严格持闭——配置送往代理的流要么被代理，要么不出本机。**
 
-冷启动时先过 `ArmGate`：初始 netns、`bin/sing-box` 动态 ELF 页对齐与同余校验（`flux_core::elf`）、有效 `flux.toml` 与多用户 `packages.list`、非空有效引擎候选（带缓存重启立即满足）、以及独立 `unshare(CLONE_NEWNET)` + `fork()` 跨进程 `pidfd_getfd` 能力探针。任一项未满足时保持不写入内核（fail-loud 直连），不把不兼容或未配节点的手机锁断网；一旦全部满足，Flux **先武装策略与地板，再启动 `sing-box`**，此后除非开关关闭、`stop` 或 `[ssid]` 暂停，否则任何引擎崩溃、热更新失败或进程被杀都严格持闭。
+冷启动时先过 `ArmGate`：初始 netns、`bin/sing-box` 动态 ELF 页对齐与同余校验（`flux_core::elf`）、有效 `flux.toml` 与多用户 `packages.list`、存在且有效的 `config/sing-box.json`（含通过 `sing-box check`）、以及独立 `unshare(CLONE_NEWNET)` + `fork()` 跨进程 `pidfd_getfd` 能力探针。任一项未满足时保持不写入内核（直连；`sing-box.json` 尚未放置时为干净的未配置 `Inactive`，`last_error: None`），不把不兼容或未配置的手机锁断网；一旦全部满足，Flux **先武装策略与地板，再启动 `sing-box`**，此后除非开关关闭、`stop` 或 `[ssid]` 暂停，否则任何引擎崩溃、热更新失败、删除 `sing-box.json` 或进程被杀都严格持闭。
 
 | 配置对这条流怎么说 | 它的结局 |
 |---|---|
@@ -131,7 +124,7 @@ CLI 退出码把三件事拆开（`docs/spec/interaction.md` §27.3.4）：请�
 
 ## 状态
 
-reactor 是单线程 epoll，没有周期性轮询。事件源：rtnetlink、inotify、pidfd、signalfd、控制 socket、timerfd、订阅工作线程的 eventfd，以及 `[ssid]` 非空时的 nl80211 generic netlink（§10.4）。空闲时没有任何唤醒。
+reactor 是单线程 epoll，没有周期性轮询，也没有后台订阅工作线程。事件源：rtnetlink、inotify、pidfd、signalfd、控制 socket、timerfd（防抖、独立 `withdraw_timer`、就绪/崩溃退避、SSID 重试），以及 `[ssid]` 非空时的 nl80211 generic netlink（§10.4）。空闲时没有任何唤醒。
 
 三个对外状态：`Disabled`、`Inactive`、`Active`。策略先生效——导向程序挂上、锚建立、规则与路由写好——然后才轮到引擎；进入 `Active` 的唯一途径是一代引擎的四个监听 socket 经过 `pidfd_getfd` 身份核对、登记进 slot（§10.1）。`Inactive` 因此有两种读法，`status` 的 `traffic` 字段把它们分开：`held`（策略生效、没有引擎，选中的应用被留住）与 `direct`（没有策略生效）。内部不存在平行的影子状态：reactor 依据三项权威输入派生出唯一的 `DesiredMode`（`Shutdown > Disabled > SsidPaused > Run`），引擎生命周期由单一的代数枚举 `EngineState` 表达，对外状态与 `module.prop` 统一经 `Phase::observe` 从已提交事实实时投影（§26）——只要仍有引擎退场或未验证清零的策略撤回（`withdraw_pending`），绝不谎报 `Disabled` 或 `Paused`。撤回策略只允许发生在 `Shutdown`、`Disabled` 与 `SsidPaused` 三种目标模式下，引擎崩溃或热切换绝不撤回。
 
@@ -139,4 +132,4 @@ reactor 是单线程 epoll，没有周期性轮询。事件源：rtnetlink、ino
 
 `[network]` 的 `wifi` / `cellular` 按该地址族**默认网络**的类别判定：默认网络是蜂窝而 `cellular = false`，这个地址族既不挂捕获路由也不放地板，选中的应用在那里直连，`status` 会写明。热点代理因 AOSP IPv6 tether offload 的永久边界已移出产品范围（`hotspot` 键解析拒绝，C17）。`self_addr` 同步严格按「先加新地址 → reconcile → 成功后删旧地址」三步执行，避免换网窗口误放。
 
-**定时计划也有唯一来源。** 用户配置派生出订阅刷新计划，timer 直接执行这份计划；抓取失败不取消计划，重设间隔不回读旧策略。路由恢复可额外触发一次抓取，但路由状态不等于校园认证或互联网可达性。`Active` 只描述本地机制就绪；网络策略与可达性证据见 [`network-policy.md`](network-policy.md)。
+`Active` 只描述本地机制就绪；网络策略与可达性证据见 [`network-policy.md`](network-policy.md)。

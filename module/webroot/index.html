@@ -97,15 +97,6 @@
         return "blacklist · " + excluded + " excluded";
       }
 
-      function formatNodes(nodes) {
-        const n = nodes && typeof nodes === "object" ? nodes : {};
-        const total = Number(n.total || 0);
-        const subs = Number(n.subscriptions || 0);
-        const manual = Number(n.manual || 0);
-        const subWord = subs === 1 ? "sub" : "subs";
-        return total + " (" + subs + " " + subWord + ", " + manual + " manual)";
-      }
-
       function formatNetwork(network) {
         const net = network && typeof network === "object" ? network : {};
         return "wifi " + (net.wifi ? "on" : "off") + ", cellular " + (net.cellular ? "on" : "off");
@@ -140,7 +131,6 @@
           if (status.policy && typeof status.policy === "object") {
             addMetric(grid, "Selection", formatSelection(status.policy));
           }
-          addMetric(grid, "Nodes", formatNodes(status.nodes));
           addMetric(grid, "Network", formatNetwork(status.network));
           if (status.counters && status.counters.steered) {
             const s = status.counters.steered;
@@ -253,7 +243,7 @@
           return show(
             "No Clash control panel configured.",
             "To open an external Clash UI from this button, configure experimental.clash_api " +
-              "in /data/adb/flux-rs/config/template.json, set a non-empty secret, " +
+              "in /data/adb/flux-rs/config/sing-box.json, set a non-empty secret, " +
               "run " + fluxd + " check, and reload."
           );
         }
@@ -261,14 +251,14 @@
           return show(
             "The control-panel address is invalid.",
             (info ? info + "\n" : "") +
-              "Run " + fluxd + " check, correct external_controller in template.json, and reload."
+              "Run " + fluxd + " check, correct external_controller in sing-box.json, and reload."
           );
         }
         if (code === 5) {
           return show(
             "No panel is served at /ui/.",
             (info ? info + "\n" : "") +
-              "Configure experimental.clash_api.external_ui in template.json, or point your own panel at this controller."
+              "Configure experimental.clash_api.external_ui in sing-box.json, or point your own panel at this controller."
           );
         }
         show(

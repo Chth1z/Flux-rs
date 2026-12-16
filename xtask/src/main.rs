@@ -9,10 +9,9 @@
 //! * The module ZIP is built from an explicit **allowlist**, never by excluding
 //!   paths from the working tree.
 //! * Two consecutive packaging runs must produce byte-identical archives.
-//! * Every `LOAD` segment of `fluxd` must satisfy 16 KiB base-page alignment
-//!   and `p_offset ≡ p_vaddr (mod 0x4000)` congruence; official sing-box
-//!   alignment and maximum supported page size are measured honestly from the
-//!   resolved official asset, which is never rebuilt.
+//! * Every `LOAD` segment of `fluxd` and of the zero-patch trimmed `sing-box`
+//!   built from official upstream source must satisfy 16 KiB base-page
+//!   alignment and `p_offset ≡ p_vaddr (mod 0x4000)` congruence.
 
 mod doc_check;
 mod engine_release;
@@ -30,7 +29,7 @@ use std::process::{Command, ExitCode};
 /// deleted and documents listing retired ones.
 pub const TASKS: [&str; 7] = [
     "ci",
-    "template-check",
+    "engine-check",
     "doc-check",
     "package",
     "verify-package",
@@ -43,7 +42,7 @@ pub const TASKS: [&str; 7] = [
 /// A record of what was true — `CHANGELOG.md` — may go on naming them. A
 /// living document or a workflow that does is describing a command nobody can
 /// run.
-pub const RETIRED_TASKS: [&str; 3] = ["abi-check", "btf-check", "fidelity"];
+pub const RETIRED_TASKS: [&str; 4] = ["abi-check", "btf-check", "fidelity", "template-check"];
 
 fn usage() -> &'static str {
     "\
@@ -51,7 +50,7 @@ cargo xtask <TASK>
 
 TASKS:
     ci             fmt --check, clippy -D warnings, test, deny, doc-check
-    template-check latest official sing-box validates the shipped default template
+    engine-check   build trimmed host sing-box and validate the shipped example config
     doc-check      mechanical doc checks (links, spec §N.M, xtask cmds, SHA pins, AGENTS budget)
     package        build the module ZIP from the allowlist
     verify-package package twice from clean cross-build state, assert equal hashes
@@ -109,7 +108,7 @@ fn main() -> ExitCode {
             return ExitCode::SUCCESS;
         }
         "ci" => ci(),
-        "template-check" => package::template_check(),
+        "engine-check" => package::engine_check(),
         "doc-check" => doc_check::run(),
         "package" => package::run(),
         "verify-package" => package::verify(),

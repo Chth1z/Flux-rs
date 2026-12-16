@@ -53,7 +53,7 @@
 | `dae`、`honk` | 自捕获排除的对照（§2.3）。历史：TC → veth → `sk_assign` 原语，也反证了 `TC_ACT_OK` 在 Android 会遮挡系统 filter |
 | `asteriskd`、`bpf2socks` | 加载器加固清单（§12.7）；「不 shell 出去调 `ip`」的反面对照（§12.8）。历史：TC 槽位冲突的 "fail closed" 对照 |
 | `Vector`、`NeoZygisk` | 发布工程与社区流程的研究样本；当前只采纳 §13 列出的最小路径，其余仍是候选 |
-| `Flux-original` | 订阅转换与节点精修的领域知识（URI 列表 → outbound、机场公告条目过滤、按地区分组）。**订阅已进入 0.9.5 范围**（C11，所有者 2026-08-30 确认），规范见 §28，本仓库是它的主要参考源 |
+| `Flux-original` | 历史参考：订阅转换与节点精修的领域知识（URI 列表 → outbound、机场公告条目过滤、按地区分组）。**C11 订阅功能已在 1.0 前退役**（见 §28），现改为静态 `config/sing-box.json` + 可选外部脚本 `etc/update-subscription.sh` |
 | `kernel-src`、`gki` | §4 的内核机制清单与 config 核对（现行数据面引用的 5.15 行号来自完整的 android13-5.15 树，不在这份按需抓取的集合里；蓝图开头写明了版本）；`v5.15/net/wireless/nl80211.c` 证实 `NL80211_CMD_GET_INTERFACE` 对已关联的 STATION 接口带 `NL80211_ATTR_SSID`（§29.2） |
 | `mihomo`、`tun2socks`、`hev-socks5-tunnel` | 反例：确认它们是 TUN/用户态栈方案，**没有 eBPF 数据面**，不必在那里花时间 |
 

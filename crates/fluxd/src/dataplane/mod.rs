@@ -283,7 +283,7 @@ mod platform {
         reset_note: Option<String>,
         /// Set when a mid-burst self-echo drain during `reconcile` observed a
         /// foreign RTNL notification (or drain error), so higher-level callers
-        /// (such as `reactor.rs` route-change / subscription retry) never lose
+        /// (such as `reactor.rs` SSID re-evaluation) never lose
         /// a network-change signal even if `EventSocket` was already drained.
         pending_foreign_event: bool,
         status: DataplaneStatus,
@@ -621,24 +621,6 @@ mod platform {
                 }
             }
             Ok(changed)
-        }
-
-        /// Whether the kernel has a way out for uid 0 in either family: the
-        /// fact subscription retry waits for (blueprint §29.4).
-        pub fn refresh_default_route_ready(&mut self) -> Result<bool, DataplaneError> {
-            if self.test_bypass {
-                return Ok(true);
-            }
-            for destination in [IpAddr::V4(PUBLIC_V4), IpAddr::V6(PUBLIC_V6)] {
-                let egress = self
-                    .rtnl
-                    .egress(destination, 0)
-                    .map_err(|error| DataplaneError::io("route_query", error))?;
-                if egress.is_some() {
-                    return Ok(true);
-                }
-            }
-            Ok(false)
         }
 
         /// Reads the steering program's per-CPU counters. Zero when not armed.

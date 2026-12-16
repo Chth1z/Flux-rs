@@ -18,12 +18,12 @@ Tokens that belonged to the retired data planes — `lkm_*`, `rp_filter_conflict
 whether a policy is in force** (§2.2). Under the Capability/Bootstrap Gate
 (C17), cold start puts **no policy in force** — leaving traffic **Direct** —
 until the device is proven capable, `flux.toml` and `packages.list` are valid,
-the engine binary is compatible with the host page size, and a valid non-empty
-engine candidate exists. Once those conditions are met (including on reboot
-when cached/manual nodes are already present), Flux arms the policy **before**
-starting `sing-box`, and from that point forward every subsequent failure holds
-traffic (**held**, `status.traffic = "held"`): what the policy sends to the
-proxy does not leave the device. A row that says "retain" changes nothing for
+the engine binary is compatible with the host page size, and `config/sing-box.json`
+is present and valid (passes `sing-box check`). Once those conditions are met
+(including on reboot when `config/sing-box.json` is already present), Flux arms the
+policy **before** starting `sing-box`, and from that point forward every subsequent
+failure holds traffic (**held**, `status.traffic = "held"`): what the policy sends to
+the proxy does not leave the device. A row that says "retain" changes nothing for
 traffic.
 
 | Failure point | Detection | Action | User-visible result |
@@ -54,13 +54,10 @@ traffic.
 | A configured package is a platform uid outside `[10000, 19999]` | Same composition, which accepts it | **Warning only.** It is applied; `check` and `status` name the entry and what it costs (uid 1000 breaks Android's connectivity validation while the proxy is down) | warning naming the entry |
 | A fakeip range intersects a destination the policy sends direct: a reserved prefix, or one `[cidr]` lists as direct | cross-check of the engine configuration against the policy (§9.0.1) | Reject whichever candidate introduced it; retain what is in force. At a cold start the pair is rejected together and no policy is in force: **Direct** | `"fakeip_bypass_overlap"` + the two ranges in the detail |
 | Engine binary is missing, unreadable, or not a valid ELF64 executable (incomplete module installation / test environment) | `open` + header check in `checks::check_engine_binary` | Cold start (never armed): `Inactive`, do not arm a policy: **Direct**. Once armed: retain policy: **held** | `"engine_binary_missing:<path>"` / `"engine_binary_unreadable"` / `"engine_binary_invalid"` |
-| `config/template.json` is missing or unreadable | errno from `open` | Cold start (never armed): `Inactive`, **Direct**; hot update (already armed): retain the current generation | `"engine_config_missing"` / `"engine_config_unreadable:<errno>"` |
-| The template fails to parse: non-UTF-8, or invalid JSONC syntax | `parse_jsonc` | Cold start (never armed): `Inactive`, **Direct**; hot update: retain the current generation | `"engine_config_invalid"` + specific reason in warnings |
-| A template group is empty and there is no node to fill it with (zero nodes available) | `generate_from_template` (§28.2) | Cold start (never armed): `Inactive`, **Direct** — unconfigured bootstrap does not lock out the device before any proxy exists (C17); hot update (already armed): retain the current generation | `"engine_config_unfilled"` + the group tags and the two ways to fill them |
-| Nodes are present but no group selects them | `unreferenced_node_tags` on the generated config | **Warning only.** The configuration is valid and the user may mean it; `status` and `check` state that selected apps still egress direct | `"nodes_unreferenced"` |
-| The template fails validation: declares an inbound, uses a reserved tag, or is not an object | `build_effective` in `flux-core` | Cold start (never armed): `Inactive`, **Direct**; hot update: retain the current generation | `"flux_config_invalid"` + specific reason in warnings |
-| Subscription fetch fails: DNS, TLS, HTTP status, timeout, batch deadline, or total body cap | the fetch itself | Keep the current generation; **retry when rtnetlink reports a usable default route**, never on a fixed interval (§29.4). 4xx and oversize are not retried. A late result whose fetch epoch no longer matches is discarded. With no cached response and no generation ever armed, stay **Direct** until the first valid candidate arrives (C17); once armed, **held**. The fetch itself is the daemon's, uid 0, which no policy selects | `"subscription_fetch_failed:<reason>"` including `deadline_exceeded` |
-| Subscription content yields zero non-infrastructure outbounds | count after refinement (§28.4) | Refuse the candidate, keep the current generation (cold start with no prior cache: **Direct**) | `"subscription_empty"` — an error page can be valid JSON and can pass `check` while containing no node |
+| `config/sing-box.json` is absent (`ENOENT`) | `ENOENT` from `open` | Cold start (never armed): **clean unconfigured** `Inactive`, **Direct** — does not lock out a fresh install before the user places a config (C17). Already armed (deleted while running): fail-closed — retain the current policy and generation (or remain **held** if no generation is running) | Cold start: `last_error = null`; already armed: `"engine_config_missing"` |
+| `config/sing-box.json` is unreadable (non-`ENOENT`) | errno from `open` / bounded read | Cold start (never armed): `Inactive`, **Direct**; already armed: retain the current generation | `"engine_config_unreadable:<errno>"` |
+| `config/sing-box.json` fails to parse: non-UTF-8, or invalid JSONC syntax | `parse_jsonc` | Cold start (never armed): `Inactive`, **Direct**; hot update: retain the current generation | `"engine_config_invalid"` + specific reason in warnings |
+| `config/sing-box.json` fails validation: declares an inbound, uses a reserved tag (`flux-in-v4`/`flux-in-v6`), has empty/missing `outbounds`, or is not an object | `build_effective` in `flux-core` | Cold start (never armed): `Inactive`, **Direct**; hot update: retain the current generation | `"engine_config_invalid"` / `"flux_config_invalid"` + specific reason in warnings |
 | `sing-box check` fails | Child exit code + stderr | Cold start (never armed): `Inactive`, **Direct**; hot update: retain the current generation | `"engine_check_failed"` + first several lines of stderr |
 | Engine fails to start (after policy has been armed) | pidfd becomes readable immediately | Retry with backoff (1/2/4/8/30 s); **held** meanwhile | `"engine_exited:code=1"` |
 | The 4 sockets do not appear (or lack `SO_ACCEPTCONN` / `IP_TRANSPARENT`) before the deadline (after policy has been armed) | Bounded `/proc/<pid>/fd` + `pidfd_getfd` + `getsockopt` backoff (§9.5) | Stop the candidate; `Inactive`, **held**; the engine transaction's recovery and backoff apply (§9.4) | `"engine_not_ready:2/4 sockets"` |
@@ -141,9 +138,6 @@ traffic.
     "cidrs_v4": 3, "cidrs_v6": 1,     // The user's prefixes; the reserved set is not counted
     "self_addresses": 11              // Addresses of this device the steering program knows
   },
-  "nodes": {                          // Assembled node pool and source counts (§28.2)
-    "total": 42, "subscriptions": 1, "manual": 2, "refresh_interval": 86400
-  },
   "ssid": {                           // The [ssid] dimension of §29; null when its list is empty
     "connected": true,                // A station interface has a BSS; null when nl80211 could not be read
     "paused": false,                  // The dimension is holding Flux Inactive (§29.5)
@@ -193,7 +187,7 @@ Three prefix classes support routing:
 |---|---|---|
 | `unsupported_*`, `*_denied`, `*_unavailable`, `netns_mismatch` | The device or its policy cannot do this; retrying is useless | `unsupported_page_size:16384`, `bpf_denied` |
 | `<operation>:<errno>` | A kernel operation failed and may be retryable | `route_put:ENOBUFS`, `steer_load:EACCES` |
-| `*_invalid`, `*_missing`, `*_unfilled` | An authority file is the cause; the detail names the entry | `flux_config_invalid`, whose detail names `[interfaces]` when that deleted table is present |
+| `*_invalid`, `*_missing` | An authority file is the cause; the detail names the entry | `flux_config_invalid`, whose detail names `[interfaces]` or `[nodes]` when a deleted table is present |
 
 There is no per-interface array. `status` reports the engine's uplink per family because that is what the kernel was asked; it does not list interfaces, preferences or attachment states, and none exists.
 
@@ -206,14 +200,13 @@ There is no per-interface array. `status` reports the engine's uplink per family
 | User JSON lacks :53 handling | `"no hijack-dns rule in route.rules; port 53 queries may not be intercepted"` (§1.3.4) |
 | System Private DNS is not `off` | `"system private DNS is on; name resolution bypasses Flux"` (§1.3.3 boundary ①) |
 | The user set outbound `routing_mark` / `bind_interface` | `"user-set outbound routing_mark/bind_interface: Android network consequences are yours"` |
-| One or more generated outbounds disable TLS certificate verification | `"insecure_tls:<count> outbound(s) have tls.insecure = true (TLS certificate verification disabled)"` |
+| One or more outbounds disable TLS certificate verification | `"insecure_tls:<count> outbound(s) have tls.insecure = true (TLS certificate verification disabled)"` |
 | A family's default network is of a class `[network]` turned off | `"network_off: the ipv4 default network is cellular and [network] cellular is false; selected apps are not proxied there"` |
 | A configured package in `[apps]` is not installed | `"app_not_installed:<pkg> (<selector> is not installed)"` (non-fatal in blacklist; fatal in whitelist only if zero UIDs remain) |
-| A template regional group matched zero nodes | `"region_empty:<tag>: no nodes matched regional group `<tag>`; pruned from parent selectors or bound to block"` (§28.2) |
 | Isolated capability probe fell back because `unshare(CLONE_NEWNET)` was denied | `"probe_unshare_denied: isolated netns capability probe was denied; fell back to unattached checks"` (§12.5) |
 | `[network]` wifi and cellular are both false | `"capture_all_off: [network] wifi and cellular are both false; selected apps are never proxied"` |
 | `[cidr]` is a whitelist with zero entries | `"cidr_whitelist_empty: [cidr] mode is whitelist with no entries; traffic is direct while port 53 DNS is still routed to the engine"` |
-| `[cidr]` is a blacklist that does not cover all of private address space, and the engine configuration has no `ip_is_private` rule | `"private_follows_final: private address space is not listed as direct in [cidr] and template.json has no ip_is_private rule; a selected app's local-network traffic follows the engine's final outbound"` (§11.2.3) |
+| `[cidr]` is a blacklist that does not cover all of private address space, and the engine configuration has no `ip_is_private` rule | `"private_follows_final: private address space is not listed as direct in [cidr] and sing-box.json has no ip_is_private rule; a selected app's local-network traffic follows the engine's final outbound"` (§11.2.3) |
 | Live TCP or connected UDP was reset because capture was withdrawn from it | `"sock_destroy: destroyed=2 gone=0"` |
 | A complete `SOCK_DIAG` dump could not be assembled when withdrawing capture | `"sock_destroy_incomplete: live flows leaving the proxy were not all reset"` |
 | `SOCK_DESTROY` itself failed after a complete dump | `"sock_destroy_failed:<error>"` |

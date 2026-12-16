@@ -1,6 +1,6 @@
 # 校园网排查与参考配置适配
 
-本文回答两个问题：开启 Flux 后校园网不可用时，怎样区分问题所在；怎样把外部配置的思路用于自己的 sing-box 模板。它是操作指南，机制边界以 [`蓝图`](../spec/blueprint.md) 的 §3.6、§9.6、§28、§29 为准。
+本文回答两个问题：开启 Flux 后校园网不可用时，怎样区分问题所在；怎样把外部配置的思路用于自己的 `sing-box.json`。它是操作指南，机制边界以 [`蓝图`](../spec/blueprint.md) 的 §3.6、§9.6、§28、§29 为准。
 
 ## 先区分已知事实与待验证原因
 
@@ -11,7 +11,7 @@
 | 当时的证据 | 下一步看什么 | 能回答什么 |
 |---|---|---|
 | `Inactive`，`traffic: held`，带 `steer_*`、`anchor*`、`rule_*`、`route_*` 或 `listener_*` 错误 | `fluxd status` 的具体错误 | 接管/监听没有建立，选中的应用被留住；不先猜 DNS |
-| `Inactive`，`traffic: held`，带 `subscription_*`、`engine_config_*` | 节点输入、当前 URL 的订阅快照、引擎检查错误 | 候选是否完整，是否被远端下载依赖阻住。未认证的网络上订阅拉不下来，属于这一行 |
+| `Inactive`，`traffic: held`，带 `engine_config_*` 或 `engine_check_failed` | `config/sing-box.json` 语法、是否声明了 `inbounds`、`outbounds` 是否为空、引擎检查错误 | 配置文件本身是否有效，是否缺少远端 rule-set 依赖 |
 | `Active`，`status` 的 `uplink` 行是校园 Wi-Fi 且没有 `not proxied`，应用仍失败 | 引擎当时的 DNS、拨号、规则集下载错误与所选 outbound | 本地路径之后是哪一步失败 |
 | 只在未认证时失败 | 认证应用是否被选中、认证目标是否依赖校园 DNS/原网络绑定 | 认证流量是否需要保留原始路径 |
 | 认证后只有部分节点失败 | 同一应用、同一目标、同一校园网络上不同节点的结果 | 是否与 UDP/QUIC 或特定服务器有关；一次切换成功仍不是协议限制的证明 |
@@ -36,11 +36,11 @@ Hysteria2 使用 QUIC/UDP；校园网限制 UDP 是一个需要现场比较的�
 
 ## DNS 应在正确的层处理
 
-**不要把 `type: local` 等同于 Android 系统 DNS。** 本次核对的 1.13.19 与 1.14.1 普通 bare CLI 路径读取 `/etc/resolv.conf`；它没有图形客户端提供的 Android DNS bridge，也不从 Android 当前网络的 LinkProperties 取得服务器。Flux 守护进程通过 Bionic 解析订阅域名，与 sing-box 的这个 DNS server 类型不是同一条路径。具体源码范围见研究记录末尾的 1.14.1 补充。
+**不要把 `type: local` 等同于 Android 系统 DNS。** 本次核对的 1.13.19 与 1.14.1 普通 bare CLI 路径读取 `/etc/resolv.conf`；它没有图形客户端提供的 Android DNS bridge，也不从 Android 当前网络的 LinkProperties 取得服务器。具体源码范围见研究记录末尾的 1.14.1 补充。
 
-**选中应用的 DNS 查询总是进代理，不管解析器在哪。** 很多校园网和家用路由器下发的 DNS 服务器是 `10.x`、`192.168.x` 这样的地址。更早的版本里私有地址永不捕获，发往它们的查询因此直连到校园解析器（2026-10-02 在一个解析器位于私网地址的家用 Wi-Fi 上实测如此：选中应用解析到的是真实地址而不是 fakeip）。现在不是了：选中应用发往 53 端口的查询按端口选中，不看目的地址，也不看 `[cidr]` 名单（蓝图 §1.3.3、§8.3），由模板里的 `hijack-dns` 交给 sing-box 的 DNS 模块，fakeip 和域名规则在这类网络上与在蜂窝上表现一致。这一机制已在 Linux 6.18 网络命名空间与 SM-S9180（5.15.211，2026-12-16，见 [`../decisions.md`](../decisions.md) 与 `tools/phase0/results/2026-12-16-sm-s9180-b1plus-c17.txt`）实测验证（含纯私网 v4、无 `fe80::` RDNSS 的路由器经 `dnsproxyd` 返回 FakeIP，以及 `fe80::` 链路本地解析器边界）。
+**选中应用的 DNS 查询总是进代理，不管解析器在哪。** 很多校园网和家用路由器下发的 DNS 服务器是 `10.x`、`192.168.x` 这样的地址。更早的版本里私有地址永不捕获，发往它们的查询因此直连到校园解析器（2026-10-02 在一个解析器位于私网地址的家用 Wi-Fi 上实测如此：选中应用解析到的是真实地址而不是 fakeip）。现在不是了：选中应用发往 53 端口的查询按端口选中，不看目的地址，也不看 `[cidr]` 名单（蓝图 §1.3.3、§8.3），由 `sing-box.json` 里的 `hijack-dns` 交给 sing-box 的 DNS 模块，fakeip 和域名规则在这类网络上与在蜂窝上表现一致。这一机制已在 Linux 6.18 网络命名空间与 SM-S9180（5.15.211，2026-12-16，见 [`../decisions.md`](../decisions.md) 与 `tools/phase0/results/2026-12-16-sm-s9180-b1plus-c17.txt`）实测验证（含纯私网 v4、无 `fe80::` RDNSS 的路由器经 `dnsproxyd` 返回 FakeIP，以及 `fe80::` 链路本地解析器边界）。
 
-随之而来的是「开了 Flux 之后解析不到校园域名」现在**会**发生：只有校园解析器认识的名字，代理的 DNS 答不出来，除非你在模板里告诉它去问谁（下表第二行）。校园网本身仍未实测。
+随之而来的是「开了 Flux 之后解析不到校园域名」现在**会**发生：只有校园解析器认识的名字，代理的 DNS 答不出来，除非你在 `sing-box.json` 里告诉它去问谁（下表第二行）。校园网本身仍未实测。
 
 两种常见意图应分开表达：
 
@@ -51,7 +51,7 @@ Hysteria2 使用 QUIC/UDP；校园网限制 UDP 是一个需要现场比较的�
 
 `route.domain_suffix` 配合 `protocol: dns` 不能代替第二行：DNS sniff 并不会把问题中的域名写入路由层的目标域名字段。也不要猜一个公共 DoH 地址就把它叫作校园 DNS。
 
-认证完成可能只改变网关侧权限和 Android 的 VALIDATED 能力，默认路由不一定变化。Flux 因此保留用户配置的订阅定时刷新，网络恢复事件只是额外触发；`fluxd subscribe` 可在认证后立即刷新。Flux 不通过持续联网探测来猜认证状态。
+认证完成可能只改变网关侧权限和 Android 的 VALIDATED 能力，默认路由不一定变化。Flux 不内置订阅刷新，也不通过持续联网探测来猜认证状态；如需在认证后更新订阅，请手动运行外部工具或 `etc/update-subscription.sh`。
 
 ## Clash-Config 可以怎样应用
 
@@ -70,11 +70,11 @@ Hysteria2 使用 QUIC/UDP；校园网限制 UDP 是一个需要现场比较的�
 
 适配步骤：
 
-1. 保留自己的 `template.json` 及其 `outbounds`。
+1. 保留自己的 `sing-box.json` 及其 `outbounds`。
 2. 选取确实需要的 DNS、rule-set、HTTP client 与路由规则；规则引用改为现有 tag，删去对上游独有菜单的引用。
-3. 模板不声明 `inbounds`。FakeIP 地址避开保留地址和你的直连名单；已有默认值满足这个要求。出厂的直连名单里有 `fc00::/7`，所以不要直接复制落在它里面的 IPv6 fakeip 范围，`fluxd check` 会拒绝这种重叠。
+3. 配置不声明 `inbounds`。FakeIP 地址避开保留地址和你的直连名单；示例配置满足这个要求。出厂的直连名单里有 `fc00::/7`，所以不要直接复制落在它里面的 IPv6 fakeip 范围，`fluxd check` 会拒绝这种重叠。
 4. 保存后由 Flux 的候选事务交给实际引擎检查；诊断时运行 `fluxd check`。检查通过只证明配置接受，实际域名解析、规则集下载和校园网络连通还需观察。
 
 远端 rule-set 也是启动依赖。若校园环境无法获取它，可以用 sing-box 原生的本地 rule-set 文件；这不需要 Flux 再维护一套规则下载器或备用状态。
 
-本次只做来源核对和适配设计，没有把上游整份配置写入你的模板。完整上游对照研究原件保留在 Git 历史（`git show 8be517c:docs/history/network-reference-research-2026-09-15.md`）。
+本次只做来源核对和适配设计，没有把上游整份配置写入示例配置。完整上游对照研究原件保留在 Git 历史（`git show 8be517c:docs/history/network-reference-research-2026-09-15.md`）。

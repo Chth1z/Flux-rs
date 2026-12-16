@@ -4,12 +4,20 @@
 
 ### sing-box
 
-The module distributes the **unmodified** official release binary. Each build
-resolves the latest stable release and records the selected revision and asset
-digests in `build-info.toml`. It is not linked into `fluxd`.
+The module distributes a **zero-patch trimmed** build compiled from the
+**unmodified** official upstream source archive (`sing-box-<commit>.tar.gz`)
+using only official build tags and linker flags (no Go source patches; see
+`docs/spec/blueprint.md` §9.7). Each development build resolves the latest
+stable release (tagged releases consume `dist/freeze/`); `build-info.toml`
+records the selected revision, source archive digest, Go version, selected and
+upstream build tags, linker flags, and resulting binary digests and ELF
+alignments. It is not linked into `fluxd`.
 
 - Upstream: <https://github.com/SagerNet/sing-box>
-- License: GPL-3.0-or-later
+- License: GPL-3.0-or-later (upstream's `LICENSE` also carries a GPLv3 §7
+  name-use notice prohibiting derivative works from using the name or implying
+  association without prior consent; the exact text ships in
+  `licenses/sing-box-LICENSE`).
 
 Every Flux-rs release publishes the upstream source tree corresponding to its
 packaged engine beside the module ZIP. That archive includes sing-box's build
@@ -19,22 +27,8 @@ source archive is not nested inside the module ZIP.
 ## Rust dependencies
 
 Resolved by Cargo and audited in CI by `cargo deny` against `deny.toml`. Run
-`cargo deny list` for the current set with licenses.
-
-The subscription pipeline has four direct Rust dependencies:
-
-- `ureq` — blocking HTTP over rustls, built with `rustls-no-provider` so that
-  no bundled root store is compiled in (Flux reads the device's own); upstream
-  <https://github.com/algesten/ureq>; MIT OR Apache-2.0.
-- `rustls` — the TLS implementation ureq drives, with the `ring` crypto
-  provider named explicitly; upstream <https://github.com/rustls/rustls>;
-  Apache-2.0 OR ISC OR MIT. Its own tree brings `ring` (Apache-2.0 AND ISC),
-  `rustls-webpki` and `untrusted` (ISC) and `subtle` (BSD-3-Clause), which is
-  why `deny.toml` allows ISC and BSD-3-Clause.
-- `base64` — provider and URI payload decoding; upstream
-  <https://github.com/marshallpierce/rust-base64>; MIT OR Apache-2.0.
-- `regex-lite` — node filtering, renaming, and custom region grouping; upstream
-  <https://github.com/rust-lang/regex>; MIT OR Apache-2.0.
+`cargo deny list` for the current set with licenses. `fluxd` carries no built-in
+subscription fetcher, HTTP/TLS client, or C/assembly cryptography dependency.
 
 ## Research sources
 

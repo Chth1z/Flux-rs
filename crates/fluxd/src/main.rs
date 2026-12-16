@@ -5,7 +5,7 @@
 //! ```text
 //! main -> {supervisor, reactor}
 //! reactor -> {supervisor's shared policy constants, layout, control, packages,
-//!             dataplane, engine, subscription, configuration}
+//!             dataplane, engine, configuration}
 //! dataplane -> {netlink, bpf}
 //! ```
 //!
@@ -67,8 +67,6 @@ mod ssid;
 #[cfg(any(target_os = "linux", target_os = "android"))]
 mod status_view;
 #[cfg(any(target_os = "linux", target_os = "android"))]
-mod subscription;
-#[cfg(any(target_os = "linux", target_os = "android"))]
 mod supervisor;
 #[cfg(any(target_os = "linux", target_os = "android"))]
 mod time;
@@ -109,10 +107,9 @@ COMMANDS:
     daemon     Run the daemon in the foreground
     status     Ask the daemon for its state (--json for the raw response)
     check      Validate config and engine (--dump prints effective JSON, incl. node credentials, to stdout)
-    ui-url     Print the configured Clash control-panel URL (read from template.json)
+    ui-url     Print the configured Clash control-panel URL (read from sing-box.json)
     open-ui    Open the configured Clash control-panel URL via Android's intent viewer
     reload     Ask the daemon to re-read configuration and converge
-    subscribe  Fetch the subscription once and rotate only when output changes
     stop       Take Flux out of the kernel, stop the engine and the daemon
     enable     Remove the disable file (the daemon reacts via inotify)
     disable    Create the disable file (the daemon reacts via inotify)
@@ -165,15 +162,12 @@ fn dispatch(command: &str, rest: &[String]) -> ExitCode {
 
     /// One request against the running daemon, or a readable refusal.
     fn ask(layout: &Layout, request: Request) -> Result<Response, String> {
-        ask_with_timeout(layout, request, crate::limits::CLI_REQUEST_TIMEOUT)
-    }
-
-    fn ask_with_timeout(
-        layout: &Layout,
-        request: Request,
-        timeout: Duration,
-    ) -> Result<Response, String> {
-        control::request(&layout.control_socket(), &request, timeout).map_err(|e| {
+        control::request(
+            &layout.control_socket(),
+            &request,
+            crate::limits::CLI_REQUEST_TIMEOUT,
+        )
+        .map_err(|e| {
             format!(
                 "fluxd daemon is not reachable at {} ({e})",
                 layout.control_socket().display()
@@ -229,9 +223,6 @@ fn dispatch(command: &str, rest: &[String]) -> ExitCode {
             response.policy.cidrs_v6,
             response.policy.self_addresses
         );
-        if let Some(nodes_line) = format_nodes_status(response.nodes) {
-            println!("nodes:      {nodes_line}");
-        }
         if let Some(ssid) = response.ssid {
             let wifi = match (ssid.connected, ssid.paused, ssid.matched_entry) {
                 (None, _, _) => "unreadable".to_string(),
@@ -477,27 +468,6 @@ fn dispatch(command: &str, rest: &[String]) -> ExitCode {
             }
         },
 
-        "subscribe" => {
-            match ask_with_timeout(
-                &layout,
-                Request::Subscribe,
-                crate::limits::CLI_SUBSCRIBE_TIMEOUT,
-            ) {
-                Ok(response) => {
-                    print_status(&response);
-                    if response.ok {
-                        ExitCode::SUCCESS
-                    } else {
-                        ExitCode::FAILURE
-                    }
-                }
-                Err(message) => {
-                    eprintln!("{message}");
-                    ExitCode::FAILURE
-                }
-            }
-        }
-
         "stop" => {
             // Align lock-wait budget with `supervisor::STOP_GRACE` (10s) + margin.
             let stop_wait = supervisor::STOP_GRACE + Duration::from_secs(2);
@@ -707,26 +677,10 @@ fn format_selection_status(selection: flux_core::selector::AppSelectionSummary) 
     }
 }
 
-#[cfg(any(target_os = "linux", target_os = "android", test))]
-fn format_nodes_status(nodes: flux_core::control_wire::NodesStatus) -> Option<String> {
-    if nodes.total == 0 && nodes.subscriptions == 0 {
-        return None;
-    }
-    let sub_word = if nodes.subscriptions == 1 {
-        "subscription"
-    } else {
-        "subscriptions"
-    };
-    Some(format!(
-        "{} ({} {sub_word}, {} manual)",
-        nodes.total, nodes.subscriptions, nodes.manual
-    ))
-}
-
 #[cfg(any(target_os = "linux", target_os = "android"))]
 fn resolve_ui_url(layout: &layout::Layout) -> Result<String, ExitCode> {
     use flux_core::engine_config::{parse_jsonc, MAX_ENGINE_CONFIG_BYTES};
-    let path = layout.template_json();
+    let path = layout.sing_box_json();
     let bytes = match layout::read_capped(&path, MAX_ENGINE_CONFIG_BYTES + 1) {
         Ok(bytes) => bytes,
         Err(e) => {
@@ -735,17 +689,17 @@ fn resolve_ui_url(layout: &layout::Layout) -> Result<String, ExitCode> {
         }
     };
     if bytes.len() > MAX_ENGINE_CONFIG_BYTES {
-        eprintln!("fluxd: template.json exceeds {MAX_ENGINE_CONFIG_BYTES} bytes");
+        eprintln!("fluxd: sing-box.json exceeds {MAX_ENGINE_CONFIG_BYTES} bytes");
         return Err(ExitCode::FAILURE);
     }
     let Ok(text) = std::str::from_utf8(&bytes) else {
-        eprintln!("fluxd: template.json is not valid UTF-8");
+        eprintln!("fluxd: sing-box.json is not valid UTF-8");
         return Err(ExitCode::FAILURE);
     };
     let value = match parse_jsonc(text) {
         Ok(value) => value,
         Err(e) => {
-            eprintln!("fluxd: invalid JSONC in template.json: {e}");
+            eprintln!("fluxd: invalid JSONC in sing-box.json: {e}");
             return Err(ExitCode::FAILURE);
         }
     };
@@ -961,8 +915,7 @@ mod tests {
     }
 
     #[test]
-    fn status_formatters_render_selection_and_nodes_cleanly() {
-        use flux_core::control_wire::NodesStatus;
+    fn status_formatters_render_selection_cleanly() {
         use flux_core::selector::AppSelectionSummary;
 
         assert_eq!(
@@ -985,28 +938,6 @@ mod tests {
                 uid_slots: 20_000,
             }),
             "blacklist (all apps, 20000 UIDs)"
-        );
-
-        assert_eq!(format_nodes_status(NodesStatus::default()), None);
-        assert_eq!(
-            format_nodes_status(NodesStatus {
-                total: 103,
-                subscriptions: 1,
-                manual: 3,
-                refresh_interval: 3600,
-            })
-            .as_deref(),
-            Some("103 (1 subscription, 3 manual)")
-        );
-        assert_eq!(
-            format_nodes_status(NodesStatus {
-                total: 0,
-                subscriptions: 2,
-                manual: 0,
-                refresh_interval: 0,
-            })
-            .as_deref(),
-            Some("0 (2 subscriptions, 0 manual)")
         );
 
         assert!(!am_output_has_error(

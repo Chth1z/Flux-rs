@@ -5,13 +5,10 @@
 //! compilation, FakeIP/bypass validation, and lifecycle helper invariants can
 //! be reasoned about and unit-tested independently.
 
-use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
 use flux_core::config::FluxConfig;
-use flux_core::control_wire::NodesStatus;
-use flux_core::engine_config::{self, GeneratedConfig};
-use flux_core::subscription::RemoteSource;
+use flux_core::engine_config::{self, Value};
 
 use crate::checks;
 use crate::layout::Layout;
@@ -32,16 +29,14 @@ pub(crate) enum ErrorSlot {
     Capability = 0,
     Policy = 1,
     Dataplane = 2,
-    Subscription = 3,
-    Engine = 4,
+    Engine = 3,
 }
 
 impl ErrorSlot {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 4] = [
         Self::Capability,
         Self::Policy,
         Self::Dataplane,
-        Self::Subscription,
         Self::Engine,
     ];
 }
@@ -52,11 +47,9 @@ pub(crate) struct DomainDiagnostics {
     pub capability_error: Option<(String, Option<String>)>,
     pub policy_error: Option<(String, Option<String>)>,
     pub dataplane_error: Option<(String, Option<String>)>,
-    pub subscription_error: Option<(String, Option<String>)>,
     pub engine_error: Option<(String, Option<String>)>,
     pub probe_warnings: Vec<String>,
     pub config_warnings: Vec<String>,
-    pub source_warnings: Vec<String>,
 }
 
 impl DomainDiagnostics {
@@ -65,7 +58,6 @@ impl DomainDiagnostics {
             ErrorSlot::Capability => &self.capability_error,
             ErrorSlot::Policy => &self.policy_error,
             ErrorSlot::Dataplane => &self.dataplane_error,
-            ErrorSlot::Subscription => &self.subscription_error,
             ErrorSlot::Engine => &self.engine_error,
         }
     }
@@ -76,20 +68,14 @@ impl DomainDiagnostics {
             .find_map(|slot| self.slot(slot).as_ref().map(|(token, _)| token.as_str()))
     }
 
-    pub fn overall_ok(&self) -> bool {
-        self.status_error().is_none()
-    }
-
     pub fn clear_on_disable(&mut self, preserve_dataplane: bool) {
         self.capability_error = None;
         self.policy_error = None;
         if !preserve_dataplane {
             self.dataplane_error = None;
         }
-        self.subscription_error = None;
         self.engine_error = None;
         self.config_warnings.clear();
-        self.source_warnings.clear();
     }
 
     pub fn clear_on_ssid_pause(&mut self, preserve_dataplane: bool) {
@@ -110,19 +96,11 @@ impl DomainDiagnostics {
     }
 
     pub fn clear_engine_compile_errors(&mut self) {
-        if self
-            .subscription_error
-            .as_ref()
-            .is_some_and(|(t, _)| t == "flux_config_invalid" || t == "subscription_cache_missing")
-        {
-            self.subscription_error = None;
-        }
         if self.engine_error.as_ref().is_some_and(|(t, _)| {
             matches!(
                 t.as_str(),
                 "flux_config_invalid"
                     | "engine_config_invalid"
-                    | "engine_config_unfilled"
                     | "engine_config_missing"
                     | "engine_config_too_large"
                     | "fakeip_bypass_overlap"
@@ -139,7 +117,6 @@ pub(crate) struct DirtyFlags {
     pub reload: bool,
     pub policy: bool,
     pub engine_config: bool,
-    pub route: bool,
     pub policy_retry_available: bool,
 }
 
@@ -149,7 +126,6 @@ impl Default for DirtyFlags {
             reload: false,
             policy: false,
             engine_config: false,
-            route: false,
             policy_retry_available: true,
         }
     }
@@ -257,24 +233,12 @@ pub(crate) fn read_policy_config(
     })
 }
 
-/// Compiles the engine configuration candidate, returning the generated config
-/// and node-source summary while synchronizing source warnings on `diag`.
+/// Compiles and validates `config/sing-box.json` against `flux`.
 pub(crate) fn compile_engine_config(
     layout: &Layout,
     flux: &FluxConfig,
-    pending_raw: Option<&BTreeMap<RemoteSource, Vec<u8>>>,
-    diag: &mut DomainDiagnostics,
-) -> Result<(GeneratedConfig, NodesStatus), (String, Option<String>)> {
-    match checks::compile_engine_candidate(layout, Some(flux), pending_raw) {
-        Ok(compiled) => {
-            diag.source_warnings = compiled.source_warnings;
-            Ok((compiled.generated, compiled.nodes))
-        }
-        Err(err) => {
-            diag.source_warnings = err.source_warnings;
-            Err((err.token, err.detail))
-        }
-    }
+) -> Result<Value, (String, Option<String>)> {
+    checks::compile_engine_candidate(layout, Some(flux))
 }
 
 /// Single canonical FakeIP/bypass cross-domain guard against the active engine
@@ -317,16 +281,10 @@ pub(crate) fn refresh_config_warnings(
     diag: &mut DomainDiagnostics,
     current_policy: Option<&PolicyCandidate>,
     current_user: Option<&serde_json::Value>,
-    empty_groups: &[String],
 ) {
     diag.config_warnings = current_policy
         .map(|policy| policy.warnings.clone())
         .unwrap_or_default();
-    for tag in empty_groups {
-        diag.config_warnings.push(format!(
-            "region_empty:{tag}: no nodes matched regional group `{tag}`; pruned from parent selectors or bound to block"
-        ));
-    }
     if let Some(user) = current_user {
         diag.config_warnings.extend(checks::sing_box_warnings(user));
         if !engine_config::has_dns_hijack_rule(user) {
@@ -371,24 +329,19 @@ mod tests {
             capability_error: Some(("cap".into(), None)),
             policy_error: Some(("flux_config_invalid".into(), Some("typo".into()))),
             dataplane_error: Some(("withdraw_incomplete".into(), Some("floors held".into()))),
-            subscription_error: Some(("subscription_fetch_failed:dns".into(), None)),
             engine_error: Some(("engine_exited:1".into(), None)),
             config_warnings: vec!["w1".into()],
-            source_warnings: vec!["w2".into()],
             ..DomainDiagnostics::default()
         };
         diag.clear_on_disable(true);
         assert!(diag.capability_error.is_none());
         assert!(diag.policy_error.is_none());
-        assert!(diag.subscription_error.is_none());
         assert!(diag.engine_error.is_none());
         assert!(diag.config_warnings.is_empty());
-        assert!(diag.source_warnings.is_empty());
         assert_eq!(diag.status_error(), Some("withdraw_incomplete"));
-        assert!(!diag.overall_ok());
 
         diag.clear_on_disable(false);
-        assert!(diag.overall_ok());
+        assert_eq!(diag.status_error(), None);
 
         let mut paused_diag = DomainDiagnostics {
             policy_error: Some(("flux_config_invalid".into(), None)),

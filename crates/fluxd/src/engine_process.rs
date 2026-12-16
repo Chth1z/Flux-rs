@@ -2,7 +2,7 @@
 //! drawing, `sing-box check -c`, hardened `fork`/`exec`, pidfd signalling,
 //! `/proc/<pid>/stat` + `/proc/<pid>/exe` identity verification, and reaping.
 //!
-//! The engine is an **unmodified official release asset**, recorded in
+//! The engine is a **zero-patch trimmed official sing-box**, recorded in
 //! `build-info.toml`; Flux never patches it (blueprint §9.7, D19).
 //!
 //! Higher-level generation transitions and recovery live in [`crate::engine_fsm`].
@@ -17,8 +17,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use flux_core::engine_config::{
-    EngineConfigError, EngineParams, EMPTY_GROUP_TAG, LISTEN_PORT_MAX, LISTEN_PORT_MIN, LISTEN_V4,
-    LISTEN_V6,
+    EngineConfigError, EngineParams, LISTEN_PORT_MAX, LISTEN_PORT_MIN, LISTEN_V4, LISTEN_V6,
 };
 
 use crate::layout::Layout;
@@ -430,44 +429,20 @@ impl EngineError {
 
 pub fn describe_config_error(e: &EngineConfigError) -> String {
     match e {
-        EngineConfigError::NotAnObject => "template.json is not a JSON object".to_string(),
+        EngineConfigError::NotAnObject => "sing-box.json is not a JSON object".to_string(),
         EngineConfigError::UserSuppliedInbound => {
-            "template.json declares its own inbounds; Flux injects the only two (blueprint §9.1)"
+            "sing-box.json declares its own inbounds; Flux injects the only two (blueprint §9.1)"
                 .to_string()
         }
         EngineConfigError::InboundsNotArray => "`inbounds` is not an array".to_string(),
         EngineConfigError::ReservedTag(tag) => {
-            if tag == EMPTY_GROUP_TAG {
-                format!(
-                    "tag `{tag}` is reserved for Flux's fail-closed empty-group block outbound; rename it"
-                )
-            } else {
-                format!(
-                    "tag `{tag}` is the tag of an inbound Flux injects; rename it (blueprint §9.6)"
-                )
-            }
+            format!("tag `{tag}` is the tag of an inbound Flux injects; rename it (blueprint §9.6)")
         }
         EngineConfigError::OutboundsNotArray => {
-            "template.json `outbounds` is absent or not an array".to_string()
+            "sing-box.json `outbounds` is absent or not an array".to_string()
         }
-        EngineConfigError::NodeNotAnObject => {
-            "a refined subscription node is not an outbound object".to_string()
-        }
-        EngineConfigError::NodeTagMissing => {
-            "a refined subscription node has no non-empty tag".to_string()
-        }
-        EngineConfigError::UnfilledGroups(tags) => {
-            let (subject, verb, them) = if tags.len() == 1 {
-                ("group", "has", "it")
-            } else {
-                ("groups", "have", "them")
-            };
-            format!(
-                "template.json is still a template: {subject} {} {verb} no members and there is \
-                 no node to fill {them} with. Add subscriptions or list entries under [nodes] in flux.toml, or \
-                 write the nodes into {them} yourself.",
-                tags.join(", ")
-            )
+        EngineConfigError::EmptyOutbounds => {
+            "sing-box.json `outbounds` is empty; configure at least one outbound".to_string()
         }
     }
 }
@@ -789,9 +764,9 @@ fn fork_exec_with_config(
     // SAFETY: getpid has no preconditions and cannot fail.
     let parent_pid = unsafe { libc::getpid() };
 
-    // SAFETY: a subscription worker thread may be alive concurrently, so the
-    // post-fork child calls strictly async-signal-safe raw syscalls (no heap
-    // allocation, no stdio, no glibc `setxid` wrappers) until `execv`/`_exit`.
+    // SAFETY: the post-fork child calls strictly async-signal-safe raw syscalls
+    // (no heap allocation, no stdio, no glibc `setxid` wrappers) until
+    // `execv`/`_exit`, remaining safe even if a helper thread exists.
     let pid = unsafe { libc::fork() };
     if pid < 0 {
         return Err(EngineError::Io(io::Error::last_os_error()));

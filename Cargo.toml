@@ -14,14 +14,6 @@ serde = { version = "*", features = ["derive"] }
 serde_json = { version = "*", features = ["preserve_order"] }
 toml = "*"
 libc = "*"
-# `rustls-no-provider` rather than `rustls`: the latter also bundles
-# webpki-roots, a Mozilla root store Flux never consults — it reads the
-# device's own certificate directories and refuses to fall back (§28.3). The
-# crypto provider ureq would otherwise pick implicitly is named explicitly below.
-ureq = { version = "*", default-features = false, features = ["rustls-no-provider"] }
-rustls = { version = "*", default-features = false, features = ["ring", "std", "tls12"] }
-base64 = "*"
-regex-lite = "*"
 
 [profile.release]
 opt-level = "z"

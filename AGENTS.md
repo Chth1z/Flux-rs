@@ -3,7 +3,7 @@
 ## What this is
 
 A Magisk/KernelSU/APatch module that proxies **the traffic of apps you picked**
-through an unmodified official sing-box. Admission is the kernel's own policy
+through a zero-patch trimmed official sing-box. Admission is the kernel's own policy
 routing on socket UID; one `sk_lookup` program hands the flow to the engine.
 No VPN, no address rewriting, no kernel module, no netfilter or TC hook,
 nothing touched for apps not picked. One Rust daemon (`fluxd`), no C built;

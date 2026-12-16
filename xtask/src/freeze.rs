@@ -59,6 +59,16 @@ impl FreezeList {
         engine_release::Release::from_freeze(engine)
     }
 
+    pub fn go_version(&self) -> Result<&str, String> {
+        self.manifest
+            .get("toolchain")
+            .and_then(toml::Value::as_table)
+            .and_then(|table| table.get("go_version"))
+            .and_then(toml::Value::as_str)
+            .filter(|value| value.starts_with("go") && value.len() > 2)
+            .ok_or_else(|| "freeze manifest [toolchain] has no valid string go_version".into())
+    }
+
     pub fn install_lockfile(&self, root: &Path) -> Result<(), String> {
         let source = self.dir.join("Cargo.lock");
         if !source.is_file() {
@@ -111,12 +121,16 @@ pub fn run() -> Result<(), String> {
     )?;
 
     let release = engine_release::Release::resolve()?;
+    let source_cache = util::target_dir(&root)?.join("xtask/engine");
+    let source = release.acquire_source(&source_cache)?;
+    let go_version = source.go_version.clone();
     let ndk = probe_ndk()?;
     let clang = probe_clang(&ndk.path)?;
     let actions = collect_action_pins(&root)?;
     require_actions(&actions)?;
 
     util::write_bytes(dest.join("ndk-revision").as_path(), ndk.revision.as_bytes())?;
+    util::write_bytes(dest.join("go-version").as_path(), go_version.as_bytes())?;
     util::write_bytes(
         dest.join("source-commit").as_path(),
         source_commit.as_bytes(),
@@ -124,8 +138,9 @@ pub fn run() -> Result<(), String> {
 
     let manifest = build_manifest(
         &source_commit,
-        release.freeze_table(),
+        release.freeze_table(&source),
         &rustc_verbose,
+        &go_version,
         &ndk.revision,
         &clang.android_version,
         &actions,
@@ -141,6 +156,7 @@ fn build_manifest(
     source_commit: &str,
     engine: toml::Value,
     rustc_verbose: &str,
+    go_version: &str,
     ndk_revision: &str,
     clang_android_version: &str,
     actions: &BTreeMap<String, String>,
@@ -159,10 +175,10 @@ fn build_manifest(
         ("engine".into(), engine),
         (
             "toolchain".into(),
-            toml::Value::Table(toml::Table::from_iter([(
-                "rustc_verbose".into(),
-                rustc_verbose.into(),
-            )])),
+            toml::Value::Table(toml::Table::from_iter([
+                ("rustc_verbose".into(), rustc_verbose.into()),
+                ("go_version".into(), go_version.into()),
+            ])),
         ),
         (
             "ndk".into(),
@@ -424,9 +440,15 @@ mod tests {
             "0123456789abcdef0123456789abcdef01234567",
             toml::Value::Table(toml::Table::new()),
             "rustc 1.85.0",
+            "go1.26.11",
             "27.3.13750724",
             "Android clang version 18.0.3",
             &BTreeMap::new(),
+        );
+        let toolchain = manifest["toolchain"].as_table().unwrap();
+        assert_eq!(
+            toolchain.get("go_version").and_then(toml::Value::as_str),
+            Some("go1.26.11")
         );
         let ndk = manifest["ndk"].as_table().unwrap();
         assert_eq!(
@@ -448,5 +470,19 @@ mod tests {
             clang.get("android").is_none(),
             "must not leak local clang path"
         );
+
+        let toml::Value::Table(table) = manifest else {
+            panic!("manifest must be a table");
+        };
+        let list = FreezeList {
+            dir: PathBuf::new(),
+            manifest: table,
+        };
+        assert_eq!(list.go_version().unwrap(), "go1.26.11");
+        let empty = FreezeList {
+            dir: PathBuf::new(),
+            manifest: toml::Table::new(),
+        };
+        assert!(empty.go_version().is_err());
     }
 }

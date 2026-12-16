@@ -13,6 +13,7 @@ jobs:
       contents: read
     outputs:
       ndk_revision: ${{ steps.read.outputs.ndk_revision }}
+      go_version: ${{ steps.read.outputs.go_version }}
     steps:
       - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # 2026-09-17
       - id: read
@@ -22,7 +23,9 @@ jobs:
           test -f dist/freeze/manifest.toml
           test -f dist/freeze/Cargo.lock
           test -f dist/freeze/ndk-revision
+          test -f dist/freeze/go-version
           printf 'ndk_revision=%s\n' "$(tr -d '\r\n' < dist/freeze/ndk-revision)" >> "$GITHUB_OUTPUT"
+          printf 'go_version=%s\n' "$(tr -d '\r\n' < dist/freeze/go-version)" >> "$GITHUB_OUTPUT"
 
   verify:
     needs: freeze
@@ -31,6 +34,8 @@ jobs:
     uses: ./.github/workflows/verify.yml
     with:
       ndk_revision: ${{ needs.freeze.outputs.ndk_revision }}
+      go_version: ${{ needs.freeze.outputs.go_version }}
+      use_freeze: true
 
   publish:
     name: signed tag / reproducible release
@@ -67,11 +72,20 @@ jobs:
           FLUX_NDK_REVISION: ${{ needs.freeze.outputs.ndk_revision }}
         run: sh tools/ci/setup-ndk.sh
 
+      - name: Set up Go from freeze list
+        id: setup-go
+        env:
+          FLUX_GO_VERSION: ${{ needs.freeze.outputs.go_version }}
+        run: sh tools/ci/setup-go.sh
+
       - name: Build release and Corresponding Source
         env:
           ANDROID_NDK_HOME: ${{ steps.setup-ndk.outputs.ndk-path }}
           GH_TOKEN: ${{ github.token }}
-        run: cargo xtask release "$GITHUB_REF_NAME"
+          GO_BIN: ${{ steps.setup-go.outputs.go-bin }}
+        run: |
+          export PATH="$GO_BIN:$PATH"
+          cargo xtask release "$GITHUB_REF_NAME"
 
       - name: Publish GitHub release
         env:

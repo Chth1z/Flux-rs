@@ -53,6 +53,8 @@ for payload in \
 	webroot/index.html \
 	bin/fluxd \
 	bin/sing-box \
+	etc/sing-box.example.json \
+	etc/update-subscription.sh \
 	build-info.toml \
 	LICENSE \
 	THIRD_PARTY_NOTICES.md \
@@ -83,16 +85,14 @@ FRESH_INSTALL=1
 [ -f "$RUNTIME_ROOT/config/flux.toml" ] && FRESH_INSTALL=0
 
 # The Rust installer stops any running daemon, sweeps leftover kernel state,
-# validates existing user config without overwriting it, and seeds missing
-# defaults.
+# validates existing user config without overwriting it, and seeds a missing
+# flux.toml default.
 DEFAULTS="$MODPATH/.install-defaults"
 mkdir -p "$DEFAULTS" || abort "! Cannot prepare installation defaults."
-for payload in default-flux.toml default-template.json; do
-	unzip -jo "$ZIPFILE" "etc/$payload" -d "$DEFAULTS" >/dev/null || abort "! Cannot extract $payload."
-	[ -s "$DEFAULTS/$payload" ] || abort "! Missing installation default: $payload."
-done
+unzip -jo "$ZIPFILE" "etc/default-flux.toml" -d "$DEFAULTS" >/dev/null || abort "! Cannot extract default-flux.toml."
+[ -s "$DEFAULTS/default-flux.toml" ] || abort "! Missing installation default: default-flux.toml."
 "$MODPATH/bin/fluxd" install --root "$RUNTIME_ROOT" --defaults "$DEFAULTS" || abort "! Configuration installation failed."
-rm -f "$DEFAULTS/default-flux.toml" "$DEFAULTS/default-template.json"
+rm -f "$DEFAULTS/default-flux.toml"
 rmdir "$DEFAULTS"
 
 # On a fresh install, ArmGate keeps an unconfigured Flux-rs Direct with zero
@@ -127,9 +127,11 @@ mv -f "$LAUNCHER_TMP" "$LAUNCHER" || { rm -f "$LAUNCHER_TMP"; abort "! Cannot pu
 
 ui_print "- Runtime files initialized."
 if [ "$FRESH_INSTALL" = 1 ]; then
-	ui_print "- Flux-rs is installed; nothing is proxied until you add nodes (traffic stays direct)."
+	ui_print "- Flux-rs is installed; traffic stays direct until /data/adb/flux-rs/config/sing-box.json is placed."
 	ui_print "- 1. Reboot once so fluxd starts and watches /data/adb/flux-rs/config/."
-	ui_print "- 2. Add subscriptions or node URIs to /data/adb/flux-rs/config/flux.toml."
+	ui_print "- 2. Place a complete sing-box config (without \"inbounds\") at /data/adb/flux-rs/config/sing-box.json."
+	ui_print "-    Reference example: /data/adb/modules/flux-rs/etc/sing-box.example.json"
+	ui_print "-    Optional helper: /data/adb/modules/flux-rs/etc/update-subscription.sh"
 	ui_print "-    fluxd validates and activates automatically on save; no second reboot needed."
 	ui_print "- 3. Check live status in your manager, or run /data/adb/modules/flux-rs/bin/fluxd status."
 else

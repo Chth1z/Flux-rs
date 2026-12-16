@@ -1,7 +1,7 @@
 //! Thin RAII wrappers over Linux `epoll`, `timerfd` and `signalfd`.
 //!
 //! All raw `epoll_ctl` / `timerfd_settime` / `signalfd` calls stay here so
-//! domain modules (`engine`, `control`, `ssid`, `subscription`, `reactor`)
+//! domain modules (`engine`, `control`, `ssid`, `reactor`)
 //! never touch raw `libc` multiplexing plumbing directly.
 
 use std::io;
@@ -106,8 +106,7 @@ impl Poller {
 }
 
 /// One-shot monotonic `timerfd`. Never armed periodically; every arm is a
-/// single deadline (debounce, crash backoff, transaction deadline, or
-/// configured subscription refresh interval).
+/// single deadline (debounce, crash backoff, or transaction deadline).
 #[derive(Debug)]
 pub struct Timer {
     fd: OwnedFd,

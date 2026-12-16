@@ -1,21 +1,11 @@
 //! Shared daemon timeouts, polling intervals, and defensive byte caps.
 //!
-//! Centralising these constants prevents cross-layer timeout drift (for example
-//! keeping `MAX_FETCH_BATCH < CONTROL_SUBSCRIBE_TIMEOUT < CLI_SUBSCRIBE_TIMEOUT`)
-//! and removes scattered inline literals across `fluxd`.
+//! Centralising these constants prevents cross-layer timeout drift and removes
+//! scattered inline literals across `fluxd`.
 
 #![cfg_attr(not(any(target_os = "linux", target_os = "android")), allow(dead_code))]
 
 use std::time::Duration;
-
-/// Whole-batch wall-clock limit for one subscription fetch worker run.
-pub const MAX_FETCH_BATCH: Duration = Duration::from_secs(60);
-
-/// Daemon-side control-socket deadline for a parked `subscribe` request.
-pub const CONTROL_SUBSCRIBE_TIMEOUT: Duration = Duration::from_secs(75);
-
-/// CLI-side control-socket deadline when waiting for `fluxd subscribe`.
-pub const CLI_SUBSCRIBE_TIMEOUT: Duration = Duration::from_secs(80);
 
 /// CLI-side control-socket deadline for ordinary control requests.
 pub const CLI_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
@@ -46,12 +36,6 @@ pub const WITHDRAW_RETRY_DELAY: Duration = Duration::from_millis(250);
 
 /// Maximum time sustained `rtnetlink` churn may defer an armed debounce timer.
 pub const DEBOUNCE_MAX_WAIT: Duration = Duration::from_secs(3);
-
-/// Maximum bytes read from any single Android CA certificate file.
-pub const MAX_ANDROID_CERT_BYTES: usize = 64 * 1024;
-
-/// Maximum aggregate bytes read across all Android CA certificate directories.
-pub const MAX_ANDROID_CERTS_TOTAL: usize = 2 * 1024 * 1024;
 
 /// Maximum bytes read from a third-party `module.prop` during `bugreport`.
 pub const MAX_MODULE_PROP_BYTES: usize = 16 * 1024;

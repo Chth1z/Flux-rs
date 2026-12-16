@@ -4,7 +4,7 @@
 //! their own executable. When fluxd's spawn/check paths exec it with sing-box
 //! argv (`run -c <config>` / `check -c <config>`), [`maybe_run`] takes over
 //! before any test logic: it parses the effective config exactly as written by
-//! `engine_process::write_effective`, binds the four listener sockets in this
+//! `engine_config::build_effective`, binds the four listener sockets in this
 //! single process — the same 2 family × 2 protocol shape the real engine holds,
 //! which is what the readiness check verifies — and parks until `SIGTERM`.
 //!

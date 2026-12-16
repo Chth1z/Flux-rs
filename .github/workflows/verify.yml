@@ -8,6 +8,16 @@ on:
         required: false
         type: string
         default: ""
+      go_version:
+        description: Frozen Go version (e.g. go1.26.11); empty follows the latest stable release
+        required: false
+        type: string
+        default: ""
+      use_freeze:
+        description: Resolve sing-box from dist/freeze/ instead of /releases/latest
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -16,6 +26,8 @@ env:
   CARGO_TERM_COLOR: always
   RUSTFLAGS: -D warnings
   FLUX_NDK_REVISION: ${{ inputs.ndk_revision }}
+  FLUX_GO_VERSION: ${{ inputs.go_version }}
+  FLUX_USE_FREEZE: ${{ inputs.use_freeze && '1' || '' }}
 
 jobs:
   rust:
@@ -77,17 +89,23 @@ jobs:
       - name: Doc check
         run: cargo xtask doc-check
 
-      - name: Official sing-box template check
+      - name: Set up Go
+        id: setup-go
+        run: sh tools/ci/setup-go.sh
+
+      - name: Trimmed sing-box engine check
         env:
           GH_TOKEN: ${{ github.token }}
+          GO_BIN: ${{ steps.setup-go.outputs.go-bin }}
         run: |
           set -euo pipefail
-          cargo xtask template-check | tee template_check.log
+          export PATH="$GO_BIN:$PATH"
+          cargo xtask engine-check | tee engine_check.log
 
-      - name: Real official sing-box in 2-namespace veth
+      - name: Real trimmed sing-box in 2-namespace veth
         run: |
           set -euo pipefail
-          singbox=$(sed -n 's/^template-check: host-binary=//p' template_check.log | tail -n 1)
+          singbox=$(sed -n 's/^engine-check: host-binary=//p' engine_check.log | tail -n 1)
           test -x "$singbox"
           bin=$(cargo test -p fluxd --test singbox_netns --no-run --message-format=json \
             | jq -r 'select(.reason == "compiler-artifact" and .target.name == "singbox_netns") | .executable // empty' \
@@ -128,6 +146,10 @@ jobs:
         id: setup-ndk
         run: sh tools/ci/setup-ndk.sh
 
+      - name: Set up Go
+        id: setup-go
+        run: sh tools/ci/setup-go.sh
+
       # GITHUB_PATH only takes effect in SUBSEQUENT steps, so appending to it
       # and invoking cargo in the same step left the NDK linker
       # (aarch64-linux-android31-clang) unreachable and the build failing with
@@ -149,7 +171,10 @@ jobs:
         env:
           ANDROID_NDK_HOME: ${{ steps.setup-ndk.outputs.ndk-path }}
           GH_TOKEN: ${{ github.token }}
-        run: cargo xtask verify-package
+          GO_BIN: ${{ steps.setup-go.outputs.go-bin }}
+        run: |
+          export PATH="$GO_BIN:$PATH"
+          cargo xtask verify-package
 
       # A short-lived CI artifact is for device acceptance only. It is not a
       # release channel; signed v* tags are published by release.yml.

@@ -6,8 +6,10 @@
 #         to inspect errors or warnings without changing live state.
 # Strict: Unknown keys, duplicates, non-canonical CIDRs, and oversize files
 #         reject the entire candidate. Every supported key is shown below.
+# Engine: Place a complete sing-box JSONC config (without "inbounds") at
+#         /data/adb/flux-rs/config/sing-box.json (see etc/sing-box.example.json
+#         in the module directory). Until then, Flux stays Direct (unproxied).
 # Switch: Toggle the module in your root manager (`fluxd enable` / `disable`).
-#         Until you add at least one node, Flux stays Direct (unproxied).
 # ==============================================================================
 
 [apps]
@@ -26,7 +28,7 @@ list = [
 [cidr]
 # blacklist: listed destinations bypass the proxy; whitelist: proxy only listed.
 # Canonical CIDRs only; supports "@file". Private ranges stay direct by default
-# for casting, printers, and LAN access; remove them to let template.json decide.
+# for casting, printers, and LAN access; remove them to let sing-box.json decide.
 # DNS queries on port 53 from selected apps always enter the engine.
 mode = "blacklist"
 list = ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "fc00::/7"]
@@ -41,29 +43,6 @@ list = []
 # Role toggles (not interface names). Omitted table defaults to both true.
 wifi = true
 cellular = true
-
-[nodes]
-# Remote subscription URLs (strictly http:// or https://; no "@file").
-# Subscriptions are ordered before manual nodes in `list`.
-subscriptions = []
-# Manual node URIs (including http:// or https:// proxies) and "@file" refs.
-# List files hold one URI per line; only lines starting with "#" are comments.
-list = []
-# refresh_interval = 86400  # seconds between scheduled fetches (0 = manual)
-# user_agent = ""           # empty uses the built-in Flux user agent
-
-# Optional: [nodes.refine] customizes subscription node cleanup (built-in
-# defaults apply when omitted).
-# [nodes.refine]
-# exclude_pattern = ""  # empty disables the built-in filter; omit to keep default
-# rename = [{ match = "pattern", replace = "" }]
-# strip_emoji = true
-# max_tag_length = 32
-
-# Optional: [nodes.groups] defines custom regex-matched outbound groups
-# (built-in regional groups apply when omitted).
-# [nodes.groups]
-# CUSTOM = "pattern"
 
 [log]
 level = "info"  # off | error | warn | info | debug

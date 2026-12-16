@@ -66,9 +66,9 @@ ambiguity. Implementers supply bodies, error paths and tests.
 | ABI / target | `arm64-v8a` / `aarch64-linux-android`, API 31 |
 | Build API level | `aarch64-linux-android` API 31 — a compile target, not a runtime gate |
 | Kernel baseline | **5.15** (owner, 2026-08-25). The real gate is a successful load, attach and behaviour at run time; admitting a device by version string is forbidden. Consequence: devices that shipped with Android 12 (GKI 5.10 at most) are out of scope, so the supportable set is roughly devices that shipped with Android 13 or later |
-| Base page | Checked dynamically against `bin/sing-box`'s `PT_LOAD` `p_align` and `(p_offset % page_size) == (p_vaddr % page_size)` congruence via `flux_core::elf` (§3.8). Official arm64 assets through `1.14.9` remain `0x1000`-aligned (`4096` only); on an incompatible page size cold start stays Direct with `unsupported_page_size:<ps>` |
+| Base page | 4 KiB and 16 KiB: both `fluxd` and the zero-patch trimmed `bin/sing-box` are built with strict `16 KiB` (`0x4000`) `PT_LOAD` alignment and `(p_offset % 0x4000) == (p_vaddr % 0x4000)` congruence, enforced at packaging time and checked dynamically against `sysconf(_SC_PAGESIZE)` via `flux_core::elf` (§3.8, §9.7); on an incompatible page size cold start stays Direct with `unsupported_page_size:<ps>` |
 | Root manager | one module envelope shared by Magisk, KernelSU and APatch |
-| Engine | unmodified official sing-box; builds resolve the latest stable release (§9.7) |
+| Engine | zero-patch trimmed official sing-box compiled from the latest stable upstream commit tarball (or `dist/freeze/` on release) using only official build tags and linker flags (§9.7) |
 | Licence | Flux-rs's own code is `GPL-3.0-only`; third parties keep theirs |
 | Kernel interface | stock UAPI only: rtnetlink, `bpf(2)`, TUN/TAP, `pidfd_getfd`, `sock_diag`, nl80211. Flux ships no kernel object and defines no private kernel ABI (§6), so nothing in it depends on the KMI or on which symbols a vendor exports |
 
@@ -99,16 +99,20 @@ ambiguity. Implementers supply bodies, error paths and tests.
    control socket and timerfd. **No periodic polling** (§29.3 records the one
    deliberate exception and why it is not polling).
 8. **Obey the configuration without bricking unconfigured or incapable devices
-   (C15, C17).** On cold start, stay Direct and fail loudly while the device is
-   incapable or no valid non-empty candidate exists (§2.2.1, §23.1). Once
-   capable and a valid non-empty candidate is present (including on reboot with
-   cached/manual nodes), arm the policy **before** starting `sing-box`; while in
-   force, every flow sent to the proxy is proxied or does not leave the device
-   until the switch is turned off, `stop` runs, or `[ssid]` pauses (§2.2).
-   `status` gives the reason either way.
-9. Produce a single clean module ZIP that installs under all three managers.
-10. Generate the engine configuration from a user-owned template and an
-    optional subscription (§28), never by editing a user-owned file.
+   (C15, C17).** On cold start, stay Direct while `config/sing-box.json` has not
+   yet been placed (clean unconfigured `Inactive`, `last_error: null`) or while
+   the device is incapable or the configuration is invalid (fail-loud Direct,
+   §2.2.1, §23.1). Once capable and a valid `config/sing-box.json` passes
+   `sing-box check` (including on reboot), arm the policy **before** starting
+   `sing-box`; while in force, every flow sent to the proxy is proxied or does
+   not leave the device until the switch is turned off, `stop` runs, or `[ssid]`
+   pauses (§2.2). `status` gives the reason either way.
+9. Produce a single clean module ZIP (16-entry allowlist, §13.1) that installs
+   under all three managers.
+10. Validate the user-owned `config/sing-box.json`, inject the two TProxy
+    inbounds and implicit default cache path in memory, and deliver the
+    effective JSON via a sealed anonymous `memfd` (§9.4, §28.1), never editing a
+    user-owned file or writing effective JSON to disk.
 
 ## 1.3 Non-goals
 
@@ -128,8 +132,10 @@ attach**, including the child `SETSOCKOPT` and `POST_BIND` slots; domain, DNS,
 SNI, rule-set, node selection or connection-quality learning inside eBPF;
 multiple proxy cores, modes, plugins or a backend registry; a Flux-built WebUI
 or a Flux-owned Clash proxy layer; policy invented from online learning or
-traffic statistics; recovery-mode installation, 32-bit, x86 or riscv; patching
-or rebuilding the official sing-box binary for 16 KiB pages; broad SELinux
+traffic statistics; recovery-mode installation, 32-bit, x86 or riscv; **built-in subscription
+fetching, URI/provider parsing, node refinement, or template empty-group
+filling**; carrying Go source patches on `sing-box` (zero-patch rebuilds using
+only official build tags and linker flags are permitted by §9.7); broad SELinux
 patches; replacing AOSP BPF programs or flushing
 system qdiscs and rules; detecting, migrating, rejecting or cleaning up an
 older Flux installation; pre-building a schema registry, migration framework or
@@ -138,11 +144,14 @@ compatibility matrix for a future version.
 **`hotspot` capture is permanently out of scope (C17).** Its presence under `[network]` in `flux.toml`
 MUST fail parsing, naming the AOSP IPv6 tether-offload boundary (`../decisions.md`).
 
-**Subscription is no longer on this list.** It was excluded from 0.9.1 by
-R091-03 as a scope freeze rather than a permanent refusal, and the owner moved
-C11 into scope on 2026-08-30; it is specified in §28. A Flux-built WebUI (C8)
-and an out-of-the-box control plane (C10) remain excluded, and §28.8 draws the
-line between those and the twelve-line redirect that does ship.
+**Built-in subscription management is permanently retired (pre-1.0).** The
+former C11 subscription pipeline (fetch worker, URI parser, node refinement, and
+template empty-group filling, originally added on 2026-08-30) was removed in
+favour of a pure user-owned `config/sing-box.json` plus an optional standalone,
+user-run reference script `etc/update-subscription.sh` (§28, `../decisions.md`).
+A Flux-built WebUI (C8) and an out-of-the-box control plane (C10) also remain
+excluded; §28.8 specifies the on-origin status card and external-browser
+launcher.
 
 **SOCKMAP and `pidfd_getfd` are no longer on this list either.** They were
 refused as "listener handoff that turns the engine's lifecycle into a private
@@ -360,8 +369,8 @@ routing and the scope of traffic routing are **exactly the same set**.
 Flux MUST NOT inject these rules. Routing and DNS are sing-box's authority
 (§9.6). But:
 
-- the shipped `etc/default-template.json` MUST contain both rules, as a working
-  starting point (§27.2.3);
+- the shipped example `etc/sing-box.example.json` MUST contain both rules, as a
+  working starting point (§27.2.3);
 - `fluxd check` MUST warn, and MUST NOT refuse to start, when the user's config
   has no `hijack-dns` or equivalent :53 handling (§23);
 - `../guide/` must explain what the two rules do.
@@ -604,7 +613,7 @@ address the kernel reports, and the rest of the block must not depend on that.
 | The older Flux's `PERFORMANCE_MODE` (`-m socket` plus a conntrack `--ctdir REPLY -j ACCEPT` fast path) | **Structurally superseded.** It existed to let established connections skip a chain walk. Here an established flow is an ordinary pair of local sockets: no Flux rule, program or table is consulted for its packets at all (§2.1) |
 | The older Flux's `MSS_CLAMP_ENABLE` | **Structurally unnecessary here.** The app's TCP is **terminated** by a local transparent socket, so it travels app → loopback → local socket where the MTU is loopback's 65 536; sing-box to the server is a **separate** connection with a normally negotiated MSS. The app's TCP never crosses the carrier path, so the problem cannot arise. This is an inherent advantage of a terminating proxy over a forwarding one |
 | The older Flux's `BLOCK_QUIC` | **Unnecessary, and at the wrong layer.** UDP is captured correctly and QUIC reaches sing-box. Forcing a TCP fallback because an egress lacks UDP relay is **policy**, and belongs in a sing-box route rule (`{"network":"udp","port":443,"outbound":"block"}`), not a Flux switch |
-| `sk_msg` / sockmap in-kernel splice | **Rejected on two independent grounds.** It would require sing-box to put its own connected sockets into a sockmap, breaking the unmodified-official-binary rule (§9.7, and §3.8 on why the asset cannot simply be rebuilt); and splice only pays when the data is not transformed, whereas the point of a proxy is usually encryption. The SOCKMAP of §6.1 is not this: it holds four listeners for the lookup program to select, and redirects nothing |
+| `sk_msg` / sockmap in-kernel splice | **Rejected on two independent grounds.** It would require sing-box to put its own connected sockets into a sockmap, breaking the zero-patch upstream-source rule (§9.7); and splice only pays when the data is not transformed, whereas the point of a proxy is usually encryption. The SOCKMAP of §6.1 is not this: it holds four listeners for the lookup program to select, and redirects nothing |
 | XDP | Not applicable. XDP is ingress-only and runs before the stack, so it has **no socket context** and cannot see a UID |
 | `BPF_PROG_TYPE_SOCK_OPS` | **Forbidden.** It is a cgroup attach type, and §1.3 forbids cgroup attach entirely |
 | GSO super-packets | **Already an acceleration, and free.** A captured flow crosses loopback as the superframe the app's stack built. **Measured** on SM-S9180, 2026-10-01: reads of 65 536 bytes at the listener, and bulk throughput not separable from plain `127.0.0.1` (§14.1) |
@@ -710,7 +719,7 @@ moment they are least able to notice (C15).
 Gate (C17), a policy becomes *in force* at the moment cold-start prerequisites
 all hold — initial netns, capable kernel/SELinux (proven by isolated probe),
 valid `flux.toml` and `packages.list`, page-size-compatible `bin/sing-box`, and
-a valid non-empty engine candidate (including cached/manual nodes on reboot) —
+a present, valid `config/sing-box.json` passing `sing-box check` —
 with the switch on and no `[ssid]` pause, **before** starting `sing-box`
 (§8.7, §26). Once in force, it remains strictly in force across engine crashes,
 reloads, bad updates, and daemon `SIGKILL` until the switch, `stop`, or an
@@ -795,12 +804,13 @@ kernel at all:
   late_start; between boot and its first reconciliation nothing selects
   anything (§25);
 - cold-start Capability/Bootstrap Gate is not yet met (C17, §23.1): `flux.toml`
-  or `packages.list` is unreadable or invalid, no non-empty engine candidate
-  exists yet (e.g. fresh install with `engine_config_unfilled`), the engine
-  binary is missing or incompatible with the host page size (§3.8), or the
-  isolated kernel/SELinux capability probe fails (`bpf_denied`, `steer_*`,
-  `anchor_unavailable`, `pidfd_getfd:*`). `status` reports the concrete error
-  token and `traffic = "direct"`;
+  or `packages.list` is unreadable or invalid, `config/sing-box.json` has not
+  yet been placed (clean unconfigured `Inactive`, `last_error: null`) or fails
+  validation/`sing-box check`, the engine binary is missing or incompatible with
+  the host page size (§3.8), or the isolated kernel/SELinux capability probe
+  fails (`bpf_denied`, `steer_*`, `anchor_unavailable`, `pidfd_getfd:*`).
+  `status` reports `traffic = "direct"` (and the concrete error token whenever
+  not in the clean absent-`sing-box.json` state);
 - the daemon is not in the network namespace the apps are in (§3.9).
 
 One case of each kind is narrower than it sounds. **Rules deleted from
@@ -1291,24 +1301,29 @@ build does not export (`../decisions.md`).
 ## 3.8 4 KiB and 16 KiB
 
 Android 15+ allows a 16 KiB base-page kernel, and the API level does not imply
-the page size. Official arm64 `sing-box` CLI assets (verified through `1.14.9`,
-2026-12-11) still carry `p_align == 0x1000` (with 3 of 4 `PT_LOAD` segments
-violating 16 KiB `(p_offset % page_size) == (p_vaddr % page_size)` congruence),
-and `zipalign` cannot modify ELF program headers. Rather than hardcoding
-`page_size == 4096`, Flux inspects `bin/sing-box` dynamically at runtime via
+the page size. Official prebuilt arm64 `sing-box` CLI assets (**Verified**,
+2026-12, `v1.14.9` and `v1.15.0-beta.1`) still carry `p_align == 0x1000` (with
+3 of 4 `PT_LOAD` segments violating 16 KiB
+`(p_offset % page_size) == (p_vaddr % page_size)` congruence), and `zipalign`
+cannot modify ELF program headers. Rather than dropping 16 KiB Android 15+
+devices or patching `sing-box`, packaging compiles `bin/sing-box` from the
+unmodified official upstream source tarball with `-Wl,-z,max-page-size=16384
+-Wl,-z,common-page-size=16384 -Wl,--pack-dyn-relocs=relr -Wl,--build-id=none`
+and enforces `flux_core::elf::supports_page_size(&bytes, 0x4000)` at packaging
+time (§9.7, `../decisions.md`).
+
+At runtime, Flux still inspects `bin/sing-box` dynamically via
 `flux_core::elf::supports_page_size` against `sysconf(_SC_PAGESIZE)` — checking
 both `p_align >= page_size` and `(p_offset % page_size) == (p_vaddr % page_size)`
-(C17). As soon as an official upstream release ships 16 KiB-aligned arm64
-binaries, Flux activates on 16 KiB devices automatically without code changes
-while preserving C7 (never patching or rebuilding the official engine).
-
-On an incompatible page size, cold start starts no engine, arms no policy
-(fail-loud Direct, C17), and reports `unsupported_page_size:<ps>` in `status`.
-Packaging measures the selected asset's actual load alignment and records it in
+(C17). Because 16 KiB is a multiple of 4 KiB, a 16 KiB-aligned binary passes on
+both 4 KiB and 16 KiB kernels. On an incompatible page size (for example a
+manually replaced 4 KiB binary on a 16 KiB host), cold start starts no engine,
+arms no policy (fail-loud Direct, C17), and reports `unsupported_page_size:<ps>`
+in `status`. Packaging records both binaries' actual load alignment in
 `build-info.toml`.
 
-`fluxd` itself is always built 16 KiB aligned, for installation and diagnostic
-hygiene: on a 16 KiB device it runs cleanly to produce a definite diagnosis.
+`fluxd` itself is likewise always built 16 KiB aligned and congruent
+(`-Wl,-z,max-page-size=16384 -Wl,-z,common-page-size=16384`, §13.4).
 
 ## 3.9 netns
 
@@ -1403,10 +1418,9 @@ Flux-rs/
 │   │       ├── bpf.rs             # eBPF instruction encoding and a label-resolving assembler
 │   │       ├── steer.rs           # §7 the sk_lookup program and its map shapes
 │   │       ├── snapshot.rs        # TrustedSnapshot + Presence (incomplete ≠ absent)
-│   │       ├── engine_config.rs   # template validation, empty-region prune/block, assembly
-│   │       ├── control_wire.rs    # control protocol request/response types
+│   │       ├── engine_config.rs   # JSONC parse, inbound/cache injection, FakeIP & outbounds checks
+│   │       ├── control_wire.rs    # control protocol request/response types (6 ops)
 │   │       ├── runtime.rs         # §26 DesiredMode / Phase::observe / ArmGate / CommittedView
-│   │       ├── subscription/      # zero-dep RFC 3986 URI/JSON parse, single-pass refine, assemble_nodes
 │   │       ├── ssid.rs            # [ssid] verdict, no SSID bytes on the wire
 │   │       └── version.rs         # SemVer to versionCode and artifact name
 │   └── fluxd/                     # the Linux/Android runtime: one product binary
@@ -1427,8 +1441,7 @@ Flux-rs/
 │       │   ├── dataplane/         # isolated probe, anchor, steering objects, 3-step self_addr & reconcile
 │       │   ├── listeners.rs       # /proc/<pid>/fd + pidfd_getfd transparent listener verification
 │       │   ├── engine_process.rs  # sealed memfd config, port draw, check, fork/exec, pidfd signalling & identity
-│       │   ├── engine_fsm.rs      # algebraic §9.4 EngineState FSM with ownership-moved PendingSubBytes
-│       │   ├── subscription.rs    # SSRF-guarded direct fetch worker + schedule/staging coordinator
+│       │   ├── engine_fsm.rs      # algebraic §9.4 EngineState FSM
 │       │   ├── configuration.rs   # path I/O over flux-core parsers
 │       │   ├── install.rs         # stop/sweep, layout init, missing-default seeding & flux.toml check
 │       │   ├── supervisor.rs      # fork/execveat/restart policy holding run/supervisor.lock; no Flux state
@@ -1445,7 +1458,7 @@ Flux-rs/
 └── xtask/                         # build, package, release; development host only
 ```
 
-**Nothing that is built is C, and the build has no object file.** The one eBPF
+**`fluxd` builds no C, and carries no object file or HTTP/TLS dependency.** The one eBPF
 program is assembled by the daemon at start from `flux-core::steer`, with the
 descriptors of the maps it has just created as operands. A clang with a BPF
 backend, libbpf headers, BTF and a kernel build tree are not inputs of
@@ -1459,14 +1472,13 @@ and **no trait abstraction may be created for a single implementation.**
 
 Module dependencies inside `fluxd`:
 `main → {supervisor, reactor} → {limits, layout, control, packages, netlink, bpf,
-dataplane, listeners, engine_process, engine_fsm, subscription, configuration,
+dataplane, listeners, engine_process, engine_fsm, configuration,
 install, logger}`,
 with no reverse edge back to `reactor`. The pure desired-mode precedence,
 `ArmGate` and `Phase::observe` projection live in `flux-core::runtime`;
 `reactor.rs` is the single-threaded level-triggered reconciler that drives the
 data plane and domain FSMs (algebraic `EngineState`, `ControlPool` sessions,
-`SsidMonitor`, `SubscriptionManager`) toward `DesiredMode`. The subscription
-worker owns only its request and transport. There is no mutable global
+`SsidMonitor`) toward `DesiredMode`. There is no mutable global
 coordination state.
 
 **The pure half of the data plane is in `flux-core`, and that is where it is
@@ -2139,15 +2151,16 @@ the retry of §10.5 reconciles again from what the kernel then holds.
      and congruence (`flux_core::elf`, §3.8);
    - read and resolve `flux.toml` and `packages.list` across active Android
      users (§11.2, §11.3);
-   - assemble a valid non-empty engine candidate from `template.json` plus
-     manual/cached nodes (§28.2) and pass `sing-box check -c`;
+   - verify `config/sing-box.json` is present, valid (non-empty `outbounds`, no
+     `inbounds`, FakeIP overlap-free), and passes `sing-box check -c`;
    - pass the isolated kernel/SELinux capability probe (`Manager::ensure_capable`,
      §12).
    If any prerequisite fails while `!ever_armed`, nothing is written to the
    kernel: Flux stays `Inactive`, traffic remains **Direct**, and `status`
-   reports the concrete error token (§2.2.1, §23.1). On a configured device
-   rebooting with cached or manual nodes, all prerequisites pass immediately
-   without waiting for the network.
+   reports `last_error: null` when `config/sing-box.json` is simply absent, or
+   the concrete error token otherwise (§2.2.1, §23.1). On a configured device
+   rebooting with `config/sing-box.json` present, all prerequisites pass
+   immediately without waiting for the network.
 3. **Put the policy in force**: `enforce`. The steering program is attached,
    the anchor is open, new self addresses are inserted, the rules, the `throw`
    routes, the capture routes and their floors are written, and vanished self
@@ -2435,7 +2448,7 @@ should move.** Now:
 | v6 listener | `2001:db8::2` | **`2001:db8:0:1::2`** |
 | v6 bypass | `2001:db8::/32` | **`2001:db8:0:1::2/128`** |
 
-The v6 fakeip range instead **MUST avoid ULA in the shipped template**: the
+The v6 fakeip range instead **MUST avoid ULA in the shipped example**: the
 shipped `flux.toml` lists `fc00::/7` as direct, as private space (§11.2.3),
 and that should not yield to fakeip. `2001:db8:f::/48` is the recommended
 value, and §27.2.3 makes it a checked property of the shipped default.
@@ -2464,8 +2477,8 @@ fakeip range.
 
 > **Status: landed.** The listener addresses are `LISTEN_V4` and `LISTEN_V6` in
 > `crates/flux-core/src/engine_config.rs`, the reserved list is
-> `crates/flux-core/src/cidr.rs`, and the fakeip range is in
-> `module/template.json`. The cross-validation of the third point runs in
+> `crates/flux-core/src/cidr.rs`, and the example fakeip range is in
+> `module/sing-box.example.json`. The cross-validation of the third point runs in
 > `fluxd check` and on every policy and engine candidate (§10.5).
 
 ## 9.1 The injected inbounds: two per generation, four kernel sockets
@@ -2475,7 +2488,7 @@ fakeip range.
 | `flux-in-v4` | IPv4 | `198.51.100.1` | random `actual4` | `type: "tproxy"`, TCP and UDP |
 | `flux-in-v6` | IPv6 | `2001:db8:0:1::2` | random `actual6` | `type: "tproxy"`, TCP and UDP |
 
-**Flux injects these; the template MUST NOT declare them.** Generation deep-copies
+**Flux injects these; `config/sing-box.json` MUST NOT declare them.** `build_effective` deep-copies
 the user's value, asserts that `inbounds` is absent or an empty array, and writes
 the two objects above. It MUST NOT inject `route.rules` and MUST NOT modify the
 user's DNS, outbounds or log configuration.
@@ -2565,7 +2578,7 @@ The injected inbounds carry neither (§9.1).
 2. Keep the current generation's in-memory snapshot. **Nothing is taken out of the kernel**: the policy stays in force, with its rules, its capture routes and the anchor where they are (§8.7).
 3. Terminate the old child normally: `SIGTERM`, a short deadline, then `SIGKILL`, with pidfd confirming exit. **At most one sing-box runs at any instant.** Its sockets leave their slots as it closes them (§7.4), and the flows it was carrying end with it.
 4. Start the candidate child (`sing-box run -c /proc/self/fd/3` over a fresh sealed `memfd` carrying the same verified bytes) and wait for the four sockets of the two inbounds to pass `pidfd_getfd` and kernel socket-option verification (§9.5).
-5. **Register the four listeners. That is the commit point of the switch.** From it, new flows enter the new generation. Then mark the candidate current in memory and persist any pending accepted subscription bytes (§28.5) — node credentials never sit at rest in `run/`.
+5. **Register the four listeners. That is the commit point of the switch.** From it, new flows enter the new generation. Then mark the candidate current in memory — node credentials never sit at rest in `run/`.
 6. If the candidate fails to start, or registering fails, stop it, restart the old generation from its retained in-memory snapshot over a fresh sealed `memfd`, and re-verify and register its four sockets. A failed recovery leaves no engine, the policy in force, and the error in `status`.
 
 Flux does not use sing-box's `SIGHUP`, whose success cannot be confirmed synchronously, and does not run two complete engines in parallel, which would contend over ports, cache, logs and the API.
@@ -2589,17 +2602,12 @@ MUST NOT join tokens across a comment: `1/* note */2` is invalid, never `12`.
 At most 8 MiB, and a complete official configuration satisfying:
 
 - `inbounds` absent or an empty array, since the two tproxy inbounds are injected by fluxd alone;
-- no tag equal to either injected inbound's tag, `flux-in-v4` or `flux-in-v6`. Only those two are reserved: the mechanism needs its inbounds to be unambiguous and nothing wider. An earlier draft reserved the whole `flux-` prefix, which let a provider naming a node `flux-hk` invalidate the entire generated configuration — external data deciding whether the user's proxy runs (`../engineering.md`, section 1);
-- Flux MUST NOT overwrite the user's `dns`, `outbounds`, `route`, `log` or `experimental`. Node filling/appending is specified in §28.2. If `experimental.cache_file.enabled` is true and its `path` is absent or empty, the generated runtime configuration supplies an absolute path at `cache/sing-box.db`; this is the only additional completion of an engine output path. An explicit non-empty path retains its native meaning. The source template is never rewritten;
+- `outbounds` a non-empty array (`build_effective` rejects missing or empty `outbounds`);
+- no tag equal to either injected inbound's tag, `flux-in-v4` or `flux-in-v6`. Only those two are reserved: the mechanism needs its inbounds to be unambiguous and nothing wider (`../engineering.md`, section 1);
+- Flux MUST NOT overwrite the user's `dns`, `outbounds`, `route`, `log` or `experimental`. If `experimental.cache_file.enabled` is true and its `path` is absent or empty, the effective runtime configuration supplies an absolute path at `cache/sing-box.db`; this is the only additional completion of an engine output path. An explicit non-empty path retains its native meaning. `config/sing-box.json` is never rewritten;
 - the Android consequences of a user's own outbound `routing_mark` or `bind_interface` are the user's to own. Flux warns in `status` and does not build a large, brittle policy validator (`../engineering.md`, section 7).
 
-The shipped default template carries the official direct outbound and a `final`,
-no inbound, **and MUST carry the `sniff` and `hijack-dns` route rules of
-§1.3.4** — without them a captured `:53` datagram is forwarded as ordinary UDP
-and the domain-routing capability is thrown away for nothing. Combined with a
-fresh install being disabled, the installation itself takes over no traffic. The
-default is a bootstrap starting point, **not a second authoritative copy**: the
-user owns it from first edit onward, and §28.1 defines that ownership.
+The shipped example `etc/sing-box.example.json` (not seeded into `config/`) carries `DIRECT`, `PROXY`, an RFC 5737 placeholder node, no inbound, **and MUST carry the `sniff` and `hijack-dns` route rules of §1.3.4** — without them a captured `:53` datagram is forwarded as ordinary UDP and the domain-routing capability is thrown away for nothing. The user owns `config/sing-box.json` directly (§28.1).
 
 `fluxd check` performs two additional **non-blocking** checks, and `status`
 repeats them. If the user's `route.rules` contains no action able to handle
@@ -2611,36 +2619,82 @@ selected app's local-network traffic will follow `route.final`, which is
 usually a proxy that cannot reach anybody's local network. **Warn, never
 refuse.** A user may genuinely want either, and §23 keeps the line between a
 diagnosable difference of intent and an undiagnosable failure. The shipped
-template carries a rule for each.
+example carries a rule for each.
 
 ## 9.7 Upstream resolution and build evidence
 
-Flux does not pin sing-box or other dependency versions. A top-level package,
-template-check or release operation resolves the latest stable official
-sing-box release once. Its Android asset, host validation asset and upstream
-source revision all come from that result. The build verifies the official
-archive's published size and digest and extracts the binary unchanged:
-**no strip, no patch, no re-sign.**
+### Zero-patch trimmed build rule
 
-`build-info.toml` is generated for the artifact, recording the resolved engine
-version, source revision, asset digests and actual build tools. It describes
-what was built; it does not select a version for the next build. The source
-tree contains no `engine.lock`. Cached downloads are addressed by the resolved
-release; an old cached release is not a substitute for resolving the current
-one.
+Flux compiles `sing-box` from the **unmodified** official upstream commit
+tarball (`SagerNet/sing-box`, `sing-box-<commit>.tar.gz`) using **zero Go source
+patches** (`-mod=readonly`, `GOTOOLCHAIN=local`, `-trimpath`,
+`-buildvcs=false`). Everyday development operations (`package`, `verify-package`,
+`engine-check`) resolve the latest stable upstream release once per top-level
+invocation; tagged releases consume the pinned `source_sha256`, `source_size`,
+and `go_version` from `dist/freeze/` (§13.5) and MUST NOT contact
+`/releases/latest`. Archive extraction MUST verify `source_sha256` and
+`source_size` when pinned, reject path traversal (`..`), verify the exact
+`sing-box-<commit>/` prefix, and verify the presence of `Makefile`, `go.mod`,
+`go.sum`, `LICENSE`, `release/DEFAULT_BUILD_TAGS_OTHERS`, and
+`release/LDFLAGS`.
 
-Compatibility is a behaviour contract: the real engine checks the generated
-configuration, ELF inspection establishes load alignment for the supported
-page size, and the existing listener and data-plane tests establish the
-TProxy/original-destination requirements. No version allowlist substitutes for
-these properties. The source findings in §9.2 remain evidence for the stated
-revision, not a claim about every future release.
+**If an upstream defect cannot be resolved solely through official build tags
+or linker flags, it MUST be fixed upstream or trigger engine re-evaluation
+(`../decisions.md`) — Flux MUST NOT carry Go source patches.**
 
-Each release page offers the source archive for the same resolved upstream
-revision beside the module ZIP, with its build scripts and dependency
-manifests. Source identity must follow the packaged engine, even if upstream
-publishes a newer release during the build. The archive is not packed into the
-module ZIP.
+### Build-tag policy (default-deny)
+
+Tags are selected deterministically from upstream's
+`release/DEFAULT_BUILD_TAGS_OTHERS`:
+
+| Class | Tags | Rule & rationale |
+|---|---|---|
+| **Required** | `with_quic`, `with_wireguard`, `with_utls`, `with_clash_api` | **MUST** be present in `release/DEFAULT_BUILD_TAGS_OTHERS` (hard error if missing). Covers QUIC/Hysteria2/TUIC, WireGuard endpoints, uTLS fingerprints, and optional `clash_api` for external dashboards |
+| **Conditional upstream-companion** | `with_gvisor`, `badlinkname`, `tfogo_checklinkname0` | Included **iff** present in `release/DEFAULT_BUILD_TAGS_OTHERS`. `with_gvisor` is required for userspace WireGuard (`system: false`) on `1.14.x` and drops automatically on `1.15.0+` when upstream moves to `tun.NewGo`; `badlinkname` and `tfogo_checklinkname0` accompany upstream's Go runtime linkage |
+| **Default-deny (excluded)** | All other tags — including `with_tailscale`, `with_ccm`, `with_ocm`, `with_cloudflared`, `with_usbip`, `with_openvpn`, `with_openconnect`, `with_ikev2`, `with_acme`, `with_dhcp`, `with_naive_outbound`, `with_purego`, `with_grpc`, `with_v2ray_api`, `with_embedded_tor`, `with_reality_server`, and any future upstream default tag | **MUST NOT** be enabled unless explicitly added to the allowlist above. Eliminates unrelated bloat (LLM SDKs, Tailscale, USB/IP, VPN servers, ACME, DHCP, gRPC, Tor) and unused attack surface |
+
+### Linker flags and targets
+
+- **Base `-ldflags`:** verbatim upstream `release/LDFLAGS` followed by
+  `-X 'github.com/sagernet/sing-box/constant.Version=<version>' -s -w -buildid=`.
+- **Android target (`bin/sing-box`):** `CGO_ENABLED=1`, `GOOS=android`,
+  `GOARCH=arm64`, `GOARM64=v8.0`, `CC=aarch64-linux-android31-clang` (API 31,
+  matching `fluxd`), appending
+  `-extldflags '-Wl,-z,max-page-size=16384 -Wl,-z,common-page-size=16384 -Wl,--pack-dyn-relocs=relr -Wl,--build-id=none'`
+  inside `-ldflags`.
+- **Host target (validation & `singbox_netns`):** `CGO_ENABLED=0` with the exact
+  same selected tag set.
+
+### Verification gates and provenance
+
+1. **Strict 16 KiB ELF gate:** Android `bin/sing-box` MUST be ELF64 aarch64
+   (`e_machine == 183`) and pass `flux_core::elf::supports_page_size(&bytes, 0x4000)`
+   (every `PT_LOAD` segment aligned and congruent to 16 KiB, §3.8).
+2. **Host identity gate:** running `<host-sing-box> version` MUST report
+   `sing-box version <version>` and a `Tags:` set equal (order-independent) to
+   the exact selected tag set.
+3. **Reproducibility gate:** `cargo xtask verify-package` MUST compile **both**
+   `fluxd` and Android `sing-box` twice from separate clean target and `GOCACHE`
+   directories (sharing only `GOMODCACHE` and the single resolved source
+   archive) and assert byte-identical ZIPs (§13.4).
+4. **Build evidence (`build-info.toml`):** records `zero_patch = true`,
+   `build_tags`, `upstream_default_tags`, `upstream_ldflags`,
+   `android_extldflags`, `go_version`, `android_api = 31`, resolved engine
+   version and commit, `source_sha256` (and size), binary digests,
+   measured ELF alignments / `max_page_size`, `version_output`, and actual build
+   tools. It describes what was built; it does not select the next build's
+   version, and the source tree contains no `engine.lock`.
+5. **GPLv3 Corresponding Source:** each release publishes the exact verified
+   `sing-box-<commit>.tar.gz` as `dist/sing-box-v<version>-source.tar.gz` beside
+   the module ZIP (including its build scripts, `go.mod`, and `go.sum`), never
+   nested inside the module ZIP.
+
+Compatibility is a behaviour contract: the real engine checks the effective
+example configuration (zero deprecation warnings in `engine-check`), ELF
+inspection establishes 16 KiB load alignment, and the listener and data-plane
+tests establish the TProxy/original-destination requirements. No version
+allowlist substitutes for these properties. The source findings in §9.2 remain
+evidence for the stated revision, not a claim about every future release.
 
 ---
 
@@ -2683,12 +2737,11 @@ a field there must not leave a contradictory pseudo-definition here (`../enginee
 | `flux-core/config.rs`, `selector.rs`, `cidr.rs` | User configuration and package text become validated selections and prefix sets | Pure computation; root appId is excluded; the configured modes, shared UIDs and hard capacities retain the semantics of §1.4 and §11.2 |
 | `flux-core/admission.rs` | A policy, the kernel's network facts and the anchor become the rules and routes that should exist; two sets of objects become an ordered list of writes | Pure computation; one answer per destination and metric; a floor under everything sent to the proxy; no write gives any flow an outcome that is neither its old nor its new one (§10.5) |
 | `flux-core/steer.rs`, `bpf.rs` | Four map descriptors become the steering program | Pure computation; a flow that is not Flux's passes untouched (§7) |
-| `flux-core/subscription/`, `engine_config.rs` | Typed node sources and available provider responses form one ordered pool, then combine with the user template | No I/O; provider cleanup never rewrites manual names; generation changes only permitted fields (§28.2); runtime completion owns the two listener tuples and default cache path (§9.1, §9.6) |
+| `flux-core/engine_config.rs` | User `config/sing-box.json` becomes validated effective JSON with injected listeners and default cache path | No I/O; rejects `inbounds`, reserved tags (`flux-in-v4`, `flux-in-v6`), empty/missing `outbounds`, and FakeIP overlap; owns the two listener tuples and default cache path (§9.1, §9.6) |
 | `fluxd/bpf.rs` | Owns every `bpf(2)` call | Objects live exactly as long as the descriptors returned; nothing is pinned (§12) |
 | `fluxd/dataplane/` | Owns the anchor, the steering objects, the policy in force, pending withdrawals and the last-read network facts | One writer of kernel state (§8.7); a policy stays in force from `enforce` until kernel observation confirms `withdraw` removed all Flux-tagged objects; a failure or incomplete `self_addr` sync costs capture routes and never the floor; live TCP and connected UDP flows are reset when losing capture (§7.6) |
 | `fluxd/listeners.rs` | Inspects `/proc/<pid>/fd` via `pidfd_getfd(2)` and kernel socket options | Verifies exact `(domain, protocol, addr, port)`, `SO_ACCEPTCONN == 1` for TCP, and `IP_TRANSPARENT`/`IPV6_TRANSPARENT == 1` in production before atomic 4-slot `SOCKMAP` registration (§9.5) |
-| `fluxd/engine_process.rs`, `engine_fsm.rs` | Owns sealed `memfd` config delivery, process primitives and a single algebraic `EngineState` FSM with ownership-moved pending subscription bytes | Check the exact sealed bytes that will run (`-c /proc/self/fd/3`), from the same working directory `run` uses, writing no effective JSON file to disk; readiness inspects the candidate's own descriptors directly with bounded backoff; child exit is confirmed before a replacement starts; repeated cancellations never reset the `SIGTERM → SIGKILL` grace deadline (§9.4, §9.5) |
-| `fluxd/subscription.rs` | One immutable SSRF-guarded fetch batch/result (validating every redirect hop up to 5 hops) and staging of validated remote responses | At most one blocking worker; it cannot mutate reactor state, cache files or a generation. Pending bytes move by ownership into `EngineSupervisor` when a candidate opens and are dropped automatically on failure or cancellation (§28.6) |
+| `fluxd/engine_process.rs`, `engine_fsm.rs` | Owns sealed `memfd` config delivery, process primitives and a single algebraic `EngineState` FSM | Check the exact sealed bytes that will run (`-c /proc/self/fd/3`), from the same working directory `run` uses, writing no effective JSON file to disk; readiness inspects the candidate's own descriptors directly with bounded backoff; child exit is confirmed before a replacement starts; repeated cancellations never reset the `SIGTERM → SIGKILL` grace deadline (§9.4, §9.5) |
 | `fluxd/reactor.rs`, `converge.rs`, `status_view.rs` | Single-threaded level-triggered reconciler over `DesiredMode`, pure convergence planning, and read-only status projection | Converges policy and engine toward `DesiredMode` (`Shutdown > Disabled > SsidPaused > Run`); the network is not a lifecycle mode (§10.4, §26) |
 | `fluxd/time.rs` | A timestamp supplied by the caller | Pure formatting shared by logs and diagnostics; neither consumer depends on the reactor to format dates |
 | `fluxd/netlink/route.rs` | Typed writes, tagged dumps and route queries | A delete names every selector; an interrupted dump drains to `NLMSG_DONE` before retrying; an incomplete one is an error, never "absent" (§8.9) |
@@ -2697,9 +2750,8 @@ a field there must not leave a contradictory pseudo-definition here (`../enginee
 | `fluxd/layout.rs` | State paths and bounded file operations | Callers share filesystem operations without depending on a diagnostic command; the switch is three-state (§11.1) |
 | `fluxd/watch.rs` | inotify watches on stable parent directories | MOVE_SELF / DELETE_SELF / IGNORED rebuild; overflow rereads every authority |
 
-No module outside the reactor may write its mutable state. Immutable request
-and completion values cross the subscription seam; kernel and child resources
-stay owned by their corresponding modules. A helper shared by diagnostics and
+No module outside the reactor may write its mutable state. Kernel and child
+resources stay owned by their corresponding modules. A helper shared by diagnostics and
 the reactor belongs below both, not behind a reverse dependency into the event
 loop.
 
@@ -2708,11 +2760,11 @@ loop.
 - The reactor holds `flock(LOCK_EX|LOCK_NB)` on `/data/adb/flux-rs/run/daemon.lock`, and the supervisor holds `flock(LOCK_EX|LOCK_NB)` on `/data/adb/flux-rs/run/supervisor.lock` for its entire lifetime (including crash backoff). A second instance exits immediately **with code 3**, which its supervisor recognises as "do not restart" (§13.2.2): it MUST NOT unlink the control socket, MUST NOT start a second engine, and MUST NOT touch the first instance's objects. **Only the lock owner may inspect or delete a stale control socket** — the alternative is a losing instance destroying a working one's socket on the way out. `fluxd stop` and `fluxd install` wait for both locks to release (signalling an unreachable supervisor via `pidfd_send_signal` after verifying `/proc/<pid>/exe`) so a sleeping supervisor in crash backoff can never resurrect a ghost daemon after stop or upgrade.
 - The control socket is `/data/adb/flux-rs/run/control.sock`: `AF_UNIX` with `SOCK_SEQPACKET`, mode `0600`, and every request additionally checks `SO_PEERCRED.uid == 0`.
 - Encoding is **one single-line JSON document per SEQPACKET datagram**. SEQPACKET preserves message boundaries by construction, so no length prefix is needed. A datagram is at most 64 KiB. The types live in `flux-core/src/control_wire.rs`, so serialisation is unit-testable on any host.
-- **No request_id deduplication cache is needed.** The old v9 protocol maintained a 128-entry `(peer, request_id)` table plus a 30-second duplicate wait for mutating commands. All seven commands here are idempotent by construction — `enable` writes the file and reconverges, `reload` recomputes the desired state, `subscribe` fetches what the sources hold now, `stop` converges to stopped — so replaying one produces the same result as executing it once, and the entire mechanism was deleted. **A new command MUST preserve this property**; if it cannot be made idempotent, deduplication has to come back with it.
+- **No request_id deduplication cache is needed.** The old v9 protocol maintained a 128-entry `(peer, request_id)` table plus a 30-second duplicate wait for mutating commands. All six commands here are idempotent by construction — `enable` writes the file and reconverges, `reload` recomputes the desired state, `stop` converges to stopped — so replaying one produces the same result as executing it once, and the entire mechanism was deleted. **A new command MUST preserve this property**; if it cannot be made idempotent, deduplication has to come back with it.
 
 ```jsonc
 // Request — the whole grammar
-{ "op": "status" | "check" | "enable" | "disable" | "reload" | "subscribe" | "stop" }
+{ "op": "status" | "check" | "enable" | "disable" | "reload" | "stop" }
 ```
 
 **The response schema is specified once, in §24.1**, and is not repeated here.
@@ -2737,16 +2789,15 @@ One thread, one epoll. The sources:
 | pidfd | sing-box exiting |
 | signalfd | `SIGTERM` and `SIGINT` to stop, `SIGHUP` to reload |
 | control socket | CLI requests |
-| timerfd | configuration debounce (1500 ms trailing, capped at 3 s `DEBOUNCE_MAX_WAIT`), dedicated `withdraw_timer` retry (1500 ms, isolated from configuration edits), readiness backoff, the 1/2/4/8/30 s crash backoff, and the subscription refresh of §29.3 |
+| timerfd | configuration debounce (1500 ms trailing, capped at 3 s `DEBOUNCE_MAX_WAIT`), dedicated `withdraw_timer` retry (1500 ms, isolated from configuration edits), readiness backoff, the 1/2/4/8/30 s crash backoff, and SSID retry |
 | child stdout pipe | output of `sing-box check`, **non-blocking**, with a deadline |
-| eventfd | completion of a subscription fetch on its worker thread (§28.3); the reactor never blocks on the network |
 | generic netlink (`nl80211`, multicast group `mlme`) | Wi-Fi connect, roam and disconnect for the SSID dimension of §29. Each event is a trigger to re-read `NL80211_CMD_GET_INTERFACE` through the debounce, never a value acted on directly (§29.2). Opened only while `[ssid]` has entries |
 
 There is no data-plane fault source: the kernel removes a dead listener from
 its slot by itself (§7.4), and what the program counted is read when `status`
 asks.
 
-**No per-second polling, no busy loop, no BPF timer, no periodic counter sampling, no heartbeat.** §29.3 records the one deliberate exception and why a one-shot timer is not polling. Backoff resets once a child has been stable for 60 s, and recovery continues at a low rate for as long as the switch is on: there is **no "failed N times, locked out permanently"** state, because a user who fixes the cause deserves the next attempt to succeed. **Measured** on SM-S9180, 2026-10-02: over 60 s idle on cellular with capture armed, the daemon received no rtnetlink event and its CPU time did not advance.
+**No per-second polling, no busy loop, no BPF timer, no periodic counter sampling, no heartbeat.** Backoff resets once a child has been stable for 60 s, and recovery continues at a low rate for as long as the switch is on: there is **no "failed N times, locked out permanently"** state, because a user who fixes the cause deserves the next attempt to succeed. **Measured** on SM-S9180, 2026-10-02: over 60 s idle on cellular with capture armed, the daemon received no rtnetlink event and its CPU time did not advance.
 
 **Every external command — `sing-box check` is the only one — MUST run as a child process read through an epoll pipe with a deadline. Blocking on `wait()` or on an unbounded netlink `recv` inside the reactor is forbidden**: one hung dump would otherwise freeze every other event source, including the switch.
 
@@ -2757,7 +2808,7 @@ Android produces event storms on a network change, and incrementally processing 
 1. **Subscribe before reading.** The event socket is `NETLINK_ROUTE | SOCK_RAW | SOCK_NONBLOCK | SOCK_CLOEXEC`, joined to its groups before the first dump is taken, then drained to `EAGAIN`. Reversing that order loses every change occurring between the snapshot and the first delivered event.
 2. **An event is a trigger, never a value.** No message is parsed for what changed. Any message, `ENOBUFS`, or `NLMSG_OVERRUN` means the same thing: read the facts again and reconcile (§8.7). There is no increment to splice and therefore none to get wrong; an overflow costs nothing extra, because the full re-read is the only path.
 3. **The data plane is not debounced.** Each wakeup empties the socket in one call, without reading the messages, and reconciles once, so a burst collapses by itself into as many reconciliations as there were wakeups. Waiting for a storm to settle would be time a selected app spends with no route on a network that is already up (§8.7).
-4. **The 1500 ms trailing debounce is for configuration**: bursts of file events from an editor or an atomic replacement, and Wi-Fi events for the `[ssid]` dimension. Every new distinct event re-arms the deadline up to a 3 s `DEBOUNCE_MAX_WAIT` starvation ceiling so continuous `/data/system` or editor churn cannot defer convergence indefinitely; pending kernel teardown retries (`withdraw_pending`) use a separate `withdraw_timer` so config edits never delay withdrawal. Subscription retry after a network returns (§29.4) also waits for the debounce, because fetching is not urgent in the way capture is.
+4. **The 1500 ms trailing debounce is for configuration**: bursts of file events from an editor or an atomic replacement, and Wi-Fi events for the `[ssid]` dimension. Every new distinct event re-arms the deadline up to a 3 s `DEBOUNCE_MAX_WAIT` starvation ceiling so continuous `/data/system` or editor churn cannot defer convergence indefinitely; pending kernel teardown retries (`withdraw_pending`) use a separate `withdraw_timer` so config edits never delay withdrawal.
 5. **Writes echo.** The daemon's own writes come back as events, and are handled like any other: one more reconciliation that finds nothing to do. However many there were: **Measured** in a network namespace, 2026-10-02, the twenty thousand events of loading and dropping a 10 000-prefix list overflow the socket's queue and still cost one reconciliation. Emptying the queue in slices instead turns one burst into a reconciliation per slice.
 
 The 1500 ms figure and the practice of distrusting a batch after an overflow
@@ -2770,7 +2821,7 @@ device, and that is the anchor it has just created and holds.
 
 ## 10.5 Two independent transaction domains
 
-`flux.toml` (policy) and `config/template.json` with its generated output (engine) are two independent authority domains, and Flux **does not attempt a distributed transaction across them**. Changing one triggers only that flow. `reload` processes both in turn, promoting each independently and reporting both in `status`. One succeeding while the other keeps its old state is allowed; **half-applying a policy or half-starting a generation is not.**
+`flux.toml` (policy) and `config/sing-box.json` with its injected effective output (engine) are two independent authority domains, and Flux **does not attempt a distributed transaction across them**. Changing one triggers only that flow. `reload` processes both in turn, promoting each independently and reporting both in `status`. One succeeding while the other keeps its old state is allowed; **half-applying a policy or half-starting a generation is not.**
 
 **A policy update (D5) touches neither the anchor nor the generation.**
 The selected UIDs, `cidr.mode`, both families' prefix lists and the `[network]`
@@ -2857,12 +2908,11 @@ direct instead of held.
 | `fluxd daemon` | invoked by `service.sh`; supervises the reactor, restarting it after a crash (§13.2.2) |
 | `fluxd status` | prints the response of §24.1, human-readable or `--json` |
 | `fluxd check [--dump]` | read-only validation of both configurations, package resolution, the engine `check`, and — as root — that this kernel accepts the steering objects, which are created and dropped without being attached; `--dump` writes diagnostics to stderr and prints the effective JSON to stdout without leaving a file on disk; changes no state |
-| `fluxd ui-url` | reads `config/template.json`'s `experimental.clash_api` and prints only the RFC 3986 percent-encoded controller UI URL to stdout (or exits non-zero when absent/invalid); talks to no daemon |
-| `fluxd open-ui` | resolves the same controller UI URL from `config/template.json` and launches Android's intent viewer via `/system/bin/am start --user current -a android.intent.action.VIEW -d <url>` while capturing and suppressing child output (checking for `Error:` without echoing the URL); talks to no daemon |
+| `fluxd ui-url` | reads `config/sing-box.json`'s `experimental.clash_api` and prints only the RFC 3986 percent-encoded controller UI URL to stdout (or exits non-zero when absent/invalid); talks to no daemon |
+| `fluxd open-ui` | resolves the same controller UI URL from `config/sing-box.json` and launches Android's intent viewer via `/system/bin/am start --user current -a android.intent.action.VIEW -d <url>` while capturing and suppressing child output (checking for `Error:` without echoing the URL); talks to no daemon |
 | `fluxd enable` | deletes the `disable` file and requests activation. **A front end to the switch file** (C9), never a second source of truth |
 | `fluxd disable` | creates the `disable` file, takes Flux out of the kernel, stops the engine; the daemon keeps waiting for commands. With no daemon to ask, it removes what a killed one left in force (§8.8) |
 | `fluxd reload` | triggers the policy and engine candidate flows. While disabled there is nothing to reload, and it answers with the `check` report |
-| `fluxd subscribe` | one refresh of the configured remote sources, and one rotation if the result differs (§28.7) |
 | `fluxd stop` | for service and uninstall paths: take Flux out of the kernel, stop the child, exit cleanly with 0. With no daemon to ask, it removes what a killed one left in force, and succeeds only if nothing is left (§8.8) |
 
 `bugreport`, `version` and `install` talk to no daemon and are specified with the rest of the user-visible surface (§27.3.1).
@@ -2878,15 +2928,15 @@ direct instead of held.
 | Path | What it is authoritative for | On failure |
 |---|---|---|
 | `/data/adb/modules/flux-rs/disable` | The only persistent switch (C9, §27.1.1). **Present** means disabled; **absent** means enabled; **any other metadata failure** is Unreadable. Contents are never read. It lives in the **module** directory, owned by the manager, and is watched via the module directory so a toggle takes effect during the current boot | Unreadable MUST NOT be treated as enabled. Capture does not start. `status` reports that the switch could not be observed |
-| `config/flux.toml` and its referenced list files | single English Flux configuration: app selection, destination policy, `[network]`, `[ssid]`, `[nodes]` (`subscriptions`, `list`, `refresh_interval`, `user_agent`, plus optional `[nodes.refine]` and `[nodes.groups]`), and `[log]` (`level`, §11.2, §11.2.4) | invalid at cold start means there is no policy to put in force: Direct, with the reason (§2.2.1); invalid on reload keeps the current policy |
-| `config/template.json` | the user-owned engine template (§28.1) | invalid or unfilled at cold start (before first arm) stays Direct under C17 (§23.1); invalid on reload (after arm) keeps the current generation |
+| `config/flux.toml` and its referenced list files | single English Flux configuration (5 flat tables only): `[apps]`, `[cidr]`, `[ssid]`, `[network]`, and `[log]` (`level`, §11.2, §11.2.4); no `[nodes]` | invalid at cold start means there is no policy to put in force: Direct, with the reason (§2.2.1); invalid on reload keeps the current policy |
+| `config/sing-box.json` | the user-owned complete `sing-box` JSONC without `inbounds` (not seeded on fresh install, §28.1) | absent at cold start (`!armed`) is a clean unconfigured `Inactive` / Direct state (`last_error: null`); invalid at cold start stays Direct with error (§23.1); deleted or invalid while armed is fail-closed (keeps the current generation, reports error) |
 | sealed anonymous `memfd` (`-c /proc/self/fd/3`) | in-memory effective configuration passed to `sing-box check` and `sing-box run` during check, start, and rollback (§9.4) | Never written to disk. On cold start, any legacy `run/sing-box.<u64>.json` file left by an earlier build is swept |
-| `cache/sing-box.db`, `cache/sources/<source-id>.raw` | persistent machine-managed engine cache and accepted remote subscription responses | Not user-edited; supports offline candidate rebuilds |
+| `cache/sing-box.db` (and `sing-box` rule-set caches under `cache/`) | persistent machine-managed engine cache (no `cache/sources/`) | Not user-edited |
 | `run/daemon.lock`, `run/supervisor.lock`, `run/control.sock` | single-instance enforcement and IPC | — |
 
-**No last-known-good persistent configuration is kept**, `enabled` is not duplicated into the TOML, and runtime state is never inferred from `module.prop` — that file is an output of the daemon, not an input to it (§27.1.3). The consequence is the one case §2.2.1 names: a `flux.toml` left invalid across a restart of the daemon has no earlier policy to fall back on, and nothing is in force until it is repaired. **Neither the daemon nor installation rewrites an existing user-owned file**: installation seeds defaults only when `flux.toml` or `template.json` is absent (§13.2.3).
+**No last-known-good persistent configuration is kept**, `enabled` is not duplicated into the TOML, and runtime state is never inferred from `module.prop` — that file is an output of the daemon, not an input to it (§27.1.3). The consequence is the one case §2.2.1 names: a `flux.toml` left invalid across a restart of the daemon has no earlier policy to fall back on, and nothing is in force until it is repaired. **Neither the daemon nor installation rewrites an existing user-owned file**: installation seeds only a missing `flux.toml` and never seeds `sing-box.json` (§13.2.3).
 
-Persistent caches live under `cache/` (`cache/sing-box.db` and `cache/sources/<source-id>.raw`); logs (`run/fluxd.log`, `run/service.log`), diagnostic bundles, locks, and `control.sock` live under `run/`. Neither directory is cleared on boot or upgrade, and `backups/` is not pre-created. A live daemon's lock or socket MUST NOT be unlinked as cache cleanup. The engine retains the data root as its working directory so existing explicit relative template paths keep their meaning; its default cache path is completed to `cache/sing-box.db` as specified in §9.6.
+Persistent engine caches live under `cache/` (`cache/sing-box.db` and `sing-box` rule-set caches; no `cache/sources/`); logs (`run/fluxd.log`, `run/service.log`), diagnostic bundles, locks, and `control.sock` live under `run/`. Neither directory is cleared on boot or upgrade, and `backups/` is not pre-created. A live daemon's lock or socket MUST NOT be unlinked as cache cleanup. The engine retains the data root as its working directory so existing explicit relative paths in `sing-box.json` keep their meaning; its default cache path is completed to `cache/sing-box.db` as specified in §9.6.
 
 After a cold start confirms it has no surviving child of its own, the daemon enumerates and deletes only the regular, root-owned files in `run/` matching exactly the `sing-box.<u64>.json` form — sweeping leftovers from pre-`memfd` upgrades. Anything else in that directory is left alone, because a pattern loose enough to catch a stranger's file is loose enough to delete one.
 
@@ -2895,12 +2945,10 @@ Permissions: the state root and its subdirectories are `root:root 0700`; user co
 ## 11.2 The `flux.toml` schema
 
 Traffic-selection dimensions share **one idiom**: a mode and a list. Each
-defaults to `blacklist` with an empty list. Every legal key — `[apps]`, `[cidr]`,
-`[ssid]`, `[network]`, `[nodes]` (`subscriptions`, `list`, `refresh_interval`,
-`user_agent`, plus optional `[nodes.refine]` and `[nodes.groups]`), and `[log]`
-(`level`) — lives in `config/flux.toml` (§11.2.4) and is shown explicitly in the
-shipped English template with zero hidden schema. Its `[apps]` list starts empty
-with Android's two captive-portal login packages commented out in place, and its
+defaults to `blacklist` with an empty list. Every legal key — five flat tables only: `[apps]`, `[cidr]`, `[ssid]`,
+`[network]`, and `[log]` (`level`) — lives in `config/flux.toml` (§11.2.4) and is
+shown explicitly in the shipped English default with zero hidden schema. There
+is **no `[nodes]` table**. Its `[apps]` list starts empty with Android's two captive-portal login packages commented out in place, and its
 `[cidr]` list holds the four private prefixes (§11.2.3).
 
 ```toml
@@ -2921,7 +2969,7 @@ mode = "blacklist"
 list = ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "fc00::/7", "@chnroute.txt"]
 ```
 
-An `[interfaces]` or `[capture]` table MUST fail to parse (§2.2.3(5)).
+An `[interfaces]`, `[capture]`, or `[nodes]` table MUST fail to parse (§2.2.3(5)).
 
 `[network]` is not a mode/list dimension. It is two role booleans
 (`wifi`, `cellular`) whose absence is `true` / `true`.
@@ -2931,14 +2979,9 @@ MUST NOT be representable here. `wifi` and `cellular` speak about the class of
 each family's default network (§8.6).
 
 §29.1 adds `[ssid]` as a third traffic-selection dimension in the same shape.
-
-Node inputs live under `[nodes]` (§28.2.2) via two explicit arrays —
-`subscriptions` (HTTP(S) subscription URLs only, direct-fetched, no `@file`) and
-`list` (manual proxy sharing URIs including `http(s)://`, plus `@file` references,
-with no `{ node = ... }` wrapper tables) — alongside `refresh_interval` and
-`user_agent`. There is no `[subscription]`, `[nodes] sources`, or `[nodes.fetch]`
-table. Optional `[nodes.refine]`, `[nodes.groups]`, and `[log]` sit inside the
-same `flux.toml` (§11.2.4).
+There is no `[nodes]`, `[nodes.refine]`, `[nodes.groups]`, `[nodes.fetch]`, or
+`[subscription]` table; proxy outbounds belong exclusively in
+`config/sing-box.json`.
 
 A missing main file is a configuration error, not an empty configuration:
 changing the default app mode MUST NOT make deleting a file silently widen
@@ -3025,25 +3068,20 @@ An installation made before this revision has a `flux.toml` without the four ent
 
 ### 11.2.4 Optional advanced policy
 
-`[nodes]` parameters, optional `[nodes.refine]` and `[nodes.groups]`, and `[log]`
-live directly inside `config/flux.toml` so users edit only two configuration
-files (`flux.toml` and `template.json`). Omitted tables and keys use built-in
-defaults. There is no include chain, generic overlay, profile switch or
-precedence order; `FluxConfig::parse_with_list_files` parses the single file
-into one immutable candidate. Existing configuration-directory inotify events
-cover `flux.toml` and referenced `@file` lists.
+> **Partially retired (pre-1.0):** `[nodes]`, `[nodes.refine]`, and
+> `[nodes.groups]` are retired; Flux no longer fetches, parses, or refines
+> subscriptions or fills empty groups (§28). Only `[log]` remains below.
+
+`[log]` lives directly inside `config/flux.toml` so users edit only two
+configuration files (`flux.toml` and `sing-box.json`). Omitted tables and keys
+use built-in defaults. There is no include chain, generic overlay, profile
+switch or precedence order; `FluxConfig::parse_with_list_files` parses the
+single file into one immutable candidate. Existing configuration-directory
+inotify events cover `flux.toml` and referenced `@file` lists.
 
 | Table | Keys and defaults | Effect |
 |---|---|---|
-| `nodes` | `subscriptions = []`, `list = []`, `refresh_interval = 86400`, `user_agent = ""` | `subscriptions` holds HTTP(S) URLs fetched directly (fixed 10 s timeout, 2 retries); `list` holds manual proxy URIs and `@file` references; `refresh_interval = 0` disables scheduled refresh; empty `user_agent` selects the versioned Flux/sing-box user agent (control bytes rejected) |
-| `nodes.refine` | `exclude_pattern`, ordered `rename`, `strip_emoji`, `max_tag_length` | Existing provider-cleanup defaults and order (§28.4); exact default expressions have one home in `flux-core` |
-| `nodes.groups` | selector tag → matching expression; absent entries use the built-in regional expressions | Replace the expression for that tag or add a custom tag. Case-insensitive matching follows refinement for provider nodes and observes the unchanged name of manual nodes. It only fills an existing empty template selector/urltest; it never creates or edits menus |
 | `log` | `level = "info"` (`off \| error \| warn \| info \| debug`) | Controls `run/fluxd.log` verbosity; rotation is fixed at 4 MiB with 1 retained rotated file, and `level = "off"` creates and writes no `run/fluxd.log` (including forwarded engine output) |
-
-`PROXY`, `GLOBAL` and `AUTO` continue to mean every available node (§28.2), so
-they are not expression-driven groups. Invalid expressions are rejected during
-configuration parsing even when no remote response is available. Expressions
-are compiled once per candidate rather than once per node.
 
 Log rotation happens on writes, not on a timer or only on startup. The logger
 defers creating `run/fluxd.log` until the first accepted record and closes any
@@ -3052,10 +3090,10 @@ once, and the next write rotates it. Existing bounded diagnostic records remain
 bounded. Logger failure is reported through stderr and never changes packet
 admission. New settings take effect with the accepted configuration candidate.
 
-These are user trade-offs, not mechanism parameters (`../engineering.md`, section 1). Listener
+This is a user trade-off, not a mechanism parameter (`../engineering.md`, section 1). Listener
 addresses/ports, capacities, the rule priority and table, self-capture
 exclusions, activation ordering and failure guarantees remain internal. DNS, route, TLS, outbound and
-engine-log settings use native `template.json` fields without Flux aliases.
+engine-log settings use native `sing-box.json` fields without Flux aliases.
 
 ## 11.3 Resolving packages without binder
 
@@ -3204,28 +3242,30 @@ The diagnostic archive is the one place that runs `ip` and `bpftool`, to record 
 ## 13.1 One minimal ZIP
 
 ```text
-module.prop
-skip_mount                  # empty file; no system overlay
-customize.sh
-service.sh
-uninstall.sh
-webroot/index.html          # the redirect shell of §28.8, not a WebUI
-bin/fluxd
-bin/sing-box
-etc/default-flux.toml
-etc/default-template.json
-build-info.toml             # generated evidence of this build's inputs
-LICENSE
-THIRD_PARTY_NOTICES.md
-licenses/{sing-box-LICENSE, DEPENDENCIES.md}
+module.prop                     # 0644
+skip_mount                      # 0644; empty file, no system overlay
+customize.sh                    # 0755
+service.sh                      # 0755
+uninstall.sh                    # 0755
+webroot/index.html              # 0644; on-origin status card & launcher (§28.8)
+bin/fluxd                       # 0755
+bin/sing-box                    # 0755; zero-patch trimmed 16 KiB build (§9.7)
+etc/default-flux.toml           # 0644; transient install default only (NOT left in $MODPATH/etc/)
+etc/sing-box.example.json       # 0644; extracted into $MODPATH/etc/
+etc/update-subscription.sh      # 0644; extracted into $MODPATH/etc/ (optional user-run sample)
+build-info.toml                 # 0644; generated evidence of this build's inputs
+LICENSE                         # 0644
+THIRD_PARTY_NOTICES.md          # 0644
+licenses/sing-box-LICENSE       # 0644
+licenses/DEPENDENCIES.md        # 0644
 ```
 
 **The list is an allowlist, and packaging is built from it rather than by
 excluding paths from the working tree.** An exclusion list fails open: a file
 added to the tree ships unless someone remembers to exclude it. `xtask` holds
-the fifteen names as a constant, and the archive is exactly that list: an
-entry that is not on it fails the build. §13.4 makes two consecutive runs
-byte-identical so the property is checkable rather than asserted.
+the sixteen names in this exact order as a constant, and the archive is exactly
+that list: an entry that is not on it fails the build. §13.4 makes two
+consecutive runs byte-identical so the property is checkable rather than asserted.
 
 **There is no `action.sh`** (§27.1.3). The switch is the manager's own module
 toggle, so a second button would be a second way to express one state — and it
@@ -3250,8 +3290,11 @@ sing-box licence and the Rust dependency licences.
 
 The archive inventory and the installed payload have different purposes.
 `customize.sh` checks `arm64` before unpacking `bin/sing-box`, extracts binaries,
-lifecycle scripts, module metadata, the redirect page, `build-info.toml`, and
-the license files into `/data/adb/modules/flux-rs`, and installs one thin `0755`
+lifecycle scripts, module metadata, the status/launcher page,
+`etc/sing-box.example.json`, `etc/update-subscription.sh`, `build-info.toml`,
+and the license files into `/data/adb/modules/flux-rs` (extracting
+`etc/default-flux.toml` only into a transient defaults path for `fluxd install`,
+never leaving it in `$MODPATH/etc/`), and installs one thin `0755`
 launcher at `/data/adb/service.d/flux-rs.sh` delegating to
 `/data/adb/modules/flux-rs/service.sh` so `fluxd` starts passively in `Disabled`
 even on boots where `disable` is present (allowing subsequent toggles to arm
@@ -3419,9 +3462,9 @@ In `ps`, both processes read `fluxd daemon`; the parent is the supervisor.
    every rule and route carrying Flux's tag (`RTPROT_FLUX = 202`, §8.8). A sweep
    error is reported without failing installation; reboot clears the kernel
    either way.
-3. Seed `config/flux.toml` and `config/template.json` from `etc/` **only when
-   absent**, never overwriting or reformatting an existing user file, and
-   validate any existing `config/flux.toml` directly through `FluxConfig` without
+3. Seed `config/flux.toml` from `etc/default-flux.toml` **only when absent** —
+   **never seeding `config/sing-box.json`**, never overwriting or reformatting
+   an existing user file — and validate any existing `config/flux.toml` directly through `FluxConfig` without
    a pre-1.0 TOML migration layer, `advanced.toml` folding, `run/migrations/`,
    or `flux_rs` module takeover. Upgrades preserve the manager's `disable`
    switch, `cache/`, and `run/`.
@@ -3460,8 +3503,8 @@ receives a new version. **No second version file is maintained** (`../engineerin
 `cargo xtask package` is the only packaging entry point, locally and in CI:
 
 1. Start from an empty staging directory.
-2. Resolve dependencies without repository version pins. Rust follows `stable`; Cargo dependency requirements are open and its local `Cargo.lock` is generated, not committed. `cargo update` refreshes an existing development resolution. Use the configured NDK targeting `aarch64-linux-android` API 31. No host C compiler is a packaging input: Flux compiles no C (§12.1). Keep the resolved dependencies and tools unchanged within a reproducibility run. `fluxd` carries `-Wl,-z,max-page-size=16384 -Wl,-z,common-page-size=16384`, and every `PT_LOAD` is then statically checked for `p_align >= 0x4000`. It is dynamically linked against Bionic so `getaddrinfo` reaches netd. The ZIP ships one `fluxd` file and does not bundle a libc. Remap the workspace path to `/flux-rs`; embed no wall-clock value.
-3. Obtain the official engine resolved in §9.7, verify its archive and measure its ELF load alignment. Check the generated default template with the host binary from that same resolved release. Generate `build-info.toml` from these actual inputs; derive the dependency inventory from the local Cargo resolution.
+2. Resolve dependencies without repository version pins. Rust follows `stable`; Cargo dependency requirements are open and its local `Cargo.lock` is generated, not committed. `cargo update` refreshes an existing development resolution. Use the configured NDK targeting `aarch64-linux-android` API 31 and Go (`tools/ci/setup-go.sh`, `GOTOOLCHAIN=local`). `fluxd` compiles no C (§12.1); Android `sing-box` compiles with `CGO_ENABLED=1` via `aarch64-linux-android31-clang` (§9.7). Keep the resolved dependencies and tools unchanged within a reproducibility run. `fluxd` carries `-Wl,-z,max-page-size=16384 -Wl,-z,common-page-size=16384`, and every `PT_LOAD` is statically checked for `p_align >= 0x4000`. It is dynamically linked against Bionic so `getaddrinfo` reaches netd. The ZIP ships one `fluxd` file and does not bundle a libc. Remap the workspace path to `/flux-rs`; embed no wall-clock value.
+3. Acquire the official `sing-box` commit tarball resolved in §9.7, verify its digest when pinned, and compile both the host binary (`CGO_ENABLED=0`) and Android `bin/sing-box` (`CGO_ENABLED=1`, strict 16 KiB `PT_LOAD` check via `flux_core::elf::supports_page_size(&bytes, 0x4000)`) from clean `GOCACHE` directories with zero Go patches. Verify `sing-box version` matches the exact version and selected tag set, and check `module/sing-box.example.json` (with injected inbounds) for zero deprecation warnings. Generate `build-info.toml` from these actual inputs; derive the dependency inventory from the local Cargo resolution.
 4. Generate `module.prop`.
 5. Copy files by the allowlist, normalising line endings to LF and fixing modes.
 6. Build the deterministic ZIP (`flux-rs-v<version>-arm64.zip`, or revision-suffixed for development builds) with a fixed entry order, `SOURCE_DATE_EPOCH`, no extra attributes, and deterministic pure-Rust DEFLATE (`miniz_oxide` level 6, falling back to STORE whenever DEFLATE is not strictly smaller).
@@ -3488,14 +3531,15 @@ No SBOM, signature, per-file hash or layered manifest is produced unless a real 
 
 Everyday development tracks current stables: Cargo requirements stay open,
 `Cargo.lock` is generated locally and is not committed at the repository root,
-CI follows the current stable NDK channel, and `cargo xtask package` /
-`verify-package` / `template-check` resolve the current official engine
+CI follows the current stable NDK channel and Go (`tools/ci/setup-go.sh`), and `cargo xtask package` /
+`verify-package` / `engine-check` resolve the current official engine
 release. That is a development service.
 
 A rebuild of one issued candidate is a different service. `cargo xtask freeze`
 writes `dist/freeze/`: the source commit, a `Cargo.lock` copy, `rustc -vV`,
-the NDK revision and its clang identity, the official engine asset URLs and
-SHA-256 digests, the GitHub Actions commit SHAs, and the build commands. Workflows MUST pin `uses:` to a
+`go-version` (and `[toolchain].go_version`), the NDK revision and its clang
+identity, the official engine commit tarball `source_sha256` and `source_size`,
+the GitHub Actions commit SHAs, and the build commands. Workflows MUST pin `uses:` to a
 40-character commit SHA; `@main` and `@master` are defects. `cargo xtask
 release` consumes that list and MUST NOT contact `/releases/latest`. The
 release workflow calls the same verify workflow as CI (`workflow_call`) and
@@ -3548,9 +3592,9 @@ packet the engine reads is the one the app's stack built.
 
 ## 14.2 Userspace budget
 
-- The reactor is single-threaded, with at most one blocking subscription worker and a steady-state target RSS of 8 MiB. **This is a target, not a measurement**, and must not be reported as one.
-- Without a configured subscription refresh there is no periodic idle action: an epoll wait, plus the supervisor process blocked in `sigwaitinfo` (§13.2.2). A configured refresh uses the one-shot deadline of §29.3. **Measured** on SM-S9180, 2026-10-02: over 300 s idle with capture armed for eighteen selected UIDs, the reactor was not scheduled once — no voluntary and no involuntary context switch, and no CPU tick — and no rtnetlink event arrived (§10.4). What it takes to keep that true is §11.3 rule 5.
-- Network, package, configuration and child events, control requests, and explicitly configured subscription deadlines/completions wake the control plane (§10.4). A network event costs a handful of small netlink dumps and two route queries (§8.6, §8.9.8), and a reconciliation that usually writes nothing.
+- **The reactor is single-threaded** (no background subscription worker thread), with a steady-state target RSS of 8 MiB. **This is a target, not a measurement**, and must not be reported as one.
+- There is no periodic idle action: an epoll wait, plus the supervisor process blocked in `sigwaitinfo` (§13.2.2). **Measured** on SM-S9180, 2026-10-02: over 300 s idle with capture armed for eighteen selected UIDs, the reactor was not scheduled once — no voluntary and no involuntary context switch, and no CPU tick — and no rtnetlink event arrived (§10.4). What it takes to keep that true is §11.3 rule 5.
+- Network, package, configuration and child events, control requests, and bounded one-shot deadlines wake the control plane (§10.4). A network event costs a handful of small netlink dumps and two route queries (§8.6, §8.9.8), and a reconciliation that usually writes nothing.
 - Production carries no per-packet logging or telemetry. The counters are read only when `status` asks.
 - sing-box's memory and CPU are dominated by the user's own configuration and MUST be reported separately. **`fluxd`'s small RSS MUST NOT be used to present the engine's cost as smaller than it is.**
 
@@ -3571,19 +3615,19 @@ The evidence is static path counts, algorithmic complexity, allocation lifetimes
   - `FLUX_PLANE_TEST=device` runs it in a device's own namespace on its real uplink, for a UID no package holds.
 
   **Passing on a newer kernel does not mean passing on 5.15.** The namespace run is an early filter on whatever kernel the host has; the verdict on the baseline is the device run. Both load the real program through the real verifier.
-- **The daemon with the official engine on a device**: `crates/fluxd/tests/daemon_device.rs` — a policy naming one installed app, the unmodified sing-box, a flow followed through a reload, the engine killed and recovered. While there is no engine it requires every probe to be counted as a miss — a datagram that is counted was delivered here and did not leave — and a connection attempted in the gap to be carried by the next generation.
+- **The daemon with the official engine on a device**: `crates/fluxd/tests/daemon_device.rs` — a policy naming one installed app, the zero-patch trimmed official `sing-box`, a flow followed through a reload, the engine killed and recovered. While there is no engine it requires every probe to be counted as a miss — a datagram that is counted was delivered here and did not leave — and a connection attempted in the gap to be carried by the next generation.
 - `tools/phase0/device-suites.sh` runs both device suites and restores the installed daemon on every exit path.
-- CI and release share `.github/workflows/verify.yml` through `workflow_call`. A release is not a shorter subset of CI: it needs the Windows host-safe job, the Linux workspace job with the namespace run of the data-plane suite, `cargo-deny`, and shellcheck / `module_lifecycle_test.sh` before it packages. Development CI may follow current stables; a tagged release passes the freeze list's NDK revision into that same workflow (§13.5).
-- Shell: CI runs `shellcheck --shell=sh --severity=warning` over `module/*.sh`. **The target runtime is BusyBox `ash` and shellcheck is not `ash`**, so it checks portability rather than what the target interpreter accepts. Scripts under `tools/**` are outside that scope and are executed by hand on a development host or a device.
-- ELF checks: every `PT_LOAD` segment of `fluxd` satisfies `p_align >= 0x4000` and `(p_offset % 0x4000) == (p_vaddr % 0x4000)` via `flux_core::elf`; the official engine's measured alignment and congruence support the product's page size and its asset digest matches the selected upstream release.
-- Clean staging from the 15-item allowlist, version consistency, and two packaging runs hashing identically.
+- CI and release share `.github/workflows/verify.yml` through `workflow_call`. A release is not a shorter subset of CI: it needs the Windows host-safe job, the Linux workspace job (with `cargo xtask engine-check` and the namespace run of the data-plane suite), `cargo-deny`, and shellcheck / `module_lifecycle_test.sh` before it packages. Development CI may follow current stables; a tagged release passes the freeze list's NDK revision and `go_version` into that same workflow (§13.5).
+- Shell: CI runs `shellcheck --shell=sh --severity=warning` over `module/*.sh` and `tools/ci/*.sh`. **The target runtime is BusyBox `ash` and shellcheck is not `ash`**, so it checks portability rather than what the target interpreter accepts.
+- ELF checks: every `PT_LOAD` segment of `fluxd` and Android `bin/sing-box` satisfies `p_align >= 0x4000` and `(p_offset % 0x4000) == (p_vaddr % 0x4000)` via `flux_core::elf`; the engine's source commit tarball digest matches the freeze pin on release, and the host build's `sing-box version` matches the exact version and selected tag set (§9.7).
+- Clean staging from the 16-item allowlist, version consistency, and two packaging runs (both `fluxd` and `sing-box` from clean `GOCACHE`s) hashing identically.
 
 ## 15.2 Logic tests that MUST exist, all in `flux-core`
 
 1. Canonical `packageName` (all active users) / `userId:packageName` parsing, multi-user blacklist range subtraction, 2A missing-package asymmetry, `appId` 0 rejection, shared-UID warnings, and `MAX_UID_RANGES` / `MAX_CIDRS` ceilings.
 2. IPv4 and IPv6 CIDR canonicalisation and the reserved set.
-3. The template MUST NOT declare an inbound; the generated config injects exactly two tproxy inbounds, contains **none** of the removed or forbidden keys (§9.1), prunes empty regional groups from parent selectors or binds still-referenced empty groups to `flux-empty-group` (`block`, never `DIRECT`, §28.2).
-4. The shipped `etc/default-template.json` has the shape §27.2.3 requires — no inbound, no `clash_api` once parsed (the original's block ships commented out), official upstream SagerNet `.srs` rule-set URLs, a fakeip range clear of the reserved set — and **carries the `sniff` and `hijack-dns` route rules**; a missing `:53` handler produces a warning rather than an error. **The real `sing-box check` against that file (both full 5-region and single-region pruned fills) is `cargo xtask template-check`, not this test**: a flux-core test cannot run the engine binary, and conflating the two overstates what the host suite proves.
+3. `config/sing-box.json` MUST NOT declare an inbound, use a reserved tag (`flux-in-v4`, `flux-in-v6`), or omit/leave `outbounds` empty; `build_effective` injects exactly two tproxy inbounds and contains **none** of the removed or forbidden keys (§9.1, §9.6).
+4. The shipped `module/sing-box.example.json` has the shape §27.2.3 requires — no inbound, no `clash_api` once parsed (commented out), non-empty `outbounds`, no empty `selector`/`urltest` groups, all member refs declared, official upstream SagerNet `.srs` rule-set URLs, a fakeip range clear of the reserved and private sets — and **carries the `sniff` and `hijack-dns` route rules**; a missing `:53` handler produces a warning rather than an error. **The real `sing-box check` against that file (failing on any `deprecated` message in stdout/stderr, plus a synthetic WireGuard `system: false` endpoint check) is `cargo xtask engine-check`, not this test**: a flux-core test cannot run the engine binary, and conflating the two overstates what the host suite proves.
 5. **The admission plan**: contiguous UIDs share a rule; reserved destinations are `throw` in both modes and private ones only where listed; everything sent to the proxy has a floor under it, and nothing sent direct has one; a family with no uplink has a floor and no capture route, one with its class turned off has neither; a plan without the anchor differs from the one with it by the `local` routes alone, which is exactly what the kernel removes when the anchor goes; a name lookup enters the engine whatever the user's list says.
 6. **The transition order**: over random pairs of epochs, no single write gives any flow — traffic or name lookup — an outcome that is neither its old nor its new one, and a flow both epochs send to the proxy is never direct in between (§10.5). The test MUST have been seen to fail on the order it guards against.
 7. Control protocol request and response round-trip, and `ArmGate` / §26 state transitions (including `(Paused, EngineExited)`).
@@ -3619,9 +3663,12 @@ to meet it rather than to argue it is minor.
    observed by the real engine**, not through a table agreeing with itself.
 2. The repository contains only the structure §5 permits, with no old code or
    artefacts.
-3. The official sing-box asset is verified against the selected upstream
-   release; `build-info.toml` describes the actual binary, source revision and
-   tools, and measured ELF alignment supports the product's page size.
+3. The official `sing-box` commit tarball is verified and compiled with zero Go
+   source patches per §9.7; `build-info.toml` describes the actual binary,
+   source revision, tags, linker flags, Go version, and tools; host
+   `sing-box version` matches the exact version and selected tag set; and
+   Android `bin/sing-box` passes strict 16 KiB (`0x4000`) `PT_LOAD` alignment
+   and congruence.
 4. The runtime checks `bin/sing-box` `PT_LOAD` alignment and offset/vaddr
    congruence dynamically against `sysconf(_SC_PAGESIZE)` via `flux_core::elf`;
    `fluxd`'s own `PT_LOAD` segments are 16 KiB aligned and congruent; on an
@@ -3693,7 +3740,7 @@ to meet it rather than to argue it is minor.
 | Clock not synchronised | affects log timestamps only | **No decision uses wall-clock time.** The generation is a monotonic counter, not a timestamp |
 | Repeated restarts, a crash loop — of the engine under the reactor, or of the reactor under its supervisor (§13.2.2) | backoff of 1/2/4/8/30 s, reset after the child is stable for 60 s; one schedule for both | **There is no "failed N times, locked out permanently".** Recovery continues at a low rate for as long as the switch is on, and `status` exposes `backoff_seconds` so a human can tell the difference between waiting and stuck |
 
-**The correct posture at cold start is the Capability/Bootstrap Gate (C17):** verify netns, engine ELF page compatibility, valid `flux.toml`/`packages.list`, a valid non-empty engine candidate, and isolated kernel/SELinux capability before arming anything — failing loud Direct on any missing prerequisite so an incompatible or unconfigured phone is never locked out. Once all prerequisites pass (including immediately on reboot with cached/manual nodes), arm the policy **before** starting `sing-box` and keep C15 strictly in force across runtime failures, converging level-triggered on every rtnetlink, inotify or timerfd event.
+**The correct posture at cold start is the Capability/Bootstrap Gate (C17):** verify netns, engine ELF page compatibility, valid `flux.toml`/`packages.list`, a present and valid `config/sing-box.json`, and isolated kernel/SELinux capability before arming anything — staying Direct on any missing prerequisite (`last_error: null` when `sing-box.json` is simply absent; fail-loud otherwise) so an incompatible or unconfigured phone is never locked out. Once all prerequisites pass (including immediately on reboot with `config/sing-box.json` present), arm the policy **before** starting `sing-box` and keep C15 strictly in force across runtime failures, converging level-triggered on every rtnetlink, inotify or timerfd event.
 
 ---
 
@@ -3716,7 +3763,7 @@ from real I/O state.
 | `reload`, or `SIGHUP` | nothing to reload; a control request is answered with the `check` report | converge | converge: the policy domain commits a PolicyEpoch (§10.5), **leaving the anchor untouched**; the engine domain runs the candidate switch of §9.4 |
 | `stop`, `SIGTERM`, `SIGINT` | exit cleanly with 0 | **withdraw the policy first**, stop the engine, exit 0 | the same |
 | `status`, `check` | read-only | read-only | read-only |
-| inotify: `flux.toml`, `template.json`, a `@file` list or `packages.list` changed — once the burst has settled | re-read at the next enable | converge | converge, as for `reload`; only the domain whose input changed has anything to do |
+| inotify: `flux.toml`, `sing-box.json`, a `@file` list or `packages.list` changed — once the burst has settled | re-read at the next enable | converge | converge, as for `reload`; only the domain whose input changed has anything to do |
 | nl80211: connect, roam or disconnect | ignore | re-read the SSID set (§29.2); if it now pauses, **withdraw the policy**; if it no longer pauses, converge | re-read the SSID set; if it now pauses, **withdraw the policy first**, stop the engine, go Inactive (§29.5); otherwise no action |
 | pidfd: engine exited | should not occur | record, restart with backoff (if `Paused`, stay `Paused` with no restart) | go Inactive, restart with backoff, new generation. **Nothing is withdrawn**: what the policy sends to the proxy is held until then (§2.2) |
 | timerfd: backoff expired | — | converge | converge |
@@ -3768,309 +3815,100 @@ about the network, so "what changed" is not a question anybody has to answer.
 
 # Part 28: Subscription and configuration generation
 
-> **New numbering in 0.9.5**, folding R092-01, R092-05 and R092-08. C11
-> (subscription) moved from deferred into scope with the owner's confirmation on
-> 2026-08-30. C8 (a Flux-built WebUI) and C10 (an out-of-the-box control plane)
-> **remain deferred** — see `../decisions.md`.
+> **Partially retired (pre-1.0).** Built-in subscription fetching, URI parsing,
+> node refinement, and template empty-group filling (formerly C11, added on
+> 2026-08-30) were **retired pre-1.0** in favour of a user-owned, complete
+> `config/sing-box.json` (without `inbounds`) plus an optional standalone,
+> user-run reference script `/data/adb/modules/flux-rs/etc/update-subscription.sh`
+> (see `../decisions.md`). Section headings below are preserved in place for
+> citation stability; only §28.1 and §28.8 remain active. C8 (a Flux-built WebUI)
+> and C10 (an out-of-the-box control plane) remain excluded.
 
 ## 28.1 Who owns which file
 
-The engine config is **generated**, not owned. The user edits a template; Flux
-produces the effective JSON sing-box actually runs in memory, passes it through
-a sealed anonymous `memfd` (`-c /proc/self/fd/3`), and rebuilds it whenever an
-input changes.
+The user owns `config/sing-box.json` directly (complete `sing-box` JSONC without
+`inbounds`). Flux validates it in memory, injects `flux-in-v4` / `flux-in-v6`
+and the implicit default cache path (`cache/sing-box.db` when
+`cache_file.enabled` is true and `path` is absent/empty), and passes the
+effective JSON to `sing-box check` and `sing-box run` through a sealed anonymous
+`memfd` (`-c /proc/self/fd/3`) whenever an input changes.
 
 | Path | Owner | Notes |
 |---|---|---|
-| `config/flux.toml` | user | single English Flux configuration: traffic-selection dimensions, `[network]`, `[nodes]`, optional `[nodes.refine]`/`[nodes.groups]`, `[log]` |
-| `config/template.json` | user | sing-box config template: DNS, route rules, selector skeleton |
-| `config/*.txt` | user | list files referenced by `@` (§11.2) |
-| `cache/sources/<source-id>.raw` | machine | one accepted raw response per remote source; no separate URL marker |
+| `config/flux.toml` | user | single English Flux configuration (5 flat tables only: `[apps]`, `[cidr]`, `[ssid]`, `[network]`, `[log]`; no `[nodes]`) |
+| `config/sing-box.json` | user | complete `sing-box` JSONC without `inbounds`, non-empty `outbounds`; **not seeded on fresh install** |
+| `config/*.txt` | user | list files referenced by `@` in `[apps]`, `[cidr]`, `[ssid]` (§11.2) |
+| `cache/sing-box.db` | machine | persistent engine cache (plus any `sing-box` rule-set caches under `cache/`; no `cache/sources/`) |
 | sealed anonymous `memfd` (`-c /proc/self/fd/3`) | machine | immutable in-memory effective JSON passed to `sing-box check` and `sing-box run` (§9.4); never written to disk |
 
 The running daemon MUST NOT write to any user-owned path. Installation seeds
-defaults only when absent (§13.2.3). Neither operation edits `template.json`
-in place or persists a generated engine file to disk.
+only a missing `flux.toml` (§13.2.3) and extracts read-only reference files
+`etc/sing-box.example.json` and `etc/update-subscription.sh` into
+`/data/adb/modules/flux-rs/etc/`. Neither operation edits `sing-box.json` in
+place or persists an effective engine file to disk.
 
-`config/template.json` carries the same name and meaning as `Flux-original`'s
-`conf/template.json`, so a cross-reference between the two projects needs no
-explanation. **`Flux-original`'s `config.json` is a machine artifact**, and this
-project deliberately does not reuse that name for a user-owned file: one name
-meaning opposite things across two closely related projects is worse than a
-slightly longer one.
-
-Earlier revisions wrote `run/sing-box.<gen>.json` (0.9.0 `effective-sing-box.<gen>.json`)
-during validation and startup; sealed `memfd` delivery retired on-disk effective
-files altogether, leaving only cold-start cleanup of any pre-upgrade leftovers
-(§11.1) and `fluxd check --dump` on stdout (§10.6).
+Earlier revisions wrote `run/sing-box.<gen>.json` during validation and startup;
+sealed `memfd` delivery retired on-disk effective files altogether, leaving only
+cold-start cleanup of any pre-upgrade leftovers (§11.1) and `fluxd check --dump`
+on stdout (§10.6).
 
 ### 28.1.1 Why the user does not own the engine config
 
-0.9.1 had this relationship backwards: it copied the template once at install
-time and handed ownership of the result to the user. The consequence only became
-visible on a real device — applying a subscription update meant merging it into
-the user's file **by hand with `jq`**. A step that must happen on every
-subscription refresh, performed manually, is a missing product feature rather
-than a workflow.
-
-The reference implementation resolves it the other way and has for years:
-`Flux-original`'s `scripts/updater.sh:139-149` (Phase C) takes the template,
-fills each empty selector with the matching regional group, appends the refined
-nodes, and writes the runtime config. The user edits only the template.
+> **Retired (pre-1.0).** Flux-rs no longer fetches, parses, or refines
+> subscriptions or fills empty template groups; users now own a complete
+> inbound-less `config/sing-box.json` directly (§28.1) and may optionally copy
+> and run `etc/update-subscription.sh` or use an external generator. See
+> `../decisions.md`.
 
 ## 28.2 Generation is a pure function
 
-```
-template.json + flux.toml (ordered node sources + optional policy) + available raw responses
-  → effective engine JSON (sealed memfd, -c /proc/self/fd/3)
-```
-
-Each configured source contributes to one node pool in configuration order;
-local files and provider responses retain their own node order. A cached remote
-response contributes only to the source whose exact URL determines its identity.
-A missing response contributes no nodes and a source-specific diagnostic; it
-does not prevent independently available sources from forming a valid candidate.
-All inputs converge through this same generation function and the existing
-engine transaction, without a separate manual-node activation path.
-
-Names authored in manual inputs and the template remain unchanged. Conflicting
-tags are reported with their source positions rather than silently overwritten,
-deduplicated or renamed. There is no first-provider-wins rule. The actual engine
-validates the combined candidate before a running generation changes.
-
-Generation MUST do exactly two things, matching `updater.sh` Phase C:
-
-1. **Fill.** Every `selector` or `urltest` in the template whose `outbounds` is
-   an empty array is filled with the regional group its tag matches. Tags
-   `PROXY`, `GLOBAL` and `AUTO` are filled with every node.
-2. **Append.** The refined nodes are appended to `outbounds`.
-
-Two consequences follow from one measured fact: **the engine rejects an empty
-group outright** — `initialize outbound[N]: missing tags` at both `check` and
-`run`, measured against official 1.13.19, whether or not anything references
-the group.
-
-- **An empty regional group MUST NEVER fall back to `DIRECT` (C15, C17).** When
-  nodes exist overall but a regional group matches none (e.g. an Asia-only plan
-  leaving `US` empty), generation **prunes** that empty group's tag from parent
-  `selector` / `urltest` menus (and clears stale `"default"` references)
-  whenever at least one non-direct sibling remains, and drops unreferenced
-  empty groups from `outbounds`. If an empty group is still directly referenced
-  (e.g. by a route rule or as the sole member), generation fills it with an
-  internal fail-closed `block` outbound (`{"type":"block","tag":"flux-empty-group"}`)
-  — **never `DIRECT`** — so selecting a region with zero nodes cannot silently
-  leak traffic Direct. Every empty regional group emits a `region_empty:<tag>`
-  warning.
-- **With no nodes at all the candidate is refused**, naming the empty groups:
-  `engine_config_unfilled`. A template is not a configuration. On cold start
-  (before any policy has been armed), the Capability/Bootstrap Gate (C17) keeps
-  the daemon `Inactive` and traffic **Direct** with `engine_config_unfilled` so
-  a fresh install does not lock out the device before the user configures
-  `[nodes]`; on a hot update after activation, the current generation
-  stays running (§23.1).
-
-**Nodes that no group selects are a warning, not an error** (`nodes_unreferenced`).
-The configuration is valid and the user may mean it, but every selected app
-still egresses direct, so `status` and `check` say so instead of reporting a
-clean Active.
-
-Everything else MUST retain the same JSON value. Comments and formatting are
-not part of that value and are not copied into generated JSON.
-
-That last sentence is a testable claim, not a statement of intent: **substitute
-the template's `outbounds` back into the generated file and the result MUST be
-deeply equal to the template.** An implementation that reorders keys, drops a
-comment-stripped field, or normalises a number fails it. This test is required
-(§15.2).
+> **Retired (pre-1.0).** Template empty-group filling, pruning, `flux-empty-group`,
+> `region_empty:<tag>`, `engine_config_unfilled`, and `nodes_unreferenced` are
+> retired. Flux-rs no longer generates configs from templates + node pools; it
+> validates `config/sing-box.json` and injects `flux-in-v4` / `flux-in-v6` and
+> the default cache path via `flux_core::engine_config::build_effective` (§9.6).
+> Users provide a complete `config/sing-box.json` (no `inbounds`) and may
+> optionally copy/run `etc/update-subscription.sh`.
 
 ### 28.2.1 Subscription parameters
 
-Fetch parameters belong to `[nodes]` (`refresh_interval` and `user_agent`; schema
-and defaults in §11.2.4), with a fixed 10 s per-request timeout, 2 retries,
-manual HTTP redirect following capped at 5 hops (re-validating every `Location`
-target to block non-HTTP(S) schemes and literal loopback, link-local, or private
-addresses), and strictly direct transport (`uid 0` — no UID-impersonation proxy
-fallback). They apply to every remote entry in `subscriptions`. No remote source
-means no fetch, no subscription timer and no remote-response cache. This is the
-shipped default. `refresh_interval = 0` disables scheduled refresh, while
-explicit refresh and the existing route-recovery event retain their meanings
-(§29.4).
-
-One worker handles a finite batch of the configured remote sources. Each request
-uses the fixed timeout and retry budget within the 60 s / 8 MiB batch cap.
-Results carry source identity and are returned to the reactor; network I/O never
-blocks its event loop. A failure at one source does not prevent attempting the
-others, and remains visible even when the available pool forms a valid candidate.
-There is no independent worker, timer or retry loop for every source.
-
-Introducing a remote source triggers its initial acquisition when no usable
-snapshot is available. Ordinary convergence, source reordering and unrelated
-network events do not repeat that initial acquisition. Subsequent refreshes
-come from the configured cadence, an explicit request or the existing
-route-recovery event. An unaccepted response never prevents a new refresh.
+> **Retired (pre-1.0).** `[nodes]` fetch parameters (`refresh_interval`,
+> `user_agent`) and the blocking fetch worker are removed.
 
 ### 28.2.2 Explicit subscriptions and manual node list
 
-```toml
-[nodes]
-subscriptions = ["https://provider.example.invalid/sub"]
-list = ["@nodes.txt", "http://user:password@proxy.example.invalid:8080#HTTP"]
-```
-
-The parser separates remote subscriptions from manual nodes explicitly without
-network I/O or wrapper tables. `subscriptions` accepts only `http://` or
-`https://` subscription URLs (rejecting `@file` references and non-HTTP(S) URIs,
-deduplicating exact URLs in first-seen order). `list` accepts manual proxy URIs
-directly — including `http://` and `https://` without `{ node = ... }` inline
-tables — as well as `@file` references using the direct-child, non-recursive
-rules of §11.2.2. Subscription sources precede manual nodes in the combined pool.
-
-A local `@file` in `list` contains one manual URI per line, including HTTP(S)
-proxy URIs; it does not introduce remote subscriptions. Only whole lines
-starting with `#` are comments because a URI fragment is its node name. Empty or
-absent `subscriptions` and `list` arrays mean no externally supplied nodes.
-Diagnostics identify entry/line positions without printing credentials, URLs or
-complete input lines.
-
-The parser preserves the manual node's name and protocol settings. Provider
-announcement filters, renaming and truncation MUST NOT alter a node the user
-entered explicitly. Region membership may be derived from its name for an
-optional regional selector, but no region match is required to use the node.
-Sources retain their configured order (§28.2).
-No source silently replaces nodes from another. The complete candidate
-still goes through official engine validation, including tag collisions.
-
-The original outbound menus remain intact. A matching name places a manual
-node in a regional group; otherwise the user can reference its tag in an
-existing menu or add an empty `AUTO` selector to receive the entire pool.
-Generation never makes that policy choice. The existing `nodes_unreferenced`
-warning identifies an appended node that no group selects. A complete template
-with its own populated outbounds also remains valid without either external
-input.
-
-On cold start, manual nodes can form a generation while the optional remote
-fetch is pending or unavailable. The fetch failure remains visible. A later
-valid response enters the same candidate transaction. An invalid manual URI
-invalidates that candidate; it is never skipped or replaced by a guessed node.
-Diagnostics identify the source entry and unsupported field, not the URI or
-its credentials.
+> **Retired (pre-1.0).** `[nodes] subscriptions` and `[nodes] list` are removed;
+> `[nodes]` is rejected as an unknown key in `flux.toml`.
 
 ## 28.3 Subscription input formats
 
-Three content-detected formats (never decided by file extension, URL suffix or
-the `Content-Type` header):
-
-- **Already sing-box JSON** — take `.outbounds`. Measured: providers return a
-  complete config when the request carries a `sing-box` user agent.
-- **Plain-text or base64-encoded URI list** — decode if base64, then parse each
-  line as `vmess`, `vless`, `trojan`, `hysteria`, `hysteria2`, `tuic`, `ss`,
-  `socks` or `http`.
-
-Manual list entries use the same URI parser directly. `hy2` is an alias of
-`hysteria2` (including `mport` converted to sing-box `server_ports`). A URI
-conversion MUST preserve protocol semantics: unsupported transports, unknown
-`security=` values, or VLESS encryption other than absent/`none` are errors in
-the converter, never silently downgraded into ordinary TCP or plaintext.
-Hysteria2 authentication is the entire percent-decoded URI userinfo, including
-an encoded username/password separator.
-
-URI support is the intersection of an exact conversion and the installed
-official engine's capabilities. Engine upgrades need no Flux version allowlist;
-the actual engine checks the generated configuration. Native sing-box JSON in
-the template or subscription can express features beyond the URI converter.
-`snell` was listed here through 0.9.5 and is not: it is Surge-proprietary and
-appears nowhere in sing-box, so under §1.1's unmodified official binary a snell
-node could never connect.
-
-In a manual list, any unsupported or malformed URI line fails the candidate
-explicitly. In a multi-line remote subscription that contains valid proxy nodes,
-individual unsupported URI lines are skipped with explicit
-`subscription_uri_skipped` warnings (naming line number and reason, never
-secrets) so one unsupported scheme does not discard an otherwise healthy
-provider list; if zero valid nodes survive, the parse fails naming the first
-failing line number and reason.
-
-URI parsing MUST live in `flux-core`: pure logic, no libc, no syscalls.
-It therefore has unit tests that run on any development host with no device and
-no network. This is a direct improvement on the reference implementation, which
-hand-writes a base64 decoder, a URL decoder and a JSON field extractor in awk
-(`updater.sh:175-245`) — in Rust all three are library calls, and every
-hand-rolled version of them is a source of defects.
+> **Retired (pre-1.0).** `flux-core::subscription` (and its `base64`, `ureq`,
+> `rustls`, and `regex-lite` dependencies) is removed. Users who subscribe to a
+> `sing-box` JSON URL may optionally copy/run `etc/update-subscription.sh` or
+> convert subscriptions externally into `config/sing-box.json`.
 
 ## 28.4 Node refinement
 
-This pipeline handles provider output only, using `flux.toml`'s optional `[nodes.refine]` table.
-Manual nodes preserve their user-authored names (§28.2.2). Fixed order,
-matching `updater.sh` Phase A/B:
-
-1. drop infrastructure types (`selector`, `urltest`, `direct`, `block`, `dns`);
-2. discard entries matching `exclude_pattern`;
-3. rewrite tags by the `rename` rules;
-4. optionally strip emoji;
-5. normalise multiplier notation (`$2.0`, `2.0倍率`, `2.0X` all become `2.0x`)
-   and collapse runs of whitespace;
-6. truncate to `max_tag_length` and deterministically disambiguate colliding
-   refined tags within the same remote source (`Tag #2`, `Tag #3`);
-7. group using flag emoji, the post-rename pre-cleanup tag, and the final tag
-   against the configured matching expressions (§11.2.4), for the fill step of
-   §28.2.
-
-**Step 2 is the one that earns its place.** Providers put announcements —
-expiry dates, traffic quotas, contact links — into the node list as fake
-outbounds. Without this step the user's selector fills up with entries that can
-never connect, and every one of them looks like a node.
-
-Generation MUST fail when the refined non-infrastructure outbound count is zero.
-A fetch that returned an error page can still be syntactically valid JSON and
-can still pass `sing-box check`, while containing no node at all; the count is
-what distinguishes the two.
+> **Retired (pre-1.0).** `[nodes.refine]` and the built-in refinement pipeline
+> are removed; users refine node lists externally before writing
+> `config/sing-box.json`.
 
 ## 28.5 The cache holds the raw response
 
-`cache/sources/<source-id>.raw` stores one accepted response exactly as
-received, **before** refinement. The source ID is the lowercase SHA-256 of the
-exact configured URL bytes; source-list reordering does not change it, and
-changing a URL cannot bind old bytes to a new source. This is an identity key,
-not encryption. The cache directory and files retain the private permissions
-of §11.1. No separate URL binding file, refined cache or cache index is needed.
-
-Editing advanced refinement or group rules is local: a restart or reload can
-rebuild from the same raw content without fetching it again. Manual-only
-configuration creates no remote cache. Removed source caches are never inputs;
-cleanup is confined to exact owned cache names, including abandoned atomic-write
-temporary files, and must not delay activation.
-
-A pending response has precedence over disk for the same source. It is written
-by one atomic file replacement only after the combined candidate has passed the
-normal validation/activation transaction. An invalid response never replaces
-that source's accepted bytes. Cache persistence failure is a diagnostic failure,
-not a reason to undo an already committed data plane.
+> **Retired (pre-1.0).** `cache/sources/` is no longer created or read; `cache/`
+> holds only `sing-box`'s own `sing-box.db` and rule-set caches.
 
 ## 28.6 A subscription update must never take the network down
 
-The transaction is the three-stage form of `updater.sh:421-450`, joined to the
-existing engine candidate switch (§9.4):
-
-1. the merged result MUST pass the official `sing-box check` before anything is
-   deployed; on failure the current generation is kept and the error reported;
-2. engine activation uses the existing commit point (§9.4); each accepted source cache uses one atomic replacement (§28.5);
-3. if the new content is identical to the current generation, skip the rotation
-   entirely rather than restarting the engine for no reason.
-
-This is not a new guarantee. §9.4 already requires it of every candidate switch;
-subscription refresh is simply routed through the same transaction rather than
-being given a path of its own.
+> **Retired (pre-1.0).** Built-in subscription refreshes are removed. External
+> updates (including `etc/update-subscription.sh`) atomically replace
+> `config/sing-box.json`, triggering the existing atomic engine candidate switch
+> of §9.4.
 
 ## 28.7 `fluxd subscribe`
 
-Triggers one refresh batch over the configured remote sources and, if the
-combined validated configuration changes, one rotation. A source-specific
-failure remains visible alongside any usable unchanged cache for that source.
-
-It is the first CLI command added since R091-11 froze the set, and it is added
-for the reason that freeze allowed: there is now an implementation behind it.
-Refresh is otherwise driven by the timer of §29.3 and by network recovery,
-never by polling.
+> **Retired (pre-1.0).** The `fluxd subscribe` CLI subcommand and
+> `Request::Subscribe` control-socket operation are removed (§10.3, §10.6).
 
 ## 28.8 `webroot` is a redirect, not a UI
 
@@ -4100,23 +3938,23 @@ root-bridge hazard on two independent counts:
   launchers used with Magisk — exposes `ksu.exec(command, options, callback)`
   (`kernelsu.org/guide/module-webui.html`). Opened from the manager's module
   list, the page runs `fluxd status --json` and renders a compact read-only
-  status card (state, traffic, generation, engine, selection, nodes, network,
+  status card (state, traffic, generation, engine, selection, network,
   steered lookups, uplinks, warnings, and last error, with a `Refresh` button
   and zero write controls).
 - In parallel it probes `fluxd ui-url >/dev/null 2>&1` (checking only exit code
   `0`). When the engine is running and `experimental.clash_api` + `external_ui`
-  are configured in `config/template.json`, it shows an `Open Clash UI` button
+  are configured in `config/sing-box.json`, it shows an `Open Clash UI` button
   that invokes `fluxd open-ui` — launching Android's external browser via
-  `/system/bin/am start -a android.intent.action.VIEW -d <url>` with nulled
-  stdio so the controller address and secret are passed straight to the browser
-  without being typed or entering WebView JS, `status --json`, or `bugreport`
-  (§27.2.4).
+  `/system/bin/am start --user current -a android.intent.action.VIEW -d <url>` with
+  suppressed output so the controller address and secret are passed straight to
+  the browser without being typed or entering WebView JS, `status --json`, or
+  `bugreport` (§27.2.4).
 
 `webroot/index.html` joins the packaging allowlist (§13.1). It is one file with
 no assets, and it stays one file: anything beyond the read-only card and
 external-browser handoff is the WebUI C8 defers. Flux still enables no control
 port by default (§27.2.3), so on a default install this page displays live
-status and points at the commented `clash_api` block in `template.json`.
+status and points at the commented `clash_api` block in `sing-box.json`.
 
 ---
 
@@ -4203,31 +4041,14 @@ already be stale.
 
 ## 29.3 A one-shot timer is not polling
 
-§10.1 forbids periodic polling. Subscription refresh (§28.7) arms a timerfd for
-`nodes.refresh_interval` seconds (under `[nodes]` in `flux.toml`) and re-arms it after a refresh attempt, which needs to be reconciled with
-that rule explicitly rather than left to the reader.
-
-The prohibition targets health probes: waking every N seconds to ask whether
-something is still true. A refresh timer asks nothing. It performs an action the
-user configured, at a time the user chose, and with `refresh_interval = 0` no timer is
-armed at all. **Recorded as an explicit exception**, on those grounds.
-
-`cron` is not used. Android ships no `crond`; relying on busybox would add an
-external dependency and a second process, whereas a timerfd is already part of
-the reactor's event loop and costs nothing new.
+> **Retired (pre-1.0).** The scheduled subscription-refresh timer
+> (`nodes.refresh_interval`) was removed with the built-in subscription pipeline
+> (§28). The remaining timerfds in §10.4 are strictly bounded one-shot deadlines
+> (debounce, `withdraw_timer`, readiness/crash backoff, SSID retry).
 
 ## 29.4 Network recovery and configured refresh are independent
 
-A failed fetch MUST NOT create a second retry schedule. A usable default route
-returning may trigger one earlier attempt through the existing rtnetlink event.
-The user's configured refresh interval (§29.3) continues independently after
-success or failure. `refresh_interval = 0` still means no scheduled refresh.
-
-Route presence is not proof of Internet access or completion of a captive
-portal login. HTTP/TLS failures MUST NOT disable future configured refreshes
-until the route disappears and returns. A user can request an immediate fetch
-with `fluxd subscribe`; Flux does not invent a connectivity watchdog to discover
-when an external service or authentication session has recovered.
+> **Retired (pre-1.0).** Removed with the built-in subscription pipeline (§28).
 
 ## 29.5 Boundaries
 
@@ -4261,17 +4082,14 @@ to nothing; an empty list MUST cost no generic netlink traffic.
 ## 29.6 What the existing event sources already cover
 
 Flux's event sources all sit on one epoll: signalfd, inotify, rtnetlink, generic
-netlink for `nl80211`, pidfd, timerfd, the control socket and the
-subscription worker's eventfd (§10.4). The automation below adds **no new
-mechanism** — each item connects an event already being watched to a behaviour
-the user can observe.
+netlink for `nl80211`, pidfd, timerfd, and the control socket (§10.4). The
+automation below adds **no new mechanism** — each item connects an event already
+being watched to a behaviour the user can observe.
 
 | Automation | Event source |
 |---|---|
 | A newly installed app is picked up when `mode = "blacklist"` | inotify on `packages.list` |
-| Editing the template or a list file regenerates, validates and rotates | inotify on `config/` |
-| A failed fetch retries when the network returns | rtnetlink (§29.4) |
-| Scheduled subscription refresh | timerfd (§29.3) |
+| Editing `flux.toml`, `sing-box.json`, or a list file validates and rotates | inotify on `config/` |
 | The capture route follows the default network through a handover | rtnetlink (§8.7) |
 | This device's addresses are kept current for the steering program | rtnetlink (§1.6.4) |
 | Rules that netd flushed on a restart are put back | rtnetlink (§3.1) |

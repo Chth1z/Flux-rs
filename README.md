@@ -1,8 +1,9 @@
 # Flux-rs
 
 Flux-rs is transparent per-app proxying for rooted Android. The apps you picked
-are handed to an **unmodified** official
-[sing-box](https://github.com/SagerNet/sing-box) binary by the kernel's own
+are handed to a **zero-patch trimmed** official
+[sing-box](https://github.com/SagerNet/sing-box) binary (compiled from unmodified
+upstream source with official build tags and 16 KiB linker flags) by the kernel's own
 routing tables; every other app is left exactly as Android routes it. It does
 not create a VPN, does not load a kernel module, and does not alter a packet's
 addresses or ports.
@@ -62,12 +63,12 @@ and the manager's module description follows the unified status grammar
 `<emoji> [<STATE>] <traffic> · <detail>`, ending an error line with
 `(apps offline)` whenever the selected apps are being held (`traffic == held`).
 On cold start, the **Capability/Bootstrap Gate** (C17) keeps traffic **Direct**
-and reports `🥱 [IDLE] direct · no nodes configured` (`engine_config_unfilled`)
-or the concrete error if the device is incompatible, so an unconfigured install never
-locks out the phone. Once capable and a valid non-empty candidate exists
-(including on reboot with cached/manual nodes), Flux arms the policy **before**
-starting `sing-box` and holds it fail-closed until the switch is turned off or
-`[ssid]` pauses it.
+when `config/sing-box.json` has not been placed yet (clean unconfigured `Inactive`,
+`last_error: null`) or when the device is incompatible (reporting the concrete error),
+so a fresh install never locks out the phone. Once capable and a valid
+`config/sing-box.json` is present (including on reboot), Flux arms the policy **before**
+starting `sing-box` and holds it fail-closed (including if `sing-box.json` is later
+deleted or broken) until the switch is turned off or `[ssid]` pauses it.
 
 Flux does not occupy the system VPN slot, load a kernel module, attach
 netfilter, TC or cgroup hooks, use fwmarks or iptables, touch Android's own
@@ -86,7 +87,7 @@ consulted; that composition has no switch.
 | Root manager | Magisk, KernelSU, or APatch (no minimum beyond module support) |
 | CPU | arm64/aarch64 |
 | Kernel floor | 5.15 |
-| Base page | Checked dynamically against `bin/sing-box` ELF `PT_LOAD` alignment & congruence (`flux_core::elf`; official releases through `1.14.9` require `4096`) |
+| Base page | 4 KiB and 16 KiB (`fluxd` and the zero-patch trimmed `bin/sing-box` are both built 16 KiB aligned and congruent, verified at packaging time and dynamically against `sysconf(_SC_PAGESIZE)` via `flux_core::elf`) |
 | Runtime | initial Android network namespace; policy routing, TUN/TAP, `pidfd_getfd`, and `bpf(2)`, all enabled across stock GKI `5.15`–`6.18` |
 
 The version and kernel floor are courtesy filters, not capability proof.
@@ -94,10 +95,10 @@ Activation runs an isolated `unshare(CLONE_NEWNET)` + cross-process
 `pidfd_getfd` capability probe and stays `Inactive` (fail-loud **Direct** on
 cold start) on the first unsupported capability or ELF page-size mismatch. Flux
 uses stock kernel interfaces only and depends on no exported kernel symbol, so
-it does not care whose build of the kernel it is. `fluxd` itself is built 16 KiB
-aligned and congruent, and dynamically checks `bin/sing-box` against
-`sysconf(_SC_PAGESIZE)` so any future 16 KiB-aligned official upstream release
-works automatically without patching `sing-box`.
+it does not care whose build of the kernel it is. `fluxd` and `bin/sing-box` are both built 16 KiB aligned and congruent (using
+official `sing-box` source with zero Go patches and `-Wl,-z,max-page-size=16384,--pack-dyn-relocs=relr`,
+because upstream prebuilt Android tarballs remain 4 KiB-only), and `fluxd` still
+checks `bin/sing-box` dynamically against `sysconf(_SC_PAGESIZE)` at startup.
 
 All device measurements so far come from one phone, an SM-S9180 on a
 third-party 5.15 kernel under KernelSU. A stock GKI kernel, Magisk and APatch
@@ -129,9 +130,9 @@ Five qualifications are part of the product contract:
    it. Sign in to a captive network with the module off, or with the sign-in
    app excluded from `[apps]`.
 5. Capturing port 53 is not enough to activate sing-box domain routing. The
-   user config needs a `sniff` rule and a `hijack-dns` rule. The shipped default
-   contains both; `fluxd check` warns, but does not reject, if equivalent DNS
-   handling is absent.
+   user config needs a `sniff` rule and a `hijack-dns` rule. The shipped example
+   (`etc/sing-box.example.json`) contains both; `fluxd check` warns, but does not
+   reject, if equivalent DNS handling is absent.
 
 sing-box may additionally use `package_name`/`process_name` in its own route and
 DNS rules. Flux decides **whether** a UID is captured; sing-box decides **how**
@@ -165,7 +166,7 @@ captured traffic is routed.
   devices on your local network still can.
 - Private address space is direct because the shipped `flux.toml` lists it,
   not because it is built in. Take the four prefixes off the list and local
-  traffic enters the engine like any other, to be routed by the template's
+  traffic enters the engine like any other, to be routed by `sing-box.json`'s
   rules; it is then also held whenever the engine is down.
 
 ## Install and first use
@@ -177,7 +178,7 @@ before unpacking `bin/sing-box`, extracts license materials into
 `/data/adb/service.d/flux-rs.sh` delegating to `/data/adb/modules/flux-rs/service.sh`
 so that even when the module starts disabled, `fluxd` runs passively in `Disabled`
 watching `disable` via `inotify` and re-enabling needs no second reboot. Upgrades
-stop the running daemon (until reboot), preserve your switch, template, and
+stop the running daemon (until reboot), preserve your switch, `sing-box.json`, and
 existing `flux.toml` verbatim, and carry no pre-1.0 TOML migration layer.
 
 The switch is your root manager's own module toggle (`/data/adb/modules/flux-rs/disable`).
@@ -192,65 +193,51 @@ This reports local capture readiness, not Internet connectivity.
 
 Configuration lives in cleanly **two user files**:
 
-- `/data/adb/flux-rs/config/flux.toml` — which apps (supporting all active
-  Android users — primary `0`, Work Profile, Private Space, Dual Apps — via bare
+- `/data/adb/flux-rs/config/flux.toml` — five flat tables only: `[apps]` (supporting all
+  active Android users — primary `0`, Work Profile, Private Space, Dual Apps — via bare
   `packageName` or single-user `u:packageName`, default `mode = "blacklist"` and
   `list = []` with Android's two captive-portal login packages commented out in
-  place), which destinations and which Wi-Fi networks (each as `mode` + `list`),
-  which network classes to proxy on (`[network]` `wifi` / `cellular`), `[nodes]`
-  (`subscriptions`, `list`, `refresh_interval`, `user_agent`, plus optional
-  `[nodes.refine]` and `[nodes.groups]`), and `[log]` (`level = "info"` —
-  `off | error | warn | info | debug`). Every legal key is shown explicitly in
-  English with zero hidden schema. The shipped `[cidr]` blacklist holds the four
-  private ranges. Each destination entry is a kernel route, so tens of thousands
-  of prefixes cost nothing per packet.
-- `/data/adb/flux-rs/config/template.json` — the sing-box configuration
-  template: DNS, routing rules, official upstream SagerNet `.srs` rule-sets, and
-  the skeleton of the selector groups.
+  place), `[cidr]` and `[ssid]` (each as `mode` + `list`), `[network]` (`wifi` /
+  `cellular`), and `[log]` (`level = "info"` — `off | error | warn | info | debug`).
+  There is no `[nodes]` table. Every legal key is shown explicitly in English with zero
+  hidden schema. The shipped `[cidr]` blacklist holds the four private ranges. Each
+  destination entry is a kernel route, so tens of thousands of prefixes cost nothing
+  per packet.
+- `/data/adb/flux-rs/config/sing-box.json` — your complete `sing-box` JSONC
+  configuration **without `inbounds`** (Flux injects `flux-in-v4` and `flux-in-v6`),
+  with a non-empty `outbounds` array. **Not seeded on fresh install** — until you place
+  it, Flux stays in a clean unconfigured `Inactive` / `Direct` state (`last_error: null`).
+  A `sing-box 1.14` deprecation-free starting example ships in the module directory at
+  `/data/adb/modules/flux-rs/etc/sing-box.example.json` (no `inbounds`, no active
+  `clash_api`, RFC 5737 placeholder node).
 
-**You edit the template; Flux generates what the engine runs.** From the
-template plus manual and available subscription nodes it assembles the effective
-JSON in memory and passes it to `sing-box check` and `sing-box run` via an
-immutable sealed anonymous memory descriptor (`memfd_create`, `-c /proc/self/fd/3`),
-**so generated configurations carrying node credentials are never written to disk**.
-Generation preserves the template menus and native
-policy. Runtime completion injects the two TProxy inbounds and supplies an
-implicit enabled engine-cache path under `cache/sing-box.db`; explicit paths
-retain their meaning. Comments and formatting stay in the source template. A
-subscription update needs no manual merge.
+**You edit `sing-box.json`; Flux never writes to it or leaves generated JSON on disk.**
+Flux parses your JSONC, checks its boundaries, injects the two TProxy inbounds plus an
+implicit enabled engine-cache path under `cache/sing-box.db` (explicit paths retain
+their meaning), and passes the effective JSON to `sing-box check` and `sing-box run` via
+an immutable sealed anonymous memory descriptor (`memfd_create`, `-c /proc/self/fd/3`),
+**so effective configurations carrying node credentials are never written to disk**.
+Comments and formatting stay in `config/sing-box.json`.
 
-The shipped bootstrap template is the original Flux module's, so both projects
-present the same shape: DNS splitting with fakeip, `clash_mode` rules, remote
-rule-sets, and `PROXY` as a menu over the regional groups `HK`/`TW`/`JP`/`SG`/
-`US`. It contains no servers, no subscription and no credentials — those five
-groups are empty, waiting for matching nodes to fill them — and it declares no
-inbound of its own, because Flux injects two tproxy inbounds. The original's
-control panel is in the file too, commented out with its secret blank: a default
-must not open a port that every app on the device can reach, but you should not
-have to discover the panel exists either.
+**Subscriptions are intentionally external to `fluxd`.** Flux does not fetch, parse, or
+refine remote subscriptions and does not fill empty template groups — manage
+`config/sing-box.json` directly, with `sub-store` / a converter, or with a `sing-box`
+JSON subscription URL. An optional, standalone, user-run reference script ships at
+`/data/adb/modules/flux-rs/etc/update-subscription.sh` (not executed or managed by
+`fluxd`; requires `curl` and optional `jq`, strips `inbounds`, runs `sing-box check`,
+and atomically replaces `config/sing-box.json` with a `.bak` copy).
 
-Until something fills those groups the template is not a runnable configuration,
-and Flux stays `Inactive` (fail-loud Direct on cold start) reporting
-`engine_config_unfilled`. Once nodes exist, any regional group matching zero
-nodes is **pruned** from parent selectors (`PROXY`/`GLOBAL`/`AUTO`) when
-populated siblings remain, or bound to an internal `flux-empty-group` `block`
-outbound if directly referenced — **never `DIRECT`** — with a
-`region_empty:<tag>` warning.
+**The running daemon only reads `config/`.** Persistent engine caches (`cache/sing-box.db`
+and rule-set caches) live under `cache/`, while `run/` holds locks, `control.sock`,
+`fluxd.log`, and `service.log` (capped at 64 KiB by the supervisor on startup); both
+persist across reboot and upgrade. Never unlink a live daemon lock or socket. A missing
+`flux.toml` is an error, not a request to select more apps.
 
-**The running daemon only reads `config/`.** Persistent caches (`cache/sing-box.db`
-and `cache/sources/<sha256>.raw`) live under `cache/`, while `run/` holds locks,
-`control.sock`, `fluxd.log`, and `service.log` (capped at 64 KiB by the supervisor
-on startup); both persist across reboot and upgrade. Never unlink a live daemon
-lock or socket. A missing main configuration is an error, not a request to select
-more apps.
-
-After rebooting once, edit `config/flux.toml` to add subscriptions or manual
-nodes. Once capable and a valid non-empty candidate exists, Flux arms your policy
-before starting `sing-box`, validates the complete configuration, and fetches
-subscriptions directly — as `uid 0`, so the fetch is not held. Valid manual
-nodes can run while an optional subscription is unavailable; the fetch error
-remains visible. Later toggles and saved configuration edits take effect without
-rebooting.
+After rebooting once, copy `/data/adb/modules/flux-rs/etc/sing-box.example.json` (or
+your own `sing-box` config without `inbounds`) to `/data/adb/flux-rs/config/sing-box.json`
+and put your real node(s) in it. Once capable and `sing-box.json` passes `sing-box check`,
+Flux arms your policy before starting `sing-box`. Later toggles and saved configuration
+edits take effect without rebooting.
 
 For details or diagnostics after that first reboot:
 
@@ -260,46 +247,14 @@ $FLUXD status
 $FLUXD check           # add --dump to print effective JSON to stdout
 ```
 
-`check` is optional diagnostics, not an activation prerequisite. It does not
-fetch subscriptions. If neither manual nodes nor a cached response fill the
-template, it reports `engine_config_unfilled`; `check --dump` writes diagnostics
-to stderr and prints the effective JSON (including credentials) to stdout without
-leaving a file on disk.
-
-### Explicit subscriptions and manual nodes
-
-```toml
-[nodes]
-subscriptions = ["https://provider.example.invalid/sub"]
-list = ["@nodes.txt", "http://user:password@proxy.example.invalid:8080#HTTP"]
-refresh_interval = 86400
-user_agent = ""
-```
-
-`subscriptions` accepts HTTP(S) subscription URLs only (fetched directly,
-deduplicated in order, no `@file`). `list` accepts manual proxy sharing URIs
-directly — including `http://` and `https://` without wrapper tables — as well as
-`@file` lists in `config/` containing one manual URI per line. Subscription nodes
-precede manual nodes; manual names remain untouched, and conflicting tags report
-source positions.
-
-The original regional menus remain unchanged: use a matching regional name,
-reference a node tag in a menu, or rely on the shipped `AUTO` selector for all
-nodes. Optional `[nodes.refine]`, `[nodes.groups]`, and `[log]` live directly
-inside `flux.toml`. No second TOML file, overlapping configuration layers, or
-user modes are needed. Native engine policy stays in the template. See the
-[configuration guide](docs/guide/how-to.md) for examples.
-
-Accepted raw responses live in `cache/sources/<source-id>.raw`, identified by
-the exact URL. There is no second URL marker file. Local policy edits reuse the
-raw response offline; failed refreshes keep the schedule and accepted cache.
-Logs (`run/fluxd.log`, `run/service.log`) and default diagnostic bundles live
-under `run/`. License files are extracted into the module directory at install
-time.
+`check` is optional diagnostics, not an activation prerequisite. `check --dump` writes
+diagnostics to stderr and prints the effective JSON (including credentials) to stdout
+without leaving a file on disk. See the [configuration guide](docs/guide/how-to.md) for
+examples.
 
 The manager's WebUI entry opens `webroot/index.html`, which stays on the
 manager's own origin to render a read-only live status card (`fluxd status --json`)
-and, when an active `clash_api` + `external_ui` is configured in `template.json`,
+and, when an active `clash_api` + `external_ui` is configured in `sing-box.json`,
 exposes an `Open Clash UI` button that launches the external browser via
 `fluxd open-ui` (`fluxd ui-url` also prints the encoded URL on the command line)
 — never navigating the privileged manager WebView to cleartext `http://` or
@@ -315,21 +270,26 @@ disables address redaction with a warning.
 
 Dependency versions are not pinned. Rust follows `stable`, Cargo requirements
 are open, and `Cargo.lock` is a local generated resolution; `cargo update`
-refreshes it. Packaging resolves the latest stable official sing-box once per
-operation and uses the configured NDK. Nothing in the build is C, and it needs
-no BPF toolchain: the one kernel program is assembled by the Rust code that
-loads it. Packaging has one entry point and an explicit file allowlist.
+refreshes it. Packaging resolves the latest stable official `sing-box` commit
+tarball once per operation and compiles it with **zero Go source patches** using
+Go (`tools/ci/setup-go.sh`), the allowlisted official build tags, and the
+configured Android NDK (API 31, 16 KiB `PT_LOAD` alignment, `DT_RELR`). `fluxd`
+compiles no C and needs no BPF toolchain: the one kernel program is assembled by
+the Rust code that loads it. Packaging has one entry point and an explicit
+16-entry file allowlist.
 
 ```sh
 cargo test --workspace
 cargo xtask doc-check
-cargo xtask template-check
+cargo xtask engine-check
 cargo xtask verify-package
 ```
 
-`verify-package` performs two clean Android release builds and requires
-byte-identical deterministic DEFLATE/STORE module ZIPs from the same resolved
-dependencies. It verifies the official sing-box archive, measures ELF alignment,
+`verify-package` performs two clean Android release builds (both `fluxd` and
+`sing-box`, from clean `GOCACHE` directories) and requires byte-identical
+deterministic DEFLATE/STORE module ZIPs from the same resolved dependencies. It
+verifies the official `sing-box` source tarball, enforces strict 16 KiB ELF
+alignment on both executables, checks the host build's exact version and tag set,
 records actual inputs in `build-info.toml`, and writes `flux-rs-v<version>-arm64.zip`
 plus `dist/SHA256SUMS`. Builds that resolve different upstream versions are not
 expected to match.
@@ -349,6 +309,6 @@ on its own; **where it and the code disagree, the code is wrong.**
 private kernel ABI: what Flux writes to the kernel is planned in
 `flux-core::admission` and `flux-core::steer`.
 
-Flux-rs is GPL-3.0-only. The unmodified sing-box binary is
-GPL-3.0-or-later; see `THIRD_PARTY_NOTICES.md` and the release's corresponding
-source archive.
+Flux-rs is GPL-3.0-only. The zero-patch trimmed `sing-box` binary is compiled
+from official GPL-3.0-or-later source; see `THIRD_PARTY_NOTICES.md` and the
+release's corresponding source archive.

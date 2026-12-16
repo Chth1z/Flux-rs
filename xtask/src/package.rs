@@ -4,14 +4,16 @@
 //!
 //! 1. Derive everything version-shaped from `[workspace.package] version`
 //!    (single version source; `module.prop` is generated, never maintained).
-//! 2. Resolve one official stable release, verify its archives, measure the
-//!    ELF binaries and check the generated template with its host asset.
+//! 2. Resolve one official stable release, verify and extract its source
+//!    archive unchanged (zero Go source patches), build a trimmed host
+//!    `sing-box`, and validate `module/sing-box.example.json` against it.
 //!    Everyday `package` / `verify-package` resolve `/releases/latest`.
 //!    `release` consumes `dist/freeze/` instead (§13.5).
-//! 3. Cross-build `fluxd` (`aarch64-linux-android`, 16 KiB max-page-size
-//!    link flags) and require 16 KiB `PT_LOAD` alignment and `p_offset ≡
-//!    p_vaddr (mod 0x4000)` congruence. The daemon is the whole data plane:
-//!    there is no kernel object and no BPF object to ship.
+//! 3. Cross-build both `fluxd` (`aarch64-linux-android`) and trimmed `sing-box`
+//!    (`GOOS=android GOARCH=arm64`) with 16 KiB max-page-size link flags and
+//!    require 16 KiB `PT_LOAD` alignment and `p_offset ≡ p_vaddr (mod 0x4000)`
+//!    congruence. The daemon is the whole data plane: there is no kernel object
+//!    and no BPF object to ship.
 //! 4. Stage the §13.1 allowlist — never "everything except" — with LF line
 //!    endings and fixed modes.
 //! 5. Write a deterministic DEFLATE/STORE ZIP in allowlist order plus `SHA256SUMS`.
@@ -26,7 +28,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 /// §13.1: every file of the ZIP, in archive order.
-const ALLOWLIST: [&str; 15] = [
+const ALLOWLIST: [&str; 16] = [
     "module.prop",
     "skip_mount",
     "customize.sh",
@@ -36,7 +38,8 @@ const ALLOWLIST: [&str; 15] = [
     "bin/fluxd",
     "bin/sing-box",
     "etc/default-flux.toml",
-    "etc/default-template.json",
+    "etc/sing-box.example.json",
+    "etc/update-subscription.sh",
     "build-info.toml",
     "LICENSE",
     "THIRD_PARTY_NOTICES.md",
@@ -55,7 +58,8 @@ pub fn run() -> Result<(), String> {
 
 /// Two full runs from clean cross-build state must agree byte for byte.
 pub fn verify() -> Result<(), String> {
-    let inputs = prepare_inputs(&util::repo_root())?;
+    let root = util::repo_root();
+    let inputs = prepare_inputs_from(&root, resolve_engine(&root)?)?;
     verify_with(&inputs)
 }
 
@@ -109,6 +113,8 @@ pub fn release(tag: &str) -> Result<(), String> {
         ));
     }
     let freeze = freeze::load(&root)?;
+    let actual_go = engine_release::parse_go_version_token(&engine_release::go_version_line()?)?;
+    check_frozen_go_version(freeze.go_version()?, &actual_go)?;
     freeze.install_lockfile(&root)?;
     let inputs = prepare_inputs_from(&root, freeze.engine()?)?;
     let provenance = git_provenance_from_tree(&root)?;
@@ -120,10 +126,9 @@ pub fn release(tag: &str) -> Result<(), String> {
         ..inputs
     };
     verify_with(&inputs)?;
-    let (source, digest) = inputs.release.corresponding_source(
-        &util::target_dir(&root)?.join("xtask/source"),
-        &root.join("dist"),
-    )?;
+    let (source, digest) = inputs
+        .release
+        .corresponding_source(&inputs.source, &root.join("dist"))?;
     let zip_name = flux_core::version::artifact_name(&version);
     let sums = root.join("dist/SHA256SUMS");
     let module_sum = util::read_text(&sums)?;
@@ -199,14 +204,50 @@ fn package_once(target: &Path, inputs: &Inputs) -> Result<(PathBuf, [u8; 32]), S
     }
     validate_webroot_shape(&root)?;
 
-    // 2. Official engine and host validation were resolved once for this operation.
-    let engine = &inputs.engine;
+    // 2. Cross-built zero-patch trimmed sing-box using this run's own GOCACHE
+    //    so `verify-package` compiles it twice from clean state.
+    let engine = inputs.release.build_android(
+        &inputs.source,
+        &target.join("xtask/sing-box-android"),
+        &target.join("xtask/gocache"),
+        &inputs.gomodcache,
+        &inputs.clang,
+    )?;
+    let engine_bytes = util::read_bytes(&engine.path)?;
+    if engine_bytes.get(18..20) != Some(&183u16.to_le_bytes()) {
+        return Err("built Android sing-box is not an AArch64 ELF".into());
+    }
+    if !elf::supports_page_size(&engine_bytes, 0x4000)? {
+        return Err(
+            "built Android sing-box fails 16 KiB page-size alignment and congruence (mod 0x4000)"
+                .into(),
+        );
+    }
+    let info = toml::Value::Table(toml::Table::from_iter([
+        (
+            "engine".into(),
+            inputs
+                .release
+                .evidence(&inputs.source, &engine, &inputs.host),
+        ),
+        ("tools".into(), inputs.tools.clone()),
+    ]));
+    let build_info = toml::to_string(&info)
+        .map_err(|error| format!("serialize build evidence: {error}"))?
+        .into_bytes();
 
     // 3. Cross-built daemon.
-    let fluxd = build_fluxd(&root, target)?;
+    let fluxd = build_fluxd(&root, target, &inputs.clang)?;
 
     // 4 + 5. Stage the allowlist and write the archive.
-    let entries = collect_entries(&root, &module_prop, engine, &fluxd, &inputs.build_info)?;
+    let entries = collect_entries(
+        &root,
+        &module_prop,
+        &engine.path,
+        &inputs.source.license_path,
+        &fluxd,
+        &build_info,
+    )?;
     debug_assert!(
         names_follow_allowlist(&entries),
         "ZIP names must be exactly the §13.1 allowlist, in order"
@@ -261,51 +302,90 @@ fn workspace_version(root: &Path) -> Result<String, String> {
 struct Inputs {
     release_name: bool,
     release: engine_release::Release,
-    engine: engine_release::Artifact,
-    build_info: Vec<u8>,
+    source: engine_release::PreparedSource,
+    host: engine_release::BuiltBinary,
+    tools: toml::Value,
+    clang: PathBuf,
+    gomodcache: PathBuf,
+}
+
+fn resolve_gomodcache(root: &Path, base_target: &Path) -> PathBuf {
+    match std::env::var_os("GOMODCACHE").filter(|v| !v.is_empty()) {
+        Some(value) => {
+            let path = PathBuf::from(value);
+            if path.is_absolute() {
+                path
+            } else {
+                root.join(path)
+            }
+        }
+        None => base_target.join("xtask/gomodcache"),
+    }
 }
 
 fn prepare_inputs(root: &Path) -> Result<Inputs, String> {
     prepare_inputs_from(root, engine_release::Release::resolve()?)
 }
 
+fn resolve_engine(root: &Path) -> Result<engine_release::Release, String> {
+    if std::env::var("FLUX_USE_FREEZE").is_ok_and(|value| value.trim() == "1") {
+        freeze::load(root)?.engine()
+    } else {
+        engine_release::Release::resolve()
+    }
+}
+
+fn check_frozen_go_version(expected: &str, actual: &str) -> Result<(), String> {
+    if actual != expected {
+        return Err(format!(
+            "active Go toolchain `{actual}` does not match frozen [toolchain].go_version `{expected}`"
+        ));
+    }
+    Ok(())
+}
+
 fn prepare_inputs_from(root: &Path, release: engine_release::Release) -> Result<Inputs, String> {
-    let cache = util::target_dir(root)?
-        .join("xtask/engine")
-        .join(&release.tag);
-    let host = release.host.acquire(&cache)?;
-    check_template_with_binary(root, &host.binary, &release.version)?;
-    let engine = release.android.acquire(&cache)?;
-    let bytes = util::read_bytes(&engine.binary)?;
-    if bytes.get(18..20) != Some(&183u16.to_le_bytes()) {
-        return Err("official Android engine is not an AArch64 ELF".into());
-    }
-    if !elf::supports_page_size(&bytes, 0x1000)? {
-        return Err(
-            "official Android engine does not support 4 KiB page-size alignment and congruence"
-                .into(),
-        );
-    }
-    let tools = build_tools()?;
-    let info = toml::Value::Table(toml::Table::from_iter([
-        ("engine".into(), release.evidence(&engine, &host)),
-        ("tools".into(), tools),
-    ]));
-    let build_info = toml::to_string(&info)
-        .map_err(|error| format!("serialize build evidence: {error}"))?
-        .into_bytes();
+    let base_target = util::target_dir(root)?;
+    let cache = base_target.join("xtask/engine");
+    let gomodcache = resolve_gomodcache(root, &base_target);
+    let source = release.acquire_source(&cache)?;
+    let host = release.build_host(
+        &source,
+        &cache.join(&release.tag).join("host"),
+        &base_target.join("xtask/gocache"),
+        &gomodcache,
+    )?;
+    check_example_with_binary(root, &host.path, &release.version, &source.tags)?;
+    let clang = find_android_clang()?;
+    let tools = build_tools(&clang)?;
     Ok(Inputs {
         release_name: false,
         release,
-        engine,
-        build_info,
+        source,
+        host,
+        tools,
+        clang,
+        gomodcache,
     })
 }
 
-fn build_tools() -> Result<toml::Value, String> {
-    let linker = find_in_path("aarch64-linux-android31-clang")
-        .or_else(|| ndk_bin_dir().map(|bin| bin.join("aarch64-linux-android31-clang")))
-        .ok_or("no Android API 31 clang found; configure ANDROID_NDK_HOME or PATH")?;
+fn find_android_clang() -> Result<PathBuf, String> {
+    const LINKER: &str = "aarch64-linux-android31-clang";
+    find_in_path(LINKER)
+        .or_else(|| {
+            let bin = ndk_bin_dir()?;
+            [bin.join(LINKER), bin.join(format!("{LINKER}.cmd"))]
+                .into_iter()
+                .find(|candidate| candidate.is_file())
+        })
+        .ok_or_else(|| {
+            format!(
+                "`{LINKER}` is not on PATH and ANDROID_NDK_HOME is not set; configure an NDK with the API 31 driver"
+            )
+        })
+}
+
+fn build_tools(linker: &Path) -> Result<toml::Value, String> {
     let version = |tool: &Path| -> Result<toml::Value, String> {
         let output = Command::new(tool)
             .arg("--version")
@@ -338,9 +418,13 @@ fn build_tools() -> Result<toml::Value, String> {
     Ok(toml::Value::Table(toml::Table::from_iter([
         ("rustc".into(), version(Path::new("rustc"))?),
         ("cargo".into(), version(Path::new(&util::cargo()))?),
-        ("android_clang".into(), version(&linker)?),
+        ("go".into(), engine_release::go_version_line()?.into()),
+        ("android_clang".into(), version(linker)?),
         ("ndk".into(), revision.to_string().into()),
-        ("android_api".into(), 31i64.into()),
+        (
+            "android_api".into(),
+            (engine_release::ANDROID_API as i64).into(),
+        ),
     ])))
 }
 
@@ -349,7 +433,7 @@ fn build_tools() -> Result<toml::Value, String> {
 /// Cross-build `fluxd` with the 16 KiB page-size link flags, then enforce
 /// 16 KiB `p_align` and `p_offset ≡ p_vaddr (mod 0x4000)` congruence on every
 /// LOAD segment.
-fn build_fluxd(root: &Path, target: &Path) -> Result<PathBuf, String> {
+fn build_fluxd(root: &Path, target: &Path, clang: &Path) -> Result<PathBuf, String> {
     let provenance = git_provenance(root)?;
     let mut cmd = Command::new(util::cargo());
     cmd.current_dir(root)
@@ -379,15 +463,9 @@ fn build_fluxd(root: &Path, target: &Path) -> Result<PathBuf, String> {
             ),
         );
 
-    const LINKER: &str = "aarch64-linux-android31-clang";
-    if find_in_path(LINKER).is_none() {
-        let ndk_bin = ndk_bin_dir().ok_or_else(|| {
-            format!(
-                "`{LINKER}` is not on PATH and ANDROID_NDK_HOME is not set; configure an NDK with the API 31 driver"
-            )
-        })?;
+    if let Some(ndk_bin) = clang.parent() {
         let path = std::env::var_os("PATH").unwrap_or_default();
-        let mut parts = vec![ndk_bin];
+        let mut parts = vec![ndk_bin.to_path_buf()];
         parts.extend(std::env::split_paths(&path));
         let joined = std::env::join_paths(parts).map_err(|e| format!("extend PATH: {e}"))?;
         cmd.env("PATH", joined);
@@ -538,7 +616,8 @@ fn validate_webroot_shape(root: &Path) -> Result<(), String> {
 fn collect_entries(
     root: &Path,
     module_prop: &str,
-    engine: &engine_release::Artifact,
+    engine_binary: &Path,
+    engine_license: &Path,
     fluxd: &Path,
     build_info: &[u8],
 ) -> Result<Vec<zip::Entry>, String> {
@@ -568,12 +647,17 @@ fn collect_entries(
         text("module/webroot/index.html")?,
     );
     push("bin/fluxd", 0o755, util::read_bytes(fluxd)?);
-    push("bin/sing-box", 0o755, util::read_bytes(&engine.binary)?);
+    push("bin/sing-box", 0o755, util::read_bytes(engine_binary)?);
     push("etc/default-flux.toml", 0o644, text("module/flux.toml")?);
     push(
-        "etc/default-template.json",
+        "etc/sing-box.example.json",
         0o644,
-        text("module/template.json")?,
+        text("module/sing-box.example.json")?,
+    );
+    push(
+        "etc/update-subscription.sh",
+        0o644,
+        text("module/update-subscription.sh")?,
     );
     push("build-info.toml", 0o644, build_info.to_vec());
     push("LICENSE", 0o644, text("LICENSE")?);
@@ -585,7 +669,7 @@ fn collect_entries(
     push(
         "licenses/sing-box-LICENSE",
         0o644,
-        util::normalize_lf(&util::read_bytes(&engine.license)?),
+        util::normalize_lf(&util::read_bytes(engine_license)?),
     );
     push(
         "licenses/DEPENDENCIES.md",
@@ -638,46 +722,39 @@ fn dependencies_md(root: &Path) -> Result<String, String> {
     Ok(out)
 }
 
-/// Shape constraints on the shipped bootstrap template.
-///
-/// These are the properties a *default* must have, not a general validator for
-/// user configs: no inbound of its own (Flux injects two), no listening control
-/// surface, no credential to leak, and the two route rules the capture design
-/// depends on. Everything else about the file is the user's business, so this
-/// deliberately does not enumerate allowed keys (blueprint §27.2.3).
-fn validate_default_template_shape(template: &str) -> Result<(), String> {
-    let user = flux_core::engine_config::parse_jsonc(template)
-        .map_err(|e| format!("module/template.json is invalid JSONC: {e}"))?;
+/// Shape constraints on the shipped example `sing-box` configuration.
+fn validate_example_config_shape(example: &str) -> Result<(), String> {
+    let user = flux_core::engine_config::parse_jsonc(example)
+        .map_err(|e| format!("module/sing-box.example.json is invalid JSONC: {e}"))?;
     let top = user
         .as_object()
-        .ok_or_else(|| "module/template.json must be a JSON object".to_string())?;
+        .ok_or_else(|| "module/sing-box.example.json must be a JSON object".to_string())?;
 
-    // Flux owns the inbound side entirely; a template inbound would compete
-    // with the two generated tproxy listeners.
     if top.contains_key("inbounds") {
-        return Err("module/template.json must not declare inbounds: Flux injects its own".into());
+        return Err(
+            "module/sing-box.example.json must not declare inbounds: Flux injects its own".into(),
+        );
     }
-    // A default must never open a control port, least of all without a secret.
-    // Users who want `clash_api` add it themselves, with a secret they chose.
     if user.pointer("/experimental/clash_api").is_some() {
         return Err(
-            "module/template.json must not ship experimental.clash_api (§27.2.3, C10)".into(),
+            "module/sing-box.example.json must not ship active experimental.clash_api (§27.2.3, C10)"
+                .into(),
         );
     }
 
     let outbounds = user
         .get("outbounds")
         .and_then(|value| value.as_array())
-        .ok_or_else(|| "module/template.json outbounds must be an array".to_string())?;
+        .filter(|arr| !arr.is_empty())
+        .ok_or_else(|| {
+            "module/sing-box.example.json outbounds must be a non-empty array".to_string()
+        })?;
     let has_direct = outbounds
         .iter()
         .any(|outbound| outbound.get("type").and_then(|value| value.as_str()) == Some("direct"));
     if !has_direct {
-        return Err("module/template.json must contain an official direct outbound".into());
+        return Err("module/sing-box.example.json must contain an official direct outbound".into());
     }
-    // The empty groups are the point: they are what a subscription fills
-    // (§28.2). What must hold is that every member a group names exists, or the
-    // engine refuses the filled configuration too.
     let tags: Vec<&str> = outbounds
         .iter()
         .filter_map(|outbound| outbound.get("tag").and_then(|value| value.as_str()))
@@ -687,26 +764,30 @@ fn validate_default_template_shape(template: &str) -> Result<(), String> {
         if !matches!(kind, Some("selector") | Some("urltest")) {
             continue;
         }
+        let group_tag = outbound
+            .get("tag")
+            .and_then(|value| value.as_str())
+            .unwrap_or("<untagged>");
         let members = outbound
             .get("outbounds")
             .and_then(|value| value.as_array())
             .ok_or_else(|| {
+                format!("module/sing-box.example.json group '{group_tag}' has no outbounds array")
+            })?;
+        if members.is_empty() {
+            return Err(format!(
+                "module/sing-box.example.json group '{group_tag}' must not be empty"
+            ));
+        }
+        for member in members {
+            let member = member.as_str().ok_or_else(|| {
                 format!(
-                    "module/template.json group '{}' has no outbounds array",
-                    outbound
-                        .get("tag")
-                        .and_then(|value| value.as_str())
-                        .unwrap_or("<untagged>")
+                    "module/sing-box.example.json group '{group_tag}' contains a non-string member"
                 )
             })?;
-        for member in members.iter().filter_map(|value| value.as_str()) {
             if !tags.contains(&member) {
                 return Err(format!(
-                    "module/template.json group '{}' names '{member}', which no outbound declares",
-                    outbound
-                        .get("tag")
-                        .and_then(|value| value.as_str())
-                        .unwrap_or("<untagged>")
+                    "module/sing-box.example.json group '{group_tag}' names '{member}', which no outbound declares"
                 ));
             }
         }
@@ -715,22 +796,24 @@ fn validate_default_template_shape(template: &str) -> Result<(), String> {
     let rules = user
         .pointer("/route/rules")
         .and_then(|value| value.as_array())
-        .ok_or_else(|| "module/template.json route.rules must be an array".to_string())?;
+        .ok_or_else(|| "module/sing-box.example.json route.rules must be an array".to_string())?;
     if rules
         .first()
         .and_then(|rule| rule.get("action"))
         .and_then(|value| value.as_str())
         != Some("sniff")
     {
-        return Err("module/template.json must begin with the blueprint sniff rule".into());
+        return Err("module/sing-box.example.json must begin with the blueprint sniff rule".into());
     }
     if !flux_core::engine_config::has_dns_hijack_rule(&user) {
-        return Err("module/template.json has no hijack-dns route rule".into());
+        return Err("module/sing-box.example.json has no hijack-dns route rule".into());
     }
     let rule_sets = user
         .pointer("/route/rule_set")
         .and_then(|value| value.as_array())
-        .ok_or_else(|| "module/template.json route.rule_set must be an array".to_string())?;
+        .ok_or_else(|| {
+            "module/sing-box.example.json route.rule_set must be an array".to_string()
+        })?;
     for entry in rule_sets {
         let Some(url) = entry.get("url").and_then(|value| value.as_str()) else {
             continue;
@@ -738,7 +821,7 @@ fn validate_default_template_shape(template: &str) -> Result<(), String> {
         if !url.starts_with("https://raw.githubusercontent.com/SagerNet/") || !url.ends_with(".srs")
         {
             return Err(format!(
-                "module/template.json remote rule_set URL `{url}` must come directly from official \
+                "module/sing-box.example.json remote rule_set URL `{url}` must come directly from official \
                  upstream SagerNet .srs repositories (no third-party mirrors or personal forks)"
             ));
         }
@@ -750,16 +833,6 @@ fn validate_default_template_shape(template: &str) -> Result<(), String> {
 
 /// A fakeip range must not land inside a prefix the shipped configuration
 /// never proxies.
-///
-/// Overlap is silent and total: every fakeip address would be routed direct, so
-/// IPv6 fakeip stops working with nothing logged. The v6 range is the one that
-/// bites, because the shipped `flux.toml` lists `fc00::/7` as direct and
-/// `fd00::/8` is the obvious place to put a private range.
-///
-/// This compares parsed prefixes against the reserved set and the private
-/// prefixes the shipped `flux.toml` is pinned to (`flux_core::cidr`). The
-/// string test it replaced — reject anything starting `fc` or `fd` — matched
-/// the right addresses for the wrong reason and missed uppercase entirely.
 fn validate_fakeip_outside_reserved(user: &flux_core::engine_config::Value) -> Result<(), String> {
     use flux_core::cidr::{reserved_v4, reserved_v6, Ipv4Cidr, Ipv6Cidr, PRIVATE_PREFIXES};
     use flux_core::engine_config::{validate_fakeip_no_overlap, FakeIpError, FakeIpMode};
@@ -777,187 +850,129 @@ fn validate_fakeip_outside_reserved(user: &flux_core::engine_config::Value) -> R
     validate_fakeip_no_overlap(user, &direct_v4, &direct_v6, FakeIpMode::Canonical).map_err(
         |err| match err {
             FakeIpError::NonStringRange { field } => {
-                format!("module/template.json fakeip {field} must be a CIDR string")
+                format!("module/sing-box.example.json fakeip {field} must be a CIDR string")
             }
             FakeIpError::InvalidCidr { field, raw, error } => {
-                format!("module/template.json fakeip {field} `{raw}`: {error:?}")
+                format!("module/sing-box.example.json fakeip {field} `{raw}`: {error:?}")
             }
             FakeIpError::OverlapV4 { raw, direct, .. } => format!(
-                "module/template.json fakeip inet4_range {raw} overlaps {direct}, which the \
+                "module/sing-box.example.json fakeip inet4_range {raw} overlaps {direct}, which the \
                  shipped configuration never proxies; overlapping fakeip addresses would be routed direct"
             ),
             FakeIpError::OverlapV6 { raw, direct, .. } => format!(
-                "module/template.json fakeip inet6_range {raw} overlaps {direct}, which the \
+                "module/sing-box.example.json fakeip inet6_range {raw} overlaps {direct}, which the \
                  shipped configuration never proxies; overlapping fakeip addresses would be routed direct"
             ),
         },
     )
 }
 
-pub fn template_check() -> Result<(), String> {
+pub fn engine_check() -> Result<(), String> {
     let root = util::repo_root();
-    let release = engine_release::Release::resolve()?;
-    let cache = util::target_dir(&root)?
-        .join("xtask/engine")
-        .join(&release.tag);
-    let host = release.host.acquire(&cache)?;
-    check_template_with_binary(&root, &host.binary, &release.version)?;
-    let persisted = persist_verified_host_binary(&cache, &host.binary)?;
-    println!("template-check: host-binary={}", persisted.display());
+    let release = resolve_engine(&root)?;
+    let base_target = util::target_dir(&root)?;
+    let cache = base_target.join("xtask/engine");
+    let gomodcache = resolve_gomodcache(&root, &base_target);
+    let source = release.acquire_source(&cache)?;
+    let host = release.build_host(
+        &source,
+        &cache.join(&release.tag).join("host"),
+        &base_target.join("xtask/gocache"),
+        &gomodcache,
+    )?;
+    check_example_with_binary(&root, &host.path, &release.version, &source.tags)?;
+    println!("engine-check: host-binary={}", host.path.display());
     Ok(())
 }
 
-/// Copies the freshly SHA-256-verified host binary out of `Artifact`'s
-/// temporary extraction directory into a stable path under `cache` before
-/// `Artifact::drop` removes the extraction directory, so follow-on steps
-/// (such as `singbox_netns`) can execute the exact verified binary.
-fn persist_verified_host_binary(cache: &Path, verified_binary: &Path) -> Result<PathBuf, String> {
-    let dest = cache.join("sing-box");
-    let tmp = cache.join(format!("sing-box.tmp-{}", std::process::id()));
-    std::fs::copy(verified_binary, &tmp)
-        .map_err(|e| format!("copy verified host binary to {}: {e}", tmp.display()))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        if let Err(e) = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755)) {
-            let _ = std::fs::remove_file(&tmp);
-            return Err(format!("chmod {}: {e}", tmp.display()));
-        }
+struct TempDir(PathBuf);
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
     }
-    if let Err(e) = std::fs::rename(&tmp, &dest) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(format!(
-            "install verified host binary {}: {e}",
-            dest.display()
-        ));
-    }
-    Ok(dest)
 }
 
-fn check_template_with_binary(root: &Path, binary: &Path, version: &str) -> Result<(), String> {
-    let cache = util::work_dir(&util::target_dir(root)?.join("xtask"), "template-check")?;
-    let template = util::read_text(&root.join("module/template.json"))?;
-    validate_default_template_shape(&template)?;
-    let user = flux_core::engine_config::parse_jsonc(&template)
-        .map_err(|e| format!("module/template.json is invalid JSONC: {e}"))?;
-
-    // With nothing to fill its groups the template is not a configuration, and
-    // generation MUST refuse rather than let the engine reject it (§28.2).
-    match flux_core::engine_config::generate_from_template(&user, &[]) {
-        Err(flux_core::engine_config::EngineConfigError::UnfilledGroups(tags)) => {
-            println!("template-check: unsubscribed generation refused, waiting on {tags:?}");
-        }
-        Err(e) => return Err(format!("generate default template: {e:?}")),
-        Ok(_) => {
-            return Err(
-                "module/template.json generated a configuration with no nodes at all; \
-                 a bootstrap default's groups must be the subscription's to fill (§28.2)"
-                    .into(),
-            )
-        }
-    }
-
-    let nodes = synthetic_nodes()?;
-    let generated = flux_core::engine_config::generate_from_template(&user, &nodes)
-        .map_err(|e| format!("generate filled template: {e:?}"))?;
-    if !generated.empty_groups.is_empty() {
-        return Err(format!(
-            "module/template.json left shipped regional groups empty when all regions were supplied: {:?}",
-            generated.empty_groups
-        ));
-    }
-    let unreferenced = flux_core::engine_config::unreferenced_node_tags(&generated.value);
-    if !unreferenced.is_empty() {
-        return Err(format!(
-            "module/template.json leaves filled nodes unselected: {unreferenced:?}; \
-             a group tagged for each shipped region must exist"
-        ));
-    }
+fn check_example_with_binary(
+    root: &Path,
+    binary: &Path,
+    version: &str,
+    tags: &[String],
+) -> Result<(), String> {
+    let work = TempDir(util::work_dir(
+        &util::target_dir(root)?.join("xtask"),
+        "engine-check",
+    )?);
+    let example = util::read_text(&root.join("module/sing-box.example.json"))?;
+    validate_example_config_shape(&example)?;
+    let user = flux_core::engine_config::parse_jsonc(&example)
+        .map_err(|e| format!("module/sing-box.example.json is invalid JSONC: {e}"))?;
     let params = flux_core::engine_config::EngineParams {
         generation: 1,
         port_v4: flux_core::engine_config::LISTEN_PORT_MIN,
         port_v6: flux_core::engine_config::LISTEN_PORT_MIN + 1,
     };
-    run_binary_check(
+    let effective = flux_core::engine_config::build_effective(&user, &params)
+        .map_err(|e| format!("build effective example config: {e:?}"))?;
+    run_raw_check(
         binary,
         version,
-        &cache,
-        "effective-default.json",
-        &generated.value,
-        &params,
+        &work.0,
+        "effective-example.json",
+        &effective.to_string(),
     )?;
 
-    // Also verify a single-region subscription so C15 empty-region pruning is
-    // proven against the real official sing-box binary.
-    let partial = flux_core::engine_config::generate_from_template(&user, &nodes[..1])
-        .map_err(|e| format!("generate single-region template: {e:?}"))?;
-    if partial.empty_groups != ["TW", "JP", "SG", "US"] {
-        return Err(format!(
-            "single-region fill reported unexpected empty groups: {:?}",
-            partial.empty_groups
-        ));
+    if tags.iter().any(|tag| tag == "with_wireguard") {
+        // RFC 5737 peer address + inert 32-byte base64 probe keys to prove
+        // userspace WireGuard (`system: false`) is wired into the trimmed build.
+        let wg_probe = r#"{
+  "endpoints": [
+    {
+      "type": "wireguard",
+      "tag": "wg-probe",
+      "system": false,
+      "address": ["198.18.0.2/32"],
+      "private_key": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+      "peers": [
+        {
+          "address": "192.0.2.1",
+          "port": 51820,
+          "public_key": "AQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+          "allowed_ips": ["0.0.0.0/0"]
+        }
+      ]
     }
-    run_binary_check(
-        binary,
-        version,
-        &cache,
-        "effective-single-region.json",
-        &partial.value,
-        &params,
-    )?;
-
-    // Also verify a non-regional / self-hosted VPS node fills AUTO and passes
-    // the real official sing-box binary with zero unreferenced nodes.
-    let vps_outbound = flux_core::engine_config::parse_jsonc(
-        r#"{"type": "trojan", "tag": "probe-DE", "server": "192.0.2.1", "server_port": 443, "password": "probe"}"#,
-    )
-    .map_err(|e| format!("build non-regional probe node: {e}"))?;
-    let vps = [flux_core::engine_config::RefinedNode {
-        outbound: vps_outbound,
-        groups: vec!["DE".to_string()],
-    }];
-    let non_regional = flux_core::engine_config::generate_from_template(&user, &vps)
-        .map_err(|e| format!("generate non-regional template: {e:?}"))?;
-    if non_regional.empty_groups != ["HK", "TW", "JP", "SG", "US"] {
-        return Err(format!(
-            "non-regional fill reported unexpected empty groups: {:?}",
-            non_regional.empty_groups
-        ));
+  ],
+  "outbounds": [
+    {"type": "direct", "tag": "direct"}
+  ],
+  "route": {
+    "final": "wg-probe"
+  }
+}"#;
+        run_raw_check(binary, version, &work.0, "wireguard-probe.json", wg_probe)?;
     }
-    let unreferenced = flux_core::engine_config::unreferenced_node_tags(&non_regional.value);
-    if !unreferenced.is_empty() {
-        return Err(format!(
-            "non-regional fill left node unselected: {unreferenced:?}"
-        ));
-    }
-    run_binary_check(
-        binary,
-        version,
-        &cache,
-        "effective-non-regional.json",
-        &non_regional.value,
-        &params,
-    )?;
 
     println!(
-        "template-check: OK — official sing-box {version} accepted full, single-region and \
-         non-regional fills of the shipped template, and refused it unfilled"
+        "engine-check: OK — sing-box {version} (tags: {}) accepted module/sing-box.example.json with zero deprecations",
+        tags.join(",")
     );
     Ok(())
 }
 
-fn run_binary_check(
+fn contains_deprecated(text: &str) -> bool {
+    text.to_ascii_lowercase().contains("deprecated")
+}
+
+fn run_raw_check(
     binary: &Path,
     version: &str,
-    cache: &Path,
+    work: &Path,
     filename: &str,
-    generated: &flux_core::engine_config::Value,
-    params: &flux_core::engine_config::EngineParams,
+    contents: &str,
 ) -> Result<(), String> {
-    let effective = flux_core::engine_config::build_effective(generated, params)
-        .map_err(|e| format!("build effective config ({filename}): {e:?}"))?;
-    let config = cache.join(filename);
-    util::write_bytes(&config, effective.to_string().as_bytes())?;
+    let config = work.join(filename);
+    util::write_bytes(&config, contents.as_bytes())?;
     let output = Command::new(binary)
         .arg("check")
         .arg("-c")
@@ -965,32 +980,22 @@ fn run_binary_check(
         .output()
         .map_err(|e| format!("run {}: {e}", binary.display()))?;
     let _ = std::fs::remove_file(&config);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
     if !output.status.success() {
         return Err(format!(
-            "official sing-box {version} rejected {filename} from module/template.json: {}",
-            String::from_utf8_lossy(&output.stderr).trim()
+            "sing-box {version} rejected {filename}: {}",
+            stderr.trim()
+        ));
+    }
+    if contains_deprecated(&stdout) || contains_deprecated(&stderr) {
+        return Err(format!(
+            "sing-box {version} reported a deprecation warning for {filename}:\nstdout: {}\nstderr: {}",
+            stdout.trim(),
+            stderr.trim()
         ));
     }
     Ok(())
-}
-
-/// One node per region the shipped template groups by, so the check covers the
-/// fill for every group the default declares.
-fn synthetic_nodes() -> Result<Vec<flux_core::engine_config::RefinedNode>, String> {
-    ["HK", "TW", "JP", "SG", "US"]
-        .iter()
-        .map(|region| {
-            let outbound = flux_core::engine_config::parse_jsonc(&format!(
-                "{{\"type\": \"trojan\", \"tag\": \"probe-{region}\", \
-                 \"server\": \"192.0.2.1\", \"server_port\": 443, \"password\": \"probe\"}}"
-            ))
-            .map_err(|e| format!("build the {region} probe node: {e}"))?;
-            Ok(flux_core::engine_config::RefinedNode {
-                outbound,
-                groups: vec![(*region).to_string()],
-            })
-        })
-        .collect()
 }
 
 #[cfg(test)]
@@ -1004,7 +1009,11 @@ mod tests {
 
     #[test]
     fn the_archive_is_exactly_the_allowlist() {
-        assert_eq!(ALLOWLIST.len(), 15);
+        assert_eq!(ALLOWLIST.len(), 16);
+        assert!(ALLOWLIST.contains(&"etc/default-flux.toml"));
+        assert!(ALLOWLIST.contains(&"etc/sing-box.example.json"));
+        assert!(ALLOWLIST.contains(&"etc/update-subscription.sh"));
+        assert!(!ALLOWLIST.contains(&"etc/default-template.json"));
         assert!(!ALLOWLIST.contains(&"etc/default-advanced.toml"));
         let mut entries: Vec<zip::Entry> = ALLOWLIST
             .iter()
@@ -1028,7 +1037,7 @@ mod tests {
     }
 
     #[test]
-    fn shipped_flux_toml_and_template_agree() {
+    fn shipped_flux_toml_and_example_agree() {
         let root = util::repo_root();
         assert!(
             !root.join("module/advanced.toml").exists(),
@@ -1040,45 +1049,56 @@ mod tests {
         assert!(flux.apps.is_empty());
         assert_eq!(flux.log.level, flux_core::config::LogLevel::Info);
 
-        let template = util::read_text(&root.join("module/template.json")).unwrap();
-        validate_default_template_shape(&template).unwrap();
-        let mirror = template.replace(
-            "https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set/geosite-cn.srs",
-            "https://ghfast.top/https://github.com/example/cn.srs",
+        let example = util::read_text(&root.join("module/sing-box.example.json")).unwrap();
+        validate_example_config_shape(&example).unwrap();
+        let mirror = example.replace(
+            "https://raw.githubusercontent.com/SagerNet/",
+            "https://ghfast.top/https://github.com/example/",
         );
-        assert!(validate_default_template_shape(&mirror).is_err());
+        assert_ne!(mirror, example);
+        assert!(validate_example_config_shape(&mirror).is_err());
     }
 
     #[test]
-    fn shipped_template_remains_blueprint_minimal() {
-        let root = util::repo_root();
-        let template = util::read_text(&root.join("module/template.json")).unwrap();
-        validate_default_template_shape(&template).unwrap();
+    fn example_validator_rejects_empty_outbounds_and_empty_groups() {
+        let empty_outbounds = r#"{
+            "outbounds": [],
+            "route": {"rules": [{"action": "sniff"}, {"protocol": "dns", "action": "hijack-dns"}], "rule_set": []}
+        }"#;
+        assert!(validate_example_config_shape(empty_outbounds).is_err());
+
+        let empty_group = r#"{
+            "outbounds": [
+                {"type": "direct", "tag": "DIRECT"},
+                {"type": "selector", "tag": "PROXY", "outbounds": []}
+            ],
+            "route": {"rules": [{"action": "sniff"}, {"protocol": "dns", "action": "hijack-dns"}], "rule_set": []}
+        }"#;
+        assert!(validate_example_config_shape(empty_group).is_err());
+
+        assert!(contains_deprecated("WARN[0000] foo is deprecated"));
+        assert!(contains_deprecated("DEPRECATED option"));
+        assert!(!contains_deprecated("ok"));
     }
 
-    /// The shipped template with its fakeip v6 range swapped for `replacement`.
-    fn template_with_fakeip_v6(replacement: &str) -> String {
+    /// The shipped example with its fakeip v6 range swapped for `replacement`.
+    fn example_with_fakeip_v6(replacement: &str) -> String {
         let root = util::repo_root();
-        let template = util::read_text(&root.join("module/template.json")).unwrap();
-        let swapped = template.replace("2001:db8:f::/48", replacement);
-        assert_ne!(swapped, template, "the template moved; update this test");
+        let example = util::read_text(&root.join("module/sing-box.example.json")).unwrap();
+        let swapped = example.replace("2001:db8:f::/48", replacement);
+        assert_ne!(swapped, example, "the example moved; update this test");
         swapped
     }
 
     #[test]
     fn fakeip_inside_what_the_shipped_configuration_sends_direct_is_rejected() {
-        // The shipped flux.toml lists fc00::/7 as direct, so a fakeip range
-        // inside it would be routed direct with nothing logged.
-        let error = validate_default_template_shape(&template_with_fakeip_v6("fd00::/8"))
+        let error = validate_example_config_shape(&example_with_fakeip_v6("fd00::/8"))
             .expect_err("a fakeip range inside fc00::/7 must not pass");
         assert!(error.contains("never proxies"), "{error}");
-        // And inside the reserved set proper.
-        let error = validate_default_template_shape(&template_with_fakeip_v6("fe80:1::/32"))
+        let error = validate_example_config_shape(&example_with_fakeip_v6("fe80:1::/32"))
             .expect_err("a fakeip range inside fe80::/10 must not pass");
         assert!(error.contains("fe80::/10"), "{error}");
-        // Symmetric overlap: a wider fakeip range containing reserved/private
-        // prefixes (`fc00::/6` covers `fe80::/10` and `fc00::/7`) must also fail.
-        let error = validate_default_template_shape(&template_with_fakeip_v6("fc00::/6"))
+        let error = validate_example_config_shape(&example_with_fakeip_v6("fc00::/6"))
             .expect_err("a wider fakeip range overlapping reserved/private must not pass");
         assert!(error.contains("overlaps"), "{error}");
     }
@@ -1103,7 +1123,7 @@ mod tests {
     fn a_non_canonical_fakeip_range_is_rejected_rather_than_ignored() {
         // The string test this replaced looked for a lowercase `fc`/`fd`
         // prefix, so uppercase walked straight past it.
-        let error = validate_default_template_shape(&template_with_fakeip_v6("FD00::/8"))
+        let error = validate_example_config_shape(&example_with_fakeip_v6("FD00::/8"))
             .expect_err("uppercase must not be a way around the check");
         assert!(error.contains("inet6_range"), "{error}");
     }
@@ -1126,5 +1146,22 @@ mod tests {
             error.contains("does not equal workspace version tag"),
             "{error}"
         );
+    }
+
+    #[test]
+    fn frozen_go_version_and_temp_dir_guard() {
+        check_frozen_go_version("go1.26.12", "go1.26.12").unwrap();
+        let err = check_frozen_go_version("go1.26.11", "go1.26.12").unwrap_err();
+        assert!(
+            err.contains("go1.26.11") && err.contains("go1.26.12"),
+            "{err}"
+        );
+
+        let path = util::work_dir(&std::env::temp_dir(), "flux-tempdir-guard-test").unwrap();
+        {
+            let _guard = TempDir(path.clone());
+            assert!(path.is_dir());
+        }
+        assert!(!path.exists());
     }
 }
