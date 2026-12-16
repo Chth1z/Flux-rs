@@ -795,6 +795,172 @@ pub fn parse_jsonc(text: &str) -> Result<Value, serde_json::Error> {
     serde_json::from_str(&strip_jsonc_comments(text))
 }
 
+/// Parsing strictness for FakeIP CIDR extraction (`ENG-4` single source of truth).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FakeIpMode {
+    /// Strict canonical CIDR syntax and unconditional `/dns/fakeip` inspection
+    /// (`xtask` validation of the shipped `module/template.json`).
+    Canonical,
+    /// Runtime `sing-box` parity: host-bit masking, uppercase IPv6 hex, and
+    /// `enabled == true` gating on legacy `/dns/fakeip` (`fluxd` user configs).
+    MaskedRuntime,
+}
+
+/// Why a FakeIP configuration failed CIDR syntax or direct-bypass overlap checks.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FakeIpError {
+    /// `inet4_range` or `inet6_range` was present and non-null, but not a JSON string.
+    NonStringRange {
+        /// `"inet4_range"` or `"inet6_range"`.
+        field: &'static str,
+    },
+    /// `inet4_range` or `inet6_range` failed CIDR parsing under the chosen [`FakeIpMode`].
+    InvalidCidr {
+        /// `"inet4_range"` or `"inet6_range"`.
+        field: &'static str,
+        /// Raw string from the config.
+        raw: String,
+        /// Underlying CIDR parser error.
+        error: crate::cidr::CidrError,
+    },
+    /// An IPv4 FakeIP range overlaps a reserved or bypassed IPv4 prefix.
+    OverlapV4 {
+        /// Raw string from the config.
+        raw: String,
+        /// Parsed FakeIP prefix.
+        fake: crate::cidr::Ipv4Cidr,
+        /// Overlapping reserved/direct prefix.
+        direct: crate::cidr::Ipv4Cidr,
+    },
+    /// An IPv6 FakeIP range overlaps a reserved or bypassed IPv6 prefix.
+    OverlapV6 {
+        /// Raw string from the config.
+        raw: String,
+        /// Parsed FakeIP prefix.
+        fake: crate::cidr::Ipv6Cidr,
+        /// Overlapping reserved/direct prefix.
+        direct: crate::cidr::Ipv6Cidr,
+    },
+}
+
+/// Extracted `(raw_string, parsed_cidr)` FakeIP ranges for IPv4 and IPv6.
+pub type FakeIpRanges = (
+    Vec<(String, crate::cidr::Ipv4Cidr)>,
+    Vec<(String, crate::cidr::Ipv6Cidr)>,
+);
+
+/// Extracts every `(raw_string, parsed_cidr)` FakeIP range from both modern
+/// `"type": "fakeip"` DNS server entries and legacy `/dns/fakeip` objects.
+pub fn collect_fakeip_ranges(user: &Value, mode: FakeIpMode) -> Result<FakeIpRanges, FakeIpError> {
+    let mut v4 = Vec::new();
+    let mut v6 = Vec::new();
+    if let Some(legacy) = user.pointer("/dns/fakeip").and_then(Value::as_object) {
+        let inspect_legacy = match mode {
+            FakeIpMode::Canonical => true,
+            FakeIpMode::MaskedRuntime => {
+                legacy.get("enabled").and_then(Value::as_bool) == Some(true)
+            }
+        };
+        if inspect_legacy {
+            extract_fakeip_map(legacy, mode, &mut v4, &mut v6)?;
+        }
+    }
+    collect_fakeip_tree(user, mode, &mut v4, &mut v6)?;
+    Ok((v4, v6))
+}
+
+/// Validates that no FakeIP range in `user` overlaps any prefix in `direct_v4`
+/// or `direct_v6` (§9.0).
+pub fn validate_fakeip_no_overlap(
+    user: &Value,
+    direct_v4: &[crate::cidr::Ipv4Cidr],
+    direct_v6: &[crate::cidr::Ipv6Cidr],
+    mode: FakeIpMode,
+) -> Result<(), FakeIpError> {
+    let (fake_v4, fake_v6) = collect_fakeip_ranges(user, mode)?;
+    for (raw, fake) in fake_v4 {
+        for &direct in direct_v4 {
+            if fake.overlaps(direct) {
+                return Err(FakeIpError::OverlapV4 { raw, fake, direct });
+            }
+        }
+    }
+    for (raw, fake) in fake_v6 {
+        for &direct in direct_v6 {
+            if fake.overlaps(direct) {
+                return Err(FakeIpError::OverlapV6 { raw, fake, direct });
+            }
+        }
+    }
+    Ok(())
+}
+
+fn extract_fakeip_map(
+    object: &serde_json::Map<String, Value>,
+    mode: FakeIpMode,
+    v4: &mut Vec<(String, crate::cidr::Ipv4Cidr)>,
+    v6: &mut Vec<(String, crate::cidr::Ipv6Cidr)>,
+) -> Result<(), FakeIpError> {
+    use crate::cidr::{Ipv4Cidr, Ipv6Cidr};
+
+    if let Some(raw_val) = object.get("inet4_range").filter(|v| !v.is_null()) {
+        let range = raw_val.as_str().ok_or(FakeIpError::NonStringRange {
+            field: "inet4_range",
+        })?;
+        let parsed = match mode {
+            FakeIpMode::Canonical => Ipv4Cidr::parse(range),
+            FakeIpMode::MaskedRuntime => Ipv4Cidr::parse_masked(range),
+        }
+        .map_err(|error| FakeIpError::InvalidCidr {
+            field: "inet4_range",
+            raw: range.to_string(),
+            error,
+        })?;
+        v4.push((range.to_string(), parsed));
+    }
+    if let Some(raw_val) = object.get("inet6_range").filter(|v| !v.is_null()) {
+        let range = raw_val.as_str().ok_or(FakeIpError::NonStringRange {
+            field: "inet6_range",
+        })?;
+        let parsed = match mode {
+            FakeIpMode::Canonical => Ipv6Cidr::parse(range),
+            FakeIpMode::MaskedRuntime => Ipv6Cidr::parse_masked(range),
+        }
+        .map_err(|error| FakeIpError::InvalidCidr {
+            field: "inet6_range",
+            raw: range.to_string(),
+            error,
+        })?;
+        v6.push((range.to_string(), parsed));
+    }
+    Ok(())
+}
+
+fn collect_fakeip_tree(
+    value: &Value,
+    mode: FakeIpMode,
+    v4: &mut Vec<(String, crate::cidr::Ipv4Cidr)>,
+    v6: &mut Vec<(String, crate::cidr::Ipv6Cidr)>,
+) -> Result<(), FakeIpError> {
+    match value {
+        Value::Object(object) => {
+            if object.get("type").and_then(Value::as_str) == Some("fakeip") {
+                extract_fakeip_map(object, mode, v4, v6)?;
+            }
+            for child in object.values() {
+                collect_fakeip_tree(child, mode, v4, v6)?;
+            }
+        }
+        Value::Array(items) => {
+            for child in items {
+                collect_fakeip_tree(child, mode, v4, v6)?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
 /// Asserts the injected inbound object carries only the four allowed keys.
 #[cfg(test)]
 fn injected_keys_are_minimal(inbound: &Map<String, Value>) -> bool {

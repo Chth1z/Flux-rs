@@ -179,6 +179,15 @@ impl Prefix {
             _ => false,
         }
     }
+
+    /// Whether every address in `other` also lies inside `self` (same family).
+    pub fn contains_prefix(self, other: Self) -> bool {
+        match (self, other) {
+            (Self::V4(cidr), Self::V4(other)) => cidr.contains_prefix(&other),
+            (Self::V6(cidr), Self::V6(other)) => cidr.contains_prefix(&other),
+            _ => false,
+        }
+    }
 }
 
 impl fmt::Display for Prefix {
@@ -1241,17 +1250,31 @@ pub fn has_possible_withdrawal(observed: &Observed, desired: &Plan, ops: &[Op]) 
             Verdict::Throw => true,
             Verdict::Local { .. } => false,
             Verdict::Unreachable | Verdict::Other(_) => {
-                // Only safe to ignore if `desired` installs a strictly lower-metric
-                // `Local` route for the same `(table, dst)` (e.g. Whitelist adding
-                // `Local(1)` + `Unreachable(2)`). Otherwise an in-place replacement
-                // could overwrite an orphan `Local` at the same metric.
-                let start = desired
-                    .routes
-                    .partition_point(|r| (r.table, r.dst) < (route.table, route.dst));
-                !desired.routes[start..]
-                    .iter()
-                    .take_while(|r| r.table == route.table && r.dst == route.dst)
-                    .any(|r| r.metric < route.metric && matches!(r.verdict, Verdict::Local { .. }))
+                // Withdraws capture if this route overwrites/shadows an observed
+                // `Local` route on the same prefix (`r.metric >= route.metric`)
+                // or shadows a broader observed `Local` prefix via LPM
+                // (`r.dst != route.dst && r.dst.contains_prefix(route.dst)`),
+                // unless `desired` installs a strictly lower-metric `Local`
+                // route on `route.dst`.
+                let affects_observed_local = observed.routes.iter().any(|r| {
+                    r.table == route.table
+                        && matches!(r.verdict, Verdict::Local { .. })
+                        && ((r.dst == route.dst && r.metric >= route.metric)
+                            || (r.dst != route.dst && r.dst.contains_prefix(route.dst)))
+                });
+                if !affects_observed_local {
+                    false
+                } else {
+                    let start = desired
+                        .routes
+                        .partition_point(|r| (r.table, r.dst) < (route.table, route.dst));
+                    !desired.routes[start..]
+                        .iter()
+                        .take_while(|r| r.table == route.table && r.dst == route.dst)
+                        .any(|r| {
+                            r.metric < route.metric && matches!(r.verdict, Verdict::Local { .. })
+                        })
+                }
             }
         },
         Op::AddRule(_) | Op::DelRule(_) => false,
@@ -2837,5 +2860,100 @@ mod tests {
             !has_possible_withdrawal(&floor_only, &empty, &ops_withdraw),
             "floor-only state with zero Local routes has no captured flows to reset"
         );
+
+        // LPM shadowing (IPv4 & IPv6): adding a strictly more-specific Unreachable
+        // route under a broader observed Local route withdraws capture for that
+        // sub-prefix even when the new route has FLOOR_METRIC > ANSWER_METRIC,
+        // whereas adding a floor on the same prefix or a disjoint prefix does not.
+        for (broad_local, narrow_floor, disjoint_floor, sample_ip) in [
+            (
+                Prefix::default_of(Family::V4),
+                Prefix::V4(v4("198.51.100.0/24")),
+                Prefix::V4(v4("203.0.113.0/24")),
+                IpAddr::V4("198.51.100.1".parse().unwrap()),
+            ),
+            (
+                Prefix::default_of(Family::V6),
+                Prefix::V6(v6("2001:db8:1::/48")),
+                Prefix::V6(v6("2001:db8:2::/48")),
+                IpAddr::V6("2001:db8:1::1".parse().unwrap()),
+            ),
+        ] {
+            let family = broad_local.family();
+            let rule = selection_rule(
+                family,
+                TCP,
+                Question::Traffic,
+                UidRange {
+                    first: 10_000,
+                    last: 10_000,
+                },
+            );
+            let local_route = Route {
+                table: TABLE,
+                dst: broad_local,
+                metric: ANSWER_METRIC,
+                verdict: Verdict::Local {
+                    dev: ANCHOR_IF,
+                    source: None,
+                },
+            };
+            let observed = Observed {
+                rules: vec![rule],
+                routes: vec![local_route],
+            };
+            let shadowing_floor = Route {
+                table: TABLE,
+                dst: narrow_floor,
+                metric: FLOOR_METRIC,
+                verdict: Verdict::Unreachable,
+            };
+            let desired_shadow = Plan {
+                rules: BTreeSet::from([rule]),
+                routes: vec![local_route, shadowing_floor],
+            };
+            assert_eq!(
+                observed.index().outcome(10_000, TCP, HTTPS, sample_ip),
+                Outcome::Captured
+            );
+            assert_eq!(
+                desired_shadow
+                    .index()
+                    .outcome(10_000, TCP, HTTPS, sample_ip),
+                Outcome::Blocked
+            );
+            let ops_shadow = transition(&observed, &desired_shadow);
+            assert_eq!(ops_shadow, vec![Op::PutRoute(shadowing_floor)]);
+            assert!(
+                has_possible_withdrawal(&observed, &desired_shadow, &ops_shadow),
+                "LPM shadowing floor {narrow_floor:?} under {broad_local:?} must signal withdrawal"
+            );
+
+            // Disjoint broader Local (e.g. 198.51.100.0/24 Local vs 203.0.113.0/24 Unreachable)
+            // shares zero destinations and must NOT signal withdrawal.
+            let narrow_local = Route {
+                dst: narrow_floor,
+                ..local_route
+            };
+            let obs_disjoint = Observed {
+                rules: vec![rule],
+                routes: vec![narrow_local],
+            };
+            let other_floor = Route {
+                table: TABLE,
+                dst: disjoint_floor,
+                metric: FLOOR_METRIC,
+                verdict: Verdict::Unreachable,
+            };
+            let desired_disjoint = Plan {
+                rules: BTreeSet::from([rule]),
+                routes: vec![narrow_local, other_floor],
+            };
+            let ops_disjoint = transition(&obs_disjoint, &desired_disjoint);
+            assert!(
+                !has_possible_withdrawal(&obs_disjoint, &desired_disjoint, &ops_disjoint),
+                "disjoint floor {disjoint_floor:?} must not signal withdrawal on {narrow_floor:?}"
+            );
+        }
     }
 }

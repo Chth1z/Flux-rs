@@ -626,17 +626,13 @@ pub fn private_space_warning(flux: &FluxConfig, user: &serde_json::Value) -> Opt
     if flux.cidr_mode != ListMode::Blacklist {
         return None;
     }
+    let agg_v4 = flux_core::cidr::aggregate_v4(&flux.bypass_v4);
+    let agg_v6 = flux_core::cidr::aggregate_v6(&flux.bypass_v6);
     let direct =
         PRIVATE_PREFIXES.iter().all(
             |text| match (Ipv4Cidr::parse(text), Ipv6Cidr::parse(text)) {
-                (Ok(private), _) => flux
-                    .bypass_v4
-                    .iter()
-                    .any(|listed| listed.contains_prefix(&private)),
-                (_, Ok(private)) => flux
-                    .bypass_v6
-                    .iter()
-                    .any(|listed| listed.contains_prefix(&private)),
+                (Ok(private), _) => agg_v4.iter().any(|listed| listed.contains_prefix(&private)),
+                (_, Ok(private)) => agg_v6.iter().any(|listed| listed.contains_prefix(&private)),
                 _ => true,
             },
         );
@@ -655,92 +651,36 @@ pub fn private_space_warning(flux: &FluxConfig, user: &serde_json::Value) -> Opt
 /// Flux captures it; placing its range in the reserved set or a user bypass
 /// silently turns every fakeip connection into a failed direct connection.
 pub fn validate_fakeip_bypass(flux: &FluxConfig, user: &serde_json::Value) -> Result<(), String> {
-    let mut fake_v4 = Vec::new();
-    let mut fake_v6 = Vec::new();
-    if let Some(legacy) = user
-        .pointer("/dns/fakeip")
-        .and_then(serde_json::Value::as_object)
-    {
-        if legacy.get("enabled").and_then(serde_json::Value::as_bool) == Some(true) {
-            extract_fakeip_ranges_from_map(legacy, &mut fake_v4, &mut fake_v6)?;
-        }
-    }
-    collect_fakeip_ranges(user, &mut fake_v4, &mut fake_v6)?;
+    use flux_core::engine_config::{FakeIpError, FakeIpMode};
+
     let (reserved_v4, reserved_v6) = FluxConfig::reserved();
-    let policy_v4 = if flux.cidr_mode == flux_core::config::ListMode::Blacklist {
-        flux.bypass_v4.as_slice()
-    } else {
-        &[]
-    };
-    let policy_v6 = if flux.cidr_mode == flux_core::config::ListMode::Blacklist {
-        flux.bypass_v6.as_slice()
-    } else {
-        &[]
-    };
+    let mut direct_v4 = reserved_v4.to_vec();
+    let mut direct_v6 = reserved_v6.to_vec();
+    if flux.cidr_mode == flux_core::config::ListMode::Blacklist {
+        direct_v4.extend_from_slice(&flux.bypass_v4);
+        direct_v6.extend_from_slice(&flux.bypass_v6);
+    }
 
-    for fake in &fake_v4 {
-        for bypass in reserved_v4.iter().chain(policy_v4.iter()) {
-            if fake.overlaps(*bypass) {
-                return Err(format!("fakeip_bypass_overlap:{fake} intersects {bypass}"));
-            }
+    engine_config::validate_fakeip_no_overlap(
+        user,
+        &direct_v4,
+        &direct_v6,
+        FakeIpMode::MaskedRuntime,
+    )
+    .map_err(|err| match err {
+        FakeIpError::NonStringRange { field } => {
+            format!("fakeip_bypass_overlap:invalid fakeip {field} (expected string)")
         }
-    }
-    for fake in &fake_v6 {
-        for bypass in reserved_v6.iter().chain(policy_v6.iter()) {
-            if fake.overlaps(*bypass) {
-                return Err(format!("fakeip_bypass_overlap:{fake} intersects {bypass}"));
-            }
+        FakeIpError::InvalidCidr { field, raw, .. } => {
+            format!("fakeip_bypass_overlap:invalid fakeip {field} `{raw}`")
         }
-    }
-    Ok(())
-}
-
-fn extract_fakeip_ranges_from_map(
-    object: &serde_json::Map<String, serde_json::Value>,
-    v4: &mut Vec<Ipv4Cidr>,
-    v6: &mut Vec<Ipv6Cidr>,
-) -> Result<(), String> {
-    if let Some(raw) = object.get("inet4_range").filter(|v| !v.is_null()) {
-        let range = raw.as_str().ok_or_else(|| {
-            "fakeip_bypass_overlap:invalid fakeip inet4_range (expected string)".to_string()
-        })?;
-        let parsed = Ipv4Cidr::parse_masked(range)
-            .map_err(|_| format!("fakeip_bypass_overlap:invalid fakeip inet4_range `{range}`"))?;
-        v4.push(parsed);
-    }
-    if let Some(raw) = object.get("inet6_range").filter(|v| !v.is_null()) {
-        let range = raw.as_str().ok_or_else(|| {
-            "fakeip_bypass_overlap:invalid fakeip inet6_range (expected string)".to_string()
-        })?;
-        let parsed = Ipv6Cidr::parse_masked(range)
-            .map_err(|_| format!("fakeip_bypass_overlap:invalid fakeip inet6_range `{range}`"))?;
-        v6.push(parsed);
-    }
-    Ok(())
-}
-
-fn collect_fakeip_ranges(
-    value: &serde_json::Value,
-    v4: &mut Vec<Ipv4Cidr>,
-    v6: &mut Vec<Ipv6Cidr>,
-) -> Result<(), String> {
-    match value {
-        serde_json::Value::Object(object) => {
-            if object.get("type").and_then(|value| value.as_str()) == Some("fakeip") {
-                extract_fakeip_ranges_from_map(object, v4, v6)?;
-            }
-            for child in object.values() {
-                collect_fakeip_ranges(child, v4, v6)?;
-            }
+        FakeIpError::OverlapV4 { fake, direct, .. } => {
+            format!("fakeip_bypass_overlap:{fake} intersects {direct}")
         }
-        serde_json::Value::Array(items) => {
-            for child in items {
-                collect_fakeip_ranges(child, v4, v6)?;
-            }
+        FakeIpError::OverlapV6 { fake, direct, .. } => {
+            format!("fakeip_bypass_overlap:{fake} intersects {direct}")
         }
-        _ => {}
-    }
-    Ok(())
+    })
 }
 
 fn visit_json(
@@ -1182,10 +1122,16 @@ mod tests {
         let whitelist =
             FluxConfig::parse(b"[cidr]\nmode = \"whitelist\"\nlist = [\"198.18.0.0/15\"]").unwrap();
 
-        // Listed as direct, by the shipped prefixes or by wider ones: the
-        // engine never sees it, so its rules do not matter.
+        // Listed as direct, by the shipped prefixes, by wider ones, or by
+        // split buddy prefixes whose minimal prefix cover spans private space:
+        // the engine never sees it, so its rules do not matter.
+        let split_equivalents = FluxConfig::parse(
+            b"[cidr]\nmode = \"blacklist\"\nlist = [\"10.0.0.0/9\", \"10.128.0.0/9\", \"172.16.0.0/12\", \"192.168.0.0/16\", \"fc00::/8\", \"fd00::/8\"]",
+        )
+        .unwrap();
         assert_eq!(private_space_warning(&shipped, &unruled), None);
         assert_eq!(private_space_warning(&wider, &unruled), None);
+        assert_eq!(private_space_warning(&split_equivalents, &unruled), None);
         // Handed to an engine that has a rule for it.
         assert_eq!(private_space_warning(&everything, &ruled), None);
         // Handed, wholly or partly, to an engine that has none.

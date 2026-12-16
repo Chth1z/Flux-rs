@@ -22,7 +22,6 @@ libc = "*"
 ureq = { version = "*", default-features = false, features = ["rustls-no-provider"] }
 rustls = { version = "*", default-features = false, features = ["ring", "std", "tls12"] }
 base64 = "*"
-url = "*"
 regex-lite = "*"
 
 [profile.release]

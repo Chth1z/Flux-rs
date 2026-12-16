@@ -287,6 +287,7 @@ fn decode_modified_utf8(raw: &[u8]) -> String {
 fn parse_abx_private_dns_mode(bytes: &[u8]) -> Option<PrivateDnsMode> {
     let mut reader = AbxReader::new(bytes);
     let mut saw_settings_root = false;
+    let mut saw_end_document = false;
     let mut depth: usize = 0;
     let mut found = PrivateDnsFindings::default();
     let mut current = SettingCapture::default();
@@ -302,6 +303,7 @@ fn parse_abx_private_dns_mode(bytes: &[u8]) -> Option<PrivateDnsMode> {
             }
             TOKEN_END_DOCUMENT => {
                 current.finish(&mut found);
+                saw_end_document = true;
                 break;
             }
             TOKEN_START_TAG => {
@@ -378,7 +380,7 @@ fn parse_abx_private_dns_mode(bytes: &[u8]) -> Option<PrivateDnsMode> {
     }
 
     current.finish(&mut found);
-    if !saw_settings_root || depth != 0 {
+    if !saw_settings_root || !saw_end_document || depth != 0 {
         return None;
     }
     Some(found.resolve())
@@ -1040,5 +1042,189 @@ mod tests {
                 "95:io.nekohasekai.sfa declares BIND_VPN_SERVICE; its outer socket will be captured",
             ]
         );
+    }
+
+    #[test]
+    fn seeded_fuzz_abx_and_text_xml_roundtrip_depth_and_corruption_safety() {
+        struct Rng(u64);
+        impl Rng {
+            fn next_u64(&mut self) -> u64 {
+                self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+                let mut z = self.0;
+                z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+                z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+                z ^ (z >> 31)
+            }
+            fn range(&mut self, upper: usize) -> usize {
+                (self.next_u64() as usize) % upper
+            }
+        }
+
+        let mut rng = Rng(0xF10C_A8D2_2026_0001);
+        let modes = [
+            None,
+            Some("off"),
+            Some("opportunistic"),
+            Some("hostname"),
+            Some("null"),
+            Some(""),
+        ];
+
+        for iter in 0..1_000 {
+            let primary = modes[rng.range(modes.len())];
+            let default_mode = modes[rng.range(modes.len())];
+            let expected = match primary.filter(|v| !v.is_empty() && *v != "null") {
+                Some("off") => PrivateDnsMode::Off,
+                Some(m) => PrivateDnsMode::Active(m.to_string()),
+                None => match default_mode.filter(|v| !v.is_empty() && *v != "null") {
+                    Some("off") => PrivateDnsMode::Off,
+                    Some(m) => PrivateDnsMode::Active(m.to_string()),
+                    None => PrivateDnsMode::DefaultOpportunistic,
+                },
+            };
+            let spoof = if expected == PrivateDnsMode::Off {
+                "hostname"
+            } else {
+                "off"
+            };
+
+            // 1. Valid ABX document with random typed attributes + depth-3 spoof `<setting>`
+            // must round-trip `expected` and never match depth != 2 `<setting>`.
+            let mut b = AbxBuilder::new();
+            b.start_tag("settings");
+            b.attr_int("version", 200 + (iter as i32));
+            b.start_tag("wrapper");
+            b.start_tag("setting");
+            b.attr_str("name", "private_dns_mode");
+            b.attr_str("value", spoof);
+            b.end_tag("setting");
+            b.end_tag("wrapper");
+            if let Some(m) = primary {
+                b.start_tag("setting");
+                b.attr_long("ts", rng.next_u64() as i64);
+                b.attr_str("name", "private_dns_mode");
+                b.attr_str("value", m);
+                b.attr_bool("sys", (iter & 1) == 0);
+                b.end_tag("setting");
+            }
+            if let Some(dm) = default_mode {
+                b.start_tag("setting");
+                b.attr_bytes("blob", &[0x00, 0xFF, (iter & 0xFF) as u8]);
+                b.attr_str("name", "private_dns_default_mode");
+                b.attr_str("value", dm);
+                b.end_tag("setting");
+            }
+            b.end_tag("settings");
+            let valid_abx = b.finish();
+            assert_eq!(
+                parse_private_dns_mode(&valid_abx),
+                Some(expected.clone()),
+                "ABX round-trip failed at iter {iter}"
+            );
+
+            // Truncated ABX (before END_DOCUMENT) must return `None` without panicking.
+            if valid_abx.len() > 5 {
+                let cut = 4 + rng.range(valid_abx.len() - 4);
+                assert_eq!(
+                    parse_private_dns_mode(&valid_abx[..cut]),
+                    None,
+                    "truncated ABX at {cut}/{} unexpectedly succeeded",
+                    valid_abx.len()
+                );
+            }
+
+            // Corrupted / random ABX byte mutations: must never panic.
+            let mut mutated = valid_abx.clone();
+            let flips = 1 + rng.range(4);
+            for _ in 0..flips {
+                let pos = rng.range(mutated.len());
+                mutated[pos] ^= (1u8 << rng.range(8)).max(1);
+            }
+            let _ = parse_private_dns_mode(&mutated);
+
+            // Purely random ABX-prefixed or arbitrary byte buffers: must never panic.
+            let raw_len = rng.range(96);
+            let mut raw = Vec::with_capacity(raw_len + 4);
+            if (iter & 1) == 0 {
+                raw.extend_from_slice(&ABX_MAGIC_V0);
+            }
+            for _ in 0..raw_len {
+                raw.push((rng.next_u64() & 0xFF) as u8);
+            }
+            let _ = parse_private_dns_mode(&raw);
+
+            // 2. Valid text XML with comments, depth-3 spoof `<setting>`, and entity encoding.
+            let encode_val = |v: &str, style: usize| -> String {
+                match style % 3 {
+                    1 => v
+                        .chars()
+                        .map(|c| format!("&#{};", u32::from(c)))
+                        .collect::<String>(),
+                    2 => v
+                        .chars()
+                        .map(|c| format!("&#x{:X};", u32::from(c)))
+                        .collect::<String>(),
+                    _ => v.to_string(),
+                }
+            };
+            let mut xml = String::from("<?xml version=\"1.0\" encoding=\"utf-8\"?>\n");
+            xml.push_str("<!-- <setting name=\"private_dns_mode\" value=\"off\"/> -->\n");
+            xml.push_str("<settings version=\"200\">\n");
+            xml.push_str(&format!(
+                "  <wrapper><setting name=\"private_dns_mode\" value=\"{spoof}\" /></wrapper>\n"
+            ));
+            if let Some(m) = primary {
+                let enc = encode_val(m, iter);
+                if (iter & 2) == 0 {
+                    xml.push_str(&format!(
+                        "  <setting name=\"private_dns_mode\" value=\"{enc}\" />\n"
+                    ));
+                } else {
+                    xml.push_str(&format!(
+                        "  <setting name=\"private_dns_mode\" value=\"{enc}\"></setting>\n"
+                    ));
+                }
+            }
+            if let Some(dm) = default_mode {
+                let enc = encode_val(dm, iter + 1);
+                xml.push_str(&format!(
+                    "  <setting name=\"private_dns_default_mode\" value='{enc}' />\n"
+                ));
+            }
+            xml.push_str("</settings>");
+            assert_eq!(
+                parse_private_dns_mode(xml.as_bytes()),
+                Some(expected),
+                "text XML round-trip failed at iter {iter}: {xml}"
+            );
+
+            // Corrupted text XML & entity edge cases (`&#0;`, surrogates, overflow, `+`): zero panics.
+            let mut xml_bytes = xml.into_bytes();
+            let pos = rng.range(xml_bytes.len());
+            xml_bytes[pos] = [b'<', b'>', b'/', b'"', b'\'', b'&', b'#', 0xFF][rng.range(8)];
+            let _ = parse_private_dns_mode(&xml_bytes);
+            let _ = parse_vpn_service_packages(&String::from_utf8_lossy(&xml_bytes));
+        }
+
+        for weird_entity in [
+            "&#0;",
+            "&#x0;",
+            "&#xD800;",
+            "&#xDFFF;",
+            "&#x110000;",
+            "&#99999999999999999999;",
+            "&#+111;",
+            "&#-1;",
+            "&#xFFFE;",
+            "&#xFFFF;",
+        ] {
+            let doc = format!(
+                "<settings><setting name=\"private_dns_mode\" value=\"{weird_entity}\"/></settings>"
+            );
+            assert_eq!(
+                parse_private_dns_mode(doc.as_bytes()),
+                Some(PrivateDnsMode::Active(weird_entity.to_string()))
+            );
+        }
     }
 }

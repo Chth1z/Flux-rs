@@ -21,7 +21,7 @@ source archive is not nested inside the module ZIP.
 Resolved by Cargo and audited in CI by `cargo deny` against `deny.toml`. Run
 `cargo deny list` for the current set with licenses.
 
-The subscription pipeline has five direct Rust dependencies:
+The subscription pipeline has four direct Rust dependencies:
 
 - `ureq` — blocking HTTP over rustls, built with `rustls-no-provider` so that
   no bundled root store is compiled in (Flux reads the device's own); upstream
@@ -33,9 +33,7 @@ The subscription pipeline has five direct Rust dependencies:
   why `deny.toml` allows ISC and BSD-3-Clause.
 - `base64` — provider and URI payload decoding; upstream
   <https://github.com/marshallpierce/rust-base64>; MIT OR Apache-2.0.
-- `url` — standards-based URL and percent decoding; upstream
-  <https://github.com/servo/rust-url>; MIT OR Apache-2.0.
-- `regex-lite` — node filtering, renaming, and region grouping; upstream
+- `regex-lite` — node filtering, renaming, and custom region grouping; upstream
   <https://github.com/rust-lang/regex>; MIT OR Apache-2.0.
 
 ## Research sources

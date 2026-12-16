@@ -991,9 +991,9 @@ mod tests {
             }
             std::thread::sleep(Duration::from_millis(5));
         };
+        client.join().unwrap();
         let err = conn.recv_request().expect_err("must reject");
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
-        client.join().unwrap();
         std::fs::remove_file(&path).unwrap();
     }
 

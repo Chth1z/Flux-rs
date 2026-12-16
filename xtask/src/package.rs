@@ -733,6 +733,7 @@ fn validate_default_template_shape(template: &str) -> Result<(), String> {
 /// the right addresses for the wrong reason and missed uppercase entirely.
 fn validate_fakeip_outside_reserved(user: &flux_core::engine_config::Value) -> Result<(), String> {
     use flux_core::cidr::{reserved_v4, reserved_v6, Ipv4Cidr, Ipv6Cidr, PRIVATE_PREFIXES};
+    use flux_core::engine_config::{validate_fakeip_no_overlap, FakeIpError, FakeIpMode};
 
     let mut direct_v4 = reserved_v4().to_vec();
     let mut direct_v6 = reserved_v6().to_vec();
@@ -744,69 +745,24 @@ fn validate_fakeip_outside_reserved(user: &flux_core::engine_config::Value) -> R
         }
     }
 
-    for fakeip in fakeip_sources(user) {
-        if let Some(raw) = fakeip.get("inet6_range").filter(|v| !v.is_null()) {
-            let range = raw.as_str().ok_or_else(|| {
-                "module/template.json fakeip inet6_range must be a CIDR string".to_string()
-            })?;
-            let parsed = Ipv6Cidr::parse(range)
-                .map_err(|e| format!("module/template.json fakeip inet6_range `{range}`: {e:?}"))?;
-            if let Some(hit) = direct_v6.iter().find(|direct| direct.overlaps(parsed)) {
-                return Err(format!(
-                    "module/template.json fakeip inet6_range {range} overlaps {hit}, which the \
-                     shipped configuration never proxies; overlapping fakeip addresses would be routed direct"
-                ));
+    validate_fakeip_no_overlap(user, &direct_v4, &direct_v6, FakeIpMode::Canonical).map_err(
+        |err| match err {
+            FakeIpError::NonStringRange { field } => {
+                format!("module/template.json fakeip {field} must be a CIDR string")
             }
-        }
-        if let Some(raw) = fakeip.get("inet4_range").filter(|v| !v.is_null()) {
-            let range = raw.as_str().ok_or_else(|| {
-                "module/template.json fakeip inet4_range must be a CIDR string".to_string()
-            })?;
-            let parsed = Ipv4Cidr::parse(range)
-                .map_err(|e| format!("module/template.json fakeip inet4_range `{range}`: {e:?}"))?;
-            if let Some(hit) = direct_v4.iter().find(|direct| direct.overlaps(parsed)) {
-                return Err(format!(
-                    "module/template.json fakeip inet4_range {range} overlaps {hit}, which the \
-                     shipped configuration never proxies; overlapping fakeip addresses would be routed direct"
-                ));
+            FakeIpError::InvalidCidr { field, raw, error } => {
+                format!("module/template.json fakeip {field} `{raw}`: {error:?}")
             }
-        }
-    }
-    Ok(())
-}
-
-/// Every object in the config that carries fakeip ranges.
-///
-/// sing-box 1.12 moved fakeip from a `dns.fakeip` object to a `dns.servers`
-/// entry of `type: "fakeip"`. Both shapes are accepted here because a user
-/// config may still carry the old one, and reading only the modern path is how
-/// the first version of this check silently passed everything.
-fn fakeip_sources(user: &flux_core::engine_config::Value) -> Vec<&flux_core::engine_config::Value> {
-    use flux_core::engine_config::Value;
-    fn walk<'a>(value: &'a Value, out: &mut Vec<&'a Value>) {
-        match value {
-            Value::Object(object) => {
-                if object.get("type").and_then(Value::as_str) == Some("fakeip") {
-                    out.push(value);
-                }
-                for child in object.values() {
-                    walk(child, out);
-                }
-            }
-            Value::Array(items) => {
-                for item in items {
-                    walk(item, out);
-                }
-            }
-            _ => {}
-        }
-    }
-    let mut found = Vec::new();
-    if let Some(legacy) = user.pointer("/dns/fakeip") {
-        found.push(legacy);
-    }
-    walk(user, &mut found);
-    found
+            FakeIpError::OverlapV4 { raw, direct, .. } => format!(
+                "module/template.json fakeip inet4_range {raw} overlaps {direct}, which the \
+                 shipped configuration never proxies; overlapping fakeip addresses would be routed direct"
+            ),
+            FakeIpError::OverlapV6 { raw, direct, .. } => format!(
+                "module/template.json fakeip inet6_range {raw} overlaps {direct}, which the \
+                 shipped configuration never proxies; overlapping fakeip addresses would be routed direct"
+            ),
+        },
+    )
 }
 
 pub fn template_check() -> Result<(), String> {
