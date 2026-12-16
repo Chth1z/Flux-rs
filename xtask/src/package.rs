@@ -733,7 +733,6 @@ fn validate_default_template_shape(template: &str) -> Result<(), String> {
 /// the right addresses for the wrong reason and missed uppercase entirely.
 fn validate_fakeip_outside_reserved(user: &flux_core::engine_config::Value) -> Result<(), String> {
     use flux_core::cidr::{reserved_v4, reserved_v6, Ipv4Cidr, Ipv6Cidr, PRIVATE_PREFIXES};
-    use flux_core::engine_config::Value;
 
     let mut direct_v4 = reserved_v4().to_vec();
     let mut direct_v6 = reserved_v6().to_vec();
@@ -746,7 +745,10 @@ fn validate_fakeip_outside_reserved(user: &flux_core::engine_config::Value) -> R
     }
 
     for fakeip in fakeip_sources(user) {
-        if let Some(range) = fakeip.get("inet6_range").and_then(Value::as_str) {
+        if let Some(raw) = fakeip.get("inet6_range").filter(|v| !v.is_null()) {
+            let range = raw.as_str().ok_or_else(|| {
+                "module/template.json fakeip inet6_range must be a CIDR string".to_string()
+            })?;
             let parsed = Ipv6Cidr::parse(range)
                 .map_err(|e| format!("module/template.json fakeip inet6_range `{range}`: {e:?}"))?;
             if let Some(hit) = direct_v6.iter().find(|direct| direct.overlaps(parsed)) {
@@ -756,7 +758,10 @@ fn validate_fakeip_outside_reserved(user: &flux_core::engine_config::Value) -> R
                 ));
             }
         }
-        if let Some(range) = fakeip.get("inet4_range").and_then(Value::as_str) {
+        if let Some(raw) = fakeip.get("inet4_range").filter(|v| !v.is_null()) {
+            let range = raw.as_str().ok_or_else(|| {
+                "module/template.json fakeip inet4_range must be a CIDR string".to_string()
+            })?;
             let parsed = Ipv4Cidr::parse(range)
                 .map_err(|e| format!("module/template.json fakeip inet4_range `{range}`: {e:?}"))?;
             if let Some(hit) = direct_v4.iter().find(|direct| direct.overlaps(parsed)) {
@@ -778,17 +783,29 @@ fn validate_fakeip_outside_reserved(user: &flux_core::engine_config::Value) -> R
 /// the first version of this check silently passed everything.
 fn fakeip_sources(user: &flux_core::engine_config::Value) -> Vec<&flux_core::engine_config::Value> {
     use flux_core::engine_config::Value;
+    fn walk<'a>(value: &'a Value, out: &mut Vec<&'a Value>) {
+        match value {
+            Value::Object(object) => {
+                if object.get("type").and_then(Value::as_str) == Some("fakeip") {
+                    out.push(value);
+                }
+                for child in object.values() {
+                    walk(child, out);
+                }
+            }
+            Value::Array(items) => {
+                for item in items {
+                    walk(item, out);
+                }
+            }
+            _ => {}
+        }
+    }
     let mut found = Vec::new();
     if let Some(legacy) = user.pointer("/dns/fakeip") {
         found.push(legacy);
     }
-    if let Some(servers) = user.pointer("/dns/servers").and_then(Value::as_array) {
-        found.extend(
-            servers
-                .iter()
-                .filter(|s| s.get("type").and_then(Value::as_str) == Some("fakeip")),
-        );
-    }
+    walk(user, &mut found);
     found
 }
 

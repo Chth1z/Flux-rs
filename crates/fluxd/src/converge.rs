@@ -21,6 +21,7 @@ use crate::ssid::SsidPolicy;
 pub(crate) struct PolicyCandidate {
     pub flux: FluxConfig,
     pub desired: crate::dataplane::Policy,
+    pub fallback_uid: Option<u32>,
     pub warnings: Vec<String>,
 }
 
@@ -202,7 +203,7 @@ pub(crate) fn read_policy_config(
     layout: &Layout,
 ) -> Result<PolicyCandidate, (String, Option<String>)> {
     let flux = crate::configuration::load(layout)?;
-    let (uid_ranges, mut warnings) = checks::resolve_app_policy(&flux)?;
+    let (uid_ranges, fallback_uid, mut warnings) = checks::resolve_app_policy_with_fallback(&flux)?;
     if !flux.capture.wifi && !flux.capture.cellular {
         warnings.push(
             "capture_all_off: [capture] wifi and cellular are both false; selected apps are never proxied"
@@ -219,6 +220,7 @@ pub(crate) fn read_policy_config(
     Ok(PolicyCandidate {
         flux,
         desired,
+        fallback_uid,
         warnings,
     })
 }

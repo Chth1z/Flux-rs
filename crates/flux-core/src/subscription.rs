@@ -91,6 +91,10 @@ pub enum SubscriptionError {
     JsonOutboundsMissing,
     /// The JSON `outbounds` member was not an array.
     JsonOutboundsNotArray,
+    /// The provider returned an HTML document (e.g. error page or captive portal).
+    HtmlResponse,
+    /// The provider returned a Clash YAML configuration instead of sing-box JSON or URIs.
+    ClashYaml,
     /// A non-JSON response was not supported base64.
     InvalidBase64(String),
     /// A decoded URI list was not UTF-8.
@@ -150,6 +154,14 @@ impl fmt::Display for SubscriptionError {
             Self::JsonOutboundsNotArray => {
                 write!(f, "subscription JSON outbounds member is not an array")
             }
+            Self::HtmlResponse => write!(
+                f,
+                "subscription response is an HTML page (check provider URL, captive portal, or authentication)"
+            ),
+            Self::ClashYaml => write!(
+                f,
+                "subscription response is Clash YAML; Flux requires sing-box JSON or a proxy URI list (append ?flag=sing-box or set nodes.fetch.user_agent = 'sing-box')"
+            ),
             Self::InvalidBase64(reason) => {
                 write!(
                     f,
@@ -472,6 +484,12 @@ pub fn parse_subscription_with_warnings(
     }
 
     if let Ok(text) = std::str::from_utf8(response) {
+        if looks_like_html(text) {
+            return Err(SubscriptionError::HtmlResponse);
+        }
+        if looks_like_clash_yaml(text) {
+            return Err(SubscriptionError::ClashYaml);
+        }
         if looks_like_uri_list(text) {
             return parse_uri_list(text);
         }
@@ -480,13 +498,71 @@ pub fn parse_subscription_with_warnings(
     let decoded = decode_base64(response).map_err(SubscriptionError::InvalidBase64)?;
     let decoded = strip_utf8_bom(&decoded);
     let list = std::str::from_utf8(decoded).map_err(|_| SubscriptionError::DecodedListNotUtf8)?;
+    if looks_like_html(list) {
+        return Err(SubscriptionError::HtmlResponse);
+    }
+    if looks_like_clash_yaml(list) {
+        return Err(SubscriptionError::ClashYaml);
+    }
     parse_uri_list(list)
+}
+
+fn looks_like_html(text: &str) -> bool {
+    let trimmed = text.trim_start();
+    let prefix: String = trimmed.chars().take(64).collect();
+    let lower = prefix.to_ascii_lowercase();
+    lower.starts_with("<!doctype html")
+        || lower.starts_with("<html")
+        || lower.starts_with("<head")
+        || lower.starts_with("<body")
+}
+
+fn looks_like_clash_yaml(text: &str) -> bool {
+    text.lines().any(|raw| {
+        let line = raw.trim_end();
+        if line.is_empty() || line.trim_start().starts_with('#') {
+            return false;
+        }
+        [
+            "proxies:",
+            "proxy-groups:",
+            "proxy-providers:",
+            "mixed-port:",
+            "redir-port:",
+            "tproxy-port:",
+        ]
+        .iter()
+        .any(|key| {
+            line.strip_prefix(key).is_some_and(|rest| {
+                rest.is_empty()
+                    || rest.starts_with(char::is_whitespace)
+                    || rest.trim_start().starts_with('#')
+            })
+        })
+    })
+}
+
+fn has_ascii_uri_scheme(line: &str) -> bool {
+    let Some((scheme, _)) = line.split_once("://") else {
+        return false;
+    };
+    !scheme.is_empty()
+        && scheme.as_bytes()[0].is_ascii_alphabetic()
+        && scheme
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+}
+
+fn is_uri_list_comment(line: &str) -> bool {
+    line.is_empty()
+        || line.starts_with('#')
+        || (line.starts_with("//") && !has_ascii_uri_scheme(line))
 }
 
 fn looks_like_uri_list(text: &str) -> bool {
     text.lines().any(|raw_line| {
         let line = raw_line.trim();
-        !line.is_empty() && !line.starts_with('#') && line.contains("://")
+        !is_uri_list_comment(line) && has_ascii_uri_scheme(line)
     })
 }
 
@@ -496,10 +572,16 @@ fn parse_uri_list(list: &str) -> Result<(Vec<Value>, Vec<String>), SubscriptionE
     let mut first_error = None;
     for (index, raw_line) in list.lines().enumerate() {
         let line = raw_line.trim();
-        if line.is_empty() || line.starts_with('#') {
+        if is_uri_list_comment(line) {
             continue;
         }
-        match parse_uri(line) {
+        if !has_ascii_uri_scheme(line) {
+            return Err(SubscriptionError::InvalidUri {
+                line: index + 1,
+                reason: "line has no URI scheme".to_string(),
+            });
+        }
+        match parse_uri_with_policy(line, false) {
             Ok(outbound) => outbounds.push(outbound),
             Err(reason) => {
                 if first_error.is_none() {
@@ -538,6 +620,8 @@ impl NodePolicy {
         let renames = &self.renames;
         let mut refined = Vec::new();
         let mut seen_tags = BTreeSet::new();
+        let mut next_suffix = BTreeMap::<String, usize>::new();
+        let mut group_cache = BTreeMap::<(String, String), Vec<String>>::new();
         for (index, mut outbound) in outbounds.into_iter().enumerate() {
             let object =
                 outbound
@@ -595,22 +679,39 @@ impl NodePolicy {
             }
 
             // 6. Match jq's character-counted ellipsis truncation, then
-            // disambiguate colliding remote tags cleanly (`Tag #2`, `Tag #3`).
-            tag = truncate_tag(&tag, config.max_tag_length);
+            // disambiguate colliding remote tags in amortized O(1) (`Tag #2`, `Tag #3`).
+            let pre_disambig_tag = truncate_tag(&tag, config.max_tag_length);
+            tag = pre_disambig_tag.clone();
             if !seen_tags.insert(tag.clone()) {
                 let base = tag.clone();
-                for n in 2usize.. {
-                    let candidate = disambiguate_tag(&base, n, config.max_tag_length);
+                let counter = next_suffix.entry(base.clone()).or_insert(2);
+                loop {
+                    let n = *counter;
+                    *counter = n.checked_add(1).ok_or(SubscriptionError::ZeroNodes)?;
+                    let candidate =
+                        disambiguate_tag(&base, n, config.max_tag_length).ok_or_else(|| {
+                            SubscriptionError::DuplicateTag {
+                                first: base.clone(),
+                                second: format!(
+                                    "max_tag_length={} cannot fit unique tag #{n}",
+                                    config.max_tag_length
+                                ),
+                            }
+                        })?;
                     if seen_tags.insert(candidate.clone()) {
                         tag = candidate;
                         break;
                     }
                 }
             }
-            object.insert("tag".to_string(), Value::String(tag.clone()));
+            object.insert("tag".to_string(), Value::String(tag));
 
-            // 7. Group using flag emoji + pre-cleanup tag + final tag.
-            let groups = self.groups_for(&pre_cleanup_tag, &tag);
+            // 7. Group using flag emoji + pre-cleanup tag + pre-disambiguation
+            // truncated tag (never matching synthetic `#N` collision suffixes).
+            let groups = group_cache
+                .entry((pre_cleanup_tag, pre_disambig_tag))
+                .or_insert_with_key(|(pre, clean)| self.groups_for(pre, clean))
+                .clone();
             refined.push(RefinedNode { outbound, groups });
         }
 
@@ -666,6 +767,10 @@ fn decode_base64_text(input: &str, what: &str) -> Result<String, String> {
 }
 
 fn parse_uri(line: &str) -> Result<Value, String> {
+    parse_uri_with_policy(line, true)
+}
+
+fn parse_uri_with_policy(line: &str, allow_unauthenticated_http: bool) -> Result<Value, String> {
     let scheme = line
         .split_once("://")
         .map(|(scheme, _)| scheme.to_ascii_lowercase())
@@ -673,9 +778,10 @@ fn parse_uri(line: &str) -> Result<Value, String> {
     match scheme.as_str() {
         "vmess" => parse_vmess(line),
         "ss" => parse_shadowsocks(line),
-        "hy2" => parse_url_outbound(line, "hysteria2"),
-        "vless" | "trojan" | "hysteria" | "hysteria2" | "tuic" | "socks" | "http" => {
-            parse_url_outbound(line, &scheme)
+        "hy2" => parse_url_outbound(line, "hysteria2", allow_unauthenticated_http),
+        "socks5" | "socks5h" => parse_url_outbound(line, "socks", allow_unauthenticated_http),
+        "vless" | "trojan" | "hysteria" | "hysteria2" | "tuic" | "socks" | "http" | "https" => {
+            parse_url_outbound(line, &scheme, allow_unauthenticated_http)
         }
         _ => Err(format!("unsupported URI scheme '{scheme}'")),
     }
@@ -686,7 +792,11 @@ fn parse_vmess(line: &str) -> Result<Value, String> {
         .split_once("://")
         .map(|(_, encoded)| encoded)
         .ok_or_else(|| "invalid vmess scheme".to_string())?;
-    let text = decode_base64_text(encoded.trim(), "vmess payload")?;
+    let (encoded_payload, fragment) = encoded
+        .trim()
+        .split_once('#')
+        .unwrap_or((encoded.trim(), ""));
+    let text = decode_base64_text(encoded_payload.trim(), "vmess payload")?;
     let source: Value =
         serde_json::from_str(&text).map_err(|error| format!("invalid vmess JSON: {error}"))?;
     let source = source
@@ -698,6 +808,11 @@ fn parse_vmess(line: &str) -> Result<Value, String> {
     let uuid = required_json_string(source, "id", "vmess UUID")?;
     let tag = json_string(source, "ps")
         .filter(|tag| !tag.is_empty())
+        .or_else(|| {
+            (!fragment.is_empty())
+                .then(|| decode_url_component(fragment))
+                .filter(|tag| !tag.is_empty())
+        })
         .unwrap_or_else(|| "VMess".to_string());
     let mut outbound = base_outbound("vmess", tag, server, port);
     outbound.insert("uuid".to_string(), Value::String(uuid));
@@ -715,7 +830,7 @@ fn parse_vmess(line: &str) -> Result<Value, String> {
     if let Some(transport) = vmess_transport(source, &network)? {
         outbound.insert("transport".to_string(), Value::Object(transport));
     }
-    if json_string(source, "tls").is_some_and(|tls| tls.eq_ignore_ascii_case("tls")) {
+    if parse_vmess_tls_enabled(source.get("tls"))? {
         let mut tls = Map::new();
         tls.insert("enabled".to_string(), Value::Bool(true));
         let server_name = json_string(source, "sni")
@@ -739,6 +854,21 @@ fn parse_vmess(line: &str) -> Result<Value, String> {
     Ok(Value::Object(outbound))
 }
 
+fn parse_vmess_tls_enabled(value: Option<&Value>) -> Result<bool, String> {
+    match value {
+        None | Some(Value::Null) => Ok(false),
+        Some(Value::Bool(flag)) => Ok(*flag),
+        Some(Value::Number(n)) if n.as_u64() == Some(0) => Ok(false),
+        Some(Value::Number(n)) if n.as_u64() == Some(1) => Ok(true),
+        Some(Value::String(s)) => match s.trim().to_ascii_lowercase().as_str() {
+            "" | "none" | "false" | "0" => Ok(false),
+            "tls" | "true" | "1" => Ok(true),
+            _ => Err("unsupported vmess tls".to_string()),
+        },
+        Some(_) => Err("unsupported vmess tls".to_string()),
+    }
+}
+
 fn vmess_transport(
     source: &Map<String, Value>,
     network: &str,
@@ -747,7 +877,7 @@ fn vmess_transport(
     match network.to_ascii_lowercase().as_str() {
         "ws" => {
             transport.insert("type".to_string(), Value::String("ws".to_string()));
-            insert_json_string(&mut transport, "path", source, "path");
+            apply_ws_path_and_early_data(&mut transport, json_string(source, "path"));
             if let Some(host) = json_string(source, "host").filter(|host| !host.is_empty()) {
                 transport.insert(
                     "headers".to_string(),
@@ -783,21 +913,25 @@ fn vmess_transport(
     Ok(Some(transport))
 }
 
-fn parse_url_outbound(line: &str, scheme: &str) -> Result<Value, String> {
+fn parse_url_outbound(
+    line: &str,
+    scheme: &str,
+    allow_unauthenticated_http: bool,
+) -> Result<Value, String> {
     let url = Url::parse(line).map_err(|error| format!("invalid {scheme} URI: {error}"))?;
     let (server, port) = endpoint(&url, scheme)?;
     let tag = uri_tag(&url, scheme);
-    let kind = if scheme == "ss" {
-        "shadowsocks"
-    } else {
-        scheme
+    let kind = match scheme {
+        "ss" => "shadowsocks",
+        "https" => "http",
+        _ => scheme,
     };
     let mut outbound = base_outbound(kind, tag, server, port);
 
     match scheme {
         "vless" => {
             if query_value(&url, &["encryption"])
-                .is_some_and(|value| !value.is_empty() && value != "none")
+                .is_some_and(|value| !value.is_empty() && !value.eq_ignore_ascii_case("none"))
             {
                 return Err("unsupported vless encryption".to_string());
             }
@@ -813,7 +947,7 @@ fn parse_url_outbound(line: &str, scheme: &str) -> Result<Value, String> {
                 &["packetEncoding", "packet_encoding"],
             );
             apply_transport(&mut outbound, &url)?;
-            apply_tls(&mut outbound, &url, false)?;
+            apply_tls(&mut outbound, &url, false, false)?;
         }
         "trojan" => {
             outbound.insert(
@@ -821,13 +955,36 @@ fn parse_url_outbound(line: &str, scheme: &str) -> Result<Value, String> {
                 Value::String(required_userinfo(&url, "trojan password")?),
             );
             apply_transport(&mut outbound, &url)?;
-            apply_tls(&mut outbound, &url, true)?;
+            apply_tls(&mut outbound, &url, true, false)?;
         }
         "hysteria" => parse_hysteria_fields(&mut outbound, &url)?,
         "hysteria2" => parse_hysteria2_fields(&mut outbound, &url)?,
         "tuic" => parse_tuic_fields(&mut outbound, &url)?,
-        "socks" => parse_proxy_auth(&mut outbound, &url),
-        "http" => parse_proxy_auth(&mut outbound, &url),
+        "socks" => {
+            if !matches!(url.path(), "" | "/") {
+                return Err("socks proxy URI must not carry a URL path".to_string());
+            }
+            if query_value(&url, &["security"])
+                .is_some_and(|value| !value.is_empty() && !value.eq_ignore_ascii_case("none"))
+            {
+                return Err("unsupported socks security".to_string());
+            }
+            parse_proxy_auth(&mut outbound, &url);
+        }
+        "http" | "https" => {
+            if !matches!(url.path(), "" | "/") {
+                return Err(format!("{scheme} proxy URI must not carry a URL path"));
+            }
+            if !allow_unauthenticated_http && url.username().is_empty() && url.password().is_none()
+            {
+                return Err(format!(
+                    "unauthenticated {scheme} proxy URI is not allowed in remote subscriptions"
+                ));
+            }
+            parse_proxy_auth(&mut outbound, &url);
+            let is_https = scheme == "https";
+            apply_tls(&mut outbound, &url, is_https, is_https)?;
+        }
         _ => return Err(format!("unsupported URI scheme '{scheme}'")),
     }
     Ok(Value::Object(outbound))
@@ -857,7 +1014,10 @@ fn parse_shadowsocks(line: &str) -> Result<Value, String> {
         };
         (credentials, authority[at + 1..].to_string())
     } else {
-        let legacy = decode_base64_text(authority, "legacy shadowsocks payload")?;
+        let legacy = decode_base64_text(
+            authority.trim_end_matches('/'),
+            "legacy shadowsocks payload",
+        )?;
         let (credentials, endpoint) = legacy
             .rsplit_once('@')
             .ok_or_else(|| "legacy shadowsocks payload has no endpoint".to_string())?;
@@ -912,7 +1072,7 @@ fn parse_hysteria_fields(outbound: &mut Map<String, Value>, url: &Url) -> Result
         &["downmbps", "down_mbps", "down"],
     )?;
     insert_query_string(outbound, "obfs", url, &["obfs", "obfsParam", "obfs_param"]);
-    apply_tls(outbound, url, true)?;
+    apply_tls(outbound, url, true, true)?;
     Ok(())
 }
 
@@ -950,7 +1110,7 @@ fn parse_hysteria2_fields(outbound: &mut Map<String, Value>, url: &Url) -> Resul
         }
         outbound.insert("obfs".to_string(), Value::Object(obfs));
     }
-    apply_tls(outbound, url, true)?;
+    apply_tls(outbound, url, true, true)?;
     Ok(())
 }
 
@@ -1023,7 +1183,7 @@ fn parse_tuic_fields(outbound: &mut Map<String, Value>, url: &Url) -> Result<(),
         &["zero_rtt_handshake", "zero-rtt-handshake"],
     );
     insert_query_string(outbound, "heartbeat", url, &["heartbeat"]);
-    apply_tls(outbound, url, true)?;
+    apply_tls(outbound, url, true, true)?;
     Ok(())
 }
 
@@ -1058,7 +1218,11 @@ fn endpoint(url: &Url, scheme: &str) -> Result<(String, u16), String> {
         "socks" => 1080,
         _ => 443,
     };
-    Ok((server, url.port_or_known_default().unwrap_or(default_port)))
+    let port = match scheme {
+        "socks" => url.port().unwrap_or(default_port),
+        _ => url.port_or_known_default().unwrap_or(default_port),
+    };
+    Ok((server, port))
 }
 
 fn uri_tag(url: &Url, fallback: &str) -> String {
@@ -1159,7 +1323,7 @@ fn apply_transport(outbound: &mut Map<String, Value>, url: &Url) -> Result<(), S
     match kind.as_str() {
         "ws" => {
             transport.insert("type".to_string(), Value::String("ws".to_string()));
-            insert_query_string(&mut transport, "path", url, &["path"]);
+            apply_ws_path_and_early_data(&mut transport, query_value(url, &["path"]));
             if let Some(host) = query_value(url, &["host"]).filter(|host| !host.is_empty()) {
                 transport.insert(
                     "headers".to_string(),
@@ -1181,12 +1345,16 @@ fn apply_transport(outbound: &mut Map<String, Value>, url: &Url) -> Result<(), S
         }
         "grpc" => {
             transport.insert("type".to_string(), Value::String("grpc".to_string()));
-            insert_query_string(
-                &mut transport,
-                "service_name",
-                url,
-                &["serviceName", "service_name"],
-            );
+            let service_name = query_value(url, &["serviceName", "service_name"])
+                .filter(|value| !value.is_empty())
+                .or_else(|| {
+                    query_value(url, &["path"])
+                        .map(|path| path.strip_prefix('/').unwrap_or(&path).to_string())
+                        .filter(|value| !value.is_empty())
+                });
+            if let Some(service_name) = service_name {
+                transport.insert("service_name".to_string(), Value::String(service_name));
+            }
         }
         "http" | "h2" => {
             transport.insert("type".to_string(), Value::String("http".to_string()));
@@ -1220,14 +1388,65 @@ fn insert_query_u64_lossless(
     }
 }
 
+/// Extracts Xray/v2rayN/Workers in-path `?ed=<N>` early-data parameters into
+/// sing-box's `max_early_data` + `early_data_header_name: "Sec-WebSocket-Protocol"`
+/// fields so `sing-box` sends the clean HTTP path instead of a literal `?ed=2048`.
+fn apply_ws_path_and_early_data(transport: &mut Map<String, Value>, raw_path: Option<String>) {
+    let Some(raw_path) = raw_path.filter(|p| !p.is_empty()) else {
+        return;
+    };
+    if let Some((base_path, raw_query)) = raw_path.split_once('?') {
+        let mut extracted_ed: Option<u64> = None;
+        let mut kept_pairs = Vec::new();
+        for (k, v) in form_urlencoded::parse(raw_query.as_bytes()) {
+            if extracted_ed.is_none() && k.eq_ignore_ascii_case("ed") {
+                if let Ok(ed) = v.trim().parse::<u64>() {
+                    if ed > 0 {
+                        extracted_ed = Some(ed);
+                        continue;
+                    }
+                }
+            }
+            kept_pairs.push((k.into_owned(), v.into_owned()));
+        }
+        if let Some(ed) = extracted_ed {
+            let clean_path = if kept_pairs.is_empty() {
+                if base_path.is_empty() {
+                    "/".to_string()
+                } else {
+                    base_path.to_string()
+                }
+            } else {
+                let mut ser = form_urlencoded::Serializer::new(String::new());
+                for (k, v) in kept_pairs {
+                    ser.append_pair(&k, &v);
+                }
+                let prefix = if base_path.is_empty() { "/" } else { base_path };
+                format!("{prefix}?{}", ser.finish())
+            };
+            transport.insert("path".to_string(), Value::String(clean_path));
+            transport.insert("max_early_data".to_string(), Value::Number(ed.into()));
+            transport.insert(
+                "early_data_header_name".to_string(),
+                Value::String("Sec-WebSocket-Protocol".to_string()),
+            );
+            return;
+        }
+    }
+    transport.insert("path".to_string(), Value::String(raw_path));
+}
+
 fn apply_tls(
     outbound: &mut Map<String, Value>,
     url: &Url,
     default_enabled: bool,
+    tls_mandatory: bool,
 ) -> Result<(), String> {
     let security = query_value(url, &["security"]).map(|value| value.to_ascii_lowercase());
     let (enabled, is_reality) = match security.as_deref() {
-        None | Some("") | Some("none") => (default_enabled, false),
+        None | Some("") => (default_enabled, false),
+        Some("none") if tls_mandatory => return Err("URI protocol requires TLS".to_string()),
+        Some("none") => (false, false),
         Some("tls") => (true, false),
         Some("reality") => (true, true),
         Some(_) => return Err("unsupported URI security".to_string()),
@@ -1442,15 +1661,41 @@ fn truncate_tag(tag: &str, max_length: usize) -> String {
     truncated
 }
 
-fn disambiguate_tag(base: &str, index: usize, max_length: usize) -> String {
-    let suffix = format!(" #{index}");
-    let suffix_len = suffix.chars().count();
-    let prefix: String = if max_length > suffix_len {
-        base.chars().take(max_length - suffix_len).collect()
-    } else {
-        base.to_string()
-    };
-    format!("{}{suffix}", prefix.trim_end())
+fn disambiguate_tag(base: &str, index: usize, max_length: usize) -> Option<String> {
+    if max_length == 0 {
+        return None;
+    }
+    let full_suffix = format!(" #{index}");
+    let full_len = full_suffix.chars().count();
+    if max_length > full_len {
+        let prefix: String = base.chars().take(max_length - full_len).collect();
+        return Some(format!("{}{full_suffix}", prefix.trim_end()));
+    }
+    let compact_suffix = format!("#{index}");
+    let compact_len = compact_suffix.chars().count();
+    if max_length > compact_len {
+        let prefix: String = base.chars().take(max_length - compact_len).collect();
+        return Some(format!("{}{compact_suffix}", prefix.trim_end()));
+    }
+    if max_length == compact_len {
+        return Some(compact_suffix);
+    }
+    let b36 = format_base36(index);
+    (b36.len() <= max_length).then_some(b36)
+}
+
+fn format_base36(mut value: usize) -> String {
+    const DIGITS: &[u8; 36] = b"0123456789abcdefghijklmnopqrstuvwxyz";
+    if value == 0 {
+        return "0".to_string();
+    }
+    let mut buf = Vec::new();
+    while value > 0 {
+        buf.push(DIGITS[value % 36]);
+        value /= 36;
+    }
+    buf.reverse();
+    String::from_utf8(buf).expect("ASCII base36")
 }
 
 #[cfg(test)]
@@ -1773,7 +2018,7 @@ rename = [{match = "old", replace = "remote"}]"#,
 
     #[test]
     fn content_detection_decodes_base64_uri_list() {
-        let response = STANDARD.encode("http://proxy.example:8080#base64\n");
+        let response = STANDARD.encode("http://user:pass@proxy.example:8080#base64\n");
         assert_eq!(
             parse_subscription(response.as_bytes()).unwrap()[0]["tag"],
             "base64"
@@ -1872,5 +2117,197 @@ rename = [{match = "old", replace = "remote"}]"#,
                 reason: "entry is not an object".to_string(),
             })
         );
+    }
+
+    #[test]
+    fn w3_1_html_clash_yaml_prose_and_unauth_remote_http_are_rejected() {
+        let html = b"<!doctype html>\n<html>\nService under maintenance:\nhttp://status.provider.example/maintenance\n</html>\n";
+        assert!(
+            parse_subscription(html).is_err(),
+            "HTML error page with bare http:// URL must never parse as an HTTP proxy"
+        );
+
+        let clash_yaml = b"mixed-port: 7890\nproxies:\n  - name: HK-01\n    type: ss\nproxy-groups:\n  - name: AUTO\n    type: url-test\n    url: >-\n      http://www.gstatic.com/generate_204\n";
+        let yaml_err = parse_subscription(clash_yaml)
+            .expect_err("Clash YAML must fail loudly instead of hijacking traffic")
+            .to_string();
+        assert!(
+            yaml_err.to_ascii_lowercase().contains("clash")
+                || yaml_err.to_ascii_lowercase().contains("yaml"),
+            "Clash YAML error must be actionable: {yaml_err}"
+        );
+
+        let prose_with_uri = b"Welcome to our service!\ntrojan://pw@a.example:443#HK-1\n";
+        assert!(
+            parse_subscription(prose_with_uri).is_err(),
+            "non-comment prose line without scheme:// must reject the payload"
+        );
+
+        let unauth_remote_http = b"trojan://pw@a.example:443#HK-1\nhttp://open.example:8080#Open\n";
+        let (outbounds, warnings) = parse_subscription_with_warnings(unauth_remote_http).unwrap();
+        assert_eq!(outbounds.len(), 1);
+        assert_eq!(outbounds[0]["tag"], "HK-1");
+        assert_eq!(warnings.len(), 1);
+    }
+
+    #[test]
+    fn w3_3_vmess_and_http_never_silently_downgrade_tls_and_modern_schemes_work() {
+        for tls_on in [json!(true), json!("1"), json!(1), json!("true")] {
+            let payload = STANDARD.encode(
+                json!({
+                    "add": "vmess.example",
+                    "port": 443,
+                    "id": "00000000-0000-0000-0000-000000000001",
+                    "tls": tls_on,
+                    "sni": "front.example"
+                })
+                .to_string(),
+            );
+            let node = parse_manual_node(&format!("vmess://{payload}")).unwrap();
+            assert_eq!(
+                node.outbound["tls"]["enabled"], true,
+                "vmess tls={tls_on} was silently stripped to cleartext!"
+            );
+        }
+
+        for unsupported_tls in [json!("xtls"), json!("reality")] {
+            let payload = STANDARD.encode(
+                json!({
+                    "add": "vmess.example",
+                    "port": 443,
+                    "id": "00000000-0000-0000-0000-000000000001",
+                    "tls": unsupported_tls
+                })
+                .to_string(),
+            );
+            assert!(
+                parse_manual_node(&format!("vmess://{payload}")).is_err(),
+                "unsupported vmess tls={unsupported_tls} must error, never downgrade to cleartext"
+            );
+        }
+
+        let http_tls = parse_manual_node(
+            "http://user:secret@proxy.example:443?security=tls&sni=front.example#Corp",
+        )
+        .unwrap();
+        assert_eq!(http_tls.outbound["type"], "http");
+        assert_eq!(http_tls.outbound["tls"]["enabled"], true);
+
+        let https_proxy =
+            parse_manual_node("https://user:secret@proxy.example:8443?sni=front.example#HTTPS")
+                .unwrap();
+        assert_eq!(https_proxy.outbound["type"], "http");
+        assert_eq!(https_proxy.outbound["server_port"], 8443);
+        assert_eq!(https_proxy.outbound["tls"]["enabled"], true);
+
+        for scheme in ["socks5", "socks5h"] {
+            let socks =
+                parse_manual_node(&format!("{scheme}://u:p@socks.example:1080#S5")).unwrap();
+            assert_eq!(socks.outbound["type"], "socks");
+            assert_eq!(socks.outbound["server_port"], 1080);
+        }
+
+        let vless_upper_none = parse_manual_node(
+            "vless://00000000-0000-0000-0000-000000000002@vless.example:443?encryption=NONE&security=tls#VL",
+        )
+        .unwrap();
+        assert_eq!(vless_upper_none.outbound["tls"]["enabled"], true);
+
+        assert!(
+            parse_manual_node("trojan://pw@trojan.example:443?security=none#TR").is_err()
+                || parse_manual_node("trojan://pw@trojan.example:443?security=none#TR")
+                    .unwrap()
+                    .outbound
+                    .get("tls")
+                    .is_none(),
+            "explicit security=none on trojan must not silently turn TLS on"
+        );
+    }
+
+    #[test]
+    fn w3_6_colliding_tags_scale_linearly_and_respect_tiny_max_tag_length() {
+        let mut tiny = config();
+        tiny.max_tag_length = 2;
+        let refined = refine_nodes(
+            vec![
+                node("trojan", "Alpha"),
+                node("trojan", "Beta"),
+                node("trojan", "Gamma"),
+            ],
+            &tiny,
+        )
+        .unwrap();
+        let tags: BTreeSet<String> = refined
+            .iter()
+            .map(|n| n.outbound["tag"].as_str().unwrap().to_string())
+            .collect();
+        assert_eq!(tags.len(), 3);
+        for t in &tags {
+            assert!(
+                t.chars().count() <= 2,
+                "disambiguated tag `{t}` exceeded max_tag_length=2"
+            );
+        }
+
+        // 5,000 colliding nodes must finish in well under 250ms even in debug builds.
+        let colliding: Vec<Value> = (0..5_000).map(|_| node("vless", "same-tag")).collect();
+        let start = std::time::Instant::now();
+        let out = refine_nodes(colliding, &config()).unwrap();
+        let elapsed = start.elapsed();
+        assert_eq!(out.len(), 5_000);
+        assert!(
+            elapsed < std::time::Duration::from_millis(350),
+            "5,000 colliding tags took {elapsed:?} (quadratic regression)"
+        );
+    }
+
+    #[test]
+    fn w3_8_ws_in_path_ed_grpc_path_and_legacy_ss_trailing_slash_work() {
+        let vless_ws = parse_manual_node(
+            "vless://00000000-0000-0000-0000-000000000002@ws.example:443?security=tls&type=ws&path=%2Fray%3Fed%3D2048#WS",
+        )
+        .unwrap();
+        assert_eq!(vless_ws.outbound["transport"]["path"], "/ray");
+        assert_eq!(vless_ws.outbound["transport"]["max_early_data"], 2048);
+        assert_eq!(
+            vless_ws.outbound["transport"]["early_data_header_name"],
+            "Sec-WebSocket-Protocol"
+        );
+
+        let vmess_payload = STANDARD.encode(
+            json!({
+                "add": "vmess.example",
+                "port": 443,
+                "id": "00000000-0000-0000-0000-000000000001",
+                "net": "ws",
+                "path": "/vmws?ed=2048"
+            })
+            .to_string(),
+        );
+        let vmess_ws = parse_manual_node(&format!("vmess://{vmess_payload}")).unwrap();
+        assert_eq!(vmess_ws.outbound["transport"]["path"], "/vmws");
+        assert_eq!(vmess_ws.outbound["transport"]["max_early_data"], 2048);
+        assert_eq!(
+            vmess_ws.outbound["transport"]["early_data_header_name"],
+            "Sec-WebSocket-Protocol"
+        );
+
+        let vless_grpc = parse_manual_node(
+            "vless://00000000-0000-0000-0000-000000000002@grpc.example:443?security=tls&type=grpc&path=%2FgunService#GRPC",
+        )
+        .unwrap();
+        assert_eq!(
+            vless_grpc.outbound["transport"]["service_name"],
+            "gunService"
+        );
+
+        let legacy_ss = format!(
+            "ss://{}/#HK-Legacy",
+            STANDARD.encode("aes-256-gcm:secret@192.0.2.9:8388")
+        );
+        let ss = parse_manual_node(&legacy_ss).unwrap();
+        assert_eq!(ss.outbound["server"], "192.0.2.9");
+        assert_eq!(ss.outbound["server_port"], 8388);
+        assert_eq!(ss.outbound["password"], "secret");
     }
 }

@@ -374,6 +374,11 @@ impl PackageIndex {
         self.by_package.get(package).copied()
     }
 
+    /// Whether any installed package holds `app_id` (`uid % 100000`).
+    pub fn contains_app_id(&self, app_id: u32) -> bool {
+        self.by_app_id.contains_key(&app_id)
+    }
+
     /// Every package that shares an app id, sorted. Empty if the id is unknown.
     pub fn shared_with(&self, app_id: u32) -> Vec<&str> {
         self.by_app_id
@@ -437,6 +442,74 @@ impl PackageIndex {
             .next()
             .expect("resolve_for_users always produces at least one user"))
     }
+}
+
+/// Picks a non-root kernel UID from `ranges` for `[nodes.fetch] proxy = "auto"`.
+///
+/// Prefers an **uninstalled** third-party application UID (`[10000..=19999]`,
+/// primary user `0` first, scanning downward from `19999`) because Android
+/// `Connectivity` (`netd.c` `uid_permission_map`) defaults absent `appId`s to
+/// `BPF_PERMISSION_INTERNET`, `uid_owner_map` never places Doze / Data Saver
+/// blocks on uninstalled UIDs, and traffic is not billed to a real installed
+/// app. Falls back to an installed selected app UID (e.g. in `whitelist` mode)
+/// and finally to any non-zero UID in `ranges`.
+pub fn select_fallback_uid(ranges: &[UidRange], index: &PackageIndex) -> Option<u32> {
+    for primary_only in [true, false] {
+        for range in ranges.iter().rev() {
+            if range.first > range.last {
+                continue;
+            }
+            let first_user = range.first / USER_ID_STRIDE;
+            let last_user = (range.last / USER_ID_STRIDE).min(USER_ID_MAX);
+            for user in (first_user..=last_user).rev() {
+                if primary_only != (user == 0) {
+                    continue;
+                }
+                let base = user * USER_ID_STRIDE;
+                let lo = range.first.max(base + APP_ID_MIN);
+                let hi = range.last.min(base + APP_ID_MAX);
+                if lo <= hi {
+                    for uid in (lo..=hi).rev() {
+                        if !index.contains_app_id(uid % USER_ID_STRIDE) {
+                            return Some(uid);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for primary_only in [true, false] {
+        for range in ranges {
+            if range.first > range.last {
+                continue;
+            }
+            let first_user = range.first / USER_ID_STRIDE;
+            let last_user = (range.last / USER_ID_STRIDE).min(USER_ID_MAX);
+            for user in first_user..=last_user {
+                if primary_only != (user == 0) {
+                    continue;
+                }
+                let base = user * USER_ID_STRIDE;
+                let lo = range.first.max(base + APP_ID_MIN);
+                let hi = range.last.min(base + APP_ID_MAX);
+                if lo <= hi {
+                    return Some(lo);
+                }
+            }
+        }
+    }
+    ranges
+        .iter()
+        .filter(|range| range.first <= range.last)
+        .find_map(|range| {
+            if range.first != 0 {
+                Some(range.first)
+            } else if range.last != 0 {
+                Some(1)
+            } else {
+                None
+            }
+        })
 }
 
 #[cfg(test)]
@@ -634,5 +707,55 @@ com.example.rootowned 0 0 /data/system default none 0
             index.resolve(&AppSelector::parse("0:com.absent").unwrap()),
             Err(SelectorError::UnknownPackage("com.absent".to_string()))
         );
+    }
+
+    #[test]
+    fn w3_2_select_fallback_uid_prefers_uninstalled_app_uid_and_falls_back_cleanly() {
+        let index = PackageIndex::parse(
+            "com.example.first 10000 0 /data/user/0/com.example.first default none 0\n\
+             com.example.last 19999 0 /data/user/0/com.example.last default none 0\n\
+             com.example.only 10200 0 /data/user/0/com.example.only default none 0\n",
+        );
+
+        // Blacklist [10000..=19999]: 10000 and 19999 are installed, so scanning
+        // downward picks uninstalled 19998 (never installed 10000).
+        let blacklist = vec![UidRange::user_app_range(0).unwrap()];
+        assert_eq!(select_fallback_uid(&blacklist, &index), Some(19_998));
+
+        // Secondary user vs primary user: primary user 0 is preferred.
+        let multi = vec![
+            UidRange::user_app_range(10).unwrap(),
+            UidRange::user_app_range(0).unwrap(),
+        ];
+        assert_eq!(select_fallback_uid(&multi, &index), Some(19_998));
+
+        // Whitelist where all selected app UIDs are installed: falls back to
+        // an ordinary app UID (preferring [10000..=19999] over platform UID 1000).
+        let whitelist = vec![UidRange::single(1000), UidRange::single(10_200)];
+        assert_eq!(select_fallback_uid(&whitelist, &index), Some(10_200));
+
+        // System-only whitelist still finds non-root UID 1000, while UID 0 is refused.
+        assert_eq!(
+            select_fallback_uid(&[UidRange::single(1000)], &index),
+            Some(1000)
+        );
+        assert_eq!(select_fallback_uid(&[UidRange::single(0)], &index), None);
+        assert_eq!(select_fallback_uid(&[], &index), None);
+
+        // Split primary-user blacklist range (e.g. shipped `flux.toml` subtracting
+        // `com.google.android.captiveportallogin` at 10178 -> `[10000..=10177, 10179..=19999]`)
+        // must scan from the highest range downward (`19998`, since `19999` is in `index`),
+        // not `10177` in the low actively-allocated band!
+        let split_blacklist = vec![
+            UidRange {
+                first: 10_000,
+                last: 10_177,
+            },
+            UidRange {
+                first: 10_179,
+                last: 19_999,
+            },
+        ];
+        assert_eq!(select_fallback_uid(&split_blacklist, &index), Some(19_998));
     }
 }

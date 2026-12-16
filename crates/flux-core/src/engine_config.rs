@@ -285,30 +285,20 @@ pub fn generate_from_template(
             }
         }
 
-        // Pass 3: keep empty groups that are still referenced anywhere outside
-        // the empty group entries themselves, filling them with an internal
-        // `block` outbound instead of `DIRECT`; drop unreferenced ones cleanly.
+        // Pass 3: keep empty groups that are still referenced as outbound/detour
+        // targets anywhere outside the empty group entries themselves (including
+        // `outbounds[0]` when `route.final` is omitted or `""`, since sing-box
+        // treats `outbounds[0]` as the implicit default outbound — dropping it
+        // could slide `DIRECT` into slot 0 and fail-open C15), filling them with
+        // an internal `block` outbound; drop unreferenced ones cleanly.
+        let explicit_final = generated
+            .pointer("/route/final")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty());
         let mut retained = vec![false; empty_entries.len()];
-        for (pos, (_, tag)) in empty_entries.iter().enumerate() {
-            let referenced_elsewhere = generated
-                .as_object()
-                .expect("generated is object")
-                .iter()
-                .any(|(key, value)| {
-                    if key == "outbounds" {
-                        value.as_array().is_some_and(|items| {
-                            items.iter().enumerate().any(|(idx, item)| {
-                                !empty_indices.contains(&idx) && contains_string(item, tag)
-                            })
-                        })
-                    } else {
-                        contains_string(value, tag)
-                    }
-                })
-                || nodes
-                    .iter()
-                    .any(|node| contains_string(&node.outbound, tag));
-            retained[pos] = referenced_elsewhere;
+        for (pos, (idx, tag)) in empty_entries.iter().enumerate() {
+            retained[pos] = (explicit_final.is_none() && *idx == 0)
+                || is_outbound_referenced_elsewhere(&generated, nodes, &empty_indices, tag);
         }
 
         let mut needs_block = false;
@@ -352,12 +342,34 @@ pub fn generate_from_template(
         .expect("template outbounds was checked");
     outbounds.extend(nodes.iter().map(|node| node.outbound.clone()));
 
-    // Fail closed if `route.final` reaches `EMPTY_GROUP_TAG` without reaching
-    // any actual proxy outbound: reporting `Active` while the default route
-    // blackholes 100% of traffic into `block` would violate fail-loud honesty.
+    // Fail closed if the effective default route (`route.final`, or
+    // `outbounds[0]` when `route.final` is omitted in sing-box) or an
+    // active `PROXY`/`GLOBAL`/`AUTO` group referenced by routing/DNS reaches
+    // `EMPTY_GROUP_TAG` without reaching any actual proxy outbound: reporting
+    // `Active` while proxied traffic 100% blackholes into `block` would violate
+    // fail-loud honesty.
     if !nodes.is_empty() && !empty_groups.is_empty() {
-        if let Some(final_tag) = generated.pointer("/route/final").and_then(Value::as_str) {
+        let effective_final = generated
+            .pointer("/route/final")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                generated
+                    .get("outbounds")
+                    .and_then(Value::as_array)
+                    .and_then(|items| items.first())
+                    .and_then(|first| first.get("tag"))
+                    .and_then(Value::as_str)
+            });
+        if let Some(final_tag) = effective_final {
             if route_target_only_blocks(&generated, final_tag) {
+                return Err(EngineConfigError::UnfilledGroups(empty_groups));
+            }
+        }
+        for primary in ["PROXY", "GLOBAL", "AUTO"] {
+            if is_tag_referenced_in_route_or_dns(&generated, primary)
+                && route_target_only_blocks(&generated, primary)
+            {
                 return Err(EngineConfigError::UnfilledGroups(empty_groups));
             }
         }
@@ -430,11 +442,113 @@ fn contains_exact_tag(value: &Value, expected: &str) -> bool {
     }
 }
 
-fn contains_string(value: &Value, expected: &str) -> bool {
+/// Checks whether `expected` is referenced as an outbound or detour target
+/// anywhere in `generated` (excluding `empty_indices` in `outbounds`) or in
+/// `nodes[*].outbound` detour fields — ignoring arbitrary string values like
+/// passwords, server names, or HTTP headers.
+fn is_outbound_referenced_elsewhere(
+    generated: &Value,
+    nodes: &[RefinedNode],
+    empty_indices: &[usize],
+    expected: &str,
+) -> bool {
+    let in_template_outbounds = generated
+        .get("outbounds")
+        .and_then(Value::as_array)
+        .is_some_and(|items| {
+            items.iter().enumerate().any(|(idx, item)| {
+                !empty_indices.contains(&idx) && outbound_object_references_tag(item, expected)
+            })
+        });
+    if in_template_outbounds {
+        return true;
+    }
+    if is_tag_referenced_in_route_or_dns(generated, expected) {
+        return true;
+    }
+    nodes
+        .iter()
+        .any(|node| outbound_object_references_tag(&node.outbound, expected))
+}
+
+fn outbound_object_references_tag(outbound: &Value, expected: &str) -> bool {
+    let Some(map) = outbound.as_object() else {
+        return false;
+    };
+    let kind = map.get("type").and_then(Value::as_str).unwrap_or_default();
+    if matches!(kind, "selector" | "urltest") {
+        if map
+            .get("outbounds")
+            .and_then(Value::as_array)
+            .is_some_and(|members| members.iter().any(|m| m.as_str() == Some(expected)))
+        {
+            return true;
+        }
+        if map.get("default").and_then(Value::as_str) == Some(expected) {
+            return true;
+        }
+    }
+    contains_detour_reference(outbound, expected)
+}
+
+fn is_tag_referenced_in_route_or_dns(generated: &Value, expected: &str) -> bool {
+    let Some(top) = generated.as_object() else {
+        return false;
+    };
+    for (key, value) in top {
+        if key == "outbounds" {
+            continue;
+        }
+        if key == "route"
+            && value
+                .get("final")
+                .and_then(Value::as_str)
+                .is_some_and(|tag| tag == expected)
+        {
+            return true;
+        }
+        if contains_route_or_detour_reference(value, expected) {
+            return true;
+        }
+    }
+    false
+}
+
+fn contains_route_or_detour_reference(value: &Value, expected: &str) -> bool {
     match value {
-        Value::String(text) => text == expected,
-        Value::Object(map) => map.values().any(|v| contains_string(v, expected)),
-        Value::Array(items) => items.iter().any(|v| contains_string(v, expected)),
+        Value::Object(map) => map.iter().any(|(key, child)| {
+            if key == "outbound" || key == "detour" || key.ends_with("_detour") {
+                if child.as_str() == Some(expected) {
+                    return true;
+                }
+                if key == "outbound"
+                    && child
+                        .as_array()
+                        .is_some_and(|arr| arr.iter().any(|item| item.as_str() == Some(expected)))
+                {
+                    return true;
+                }
+            }
+            contains_route_or_detour_reference(child, expected)
+        }),
+        Value::Array(items) => items
+            .iter()
+            .any(|child| contains_route_or_detour_reference(child, expected)),
+        _ => false,
+    }
+}
+
+fn contains_detour_reference(value: &Value, expected: &str) -> bool {
+    match value {
+        Value::Object(map) => map.iter().any(|(key, child)| {
+            if (key == "detour" || key.ends_with("_detour")) && child.as_str() == Some(expected) {
+                return true;
+            }
+            contains_detour_reference(child, expected)
+        }),
+        Value::Array(items) => items
+            .iter()
+            .any(|child| contains_detour_reference(child, expected)),
         _ => false,
     }
 }
@@ -1261,5 +1375,149 @@ mod tests {
         let value: Value = parse_jsonc(src).expect("parses");
         assert_eq!(value["url"], "https://example.com/path");
         assert_eq!(value["note"], "not // a comment");
+    }
+
+    #[test]
+    fn w3_7_omitted_or_direct_route_final_with_all_block_proxy_and_unrelated_string_leaves() {
+        let eu_node = vec![RefinedNode {
+            outbound: json!({
+                "type": "trojan",
+                "tag": "Paris",
+                "server": "example",
+                "password": "US"
+            }),
+            groups: vec!["EU".to_string()],
+        }];
+
+        // 1. Omitted `route.final` defaults in sing-box to `outbounds[0]` (`PROXY`),
+        // which can only reach `flux-empty-group` (`block`) -> must fail closed!
+        let omitted_final = json!({
+            "outbounds": [
+                { "type": "selector", "tag": "PROXY", "outbounds": ["HK", "US"] },
+                { "type": "selector", "tag": "HK", "outbounds": [] },
+                { "type": "selector", "tag": "US", "outbounds": [] },
+                { "type": "direct", "tag": "DIRECT" }
+            ]
+        });
+        assert!(
+            matches!(
+                generate_from_template(&omitted_final, &eu_node),
+                Err(EngineConfigError::UnfilledGroups(_))
+            ),
+            "omitted route.final defaulting to all-block PROXY must refuse activation"
+        );
+
+        // 2. `route.final = "DIRECT"` while `route.rules` sends proxied traffic to
+        // `PROXY -> [HK, US] -> flux-empty-group` (`block`) -> must also refuse!
+        let direct_final_with_broken_proxy = json!({
+            "outbounds": [
+                { "type": "direct", "tag": "DIRECT" },
+                { "type": "selector", "tag": "PROXY", "outbounds": ["HK", "US"] },
+                { "type": "selector", "tag": "HK", "outbounds": [] },
+                { "type": "selector", "tag": "US", "outbounds": [] }
+            ],
+            "route": {
+                "rules": [{ "rule_set": "proxy", "outbound": "PROXY" }],
+                "final": "DIRECT"
+            }
+        });
+        assert!(
+            matches!(
+                generate_from_template(&direct_final_with_broken_proxy, &eu_node),
+                Err(EngineConfigError::UnfilledGroups(_))
+            ),
+            "all-block PROXY referenced by route.rules must refuse activation"
+        );
+
+        // 3. Unrelated JSON leaf `"password": "US"` on a refined node must NOT
+        // trick Pass 3 into retaining unreferenced empty group `US` as `block`.
+        let jp_plus_us_password = vec![RefinedNode {
+            outbound: json!({
+                "type": "trojan",
+                "tag": "Tokyo",
+                "server": "example",
+                "password": "US",
+                "transport": { "type": "ws", "headers": { "CF-IPCountry": "US" } }
+            }),
+            groups: vec!["JP".to_string()],
+        }];
+        let clean_template = json!({
+            "outbounds": [
+                { "type": "direct", "tag": "DIRECT" },
+                { "type": "selector", "tag": "PROXY", "outbounds": ["JP", "US"] },
+                { "type": "selector", "tag": "JP", "outbounds": [] },
+                { "type": "selector", "tag": "US", "outbounds": [] }
+            ],
+            "route": { "final": "PROXY" }
+        });
+        let generated =
+            generate_from_template(&clean_template, &jp_plus_us_password).expect("valid JP fill");
+        let outbounds = generated.value["outbounds"].as_array().unwrap();
+        assert!(
+            !outbounds
+                .iter()
+                .any(|o| o["tag"] == "US" || o["tag"] == EMPTY_GROUP_TAG),
+            "password/header string `US` falsely retained empty group `US`: {outbounds:?}"
+        );
+
+        // 4. Omitted `route.final` where `outbounds[0]` is an empty regional group
+        // followed by `DIRECT` must NEVER drop `outbounds[0]` and silently fail-open
+        // to `DIRECT` (C15 privacy invariant).
+        let omitted_final_empty_slot0 = json!({
+            "outbounds": [
+                { "type": "urltest", "tag": "US", "outbounds": [] },
+                { "type": "direct", "tag": "DIRECT" }
+            ]
+        });
+        assert!(
+            matches!(
+                generate_from_template(&omitted_final_empty_slot0, &eu_node),
+                Err(EngineConfigError::UnfilledGroups(_))
+            ),
+            "empty outbounds[0] with omitted route.final must fail closed instead of sliding DIRECT into slot 0"
+        );
+
+        // 5. Empty string `route.final: ""` behaves identically to omitted `route.final`
+        // in Go sing-box (`outbounds[0]`) and must NOT bypass the all-block check.
+        let empty_string_final = json!({
+            "outbounds": [
+                { "type": "selector", "tag": "PROXY", "outbounds": ["HK", "US"] },
+                { "type": "selector", "tag": "HK", "outbounds": [] },
+                { "type": "selector", "tag": "US", "outbounds": [] },
+                { "type": "direct", "tag": "DIRECT" }
+            ],
+            "route": { "final": "" }
+        });
+        assert!(
+            matches!(
+                generate_from_template(&empty_string_final, &eu_node),
+                Err(EngineConfigError::UnfilledGroups(_))
+            ),
+            "empty route.final=\"\" defaulting to all-block outbounds[0] must refuse activation"
+        );
+
+        // 6. Legacy `dns.rules[*].outbound: ["US"]` array reference retains `US`
+        // (bound to `EMPTY_GROUP_TAG`) so `sing-box check` does not fail on a missing tag.
+        let dns_array_ref = json!({
+            "dns": {
+                "rules": [{ "domain_suffix": [".us.example"], "outbound": ["US"] }]
+            },
+            "outbounds": [
+                { "type": "direct", "tag": "DIRECT" },
+                { "type": "selector", "tag": "PROXY", "outbounds": ["JP"] },
+                { "type": "selector", "tag": "JP", "outbounds": [] },
+                { "type": "selector", "tag": "US", "outbounds": [] }
+            ],
+            "route": { "final": "PROXY" }
+        });
+        let generated_dns =
+            generate_from_template(&dns_array_ref, &jp_plus_us_password).expect("valid JP fill");
+        let dns_outbounds = generated_dns.value["outbounds"].as_array().unwrap();
+        assert!(
+            dns_outbounds
+                .iter()
+                .any(|o| o["tag"] == "US" && o["outbounds"] == json!([EMPTY_GROUP_TAG])),
+            "array outbound reference in dns.rules must retain empty group `US`: {dns_outbounds:?}"
+        );
     }
 }

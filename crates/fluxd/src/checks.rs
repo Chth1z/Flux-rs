@@ -261,31 +261,55 @@ fn check_kernel(report: &mut CheckReport) {
 /// Resolved UID ranges plus non-fatal warnings, or a `(token, detail)` error.
 pub type AppPolicyResolution = Result<(Vec<UidRange>, Vec<String>), (String, Option<String>)>;
 
+/// Resolved UID ranges, preferred `[nodes.fetch] proxy = "auto"` fallback UID,
+/// and non-fatal warnings, or a `(token, detail)` error.
+pub type AppPolicyWithFallback =
+    Result<(Vec<UidRange>, Option<u32>, Vec<String>), (String, Option<String>)>;
+
 /// Resolves `[apps]` into canonical kernel UID ranges and non-fatal warnings
 /// using `/data/system/packages.list` and active Android user IDs (Decisions
 /// 2A & 4A). Shared by `fluxd check` and the daemon reactor so both enforce
 /// identical multi-user and missing-package semantics.
 pub fn resolve_app_policy(flux: &FluxConfig) -> AppPolicyResolution {
+    resolve_app_policy_with_fallback(flux).map(|(ranges, _, warnings)| (ranges, warnings))
+}
+
+/// Like [`resolve_app_policy`], also computing the preferred uninstalled-first
+/// fallback UID for `[nodes.fetch] proxy = "auto"` from the same parsed
+/// [`PackageIndex`] without re-reading `/data/system/packages.list`.
+pub fn resolve_app_policy_with_fallback(flux: &FluxConfig) -> AppPolicyWithFallback {
     if flux.apps_mode == ListMode::Whitelist && flux.apps.is_empty() {
         return Ok((
             Vec::new(),
+            None,
             vec!["flux.toml selects no apps: nothing will be proxied".to_string()],
         ));
     }
     let text = crate::packages::read()
         .map_err(|e| ("packages_list_unreadable".to_string(), Some(e.to_string())))?;
     let active_users = crate::packages::active_users();
-    resolve_app_policy_from(flux, &text, &active_users)
+    resolve_app_policy_from_with_fallback(flux, &text, &active_users)
 }
 
+#[cfg(test)]
 fn resolve_app_policy_from(
     flux: &FluxConfig,
     packages_text: &str,
     active_users: &[u32],
 ) -> AppPolicyResolution {
+    resolve_app_policy_from_with_fallback(flux, packages_text, active_users)
+        .map(|(ranges, _, warnings)| (ranges, warnings))
+}
+
+fn resolve_app_policy_from_with_fallback(
+    flux: &FluxConfig,
+    packages_text: &str,
+    active_users: &[u32],
+) -> AppPolicyWithFallback {
     if flux.apps_mode == ListMode::Whitelist && flux.apps.is_empty() {
         return Ok((
             Vec::new(),
+            None,
             vec!["flux.toml selects no apps: nothing will be proxied".to_string()],
         ));
     }
@@ -298,6 +322,7 @@ fn resolve_app_policy_from(
         };
         (token.to_string(), Some(describe_flux_error(&error)))
     })?;
+    let fallback_uid = flux_core::selector::select_fallback_uid(&resolved.ranges, &index);
     let effect = match flux.apps_mode {
         ListMode::Whitelist => "proxied together",
         ListMode::Blacklist => "excluded together",
@@ -307,7 +332,7 @@ fn resolve_app_policy_from(
         .iter()
         .map(|warning| warning.render(effect))
         .collect();
-    Ok((resolved.ranges, warnings))
+    Ok((resolved.ranges, fallback_uid, warnings))
 }
 
 /// Output of [`compile_engine_candidate`], the single compilation path shared
@@ -632,7 +657,15 @@ pub fn private_space_warning(flux: &FluxConfig, user: &serde_json::Value) -> Opt
 pub fn validate_fakeip_bypass(flux: &FluxConfig, user: &serde_json::Value) -> Result<(), String> {
     let mut fake_v4 = Vec::new();
     let mut fake_v6 = Vec::new();
-    collect_fakeip_ranges(user, &mut fake_v4, &mut fake_v6);
+    if let Some(legacy) = user
+        .pointer("/dns/fakeip")
+        .and_then(serde_json::Value::as_object)
+    {
+        if legacy.get("enabled").and_then(serde_json::Value::as_bool) == Some(true) {
+            extract_fakeip_ranges_from_map(legacy, &mut fake_v4, &mut fake_v6)?;
+        }
+    }
+    collect_fakeip_ranges(user, &mut fake_v4, &mut fake_v6)?;
     let (reserved_v4, reserved_v6) = FluxConfig::reserved();
     let policy_v4 = if flux.cidr_mode == flux_core::config::ListMode::Blacklist {
         flux.bypass_v4.as_slice()
@@ -662,36 +695,52 @@ pub fn validate_fakeip_bypass(flux: &FluxConfig, user: &serde_json::Value) -> Re
     Ok(())
 }
 
+fn extract_fakeip_ranges_from_map(
+    object: &serde_json::Map<String, serde_json::Value>,
+    v4: &mut Vec<Ipv4Cidr>,
+    v6: &mut Vec<Ipv6Cidr>,
+) -> Result<(), String> {
+    if let Some(raw) = object.get("inet4_range").filter(|v| !v.is_null()) {
+        let range = raw.as_str().ok_or_else(|| {
+            "fakeip_bypass_overlap:invalid fakeip inet4_range (expected string)".to_string()
+        })?;
+        let parsed = Ipv4Cidr::parse_masked(range)
+            .map_err(|_| format!("fakeip_bypass_overlap:invalid fakeip inet4_range `{range}`"))?;
+        v4.push(parsed);
+    }
+    if let Some(raw) = object.get("inet6_range").filter(|v| !v.is_null()) {
+        let range = raw.as_str().ok_or_else(|| {
+            "fakeip_bypass_overlap:invalid fakeip inet6_range (expected string)".to_string()
+        })?;
+        let parsed = Ipv6Cidr::parse_masked(range)
+            .map_err(|_| format!("fakeip_bypass_overlap:invalid fakeip inet6_range `{range}`"))?;
+        v6.push(parsed);
+    }
+    Ok(())
+}
+
 fn collect_fakeip_ranges(
     value: &serde_json::Value,
     v4: &mut Vec<Ipv4Cidr>,
     v6: &mut Vec<Ipv6Cidr>,
-) {
+) -> Result<(), String> {
     match value {
         serde_json::Value::Object(object) => {
             if object.get("type").and_then(|value| value.as_str()) == Some("fakeip") {
-                if let Some(range) = object.get("inet4_range").and_then(|value| value.as_str()) {
-                    if let Ok(range) = Ipv4Cidr::parse(range) {
-                        v4.push(range);
-                    }
-                }
-                if let Some(range) = object.get("inet6_range").and_then(|value| value.as_str()) {
-                    if let Ok(range) = Ipv6Cidr::parse(range) {
-                        v6.push(range);
-                    }
-                }
+                extract_fakeip_ranges_from_map(object, v4, v6)?;
             }
             for child in object.values() {
-                collect_fakeip_ranges(child, v4, v6);
+                collect_fakeip_ranges(child, v4, v6)?;
             }
         }
         serde_json::Value::Array(items) => {
             for child in items {
-                collect_fakeip_ranges(child, v4, v6);
+                collect_fakeip_ranges(child, v4, v6)?;
             }
         }
         _ => {}
     }
+    Ok(())
 }
 
 fn visit_json(
@@ -1059,7 +1108,59 @@ mod tests {
         let shipped = FluxConfig::parse(include_bytes!("../../../module/flux.toml")).unwrap();
         let error = validate_fakeip_bypass(&shipped, &ula).unwrap_err();
         assert!(error.contains("intersects fc00::/7"));
-        assert!(validate_fakeip_bypass(&shipped, &user).is_ok());
+        assert_eq!(validate_fakeip_bypass(&shipped, &user), Ok(()));
+    }
+
+    #[test]
+    fn w3_4_legacy_dns_fakeip_and_non_canonical_host_bit_ranges_never_bypass_overlap_check() {
+        let shipped = FluxConfig::parse(include_bytes!("../../../module/flux.toml")).unwrap();
+
+        // 1. Legacy sing-box / original-Flux `dns.fakeip` (`enabled: true`).
+        let legacy_overlap = serde_json::json!({
+            "dns": {
+                "fakeip": {
+                    "enabled": true,
+                    "inet4_range": "198.18.0.0/15",
+                    "inet6_range": "fc00::/18"
+                }
+            }
+        });
+        assert!(
+            validate_fakeip_bypass(&shipped, &legacy_overlap).is_err(),
+            "legacy dns.fakeip overlapping fc00::/7 must be rejected"
+        );
+
+        // Disabled legacy `dns.fakeip` (`enabled: false` or omitted) is inactive in sing-box.
+        let legacy_disabled = serde_json::json!({
+            "dns": {
+                "fakeip": {
+                    "enabled": false,
+                    "inet6_range": "fc00::/18"
+                }
+            }
+        });
+        assert!(validate_fakeip_bypass(&shipped, &legacy_disabled).is_ok());
+
+        // 2. Non-canonical host bits (`192.168.1.1/24`, `fc00::1/18`) and uppercase
+        // (`FD00::/8`) accepted by Go `netip.ParsePrefix` must NEVER be swallowed by `if let Ok`.
+        for bad_v4 in ["192.168.1.1/24", "127.0.0.1/8", "not-a-cidr"] {
+            let cfg = serde_json::json!({
+                "dns": { "servers": [{ "type": "fakeip", "inet4_range": bad_v4 }] }
+            });
+            assert!(
+                validate_fakeip_bypass(&shipped, &cfg).is_err(),
+                "fakeip inet4_range={bad_v4} must not silently pass"
+            );
+        }
+        for bad_v6 in ["fc00::1/18", "FD00::/8", "fe80::1/10", "garbage"] {
+            let cfg = serde_json::json!({
+                "dns": { "servers": [{ "type": "fakeip", "inet6_range": bad_v6 }] }
+            });
+            assert!(
+                validate_fakeip_bypass(&shipped, &cfg).is_err(),
+                "fakeip inet6_range={bad_v6} must not silently pass"
+            );
+        }
     }
 
     #[test]
@@ -1212,7 +1313,8 @@ com.example.beta 10200 0 /data/user/0/com.example.beta\n";
             b"[apps]\nmode = \"whitelist\"\nlist = [\"0:android\", \"0:com.android.shell\", \"0:com.example.alpha\", \"com.missing\"]\n",
         )
         .unwrap();
-        let (ranges, warnings) = resolve_app_policy_from(&wl_mixed, pkgs, &[0]).unwrap();
+        let (ranges, fallback_uid, warnings) =
+            resolve_app_policy_from_with_fallback(&wl_mixed, pkgs, &[0]).unwrap();
         assert_eq!(
             ranges,
             vec![
@@ -1221,6 +1323,14 @@ com.example.beta 10200 0 /data/user/0/com.example.beta\n";
                 UidRange::single(10_200),
             ]
         );
+        // Whitelist prefers ordinary app UID 10200 over platform UIDs 1000/2000.
+        assert_eq!(fallback_uid, Some(10_200));
+
+        // Blacklist prefers an uninstalled app UID (19999) so netd uid_permission_map
+        // defaults to BPF_PERMISSION_INTERNET and no installed app is Doze-blocked or billed.
+        let bl = FluxConfig::parse(b"[apps]\nmode = \"blacklist\"\nlist = []\n").unwrap();
+        let (_, bl_fallback, _) = resolve_app_policy_from_with_fallback(&bl, pkgs, &[0]).unwrap();
+        assert_eq!(bl_fallback, Some(19_999));
         assert!(warnings.iter().any(|w| w.contains("no internet")));
         assert!(warnings
             .iter()

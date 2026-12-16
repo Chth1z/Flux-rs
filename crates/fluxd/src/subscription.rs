@@ -819,6 +819,12 @@ fn fetch_agent(
         .new_agent()
 }
 
+/// Android `AID_INET` group (`3003`) required on Android so the short-lived
+/// `flux-sub-proxy` thread can connect to `netd` (`dnsproxyd`/`fwmarkd` are
+/// `0660 root inet`) and pass `CONFIG_ANDROID_PARANOID_NETWORK` checks after
+/// dropping UID to a selected app UID.
+const AID_INET: u32 = 3003;
+
 fn fetch_source(
     policy: &FetchConfig,
     certs: &Arc<Vec<Certificate<'static>>>,
@@ -828,7 +834,16 @@ fn fetch_source(
     deadline: std::time::Instant,
     fallback_uid: Option<u32>,
 ) -> Result<Vec<u8>, FetchError> {
-    let attempts = u64::from(policy.retries) + 1;
+    // When `[nodes.fetch] proxy = "auto"` has an active selected-UID fallback,
+    // probe direct transport once while reserving wall-clock budget for the
+    // proxied retry instead of burning `retries + 1` direct timeouts and
+    // starving `MAX_FETCH_BATCH`.
+    let use_proxy_fallback = policy.proxy == FetchProxy::Auto && fallback_uid.is_some();
+    let attempts = if use_proxy_fallback {
+        1
+    } else {
+        u64::from(policy.retries) + 1
+    };
     let mut last_failure: Option<(u64, &'static str, String)> = None;
     for attempt in 1..=attempts {
         let remaining_time = deadline.saturating_duration_since(std::time::Instant::now());
@@ -838,7 +853,14 @@ fn fetch_source(
                 detail: "the fetch batch reached its wall-clock limit".into(),
             });
         }
-        let timeout = Duration::from_secs(policy.timeout).min(remaining_time);
+        let timeout = if use_proxy_fallback {
+            let proxy_reserve = Duration::from_secs(policy.timeout).min(remaining_time / 2);
+            Duration::from_secs(policy.timeout)
+                .min(remaining_time.saturating_sub(proxy_reserve))
+                .max(Duration::from_nanos(1))
+        } else {
+            Duration::from_secs(policy.timeout).min(remaining_time)
+        };
         let agent = fetch_agent(policy, certs, is_https, timeout);
         match fetch_once(&agent, source.url(), remaining_batch) {
             Ok(bytes) => return Ok(bytes),
@@ -858,8 +880,9 @@ fn fetch_source(
 
     // Optional `[nodes.fetch] proxy = "auto"`: when direct transport failed
     // with a retryable error while Flux is actively steering traffic, retry
-    // once from a short-lived thread whose thread-local UID is switched via raw
-    // `SYS_setresuid` to an already-selected app UID (zero extra ports/inbounds).
+    // once from a short-lived thread whose thread-local GID/UID are switched
+    // via raw `SYS_setresgid(AID_INET)` + `SYS_setresuid(uid)` (zero extra
+    // ports/inbounds).
     if policy.proxy == FetchProxy::Auto {
         if let Some(uid) = fallback_uid {
             let remaining_time = deadline.saturating_duration_since(std::time::Instant::now());
@@ -894,10 +917,10 @@ fn fetch_source(
 }
 
 /// Runs one HTTP(S) fetch on a dedicated OS thread whose kernel task `cred`
-/// UID is switched with raw `SYS_setresuid(uid, uid, uid)` (never glibc/bionic
-/// `setresuid(2)`, which broadcasts `SIGSETXID` process-wide). The thread
-/// inherits the already-loaded root certificates in memory and exits
-/// immediately after returning its result.
+/// GID/UID are switched with raw `SYS_setresgid` + `SYS_setresuid` (never
+/// glibc/bionic `setresgid(2)`/`setresuid(2)`, which broadcast `SIGSETXID`
+/// process-wide). The thread inherits the already-loaded root certificates in
+/// memory and exits immediately after returning its result.
 fn fetch_via_selected_uid(
     uid: u32,
     policy: FetchConfig,
@@ -911,21 +934,52 @@ fn fetch_via_selected_uid(
     let handle = std::thread::Builder::new()
         .name("flux-sub-proxy".to_string())
         .spawn(move || {
-            // SAFETY: Raw `SYS_setresuid` changes ONLY the calling Linux task's
-            // credentials without affecting any other thread in `fluxd`. This
-            // thread performs one bounded `ureq` call and exits immediately.
-            let rc = unsafe { libc::syscall(libc::SYS_setresuid, uid, uid, uid) };
-            let outcome = if rc != 0 {
-                Err((
-                    "proxy_uid",
-                    format!(
-                        "SYS_setresuid({uid}) failed: {}",
-                        io::Error::last_os_error()
-                    ),
-                ))
-            } else {
-                let agent = fetch_agent(&policy, &certs, is_https, timeout);
-                fetch_once(&agent, &url, remaining_batch)
+            // SAFETY: `geteuid` has no preconditions. Raw `SYS_setresgid` and
+            // `SYS_setresuid` change ONLY the calling Linux task's credentials
+            // without affecting any other thread in `fluxd`. When running as
+            // root (`euid == 0`) and dropping to a non-root app UID, set GID
+            // to `AID_INET` (`3003`) BEFORE `SYS_setresuid` while `CAP_SETGID`
+            // is still held so Android `dnsproxyd`/`fwmarkd` (`0660 root inet`)
+            // and `CONFIG_ANDROID_PARANOID_NETWORK` allow socket & DNS access.
+            // Variadic `syscall(2)` arguments are cast to `c_long` for ABI safety.
+            let cred_result = unsafe {
+                let caller_euid = libc::geteuid();
+                let gid_rc = if caller_euid == 0 && uid != 0 {
+                    let inet = AID_INET as libc::c_long;
+                    libc::syscall(libc::SYS_setresgid, inet, inet, inet)
+                } else {
+                    0
+                };
+                if gid_rc != 0 {
+                    Err((
+                        "proxy_uid",
+                        format!(
+                            "SYS_setresgid({AID_INET}) failed: {}",
+                            io::Error::last_os_error()
+                        ),
+                    ))
+                } else {
+                    let target = uid as libc::c_long;
+                    let uid_rc = libc::syscall(libc::SYS_setresuid, target, target, target);
+                    if uid_rc != 0 {
+                        Err((
+                            "proxy_uid",
+                            format!(
+                                "SYS_setresuid({uid}) failed: {}",
+                                io::Error::last_os_error()
+                            ),
+                        ))
+                    } else {
+                        Ok(())
+                    }
+                }
+            };
+            let outcome = match cred_result {
+                Ok(()) => {
+                    let agent = fetch_agent(&policy, &certs, is_https, timeout);
+                    fetch_once(&agent, &url, remaining_batch)
+                }
+                Err(error) => Err(error),
             };
             let _ = tx.send(outcome);
         })
@@ -1247,6 +1301,116 @@ mod tests {
             1,
             "oversize response must never be retried"
         );
+    }
+
+    #[test]
+    fn w3_2_proxy_auto_reserves_deadline_budget_for_proxy_fallback() {
+        use std::io::Read;
+        use std::net::TcpListener;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use std::time::{Duration, Instant};
+
+        // Server stalls longer than a single attempt timeout so direct transport
+        // times out; with `retries = 3`, `timeout = 1s`, and a `1500ms` total batch
+        // deadline, burning `retries + 1` (4) direct timeouts would exhaust the
+        // batch deadline before `proxy = "auto"` ever runs!
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let hits_srv = Arc::clone(&hits);
+        let done_srv = Arc::clone(&done);
+        let server = std::thread::spawn(move || {
+            for mut stream in listener.incoming().flatten() {
+                if done_srv.load(Ordering::SeqCst) {
+                    break;
+                }
+                let _ = hits_srv.fetch_add(1, Ordering::SeqCst);
+                let mut req = [0u8; 256];
+                let _ = stream.read(&mut req);
+                std::thread::sleep(Duration::from_millis(1200));
+            }
+        });
+
+        let source =
+            flux_core::subscription::RemoteSource::parse(&format!("http://127.0.0.1:{port}/sub"))
+                .unwrap();
+        let policy = flux_core::config::FetchConfig {
+            retries: 3,
+            timeout: 1,
+            proxy: flux_core::config::FetchProxy::Auto,
+            ..Default::default()
+        };
+        // SAFETY: `geteuid` has no preconditions and cannot fail.
+        let caller_euid = unsafe { libc::geteuid() };
+        let err = super::fetch_source(
+            &policy,
+            &Arc::new(Vec::new()),
+            &source,
+            false,
+            1024,
+            Instant::now() + Duration::from_millis(2500),
+            Some(caller_euid),
+        )
+        .unwrap_err();
+        done.store(true, Ordering::SeqCst);
+        let _ = std::net::TcpStream::connect(("127.0.0.1", port));
+        let _ = server.join();
+        assert!(
+            err.detail.contains("proxy fallback"),
+            "direct retries starved the batch deadline before proxy fallback ran: {} ({})",
+            err.token,
+            err.detail
+        );
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            2,
+            "proxy=auto with active fallback_uid must probe direct once then try proxy fallback"
+        );
+
+        // Also prove the proxy fallback thread succeeds end-to-end when the
+        // second request returns HTTP 200 after the first direct probe fails.
+        let ok_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let ok_port = ok_listener.local_addr().unwrap().port();
+        let ok_server = std::thread::spawn(move || {
+            use std::io::Write;
+            for (idx, mut stream) in ok_listener.incoming().flatten().take(2).enumerate() {
+                let mut req = [0u8; 256];
+                let _ = stream.read(&mut req);
+                if idx == 0 {
+                    // First (direct) attempt: HTTP 503 retryable failure.
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    );
+                } else {
+                    // Second (`flux-sub-proxy` thread) attempt: HTTP 200 payload.
+                    let body = b"trojan://pw@example.com:443#OK\n";
+                    let head = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = stream.write_all(head.as_bytes());
+                    let _ = stream.write_all(body);
+                }
+            }
+        });
+        let ok_source = flux_core::subscription::RemoteSource::parse(&format!(
+            "http://127.0.0.1:{ok_port}/sub"
+        ))
+        .unwrap();
+        let bytes = super::fetch_source(
+            &policy,
+            &Arc::new(Vec::new()),
+            &ok_source,
+            false,
+            1024,
+            Instant::now() + Duration::from_secs(5),
+            Some(caller_euid),
+        )
+        .expect("proxy fallback must recover after direct 503");
+        let _ = ok_server.join();
+        assert_eq!(bytes, b"trojan://pw@example.com:443#OK\n");
     }
 
     #[test]

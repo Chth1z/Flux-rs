@@ -80,6 +80,9 @@ fn split_prefix(text: &str) -> Result<(&str, u8), CidrError> {
     let (addr, len) = text
         .split_once('/')
         .ok_or_else(|| CidrError::Malformed(text.to_string()))?;
+    if len.is_empty() || !len.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(CidrError::Malformed(text.to_string()));
+    }
     let prefix_len: u8 = len
         .parse()
         .map_err(|_| CidrError::Malformed(text.to_string()))?;
@@ -132,6 +135,25 @@ impl Ipv4Cidr {
             return Err(CidrError::HostBitsSet(text.to_string()));
         }
         Ok(Self { addr, prefix_len })
+    }
+
+    /// Parses an `addr/n` prefix matching Go `netip.ParsePrefix(...).Masked()`
+    /// semantics: validates syntax and masks any host bits below `prefix_len`
+    /// so non-canonical engine ranges (e.g. `192.168.1.1/24`) cannot bypass
+    /// overlap checks while malformed strings still fail cleanly.
+    pub fn parse_masked(text: &str) -> Result<Self, CidrError> {
+        let (addr_str, prefix_len) = split_prefix(text.trim())?;
+        if prefix_len > 32 {
+            return Err(CidrError::PrefixTooLong(prefix_len));
+        }
+        let addr: Ipv4Addr = addr_str
+            .parse()
+            .map_err(|_| CidrError::Malformed(text.to_string()))?;
+        let masked = Ipv4Addr::from(u32::from(addr) & mask32(prefix_len));
+        Ok(Self {
+            addr: masked,
+            prefix_len,
+        })
     }
 
     /// Whether every address in `other` is also in `self`.
@@ -202,6 +224,25 @@ impl Ipv6Cidr {
             return Err(CidrError::HostBitsSet(text.to_string()));
         }
         Ok(Self { addr, prefix_len })
+    }
+
+    /// Parses an `addr/n` IPv6 prefix matching Go `netip.ParsePrefix(...).Masked()`
+    /// semantics: accepts uppercase/uncompressed syntax and masks any host bits
+    /// below `prefix_len` so non-canonical engine ranges (e.g. `fc00::1/18` or
+    /// `FD00::/8`) cannot bypass overlap checks while malformed inputs fail.
+    pub fn parse_masked(text: &str) -> Result<Self, CidrError> {
+        let (addr_str, prefix_len) = split_prefix(text.trim())?;
+        if prefix_len > 128 {
+            return Err(CidrError::PrefixTooLong(prefix_len));
+        }
+        let addr: Ipv6Addr = addr_str
+            .parse()
+            .map_err(|_| CidrError::Malformed(text.to_string()))?;
+        let masked = Ipv6Addr::from(u128::from(addr) & mask128(prefix_len));
+        Ok(Self {
+            addr: masked,
+            prefix_len,
+        })
     }
 
     /// Whether every address in `other` is also in `self`. See
@@ -426,5 +467,13 @@ mod tests {
         };
         assert_eq!(reserved_v4().iter().filter(|cidr| **cidr == v4).count(), 1);
         assert_eq!(reserved_v6().iter().filter(|cidr| **cidr == v6).count(), 1);
+    }
+
+    #[test]
+    fn leading_plus_in_prefix_length_is_rejected() {
+        assert!(Ipv4Cidr::parse("198.18.0.0/+24").is_err());
+        assert!(Ipv4Cidr::parse_masked("198.18.0.0/+24").is_err());
+        assert!(Ipv6Cidr::parse("2001:db8::/+32").is_err());
+        assert!(Ipv6Cidr::parse_masked("2001:db8::/+32").is_err());
     }
 }

@@ -416,8 +416,7 @@ impl Reactor {
         }
         self.current_policy
             .as_ref()
-            .and_then(|policy| policy.desired.uid_ranges.first())
-            .map(|range| range.first)
+            .and_then(|policy| policy.fallback_uid)
     }
 
     fn observation(&self) -> Observation {

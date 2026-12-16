@@ -312,10 +312,13 @@ fn parse_abx_private_dns_mode(bytes: &[u8]) -> Option<PrivateDnsMode> {
                     _ => return None,
                 };
                 depth = depth.checked_add(1)?;
-                if tag == "settings" {
+                if depth == 1 {
+                    if saw_settings_root || tag != "settings" {
+                        return None;
+                    }
                     saw_settings_root = true;
                 }
-                current.reset(tag == "setting");
+                current.reset(saw_settings_root && depth == 2 && tag == "setting");
             }
             TOKEN_END_TAG => {
                 current.finish(&mut found);
@@ -390,7 +393,7 @@ fn parse_text_xml_private_dns_mode(bytes: &[u8]) -> Option<PrivateDnsMode> {
     }
 
     let mut saw_settings_root = false;
-    let mut closed_settings_root = false;
+    let mut depth: usize = 0;
     let mut found = PrivateDnsFindings::default();
     let mut rest = trimmed;
 
@@ -413,8 +416,10 @@ fn parse_text_xml_private_dns_mode(bytes: &[u8]) -> Option<PrivateDnsMode> {
         }
         if let Some(after_close) = rest.strip_prefix('/') {
             let end = after_close.find('>')?;
-            if after_close[..end].trim() == "settings" {
-                closed_settings_root = true;
+            let close_name = after_close[..end].trim();
+            depth = depth.checked_sub(1)?;
+            if depth == 0 && close_name != "settings" {
+                return None;
             }
             rest = &after_close[end + 1..];
             continue;
@@ -436,20 +441,28 @@ fn parse_text_xml_private_dns_mode(bytes: &[u8]) -> Option<PrivateDnsMode> {
             None => (tag_body, ""),
         };
 
-        if tag_name == "settings" {
-            saw_settings_root = true;
-            if self_closing {
-                closed_settings_root = true;
+        if depth == 0 {
+            if saw_settings_root || tag_name != "settings" {
+                return None;
             }
-        } else if tag_name == "setting" {
-            let mut capture = SettingCapture::default();
-            capture.reset(true);
-            parse_xml_attributes(attrs, &mut capture)?;
-            capture.finish(&mut found);
+            saw_settings_root = true;
+            if !self_closing {
+                depth = 1;
+            }
+        } else {
+            if saw_settings_root && depth == 1 && tag_name == "setting" {
+                let mut capture = SettingCapture::default();
+                capture.reset(true);
+                parse_xml_attributes(attrs, &mut capture)?;
+                capture.finish(&mut found);
+            }
+            if !self_closing {
+                depth = depth.checked_add(1)?;
+            }
         }
     }
 
-    if !saw_settings_root || !closed_settings_root {
+    if !saw_settings_root || depth != 0 {
         return None;
     }
     Some(found.resolve())
@@ -507,9 +520,13 @@ fn unescape_xml(raw: &str) -> String {
                 "quot" => out.push('"'),
                 "apos" => out.push('\''),
                 other => {
-                    out.push('&');
-                    out.push_str(other);
-                    out.push(';');
+                    if let Some(ch) = decode_numeric_entity(other) {
+                        out.push(ch);
+                    } else {
+                        out.push('&');
+                        out.push_str(other);
+                        out.push(';');
+                    }
                 }
             }
             rest = &rest[semi + 1..];
@@ -520,6 +537,29 @@ fn unescape_xml(raw: &str) -> String {
     }
     out.push_str(rest);
     out
+}
+
+fn decode_numeric_entity(entity: &str) -> Option<char> {
+    let digits = entity.strip_prefix('#')?;
+    let code = if let Some(hex) = digits
+        .strip_prefix('x')
+        .or_else(|| digits.strip_prefix('X'))
+    {
+        if hex.is_empty() || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        u32::from_str_radix(hex, 16).ok()?
+    } else {
+        if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        digits.parse::<u32>().ok()?
+    };
+    // W3C XML 1.0 `[2] Char`: reject NUL (`0`), illegal C0 controls, and `FFFE`/`FFFF`.
+    if (code < 0x20 && !matches!(code, 0x09 | 0x0A | 0x0D)) || matches!(code, 0xFFFE | 0xFFFF) {
+        return None;
+    }
+    char::from_u32(code)
 }
 
 /// Parses the verbose output of `cmd package query-services --user 0 -a
@@ -879,6 +919,61 @@ mod tests {
 
         assert_eq!(parse_private_dns_mode(b"not xml at all"), None);
         assert_eq!(parse_private_dns_mode(b"<packages></packages>"), None);
+    }
+
+    #[test]
+    fn w3_8_text_xml_enforces_tag_depth_and_decodes_numeric_entities() {
+        // Non-root `<settings/>` inside `<other>` or unclosed outer tag must return `None`.
+        assert_eq!(
+            parse_private_dns_mode(b"<other><settings/></other>"),
+            None,
+            "nested <settings/> inside <other> is not a root <settings> document"
+        );
+        assert_eq!(
+            parse_private_dns_mode(
+                b"<other><settings><setting name=\"private_dns_mode\" value=\"off\"/></settings>"
+            ),
+            None,
+            "unclosed outer root element must return None"
+        );
+
+        // `<setting>` nested at depth 3 inside an inner wrapper must NOT override depth-2 `<setting>`.
+        let nested_spoof = br#"<settings version="200">
+  <setting name="private_dns_mode" value="hostname" />
+  <nested>
+    <setting name="private_dns_mode" value="off" />
+  </nested>
+</settings>"#;
+        assert_eq!(
+            parse_private_dns_mode(nested_spoof),
+            Some(PrivateDnsMode::Active("hostname".to_string()))
+        );
+
+        // Numeric character entities (`&#111;&#102;&#102;` and `&#x6f;ff` == `"off"`).
+        let numeric_off = br#"<settings version="200">
+  <setting name="private_dns_mode" value="&#111;&#102;&#102;" />
+</settings>"#;
+        assert_eq!(
+            parse_private_dns_mode(numeric_off),
+            Some(PrivateDnsMode::Off)
+        );
+
+        let hex_off = br#"<settings version="200">
+  <setting name="private_dns_mode" value="&#x6F;ff" />
+</settings>"#;
+        assert_eq!(parse_private_dns_mode(hex_off), Some(PrivateDnsMode::Off));
+
+        // XML-illegal `&#0;` / `&#x0;` and Rust-`FromStr` `+` sign (`&#+111;ff`) must NOT decode.
+        for bad_val in ["&#+111;ff", "&#x+6F;ff", "&#0;"] {
+            let xml = format!(
+                "<settings version=\"200\"><setting name=\"private_dns_mode\" value=\"{bad_val}\" /></settings>"
+            );
+            assert_eq!(
+                parse_private_dns_mode(xml.as_bytes()),
+                Some(PrivateDnsMode::Active(bad_val.to_string())),
+                "{bad_val} must stay literal and never decode as valid numeric entity"
+            );
+        }
     }
 
     #[test]

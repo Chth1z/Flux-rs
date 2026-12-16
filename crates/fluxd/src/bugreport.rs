@@ -91,10 +91,13 @@ pub fn run(layout: &Layout, options: &BugreportOptions) -> io::Result<PathBuf> {
         maybe_redact(&log_tail, redact_on).into_bytes(),
     ));
 
-    // Kernel facts, read-only.
+    // Kernel facts, read-only. Redact custom build hostnames/usernames in default reports.
     let proc_version =
         fs::read_to_string("/proc/version").unwrap_or_else(|e| format!("(unreadable: {e})\n"));
-    entries.push(zip_entry("proc-version.txt", proc_version.into_bytes()));
+    entries.push(zip_entry(
+        "proc-version.txt",
+        maybe_redact(&proc_version, redact_on).into_bytes(),
+    ));
 
     // Installed Magisk/KernelSU modules: id/name/version plus flag files.
     // No redaction needed — module.prop carries no addresses.
@@ -516,142 +519,164 @@ fn write_exclusive_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
     options.open(path)?.write_all(bytes)
 }
 
-/// URL opaque payloads, userinfo / path+query, Authorization, assignment secrets, and node tags.
+/// URL opaque payloads, userinfo / path / query / fragment, Authorization,
+/// assignment secrets, and node tags.
 fn redact_credentials(line: &str) -> String {
-    redact_tags(&redact_assignments(&redact_queries(&redact_http_paths(
-        &redact_userinfo(&redact_opaque_uris(line)),
-    ))))
+    redact_tags(&redact_assignments(&redact_uris(line)))
 }
 
-/// Masks opaque base64 URI payloads (`vmess://...` and legacy `ss://<b64>`
-/// without `@`) that otherwise bypass userinfo/query redaction.
-fn redact_opaque_uris(line: &str) -> String {
+fn is_uri_stop_byte(b: u8) -> bool {
+    b.is_ascii_whitespace() || matches!(b, b'"' | b'\'' | b')' | b'>' | b',' | b';' | b'}')
+}
+
+fn is_json_uri_escape(bytes: &[u8]) -> bool {
+    bytes.len() >= 6
+        && (bytes[..6].eq_ignore_ascii_case(b"\\u0026")
+            || bytes[..6].eq_ignore_ascii_case(b"\\u003d"))
+}
+
+fn is_known_uri_scheme(s: &str) -> bool {
+    s.eq_ignore_ascii_case("http")
+        || s.eq_ignore_ascii_case("https")
+        || s.eq_ignore_ascii_case("vmess")
+        || s.eq_ignore_ascii_case("vless")
+        || s.eq_ignore_ascii_case("trojan")
+        || s.eq_ignore_ascii_case("ss")
+        || s.eq_ignore_ascii_case("ssr")
+        || s.eq_ignore_ascii_case("hysteria")
+        || s.eq_ignore_ascii_case("hysteria2")
+        || s.eq_ignore_ascii_case("hy2")
+        || s.eq_ignore_ascii_case("tuic")
+        || s.eq_ignore_ascii_case("socks")
+        || s.eq_ignore_ascii_case("socks4")
+        || s.eq_ignore_ascii_case("socks4a")
+        || s.eq_ignore_ascii_case("socks5")
+        || s.eq_ignore_ascii_case("socks5h")
+        || s.eq_ignore_ascii_case("wireguard")
+        || s.eq_ignore_ascii_case("wg")
+        || s.eq_ignore_ascii_case("anytls")
+        || s.eq_ignore_ascii_case("ws")
+        || s.eq_ignore_ascii_case("wss")
+}
+
+/// Single-pass `O(N)` URI redactor masking opaque payloads (`vmess://`,
+/// `ssr://`, legacy `@`-less `ss://`), authority `userinfo@`, non-`/` paths,
+/// `?query` strings, and non-standard `#fragment` node tags without swallowing
+/// surrounding JSON/log delimiters.
+fn redact_uris(line: &str) -> String {
     let bytes = line.as_bytes();
     let mut out = String::with_capacity(line.len());
     let mut i = 0;
     while i < bytes.len() {
-        let matched = if bytes[i..].len() >= 8
-            && bytes[i..i + 8].eq_ignore_ascii_case(b"vmess://")
-            && (i == 0 || !bytes[i - 1].is_ascii_alphanumeric())
-        {
-            Some((8usize, true))
-        } else if bytes[i..].len() >= 5
-            && bytes[i..i + 5].eq_ignore_ascii_case(b"ss://")
-            && (i == 0 || !bytes[i - 1].is_ascii_alphanumeric())
-        {
-            Some((5usize, false))
-        } else {
-            None
-        };
-        if let Some((prefix_len, always_opaque)) = matched {
-            let start = i + prefix_len;
-            let mut end = start;
-            let mut has_at = false;
-            while end < bytes.len()
-                && !bytes[end].is_ascii_whitespace()
-                && !matches!(bytes[end], b'"' | b'\'' | b')' | b']' | b'>' | b',')
+        if bytes[i].is_ascii_alphabetic() && (i == 0 || !bytes[i - 1].is_ascii_alphanumeric()) {
+            let mut s_end = i + 1;
+            while s_end < bytes.len()
+                && (bytes[s_end].is_ascii_alphanumeric()
+                    || matches!(bytes[s_end], b'+' | b'-' | b'.'))
             {
-                if bytes[end] == b'@' {
-                    has_at = true;
-                }
-                end += 1;
+                s_end += 1;
             }
-            if always_opaque || !has_at {
-                out.push_str(&line[i..start]);
-                out.push_str("[payload-redacted]");
+            if bytes[s_end..].starts_with(b"://") {
+                let mut scheme_start = i;
+                if let Some(dot) = line[i..s_end].rfind("..") {
+                    let candidate = i + dot + 2;
+                    let candidate = line[candidate..s_end]
+                        .find(|c: char| c.is_ascii_alphabetic())
+                        .map(|off| candidate + off)
+                        .unwrap_or(i);
+                    if candidate > i {
+                        out.push_str(&line[i..candidate]);
+                        scheme_start = candidate;
+                    }
+                }
+                if let Some(sep) = line[scheme_start..s_end].rfind(['.', '-', '+']) {
+                    let candidate = scheme_start + sep + 1;
+                    if candidate < s_end && is_known_uri_scheme(&line[candidate..s_end]) {
+                        out.push_str(&line[scheme_start..candidate]);
+                        scheme_start = candidate;
+                    }
+                }
+                let scheme = &line[scheme_start..s_end];
+                let tail_scheme = scheme.rsplit(['.', '-', '+']).next().unwrap_or(scheme);
+                let body_start = s_end + 3;
+                let mut end = body_start;
+                let mut bracket_depth = 0usize;
+                let mut in_authority = true;
+                while end < bytes.len() && !is_uri_stop_byte(bytes[end]) {
+                    if bytes[end] == b'\\' {
+                        if is_json_uri_escape(&bytes[end..]) {
+                            end += 6;
+                            continue;
+                        }
+                        break;
+                    }
+                    match bytes[end] {
+                        b'/' | b'?' | b'#' => in_authority = false,
+                        b'[' if in_authority => bracket_depth += 1,
+                        b']' => {
+                            if bracket_depth == 0 {
+                                break;
+                            }
+                            bracket_depth -= 1;
+                        }
+                        _ => {}
+                    }
+                    end += 1;
+                }
+                let body = &line[body_start..end];
+                let (no_frag, frag) = match body.find('#') {
+                    Some(h) => (&body[..h], Some(&body[h + 1..])),
+                    None => (body, None),
+                };
+                let (authority_and_path, query) = match no_frag.find('?') {
+                    Some(q) => (&no_frag[..q], Some(&no_frag[q + 1..])),
+                    None => (no_frag, None),
+                };
+                let (authority, path) = match authority_and_path.find('/') {
+                    Some(sl) => (&authority_and_path[..sl], Some(&authority_and_path[sl..])),
+                    None => (authority_and_path, None),
+                };
+
+                out.push_str(scheme);
+                out.push_str("://");
+                let is_opaque = tail_scheme.eq_ignore_ascii_case("vmess")
+                    || tail_scheme.eq_ignore_ascii_case("ssr")
+                    || (tail_scheme.eq_ignore_ascii_case("ss") && !authority.contains('@'));
+                if is_opaque {
+                    out.push_str("[payload-redacted]");
+                } else {
+                    if let Some(at) = authority.rfind('@') {
+                        out.push_str("[userinfo-redacted]@");
+                        out.push_str(&authority[at + 1..]);
+                    } else {
+                        out.push_str(authority);
+                    }
+                    if let Some(p) = path {
+                        if p.len() > 1 && !tail_scheme.eq_ignore_ascii_case("file") {
+                            out.push_str("/[path-redacted]");
+                        } else {
+                            out.push_str(p);
+                        }
+                    }
+                    if query.is_some() {
+                        out.push_str("?[query-redacted]");
+                    }
+                    if let Some(f) = frag {
+                        if f.is_empty() {
+                            out.push('#');
+                        } else if SAFE_TAGS.contains(&f) {
+                            out.push('#');
+                            out.push_str(f);
+                        } else {
+                            out.push_str("#[node-redacted]");
+                        }
+                    }
+                }
                 i = end;
                 continue;
             }
-        }
-        let width = utf8_len(bytes[i]);
-        out.push_str(&line[i..(i + width).min(bytes.len())]);
-        i += width;
-    }
-    out
-}
-
-/// Masks paths (and attached query/fragment) on `http://` and `https://` URLs
-/// because subscription providers commonly embed auth tokens directly in URL paths.
-fn redact_http_paths(line: &str) -> String {
-    let bytes = line.as_bytes();
-    let mut out = String::with_capacity(line.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        let prefix_len = if bytes[i..].len() >= 8
-            && bytes[i..i + 8].eq_ignore_ascii_case(b"https://")
-            && (i == 0 || !bytes[i - 1].is_ascii_alphanumeric())
-        {
-            Some(8usize)
-        } else if bytes[i..].len() >= 7
-            && bytes[i..i + 7].eq_ignore_ascii_case(b"http://")
-            && (i == 0 || !bytes[i - 1].is_ascii_alphanumeric())
-        {
-            Some(7usize)
-        } else {
-            None
-        };
-        if let Some(plen) = prefix_len {
-            let mut j = i + plen;
-            let mut slash = None;
-            let mut query = None;
-            let mut bracket_depth = 0usize;
-            while j < bytes.len()
-                && !bytes[j].is_ascii_whitespace()
-                && !matches!(bytes[j], b'"' | b'\'' | b')' | b'>' | b',')
-            {
-                if bytes[j] == b'[' {
-                    bracket_depth += 1;
-                } else if bytes[j] == b']' {
-                    if bracket_depth == 0 {
-                        break;
-                    }
-                    bracket_depth -= 1;
-                } else if bytes[j] == b'/' && slash.is_none() && query.is_none() {
-                    slash = Some(j);
-                } else if bytes[j] == b'?' && query.is_none() {
-                    query = Some(j);
-                }
-                j += 1;
-            }
-            if let Some(s) = slash {
-                out.push_str(&line[i..s]);
-                out.push_str("/[path-redacted]");
-                if let Some(q) = query {
-                    out.push_str(&line[q..j]);
-                }
-                i = j;
-                continue;
-            }
-        }
-        let width = utf8_len(bytes[i]);
-        out.push_str(&line[i..(i + width).min(bytes.len())]);
-        i += width;
-    }
-    out
-}
-
-fn redact_userinfo(line: &str) -> String {
-    let bytes = line.as_bytes();
-    let mut out = String::with_capacity(line.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i..].starts_with(b"://") {
-            out.push_str("://");
-            i += 3;
-            let mut j = i;
-            let mut at = None;
-            while j < bytes.len() && bytes[j] != b'/' && !bytes[j].is_ascii_whitespace() {
-                if bytes[j] == b'@' {
-                    at = Some(j);
-                    break;
-                }
-                j += 1;
-            }
-            if let Some(at) = at {
-                out.push_str("[userinfo-redacted]");
-                i = at;
-                continue;
-            }
+            out.push_str(&line[i..s_end]);
+            i = s_end;
             continue;
         }
         let width = utf8_len(bytes[i]);
@@ -661,105 +686,186 @@ fn redact_userinfo(line: &str) -> String {
     out
 }
 
-fn redact_queries(line: &str) -> String {
-    let bytes = line.as_bytes();
-    let mut out = String::with_capacity(line.len());
-    let mut i = 0;
-    let mut in_url = false;
-    while i < bytes.len() {
-        if bytes[i].is_ascii_whitespace() {
-            in_url = false;
-            out.push(bytes[i] as char);
-            i += 1;
+fn is_secret_key(raw: &str) -> (bool, bool) {
+    let mut norm = [0u8; 40];
+    let mut len = 0usize;
+    for b in raw.bytes() {
+        if b == b'_' || b == b'-' {
             continue;
         }
-        if bytes[i..].starts_with(b"://") {
-            in_url = true;
+        if len >= norm.len() {
+            return (false, false);
         }
-        if in_url && bytes[i] == b'?' {
-            out.push_str("?[query-redacted]");
-            i += 1;
-            while i < bytes.len() && !bytes[i].is_ascii_whitespace() {
-                i += 1;
-            }
-            in_url = false;
-            continue;
-        }
-        let width = utf8_len(bytes[i]);
-        out.push_str(&line[i..(i + width).min(bytes.len())]);
-        i += width;
+        norm[len] = b.to_ascii_lowercase();
+        len += 1;
     }
-    out
+    let key = &norm[..len];
+    let is_auth_header = key.ends_with(b"authorization");
+    let matched = is_auth_header
+        || matches!(
+            key,
+            b"password"
+                | b"passwd"
+                | b"passphrase"
+                | b"secret"
+                | b"token"
+                | b"uuid"
+                | b"auth"
+                | b"authstr"
+                | b"publickey"
+                | b"privatekey"
+                | b"presharedkey"
+                | b"apikey"
+                | b"secretkey"
+                | b"accesskey"
+                | b"authkey"
+                | b"clientkey"
+                | b"licensekey"
+                | b"sessionkey"
+                | b"masterkey"
+                | b"encryptionkey"
+                | b"signingkey"
+                | b"hmackey"
+                | b"psk"
+                | b"pbk"
+                | b"shortid"
+                | b"sid"
+                | b"ssid"
+        )
+        || key.ends_with(b"password")
+        || key.ends_with(b"passphrase")
+        || key.ends_with(b"secret")
+        || key.ends_with(b"privatekey")
+        || key.ends_with(b"publickey")
+        || key.ends_with(b"presharedkey")
+        || key.ends_with(b"apikey")
+        || key.ends_with(b"secretkey")
+        || key.ends_with(b"accesskey")
+        || key.ends_with(b"authkey")
+        || key.ends_with(b"shortid")
+        || key.ends_with(b"ssid")
+        || key.ends_with(b"authtoken")
+        || key.ends_with(b"accesstoken")
+        || key.ends_with(b"apitoken")
+        || key.ends_with(b"refreshtoken")
+        || key.ends_with(b"bearertoken");
+    (matched, is_auth_header)
 }
-
-const SECRET_KEYS: [&[u8]; 10] = [
-    b"authorization",
-    b"password",
-    b"secret",
-    b"token",
-    b"uuid",
-    b"auth_str",
-    b"auth",
-    b"public_key",
-    b"private_key",
-    b"pbk",
-];
 
 fn redact_assignments(line: &str) -> String {
     let bytes = line.as_bytes();
     let mut out = String::with_capacity(line.len());
     let mut i = 0;
     while i < bytes.len() {
-        if let Some(key) = SECRET_KEYS
-            .iter()
-            .copied()
-            .find(|key| key_at(bytes, i, key))
+        if bytes[i].is_ascii_alphabetic()
+            && (i == 0
+                || !(bytes[i - 1].is_ascii_alphanumeric()
+                    || bytes[i - 1] == b'_'
+                    || bytes[i - 1] == b'-'))
         {
-            out.push_str(&line[i..i + key.len()]);
-            i += key.len();
-            if i < bytes.len() && matches!(bytes[i], b'"' | b'\'') {
-                out.push(bytes[i] as char);
-                i += 1;
+            let mut k_end = i + 1;
+            while k_end < bytes.len()
+                && (bytes[k_end].is_ascii_alphanumeric()
+                    || bytes[k_end] == b'_'
+                    || bytes[k_end] == b'-')
+            {
+                k_end += 1;
             }
-            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
-                out.push(bytes[i] as char);
-                i += 1;
-            }
-            if i < bytes.len() && matches!(bytes[i], b':' | b'=') {
-                out.push(bytes[i] as char);
-                i += 1;
-                while i < bytes.len() && bytes[i].is_ascii_whitespace() {
-                    out.push(bytes[i] as char);
-                    i += 1;
+            let (is_secret, is_auth_header) = is_secret_key(&line[i..k_end]);
+            if is_secret {
+                let mut j = k_end;
+                let mut escaped_key_quote = false;
+                if j + 1 < bytes.len() && bytes[j] == b'\\' && matches!(bytes[j + 1], b'"' | b'\'')
+                {
+                    escaped_key_quote = true;
+                    j += 2;
+                } else if j < bytes.len() && matches!(bytes[j], b'"' | b'\'') {
+                    j += 1;
                 }
-                if key.eq_ignore_ascii_case(b"authorization") {
-                    out.push_str("[credential-redacted]");
-                    while i < bytes.len() && bytes[i] != b'\n' {
-                        i += 1;
+                while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+                if j < bytes.len() && matches!(bytes[j], b':' | b'=') {
+                    out.push_str(&line[i..=j]);
+                    j += 1;
+                    while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                        out.push(bytes[j] as char);
+                        j += 1;
                     }
-                } else if i < bytes.len() && (bytes[i] == b'"' || bytes[i] == b'\'') {
-                    let quote = bytes[i];
-                    out.push(quote as char);
-                    out.push_str("[credential-redacted]");
-                    i += 1;
-                    while i < bytes.len() && bytes[i] != quote && bytes[i] != b'\n' {
-                        i += 1;
-                    }
-                    if i < bytes.len() && bytes[i] == quote {
-                        out.push(quote as char);
-                        i += 1;
-                    }
-                } else {
-                    out.push_str("[credential-redacted]");
-                    while i < bytes.len()
-                        && !bytes[i].is_ascii_whitespace()
-                        && !matches!(bytes[i], b',' | b'}' | b']')
+                    if escaped_key_quote
+                        && j + 1 < bytes.len()
+                        && bytes[j] == b'\\'
+                        && matches!(bytes[j + 1], b'"' | b'\'')
                     {
-                        i += 1;
+                        let quote = bytes[j + 1];
+                        out.push('\\');
+                        out.push(quote as char);
+                        out.push_str("[credential-redacted]");
+                        j += 2;
+                        while j < bytes.len() && bytes[j] != b'\n' {
+                            if bytes[j] == b'\\' {
+                                if j + 1 < bytes.len() && bytes[j + 1] == quote {
+                                    out.push('\\');
+                                    out.push(quote as char);
+                                    j += 2;
+                                    break;
+                                }
+                                j += 1;
+                                if j < bytes.len() && bytes[j] != b'\n' {
+                                    j += 1;
+                                }
+                                continue;
+                            }
+                            if bytes[j] == quote {
+                                break;
+                            }
+                            j += 1;
+                        }
+                    } else if j < bytes.len() && matches!(bytes[j], b'"' | b'\'') {
+                        let quote = bytes[j];
+                        out.push(quote as char);
+                        out.push_str("[credential-redacted]");
+                        j += 1;
+                        while j < bytes.len() && bytes[j] != b'\n' {
+                            if bytes[j] == b'\\' {
+                                j += 1;
+                                if j < bytes.len() && bytes[j] != b'\n' {
+                                    j += 1;
+                                }
+                                continue;
+                            }
+                            if bytes[j] == quote {
+                                break;
+                            }
+                            j += 1;
+                        }
+                        if j < bytes.len() && bytes[j] == quote {
+                            out.push(quote as char);
+                            j += 1;
+                        }
+                    } else if is_auth_header {
+                        out.push_str("[credential-redacted]");
+                        while j < bytes.len() && !matches!(bytes[j], b'\r' | b'\n') {
+                            j += 1;
+                        }
+                    } else {
+                        out.push_str("[credential-redacted]");
+                        while j < bytes.len()
+                            && !bytes[j].is_ascii_whitespace()
+                            && !matches!(
+                                bytes[j],
+                                b',' | b'}' | b']' | b')' | b';' | b'"' | b'\'' | b'\\'
+                            )
+                        {
+                            j += 1;
+                        }
                     }
+                    i = j;
+                    continue;
                 }
-                continue;
             }
+            out.push_str(&line[i..k_end]);
+            i = k_end;
             continue;
         }
         let width = utf8_len(bytes[i]);
@@ -782,7 +888,11 @@ fn redact_tags(line: &str) -> String {
         if key_at(bytes, i, b"tag") {
             let after_key = i + 3;
             let mut j = after_key;
-            if j < bytes.len() && matches!(bytes[j], b'"' | b'\'') {
+            let mut escaped_key_quote = false;
+            if j + 1 < bytes.len() && bytes[j] == b'\\' && matches!(bytes[j + 1], b'"' | b'\'') {
+                escaped_key_quote = true;
+                j += 2;
+            } else if j < bytes.len() && matches!(bytes[j], b'"' | b'\'') {
                 j += 1;
             }
             while j < bytes.len() && bytes[j].is_ascii_whitespace() {
@@ -795,6 +905,48 @@ fn redact_tags(line: &str) -> String {
                     out.push(bytes[j] as char);
                     j += 1;
                 }
+                if escaped_key_quote
+                    && j + 1 < bytes.len()
+                    && bytes[j] == b'\\'
+                    && matches!(bytes[j + 1], b'"' | b'\'')
+                {
+                    let quote = bytes[j + 1];
+                    j += 2;
+                    let start = j;
+                    let mut closed = false;
+                    while j < bytes.len() && bytes[j] != b'\n' {
+                        if bytes[j] == b'\\' {
+                            if j + 1 < bytes.len() && bytes[j + 1] == quote {
+                                closed = true;
+                                break;
+                            }
+                            j += 1;
+                            if j < bytes.len() && bytes[j] != b'\n' {
+                                j += 1;
+                            }
+                            continue;
+                        }
+                        if bytes[j] == quote {
+                            break;
+                        }
+                        j += 1;
+                    }
+                    let tag = &line[start..j];
+                    out.push('\\');
+                    out.push(quote as char);
+                    if SAFE_TAGS.contains(&tag) {
+                        out.push_str(tag);
+                    } else {
+                        out.push_str("[node-redacted]");
+                    }
+                    if closed {
+                        out.push('\\');
+                        out.push(quote as char);
+                        j += 2;
+                    }
+                    i = j;
+                    continue;
+                }
                 let quoted = j < bytes.len() && (bytes[j] == b'"' || bytes[j] == b'\'');
                 let quote = if quoted { Some(bytes[j]) } else { None };
                 if quoted {
@@ -803,10 +955,22 @@ fn redact_tags(line: &str) -> String {
                 let start = j;
                 while j < bytes.len() && bytes[j] != b'\n' {
                     if let Some(quote) = quote {
+                        if bytes[j] == b'\\' {
+                            j += 1;
+                            if j < bytes.len() && bytes[j] != b'\n' {
+                                j += 1;
+                            }
+                            continue;
+                        }
                         if bytes[j] == quote {
                             break;
                         }
-                    } else if bytes[j].is_ascii_whitespace() || bytes[j] == b',' {
+                    } else if bytes[j].is_ascii_whitespace()
+                        || matches!(
+                            bytes[j],
+                            b',' | b'}' | b']' | b')' | b';' | b'"' | b'\'' | b'\\'
+                        )
+                    {
                         break;
                     }
                     j += 1;
@@ -919,13 +1083,35 @@ fn is_domain_like(token: &str) -> bool {
     let suffix = labels[labels.len() - 1].to_ascii_lowercase();
     if [
         "json", "toml", "log", "txt", "zip", "srs", "rs", "md", "so", "list", "sock", "lock", "db",
-        "prop", "xml", "original", "sh", "cfg", "conf",
+        "prop", "xml", "original", "sh", "cfg", "conf", "raw",
     ]
     .contains(&suffix.as_str())
     {
         return false;
     }
     suffix.len() >= 2 && suffix.bytes().all(|byte| byte.is_ascii_alphabetic())
+}
+
+fn is_dash_mac_at(bytes: &[u8], i: usize) -> bool {
+    if i + 17 > bytes.len() {
+        return false;
+    }
+    if i > 0 && (bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'-') {
+        return false;
+    }
+    if i + 17 < bytes.len() && (bytes[i + 17].is_ascii_alphanumeric() || bytes[i + 17] == b'-') {
+        return false;
+    }
+    for (idx, &byte) in bytes[i..i + 17].iter().enumerate() {
+        if idx % 3 == 2 {
+            if byte != b'-' {
+                return false;
+            }
+        } else if !byte.is_ascii_hexdigit() {
+            return false;
+        }
+    }
+    true
 }
 
 fn redact_line(line: &str) -> String {
@@ -947,6 +1133,28 @@ fn redact_line(line: &str) -> String {
             }
             i = digits;
             continue;
+        }
+        if is_dash_mac_at(bytes, i) {
+            out.push_str("[mac-redacted]");
+            i += 17;
+            continue;
+        }
+        // An identifier containing any non-hex letter (`g..=z`, `G..=Z`, `_`)
+        // can never be an IPv4 octet, IPv6 hextet, or MAC group; emit it whole
+        // so words ending in `[a-f]:` (`src:`, `bind:`, `via:`, `node:`) do not
+        // glue their trailing hex letter onto an adjacent IP address.
+        if bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' {
+            let mut w_end = i + 1;
+            while w_end < bytes.len()
+                && (bytes[w_end].is_ascii_alphanumeric() || bytes[w_end] == b'_')
+            {
+                w_end += 1;
+            }
+            if !bytes[i..w_end].iter().all(u8::is_ascii_hexdigit) {
+                out.push_str(&line[i..w_end]);
+                i = w_end;
+                continue;
+            }
         }
         // Token = maximal run of [0-9a-fA-F.:]. Everything else passes through.
         if !is_addr_byte(bytes[i]) {
@@ -980,6 +1188,9 @@ fn utf8_len(b: u8) -> usize {
 }
 
 fn classify_and_mask(token: &str) -> String {
+    if token.starts_with(':') && !token.starts_with("::") {
+        return format!(":{}", classify_and_mask(&token[1..]));
+    }
     // Strip trailing sentence dots freely, and strip at most ONE trailing
     // punctuation colon (e.g. `fe80::1:` or `2001:db8:::`), never stripping
     // the compressed `::` suffix of IPv6 prefixes like `240e:390:abcd::/64`.
@@ -989,17 +1200,35 @@ fn classify_and_mask(token: &str) -> String {
     }
     let trail = &token[trimmed.len()..];
     if !trimmed.is_empty() {
-        if let Some(masked) = mask_ipv4(trimmed) {
+        if let Some(masked) = classify_trimmed_address(trimmed) {
             return format!("{masked}{trail}");
         }
-        if is_mac(trimmed) {
-            return format!("[mac-redacted]{trail}");
-        }
-        if is_ipv6_like(trimmed) {
-            return format!("[v6-redacted]{trail}");
+        // All-hex label glued before `:IP` (e.g. `fd:172.16.5.9`, `fd:fe80::1`).
+        if let Some((prefix, rest)) = trimmed.split_once(':') {
+            if !prefix.is_empty()
+                && prefix.bytes().all(|b| b.is_ascii_hexdigit())
+                && !rest.is_empty()
+            {
+                if let Some(masked) = classify_trimmed_address(rest) {
+                    return format!("{prefix}:{masked}{trail}");
+                }
+            }
         }
     }
     token.to_string()
+}
+
+fn classify_trimmed_address(trimmed: &str) -> Option<String> {
+    if let Some(masked) = mask_ipv4(trimmed) {
+        return Some(masked);
+    }
+    if is_mac(trimmed) {
+        return Some("[mac-redacted]".to_string());
+    }
+    if is_ipv6_like(trimmed) {
+        return Some("[v6-redacted]".to_string());
+    }
+    None
 }
 
 /// `a.b.c.d` (optionally `:port`) with valid octets → `a.x.x.x[:port]`.
@@ -1039,23 +1268,71 @@ fn is_mac(token: &str) -> bool {
             .all(|g| g.len() == 2 && g.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
-/// At least two `:` and at least one hex letter or a `::` — conservative
-/// enough to leave timestamps (`12:34:56`) alone.
+fn is_hextet(group: &str) -> bool {
+    !group.is_empty() && group.len() <= 4 && group.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Matches compressed IPv6 (`fe80::1`, `::ffff:203.0.113.9`), full 8-group IPv6
+/// including all-digit addresses (`2408:8207:1820:5410:1024:7788:9900:1234`),
+/// uncompressed IPv4-mapped IPv6 (`0:0:0:0:0:ffff:203.0.113.9`), and 4+ group
+/// hex prefixes while leaving timestamps (`12:34:56`) untouched.
 fn is_ipv6_like(token: &str) -> bool {
     let colons = token.bytes().filter(|b| *b == b':').count();
     if colons < 2 {
         return false;
     }
-    if token.contains("::") {
-        return token.bytes().any(|b| b.is_ascii_hexdigit());
+    if let Some((left, right)) = token.split_once("::") {
+        if right.contains("::") || !token.bytes().any(|b| b.is_ascii_hexdigit()) {
+            return false;
+        }
+        let left_ok = left.is_empty() || left.split(':').all(is_hextet);
+        if !left_ok {
+            return false;
+        }
+        if right.is_empty() {
+            return true;
+        }
+        let right_groups: Vec<&str> = right.split(':').collect();
+        let head_ok = right_groups[..right_groups.len() - 1]
+            .iter()
+            .copied()
+            .all(is_hextet);
+        let last = right_groups[right_groups.len() - 1];
+        if head_ok && (is_hextet(last) || mask_ipv4(last).is_some()) {
+            return true;
+        }
+        // Unbracketed compressed IPv4-mapped IPv6 with `:port` (`::ffff:203.0.113.9:443`).
+        return right_groups.len() >= 2
+            && right_groups[..right_groups.len() - 2]
+                .iter()
+                .copied()
+                .all(is_hextet)
+            && mask_ipv4(right_groups[right_groups.len() - 2]).is_some()
+            && !last.is_empty()
+            && last.bytes().all(|b| b.is_ascii_digit());
+    }
+    let groups: Vec<&str> = token.split(':').collect();
+    if groups.len() == 8 && groups.iter().copied().all(is_hextet) {
+        return true;
+    }
+    if groups.len() == 8
+        && groups[..6].iter().copied().all(is_hextet)
+        && mask_ipv4(groups[6]).is_some()
+        && !groups[7].is_empty()
+        && groups[7].bytes().all(|b| b.is_ascii_digit())
+    {
+        return true;
+    }
+    if groups.len() == 7
+        && groups[..6].iter().copied().all(is_hextet)
+        && mask_ipv4(groups[6]).is_some()
+    {
+        return true;
     }
     let has_hex_letter = token
         .bytes()
         .any(|b| b.is_ascii_hexdigit() && !b.is_ascii_digit());
-    let groups_ok = token
-        .split(':')
-        .all(|g| g.len() <= 4 && g.bytes().all(|b| b.is_ascii_hexdigit()));
-    has_hex_letter && groups_ok && colons >= 3
+    has_hex_letter && colons >= 3 && groups.iter().copied().all(is_hextet)
 }
 
 #[cfg(test)]
@@ -1124,6 +1401,124 @@ mod tests {
         assert!(out.contains("[payload-redacted]"), "{out}");
         assert!(out.contains("[node-redacted]"), "{out}");
         assert!(out.contains("tag=DIRECT"), "{out}");
+    }
+
+    #[test]
+    fn w3_5_adversarial_redaction_bypasses_delimiter_preservation_and_linear_perf() {
+        const SECRET: &str = "SuperSecretCanary987654";
+
+        // 1. Legacy base64 `ss://` with `#fragment` containing `/...@` must NOT leak payload.
+        let ss_frag_bypass =
+            "ss://YWVzLTI1Ni1nY206U3VwZXJTZWNyZXRDYW5hcnk5ODc2NTRAMjAzLjAuMTEzLjk6ODM4OA#tg/contact@airport";
+        let out = redact(ss_frag_bypass);
+        assert!(
+            !out.contains("YWVzLTI1Ni1nY206"),
+            "legacy ss:// base64 payload leaked via #fragment/@: {out}"
+        );
+
+        // 2. IPv4 glued after words ending in `[a-fA-F]:` (`src:`, `bind:`, `via:`, `node:`, `fd:`).
+        let glued_v4 =
+            "src:203.0.113.9 bind:198.51.100.7:8443 via:192.0.2.44 node:10.20.30.40 fd:172.16.5.9";
+        let out = redact(glued_v4);
+        for leaked in [
+            "203.0.113.9",
+            "198.51.100.7",
+            "192.0.2.44",
+            "10.20.30.40",
+            "172.16.5.9",
+        ] {
+            assert!(!out.contains(leaked), "glued IPv4 `{leaked}` leaked: {out}");
+        }
+
+        // 3. All-digit 8-group IPv6, uncompressed IPv4-mapped IPv6, and dash-MACs.
+        let v6_and_mac = "cmcc 2408:8207:1820:5410:1024:7788:9900:1234 dns 2001:4860:4860:0:0:0:0:8888 mapped 0:0:0:0:0:ffff:203.0.113.9 bssid aa-bb-cc-dd-ee-11 at 12:34:56";
+        let out = redact(v6_and_mac);
+        assert!(!out.contains("2408:8207"), "all-digit IPv6 leaked: {out}");
+        assert!(!out.contains("2001:4860"), "all-digit IPv6 leaked: {out}");
+        assert!(
+            !out.contains("203.0.113.9"),
+            "uncompressed v4-mapped IPv6 leaked: {out}"
+        );
+        assert!(!out.contains("aa-bb-cc-dd-ee-11"), "dash MAC leaked: {out}");
+        assert!(out.contains("12:34:56"), "timestamp must survive: {out}");
+
+        // 4. Escaped quotes in JSON secrets, camelCase/protocol keys, SSID, and URI `#fragment`.
+        let secrets = format!(
+            "{{\"password\":\"prefix\\\"{SECRET}\",\"obfsPassword\":\"{SECRET}\",\"privateKey\":\"{SECRET}\",\"preSharedKey\":\"{SECRET}\"}}\n\
+             pre_shared_key={SECRET} short_id={SECRET} sid={SECRET} ssid=\"{SECRET}\"\n\
+             trojan://pw@example.com:443#{SECRET}\n"
+        );
+        let out = redact(&secrets);
+        assert!(!out.contains(SECRET), "secret survived redaction: {out}");
+
+        // 5. Quoted URL with `?query` inside compact JSON must NOT swallow closing quote & fields,
+        // and `.raw` source-cache filenames must survive diagnostics.
+        let compact_json = r#"{"err":"fetch \"https://a.example/sub?token=123\" failed","state":"Active","cache":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef.raw"}"#;
+        let out = redact(compact_json);
+        assert!(
+            out.contains(r#""state":"Active""#),
+            "query redactor swallowed JSON structure: {out}"
+        );
+        assert!(
+            out.contains("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef.raw"),
+            ".raw cache filename should stay diagnostic: {out}"
+        );
+
+        // 6. `"http://a;" * k` must NOT collapse the line, and 256 KiB `"ss://a;" * k + "@"`
+        // must finish in linear time (< 100ms even in debug builds).
+        let repeated_http = "http://1.2.3.4/secret;".repeat(2_000);
+        let out_http = redact(&repeated_http);
+        assert!(
+            out_http.matches("/[path-redacted]").count() == 2_000,
+            "semicolon-separated URLs collapsed: len={}",
+            out_http.len()
+        );
+
+        let mut adversarial = "ss://a;".repeat(37_449);
+        adversarial.push('@');
+        let start = std::time::Instant::now();
+        let _ = redact(&adversarial);
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed < std::time::Duration::from_millis(150),
+            "256 KiB adversarial ss://...@ redaction took {elapsed:?} (O(N^2) regression)"
+        );
+
+        // 7. Glued `-`/`.` prefixes before opaque schemes, Go `encoding/json` `\u0026`
+        // query escapes, escaped-quote/delimited `tag`, `*_key` secrets, trailing `\` before `\n`,
+        // and unbracketed v4-mapped IPv6 with `:port`.
+        let redteam = format!(
+            "parse-vmess://eyJhZGQiOiIyMDMuMC4xMTMuOSIsImlkIjoiU3VwZXJTZWNyZXRDYW5hcnk5ODc2NTQifQ== \
+             err.ss://YWVzLTI1Ni1nY206U3VwZXJTZWNyZXRDYW5hcnk5ODc2NTRAMjAzLjAuMTEzLjk6ODM4OA\n\
+             {{\"url\":\"https://sub.example/api?a=1\\u0026token={SECRET}\\u0026b=2\",\"ok\":false}}\n\
+             nested \\\"tag\\\":\\\"{SECRET}\\\" and (tag={SECRET}) and {{tag:{SECRET}}}\n\
+             api_key={SECRET} secret_key=\"{SECRET}\" accessKey={SECRET}\n\
+             \\\"password\\\":\\\"{SECRET}\\\\\n\
+             peer ::ffff:203.0.113.9:443 done\n"
+        );
+        let out_rt = redact(&redteam);
+        assert!(!out_rt.contains(SECRET), "red-team secret leaked: {out_rt}");
+        assert!(
+            !out_rt.contains("eyJhZGQi") && !out_rt.contains("YWVzLTI1Ni1nY206"),
+            "glued prefix bypassed opaque base64 URI redaction: {out_rt}"
+        );
+        assert!(
+            out_rt.contains(r#""ok":false}"#),
+            "Go JSON \\u0026 URI scan swallowed JSON tail: {out_rt}"
+        );
+        assert!(
+            out_rt.contains("(tag=[node-redacted])") && out_rt.contains("{tag:[node-redacted]}"),
+            "unquoted tag delimiter swallowed: {out_rt}"
+        );
+        assert!(
+            !out_rt.contains("203.0.113.9"),
+            "unbracketed v4-mapped IPv6 with port leaked: {out_rt}"
+        );
+        assert_eq!(
+            out_rt.lines().count(),
+            6,
+            "escaped-quote assignment before newline swallowed line break: {out_rt:?}"
+        );
     }
 
     #[test]
