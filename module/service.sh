@@ -51,8 +51,13 @@ LOG="$RUN_DIR/service.log"
 # The state root and its mode belong to fluxd, which restores root:0700 on
 # every start. The script only needs run/ to exist so it can append
 # this boot's header before the daemon takes over.
+umask 077
 [ -d "$RUNTIME_ROOT" ] || mkdir -m 0700 "$RUNTIME_ROOT"
 [ -d "$RUN_DIR" ] || mkdir -m 0700 "$RUN_DIR"
+if [ -L "$LOG" ]; then
+	echo "service.sh: refusing to follow symlink at $LOG" >&2
+	exit 1
+fi
 
 {
 	echo "--- $(date '+%Y-%m-%d %H:%M:%S') boot"

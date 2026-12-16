@@ -72,7 +72,7 @@ fi
 
 set_perm_recursive "$MODPATH" 0 0 0755 0644
 [ -d "$MODPATH/bin" ] && set_perm_recursive "$MODPATH/bin" 0 0 0755 0755
-chmod 0755 "$MODPATH/service.sh"
+chmod 0755 "$MODPATH/service.sh" "$MODPATH/uninstall.sh"
 
 # Test seams shared with service.sh and uninstall.sh. Root managers never set
 # these, so production always installs to the fixed paths under /data/adb.
@@ -82,7 +82,11 @@ SERVICE_D=${FLUX_SERVICE_D:-/data/adb/service.d}
 CURRENT_MODULE="$MODULES_ROOT/flux-rs"
 
 FRESH_INSTALL=1
-[ -f "$RUNTIME_ROOT/config/flux.toml" ] && FRESH_INSTALL=0
+if [ -f "$RUNTIME_ROOT/config/flux.toml" ] || \
+	[ -f "$RUNTIME_ROOT/config/sing-box.json" ] || \
+	[ -d "$CURRENT_MODULE" ]; then
+	FRESH_INSTALL=0
+fi
 
 # The Rust installer stops any running daemon, sweeps leftover kernel state,
 # validates existing user config without overwriting it, and seeds a missing
@@ -91,14 +95,24 @@ DEFAULTS="$MODPATH/.install-defaults"
 mkdir -p "$DEFAULTS" || abort "! Cannot prepare installation defaults."
 unzip -jo "$ZIPFILE" "etc/default-flux.toml" -d "$DEFAULTS" >/dev/null || abort "! Cannot extract default-flux.toml."
 [ -s "$DEFAULTS/default-flux.toml" ] || abort "! Missing installation default: default-flux.toml."
-"$MODPATH/bin/fluxd" install --root "$RUNTIME_ROOT" --defaults "$DEFAULTS" || abort "! Configuration installation failed."
+INSTALL_RC=0
+INSTALL_OUT=$("$MODPATH/bin/fluxd" install --root "$RUNTIME_ROOT" --defaults "$DEFAULTS" 2>&1) || INSTALL_RC=$?
+if [ -n "$INSTALL_OUT" ]; then
+	PREFIX='-'
+	[ "$INSTALL_RC" -ne 0 ] && PREFIX='!'
+	printf '%s\n' "$INSTALL_OUT" | while IFS= read -r line; do
+		ui_print "$PREFIX $line"
+	done
+fi
+[ "$INSTALL_RC" -eq 0 ] || abort "! Configuration installation failed."
 rm -f "$DEFAULTS/default-flux.toml"
 rmdir "$DEFAULTS"
 
 # On a fresh install, ArmGate keeps an unconfigured Flux-rs Direct with zero
 # kernel policy while watching config/ via inotify, so one reboot after flashing
-# is enough. Upgrades preserve whatever switch state the user chose.
-if [ "$FRESH_INSTALL" = 0 ] && [ -e "$CURRENT_MODULE/disable" ]; then
+# is enough. Always preserve an existing disable marker (even if flux.toml was
+# removed before flashing).
+if [ -e "$CURRENT_MODULE/disable" ] || [ -L "$CURRENT_MODULE/disable" ]; then
 	: >"$MODPATH/disable"
 fi
 
@@ -129,7 +143,7 @@ ui_print "- Runtime files initialized."
 if [ "$FRESH_INSTALL" = 1 ]; then
 	ui_print "- Flux-rs is installed; traffic stays direct until /data/adb/flux-rs/config/sing-box.json is placed."
 	ui_print "- 1. Reboot once so fluxd starts and watches /data/adb/flux-rs/config/."
-	ui_print "- 2. Place a complete sing-box config (without \"inbounds\") at /data/adb/flux-rs/config/sing-box.json."
+	ui_print "- 2. Place a complete sing-box config (without \"inbounds\") at /data/adb/flux-rs/config/sing-box.json (stage via sing-box.json.draft before moving when copying the example)."
 	ui_print "-    Reference example: /data/adb/modules/flux-rs/etc/sing-box.example.json"
 	ui_print "-    Optional helper: /data/adb/modules/flux-rs/etc/update-subscription.sh"
 	ui_print "-    fluxd validates and activates automatically on save; no second reboot needed."

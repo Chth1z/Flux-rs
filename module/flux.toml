@@ -29,18 +29,22 @@ list = [
 # blacklist: listed destinations bypass the proxy; whitelist: proxy only listed.
 # Canonical CIDRs only; supports "@file". Private ranges stay direct by default
 # for casting, printers, and LAN access; remove them to let sing-box.json decide.
+# Tip: add "100.64.0.0/10" if you use CGNAT or Tailscale and want it direct.
 # DNS queries on port 53 from selected apps always enter the engine.
 mode = "blacklist"
 list = ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "fc00::/7"]
 
 [ssid]
 # Exact Wi-Fi SSID names (supports "@file"); ignored when not on Wi-Fi.
-# blacklist: pause Flux on listed SSIDs; whitelist: run only on listed SSIDs.
+# blacklist: pause Flux on listed SSIDs.
+# whitelist: on Wi-Fi, run only on listed SSIDs (cellular stays active; an
+#            empty list disables [ssid] monitoring rather than pausing).
 mode = "blacklist"
 list = []
 
 [network]
-# Role toggles (not interface names). Omitted table defaults to both true.
+# Role toggles (not interface names); false leaves that network direct (not
+# blocked). Omitted table defaults to both true.
 wifi = true
 cellular = true
 

@@ -4,10 +4,14 @@
 // stays Direct until you place your own complete sing-box JSONC configuration
 // at /data/adb/flux-rs/config/sing-box.json. To start from this file:
 //
-//   1. Copy it to /data/adb/flux-rs/config/sing-box.json (mode 0600).
+//   1. Copy it to a staging file first (fresh installs are already enabled, so
+//      copying straight to sing-box.json would arm the placeholder node below):
+//        cp /data/adb/modules/flux-rs/etc/sing-box.example.json /data/adb/flux-rs/config/sing-box.json.draft
+//        chmod 600 /data/adb/flux-rs/config/sing-box.json.draft
 //   2. Replace EXAMPLE-NODE below with your real proxy outbound(s) (or replace
 //      the entire file with any complete sing-box 1.14+ config).
-//   3. Run `fluxd check`; fluxd validates and activates automatically on save.
+//   3. Move it into place atomically (`mv .../sing-box.json.draft .../sing-box.json`),
+//      then run `fluxd check`; fluxd validates and activates automatically on save.
 //
 // Key contract requirements and intentional defaults:
 //
@@ -15,13 +19,12 @@
 //     flux-in-v6) into an immutable per-generation copy; any user inbound is
 //     rejected so it cannot compete for the listener;
 //   * no active "experimental.clash_api": it ships commented out at the bottom
-//     because on Android 127.0.0.1 is reachable by every app holding INTERNET
-//     (C10);
+//     because on Android 127.0.0.1 is reachable by every app holding INTERNET;
 //   * no "log.output": fluxd captures sing-box stdout and stderr into
 //     fluxd.log so output is not split across two files;
 //   * IPv6 fakeip uses 2001:db8:f::/48 instead of fc00::/18, because the
 //     default flux.toml leaves fc00::/7 (ULA) direct and `fluxd check` rejects
-//     any overlap between fakeip and the direct bypass set (D21);
+//     any overlap between fakeip and the direct bypass set;
 //   * explicit "http_clients" + "route.default_http_client" (required in
 //     sing-box 1.14+ to avoid the deprecated implicit HTTP client) and official
 //     upstream SagerNet rule-set URLs.
@@ -188,6 +191,7 @@
     //
     // Fill in a non-empty secret, run `fluxd check`, then tap "Open Clash UI"
     // in the manager WebUI, which runs `fluxd open-ui` to open your browser.
+    // The secret is omitted from the launch URL; enter it once when prompted.
     //
     // ,"clash_api": {
     //   "external_controller": "127.0.0.1:9090",

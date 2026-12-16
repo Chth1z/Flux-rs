@@ -3,6 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'none'; img-src 'none'; base-uri 'none'; form-action 'none'">
   <title>Flux-rs</title>
   <style>
     :root { color-scheme: light dark; font: 15px/1.5 system-ui, sans-serif; }
@@ -84,17 +85,38 @@
 
       function formatSelection(policy) {
         const sel = policy && policy.selection;
-        if (!sel || typeof sel !== "object") return "blacklist · all apps";
+        if (!sel || typeof sel !== "object") return "blacklist · 0 UIDs";
+        const uids = Number(sel.uid_slots || 0);
+        const uidWord = uids === 1 ? "UID" : "UIDs";
         if (sel.mode === "whitelist") {
           const apps = Number(sel.matched_apps || 0);
-          const uids = Number(sel.uid_slots || 0);
           const appWord = apps === 1 ? "app" : "apps";
-          const uidWord = uids === 1 ? "UID" : "UIDs";
           return "whitelist · " + apps + " " + appWord + " (" + uids + " " + uidWord + ")";
         }
+        if (uids === 0) return "blacklist · 0 UIDs";
         const excluded = Number(sel.excluded_apps || 0);
-        if (excluded === 0) return "blacklist · all apps";
-        return "blacklist · " + excluded + " excluded";
+        if (excluded === 0) return "blacklist · all apps (" + uids + " " + uidWord + ")";
+        return "blacklist · " + excluded + " excluded (" + uids + " " + uidWord + ")";
+      }
+
+      function formatSsid(ssid) {
+        if (ssid.connected === null || ssid.connected === undefined) {
+          return ssid.paused ? "paused · unreadable" : "unreadable";
+        }
+        if (!ssid.connected) {
+          return ssid.paused ? "paused · not connected" : "not connected";
+        }
+        if (ssid.paused) {
+          return ssid.matched_entry != null
+            ? "paused · blacklist entry " + ssid.matched_entry
+            : "paused · not in whitelist";
+        }
+        return "connected";
+      }
+
+      function sumSlots(slots) {
+        if (!slots || typeof slots !== "object") return 0;
+        return (slots.tcp4 || 0) + (slots.udp4 || 0) + (slots.tcp6 || 0) + (slots.udp6 || 0);
       }
 
       function formatNetwork(network) {
@@ -118,8 +140,9 @@
         addCard(statusBox, null, (card) => {
           const grid = document.createElement("div");
           grid.className = "grid";
+          const traffic = String(status.traffic || "direct");
           addMetric(grid, "State", String(status.state || "Inactive"));
-          addMetric(grid, "Traffic", String(status.traffic || "direct"));
+          addMetric(grid, "Traffic", traffic === "held" ? "held (apps offline)" : traffic);
           addMetric(grid, "Generation", String(status.generation || 0));
           addMetric(
             grid,
@@ -128,14 +151,23 @@
               ? "PID " + eng.pid + " (" + (eng.sockets_verified || 0) + "/4 sockets)"
               : "stopped"
           );
+          const backoff = Number(status.backoff_seconds || 0);
+          if (backoff > 0) {
+            addMetric(grid, "Retry In", backoff + "s");
+          }
           if (status.policy && typeof status.policy === "object") {
             addMetric(grid, "Selection", formatSelection(status.policy));
           }
+          if (status.ssid && typeof status.ssid === "object") {
+            addMetric(grid, "Wi-Fi", formatSsid(status.ssid));
+          }
           addMetric(grid, "Network", formatNetwork(status.network));
           if (status.counters && status.counters.steered) {
-            const s = status.counters.steered;
-            const total = (s.tcp4 || 0) + (s.udp4 || 0) + (s.tcp6 || 0) + (s.udp6 || 0);
-            addMetric(grid, "Steered Lookups", String(total));
+            const steered = sumSlots(status.counters.steered);
+            const miss = sumSlots(status.counters.miss);
+            const err = sumSlots(status.counters.error);
+            const suffix = miss > 0 || err > 0 ? " (" + miss + " miss, " + err + " error)" : "";
+            addMetric(grid, "Steered Lookups", steered + suffix);
           }
           card.appendChild(grid);
         });
@@ -177,13 +209,28 @@
             card.appendChild(list);
           });
         }
+
+        if (Array.isArray(status.hints) && status.hints.length > 0) {
+          addCard(statusBox, "Hints", (card) => {
+            const list = document.createElement("ul");
+            list.className = "list";
+            for (const h of status.hints) {
+              const li = document.createElement("li");
+              li.textContent = String(h);
+              list.appendChild(li);
+            }
+            card.appendChild(list);
+          });
+        }
       }
 
-      function notRunning() {
+      function notRunning(stderr) {
         renderStatus(null);
+        const info = String(stderr || "").trim();
         show(
           "Flux is not running.",
-          "If you just installed or upgraded the module, reboot once. " +
+          (info ? info + "\n" : "") +
+            "If you just installed or upgraded the module, reboot once. " +
             "Otherwise check the module toggle in your root manager and run " +
             fluxd + " status for details."
         );
@@ -207,26 +254,36 @@
         execute(fluxd + " status --json", "fluxStatusCallback");
       }
 
-      window.fluxStatusCallback = function (errno, stdout, _stderr) {
+      window.fluxStatusCallback = function (errno, stdout, stderr) {
         refreshBtn.disabled = false;
-        if (Number(errno) !== 0) return notRunning();
+        if (Number(errno) !== 0) return notRunning(stderr);
         let status;
         try {
           status = JSON.parse(String(stdout));
         } catch (_) {
-          return notRunning();
+          return notRunning("fluxd returned invalid JSON.");
         }
-        if (!status || typeof status !== "object") return notRunning();
+        if (!status || typeof status !== "object" || Array.isArray(status)) {
+          return notRunning("fluxd returned unexpected status.");
+        }
 
         renderStatus(status);
         const eng = status.engine && typeof status.engine === "object" ? status.engine : {};
         const stateText = String(status.state || "Inactive");
         const trafficText = String(status.traffic || "direct");
+        const trafficLabel =
+          trafficText === "held" ? "held — selected apps are offline" : trafficText;
         if (eng.state === "running") {
-          show("Flux is " + stateText + " (" + trafficText + ").", "");
+          show("Flux is " + stateText + " (" + trafficLabel + ").", "");
+        } else if (trafficText === "held") {
+          show(
+            "Flux is " + stateText + " (" + trafficLabel + ").",
+            "Fix the error below or turn off the module switch to restore direct traffic. " +
+              "Run " + fluxd + " check in a terminal for full diagnostics."
+          );
         } else {
           show(
-            "Flux is " + stateText + " (" + trafficText + ").",
+            "Flux is " + stateText + " (" + trafficLabel + ").",
             "Run " + fluxd + " check in a terminal for full diagnostics."
           );
         }
@@ -237,7 +294,10 @@
         const code = Number(errno);
         const info = String(stderr || "").trim();
         if (code === 0) {
-          return show("Opened Clash control panel in your browser.", "");
+          return show(
+            "Opened Clash control panel in your browser.",
+            "If you set experimental.clash_api.secret, enter it in the dashboard when prompted (the secret is omitted from the launch URL)."
+          );
         }
         if (code === 3) {
           return show(

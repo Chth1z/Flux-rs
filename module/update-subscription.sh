@@ -3,8 +3,9 @@
 # subscription into Flux-rs's config/sing-box.json.
 #
 # NOT run, scheduled, or managed by fluxd. Copy and edit it or invoke it
-# directly, e.g.:
-#   sh /data/adb/modules/flux-rs/etc/update-subscription.sh "https://..."
+# directly (prefer SUB_URL over a positional argument to keep tokens out of
+# shell history), e.g.:
+#   SUB_URL="https://..." sh /data/adb/modules/flux-rs/etc/update-subscription.sh
 #   SUB_URL="https://..." sh update-subscription.sh --reload
 #
 # Designed for complete sing-box JSON subscription URLs (from providers,
@@ -76,9 +77,16 @@ done
 
 [ -n "$URL" ] || die "missing subscription URL (pass SUB_URL or \$1; use --help)"
 case "$URL" in
+*[[:cntrl:][:space:]]*|*\"*|*\\*)
+	die "subscription URL must not contain whitespace, control characters, quotes, or backslashes"
+	;;
+esac
+case "$URL" in
 https://*)
+	PROTO_REDIR='=https'
 	;;
 http://*)
+	PROTO_REDIR='=http,https'
 	printf 'update-subscription: warning: fetching over plain HTTP\n' >&2
 	;;
 *)
@@ -86,7 +94,8 @@ http://*)
 	;;
 esac
 
-command -v curl >/dev/null 2>&1 || die "curl is required but was not found on PATH"
+command -v curl >/dev/null 2>&1 || \
+	die "curl is required but was not found on PATH (stock Android has no curl; e.g. install via Termux \`pkg install curl jq\` and include Termux's bin dir in PATH under \`su -c\`)"
 
 WORK_DIR=''
 STAGE_TMP=''
@@ -120,12 +129,33 @@ WORK_DIR=$(mktemp -d "$WORK_BASE/flux-sub.XXXXXX") || die "cannot create temp di
 chmod 0700 "$WORK_DIR"
 RAW="$WORK_DIR/raw.json"
 TMP="$WORK_DIR/sing-box.json"
+CURL_CFG="$WORK_DIR/curl.cfg"
+CURL_RC_FILE="$WORK_DIR/curl.rc"
+LIMIT_BYTES=$((MAX_BYTES + 1))
 
-curl --fail --silent --show-error --location --max-redirs 5 \
-	--proto '=http,https' --proto-redir '=http,https' \
-	--connect-timeout 15 --max-time 60 \
-	--max-filesize "$MAX_BYTES" \
-	--output "$RAW" -- "$URL" || die "download failed"
+# Pass the URL via a 0600 config file so tokens never appear in curl's argv.
+printf 'url = "%s"\n' "$URL" >"$CURL_CFG"
+chmod 0600 "$CURL_CFG"
+
+# Cap stdout at MAX_BYTES + 1 because curl --max-filesize only checks
+# Content-Length and does not bound chunked transfer-encoding responses.
+(
+	rc=0
+	curl --fail --silent --show-error --globoff --location --max-redirs 5 \
+		--proto "$PROTO_REDIR" --proto-redir "$PROTO_REDIR" \
+		--tlsv1.2 \
+		--connect-timeout 15 --max-time 60 \
+		--max-filesize "$MAX_BYTES" \
+		--config "$CURL_CFG" || rc=$?
+	printf '%s\n' "$rc" >"$CURL_RC_FILE"
+) | head -c "$LIMIT_BYTES" >"$RAW" || die "failed to buffer download"
+rm -f "$CURL_CFG"
+CURL_RC=$(cat "$CURL_RC_FILE" 2>/dev/null || printf '1')
+case "$CURL_RC" in
+''|*[!0-9]*)
+	CURL_RC=1
+	;;
+esac
 
 SIZE=$(wc -c <"$RAW" | tr -d '[:space:]')
 case "$SIZE" in
@@ -133,8 +163,9 @@ case "$SIZE" in
 	die "could not determine downloaded size"
 	;;
 esac
+[ "$SIZE" -le "$MAX_BYTES" ] || die "downloaded subscription exceeds $MAX_BYTES bytes"
+[ "$CURL_RC" -eq 0 ] || die "download failed (curl exit $CURL_RC)"
 [ "$SIZE" -gt 0 ] || die "downloaded subscription is empty"
-[ "$SIZE" -le "$MAX_BYTES" ] || die "downloaded subscription exceeds $MAX_BYTES bytes ($SIZE)"
 
 if command -v jq >/dev/null 2>&1; then
 	jq -e 'type == "object"' "$RAW" >/dev/null 2>&1 || \
@@ -149,6 +180,11 @@ fi
 chmod 0600 "$TMP"
 
 OUT_SIZE=$(wc -c <"$TMP" | tr -d '[:space:]')
+case "$OUT_SIZE" in
+''|*[!0-9]*)
+	die "could not determine processed config size"
+	;;
+esac
 [ "$OUT_SIZE" -le "$MAX_BYTES" ] || die "processed config exceeds $MAX_BYTES bytes ($OUT_SIZE)"
 
 if [ -x "$SING_BOX" ]; then
@@ -184,7 +220,12 @@ STAGE_TMP=''
 printf 'update-subscription: updated %s (%s bytes)\n' "$DEST" "$OUT_SIZE"
 if [ "$DO_RELOAD" -eq 1 ]; then
 	[ -x "$FLUXD" ] || die "--reload requested but $FLUXD is not executable"
-	"$FLUXD" reload || die "fluxd reload failed"
+	if ! "$FLUXD" reload; then
+		if [ -f "$DEST.bak" ]; then
+			die "fluxd reload failed (previous config kept at $DEST.bak)"
+		fi
+		die "fluxd reload failed"
+	fi
 else
 	printf 'update-subscription: fluxd reloads automatically on save (or pass --reload)\n'
 fi
