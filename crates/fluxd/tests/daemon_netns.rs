@@ -33,7 +33,7 @@ mod linux {
     use std::process::{Child, Command, Stdio};
     use std::time::{Duration, Instant};
 
-    use flux_core::control_wire::{Response, State, Traffic};
+    use flux_core::control_wire::{EngineStatus, Response, State, Traffic};
 
     const FLUXD: &str = env!("CARGO_BIN_EXE_fluxd");
     const SELECTED_UID: u32 = 10_050;
@@ -306,8 +306,13 @@ mod linux {
                 if let Ok(resp) = serde_json::from_str::<Response>(&stdout) {
                     if resp.state == State::Active
                         && resp.traffic == Traffic::Proxied
-                        && resp.engine.running
-                        && resp.engine.sockets_verified == 4
+                        && matches!(
+                            resp.engine,
+                            EngineStatus::Running {
+                                sockets_verified: 4,
+                                ..
+                            }
+                        )
                         && resp.generation >= min_generation
                     {
                         return resp;
@@ -339,6 +344,28 @@ mod linux {
         let utime: u64 = fields[11].parse().unwrap();
         let stime: u64 = fields[12].parse().unwrap();
         utime + stime
+    }
+
+    fn assert_no_disk_effective_configs(root: &Path) {
+        let leftovers: Vec<String> = fs::read_dir(root.join("run"))
+            .expect("read run dir")
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.starts_with("sing-box."))
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "memfd engine delivery must write zero sing-box.* files to run/: {leftovers:?}"
+        );
+    }
+
+    fn read_prop_description(root: &Path) -> String {
+        fs::read_to_string(root.join("module.prop"))
+            .expect("read module.prop")
+            .lines()
+            .find(|line| line.starts_with("description="))
+            .unwrap_or_default()
+            .to_string()
     }
 
     fn assert_kernel_clean() {
@@ -400,6 +427,23 @@ mod linux {
         // 1. Cold start -> real BPF sk_lookup + flux0 + IP_TRANSPARENT capture (v4 + v6).
         let s1 = wait_active(&env, 1, Duration::from_secs(15));
         assert_eq!(s1.generation, 1);
+        assert_eq!(s1.policy.selected(), 1);
+        assert_no_disk_effective_configs(&root);
+        let active_desc = read_prop_description(&root);
+        assert!(
+            active_desc.contains(" — 🥰 [RUNNING] proxied · whitelist (1 app)")
+                && !active_desc.contains("\\n"),
+            "unexpected active module.prop description: {active_desc}"
+        );
+        for family in ["-4", "-6"] {
+            let rules = ip_output(&[family, "rule", "show"]);
+            assert!(
+                rules.contains("goto 8992")
+                    && rules.contains("goto 8996")
+                    && rules.contains("proto 202"),
+                "expected FR_ACT_GOTO dispatcher rules in {family}:\n{rules}"
+            );
+        }
         let b4 = probe_tcp_as_uid(
             SELECTED_UID,
             SocketAddr::new(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 10)), 443),
@@ -428,6 +472,7 @@ mod linux {
         assert_eq!(code, 0, "reload failed: {stdout} {stderr}");
         let s2 = wait_active(&env, 2, Duration::from_secs(10));
         assert_eq!(s2.generation, 2);
+        assert_no_disk_effective_configs(&root);
         let b4_gen2 = probe_tcp_as_uid(
             SELECTED_UID,
             SocketAddr::new(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 11)), 443),
@@ -445,7 +490,12 @@ mod linux {
         let disabled = env.status();
         assert_eq!(disabled.state, State::Disabled);
         assert_eq!(disabled.traffic, Traffic::Direct);
-        assert!(!disabled.engine.running);
+        assert_eq!(disabled.engine, EngineStatus::Stopped);
+        let disabled_desc = read_prop_description(&root);
+        assert!(
+            disabled_desc.contains(" — 😴 [DISABLED] direct · module disabled"),
+            "unexpected disabled module.prop description: {disabled_desc}"
+        );
         assert_kernel_clean();
 
         let (code, stdout, stderr) = env.run(&["enable"]);

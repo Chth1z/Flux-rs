@@ -14,12 +14,14 @@
 ┌───────────────────────────▼──────────────────────────────────┐
 │ 策略路由（内核自己的规则表与 FIB）                              │
 │      0:  local 表 —— 目的是本机地址，到此为止                   │
-│   8999:  uidrange A-B ipproto tcp|udp dport 53 → 表 20261      │
-│            名字查询：只有保留前缀的 throw，没有用户名单  ← Flux │
-│   9000:  uidrange A-B ipproto tcp|udp → 表 20260     ← Flux    │
-│            throw <保留前缀 / 用户列出的直连前缀>  → 往下走      │
-│            local default dev flux0 src <上行地址> → 本机交付   │
-│            unreachable default（metric 更差）→ 此路不通：地板  │
+│   8990:  uidrange A-B → goto 8992              ← Flux 入口    │
+│   8991:  from all     → goto 8996（未选 UID 一步跳过）          │
+│   8992/8993: ipproto tcp|udp dport 53 → 表 20261（名字查询）   │
+│   8994/8995: ipproto tcp|udp          → 表 20260（其余流量）   │
+│            throw <保留前缀 / ORTC 直连子树>    → 往下走        │
+│            local <前缀> dev flux0 src <上行地址> → 本机交付     │
+│            unreachable <前缀>（metric 更差）   → 此路不通：地板│
+│   8996:  nop                                                  │
 │  10000+: netd 的规则 —— Android 原本的答案                     │
 └───────────────────────────┬──────────────────────────────────┘
                             │ 判给本机的包走 loopback，头部一个字节不动
@@ -40,11 +42,11 @@
 
 | 对象 | 是什么 | 归属怎么认 |
 |---|---|---|
-| **准入** | 按活跃 Android 用户（`/data/user_de/`）范围减法生成的 `uidrange` 规则（每段八条：两个地址族 × TCP/UDP × 名字查询/其余流量；黑名单典型仅 4–32 条/族），外加两张表：`throw` 表示「不归我管，往下走」，`local` 表示「交给本机」，`unreachable` 是垫在每条 `local` 下面的地板 | 每条规则与路由都带协议标记 202。Flux 只删内核报告带这个标记的对象，不按名字、不按位置、不按「我记得建过」 |
+| **准入** | 按活跃 Android 用户（`/data/user_de/`）范围减法生成的 7 级 `FR_ACT_GOTO` 规则梯（`8990..=8996`，每族 `R + 6` 条规则，黑名单典型仅 8–38 条/族），外加两张经加权双色 ORTC 压缩最小 FIB 覆盖的表：`throw` 表示「不归我管，往下走」，`local` 表示「交给本机」，`unreachable` 是垫在每条 `local` 下面的地板 | 每条规则与路由都带协议标记 202。Flux 只删内核报告带这个标记的对象，不按名字、不按位置、不按「我记得建过」 |
 | **锚** | 一个非持久的 TAP 设备 `flux0`。所有 `local` 路由都挂在它上面 | daemon 持有它的 fd。**锚在，流被交给本机；锚不在，内核连同 `local` 路由一起收走，地板作答**——不管是主动放手还是被杀。地板不挂在任何设备上，只有 Flux 自己的写入能拿走它 |
 | **导向** | 一段挂在网络命名空间上的 `sk_lookup` 程序和四个 map（本机地址 ×2、监听 socket、计数器） | 全部只由 fd 持有，没有 pin。引擎的监听 socket 关闭或进程死掉时，自己从 slot 里消失 |
 
-没有内核模块，没有 netfilter 钩子，没有 TC，没有 veth，没有 fwmark，没有 iptables，没有改任何 sysctl。未选中的应用付出的全部代价是它的路由查找多比较几条规则的 UID（实测每条规则 5.4–7.4 ns，每次查找一次，不是每个包一次）；ICMP 与其它协议连规则都匹配不上。
+没有内核模块，没有 netfilter 钩子，没有 TC，没有 veth，没有 fwmark，没有 iptables，没有改任何 sysctl。未选中的应用付出的全部代价是它的路由查找比较 `8990` 处的几段 UID 范围并在 `8991` 一次跳过协议/端口规则（实测每条规则 5.4–7.4 ns，每次查找一次，不是每个包一次）；ICMP 与其它协议同样不会进入 Flux 的路由表。
 
 ## 为什么是这个形状
 
@@ -64,8 +66,8 @@
 
 | crate | 内容 | 约束 |
 |---|---|---|
-| `flux-core` | 统一配置解析、多用户范围减法 selector、CIDR 最小前缀覆盖与保留集、**准入规划与排序双指针归并 diff（`admission`）、导向程序与它的宿主解释器（`steer`、`bpf`）、动态 ELF 页校验（`elf`）、Android 诊断解析（`android`）**、出口分类、wire 类型、版本算术、零依赖 RFC 3986 订阅解析与单遍地区精修（`subscription/{mod,uri,refine}`）、模板填充/统一 FakeIP 校验/空组修剪（`engine_config`）、SSID 判定、§26 目标模式/相位投影与冷启动门控（`runtime::DesiredMode`、`Phase::observe`、`ArmGate`） | 无 `libc`、无系统调用、`unsafe` 禁止。测试在任何主机上跑 |
-| `fluxd` | 水平触发对账 reactor + `converge`/`status_view`/`epoll`/`ssid` 模块、流式零分配 netlink、`bpf(2)`、`pidfd_getfd` 监听核验（`listeners`）、stat 缓存的 `PackagesCache`/`PrivateDnsCache`、分模块的跨进程隔离探针与数据面唯一写入者（`dataplane/{mod,anchor,probe,steer}`，含 3 步 `self_addr` 同步）、拆分的进程原语与代数引擎状态机（`engine_process`/`engine_fsm`）、零分配诊断打包与脱敏（`bugreport/{mod,redact}`）、持 `supervisor.lock` 的监督进程 | 唯一碰内核的 crate |
+| `flux-core` | 统一配置解析、多用户范围减法 selector 与去重应用计数（`AppSelectionSummary`）、CIDR 最小前缀覆盖与保留集、**`FR_ACT_GOTO` 准入规划 + 加权双色 ORTC 最小路由覆盖 + 排序双指针归并 diff（`admission`）、107 槽导向程序与宿主解释器（`steer`、`bpf`）、动态 ELF 页校验（`elf`）、Android 诊断解析（`android`）**、出口分类、wire 类型、版本算术与单行 `module.prop` 投影、零依赖 RFC 3986 订阅解析与单遍地区精修（`subscription/{mod,uri,refine}`）、模板填充/统一 FakeIP 校验/空组修剪（`engine_config`）、SSID 判定、§26 目标模式/相位投影与冷启动门控（`runtime::DesiredMode`、`Phase::observe`、`ArmGate`） | 无 `libc`、无系统调用、`unsafe` 禁止。测试在任何主机上跑 |
+| `fluxd` | 水平触发对账 reactor + `converge`/`status_view`/`epoll`/`ssid`/`limits` 模块、流式零分配 netlink、`bpf(2)`、`pidfd_getfd` 监听核验（`listeners`）、stat 缓存的 `PackagesCache`/`PrivateDnsCache`、分模块的跨进程隔离探针与数据面唯一写入者（`dataplane/{mod,anchor,probe,steer}`，含 3 步 `self_addr` 同步）、密封匿名 `memfd_create` 零落盘配置交付与代数引擎状态机（`engine_process`/`engine_fsm`）、带 5 跳 SSRF 重定向核验的直接抓取（`subscription/`）、零分配诊断打包与脱敏（`bugreport/{mod,redact}`）、持 `supervisor.lock` 的监督进程 | 唯一碰内核的 crate |
 | `xtask` | 构建、打包、冻结清单、发布、文档机检 | 只在开发主机上跑，不发布 |
 
 `fluxd → flux-core`，`xtask → flux-core`，永不反向。构建里没有一行 C。没有 platform、testkit、backend-registry 这类 crate，也没有为单一实现准备的 trait 抽象层。
@@ -95,7 +97,7 @@ flowchart LR
 
 `logger` 按 `[log] level`（`off | error | warn | info | debug`）过滤并在首次实际写入时惰性创建 `run/fluxd.log`（`off` 不创建或写入文件，固定 4 MiB 轮转并保留 1 份）。`layout` 统一私有路径（`/data/adb/modules/flux-rs`、`config/`、`cache/`、`run/`）和原子替换。安装器（`fluxd install`）停止旧进程并清扫内核标记对象、初始化目录、仅在缺失时写入默认 `flux.toml` 与 `template.json`，并直接校验现有 `flux.toml`，不维护历史配置迁移层。
 
-`cache/` 与 `run/` 跨重启保留，分别存放持久化缓存（`cache/sing-box.db`、`cache/sources/`）与运行期锁/日志/IPC。生成配置 `run/sing-box.<gen>.json` 仅在 `sing-box check` 和启动期间存在，激活提交后立即 `unlink`（回滚旧代时从内存快照重新落盘；调试可用 `fluxd check --dump` 查看）。`webroot/index.html` 通过 `fluxd ui-url` 获取跳转链接，不读取完整生成配置。sing-box 的工作目录仍是数据根；`check` 与 `run` 共用这份 cwd，只为未明确指定的已启用缓存补全 `cache/sing-box.db`，避免改变用户原有相对路径的意义。
+`cache/` 与 `run/` 跨重启保留，分别存放持久化缓存（`cache/sing-box.db`、`cache/sources/`）与运行期锁/日志/IPC。生效配置全程在内存组装后通过密封匿名内存描述符 `memfd_create`（`-c /proc/self/fd/3`）交给 `sing-box check` 与 `sing-box run`，**绝不在磁盘写出含节点凭据的生成文件**（调试可用 `fluxd check --dump` 在 stdout 查看；冷启动仅清扫旧版升级遗留的 `sing-box.<u64>.json`）。`webroot/index.html` 驻留管理器原域展示实时状态卡片并通过 `fluxd open-ui` 拉起外部浏览器，绝不在特权 WebView 内跳转明文 `http://` 或读取凭据。sing-box 的工作目录仍是数据根；`check` 与 `run` 共用这份 cwd，只为未明确指定的已启用缓存补全 `cache/sing-box.db`，避免改变用户原有相对路径的意义。
 
 CLI 退出码把三件事拆开（`docs/spec/interaction.md` §27.3.4）：请求未送达、权威开关文件已写、运行态已达目标。`stop` 仅在 `daemon.lock` 未持有时把通信失败当成幂等成功，并在那时自己清掉被杀的 daemon 留在内核里的规则与路由。
 
@@ -124,7 +126,7 @@ CLI 退出码把三件事拆开（`docs/spec/interaction.md` §27.3.4）：请�
 
 - **daemon 被杀，捕获跟着消失，地板留下。** 锚随 fd 一起被内核收走，挂在它上面的 `local` 路由一并消失；每条 `local` 下面那条 metric 更差的 `unreachable` 不挂在任何设备上，于是轮到它作答。配置说直连的仍然直连，配置说走代理的无路由。监督进程重启 reactor 后，同一次收敛把捕获路由写回去。
 - **引擎的生死不碰内核里的任何对象。** 引擎的监听 socket 只是 map 里的四个条目，关闭时自己离开；规则、路由、锚都不动。所以换代期间发起的连接被留住，由下一代接住，而不是趁机直连。
-- **任何一次写入之后，每条流要么是旧结局要么是新结局。** 转移顺序是先收窄规则、再改表（放 `throw`、放 `local`、放地板；删地板、删 `local`、删 `throw`）、最后放宽规则（§10.5）。直觉上的「先加后删」或把地板当成 `throw` 排都会在中间制造第三种结局，两次都是性质测试找出来的。
+- **任何一次写入之后，每条流要么是旧结局要么是新结局。** 转移顺序是先收窄规则、再改表（按最长前缀优先放路由：同前缀长度先 `throw`、再 `local`、再地板；再按最短前缀优先删陈旧路由：同前缀长度先删地板、再删 `local`、再删 `throw`）、最后按「先跳转目标后 `goto`」的顺序放宽规则（§10.5）。直觉上的「先加后删」或把地板当成 `throw` 排都会在中间制造第三种结局，两次都是性质测试找出来的。
 - **一条流不会中途换路。** 任何会把捕获从活着的 TCP 或已连接 UDP（QUIC）连接脚下撤走的写入之前，先用 `SOCK_DESTROY` 重置这些连接，让应用立刻重连，而不是挂在一条半截的路径上（§7.6）。
 
 ## 状态

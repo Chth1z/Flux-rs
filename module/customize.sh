@@ -108,10 +108,11 @@ fi
 # stays inside the module's service.sh so upgrades never leave a stale script.
 mkdir -p "$SERVICE_D" || abort "! Cannot prepare $SERVICE_D."
 LAUNCHER="$SERVICE_D/flux-rs.sh"
-cat >"$LAUNCHER" <<'EOF' || abort "! Cannot install boot launcher."
+LAUNCHER_TMP="$LAUNCHER.tmp.$$"
+cat >"$LAUNCHER_TMP" <<'EOF' || { rm -f "$LAUNCHER_TMP"; abort "! Cannot install boot launcher."; }
 #!/system/bin/sh
 # Flux-rs boot launcher (delegates to /data/adb/modules/flux-rs/service.sh).
-MODDIR=/data/adb/modules/flux-rs
+MODDIR=${FLUX_MODULES_ROOT:-/data/adb/modules}/flux-rs
 [ -e "$MODDIR/remove" ] && exit 0
 if [ ! -d "$MODDIR" ]; then
 	rm -f "$0"
@@ -120,8 +121,9 @@ fi
 [ -f "$MODDIR/service.sh" ] || exit 0
 exec sh "$MODDIR/service.sh"
 EOF
-[ "$(id -u)" -eq 0 ] && chown 0:0 "$LAUNCHER"
-chmod 0755 "$LAUNCHER" || abort "! Cannot set permissions on boot launcher."
+chmod 0755 "$LAUNCHER_TMP" || { rm -f "$LAUNCHER_TMP"; abort "! Cannot set permissions on boot launcher."; }
+[ "$(id -u)" -eq 0 ] && chown 0:0 "$LAUNCHER_TMP"
+mv -f "$LAUNCHER_TMP" "$LAUNCHER" || { rm -f "$LAUNCHER_TMP"; abort "! Cannot publish boot launcher."; }
 
 ui_print "- Runtime files initialized."
 if [ "$FRESH_INSTALL" = 1 ]; then

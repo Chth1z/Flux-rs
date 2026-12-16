@@ -111,7 +111,7 @@ pub fn find_verified_listeners(
 
         // SAFETY: raw `pidfd_getfd(2)`; a non-negative return value is a fresh
         // descriptor in this process owned by nothing else.
-        let raw = unsafe { libc::syscall(SYS_PIDFD_GETFD, pidfd, child_fd, 0u32) };
+        let raw = unsafe { libc::syscall(SYS_PIDFD_GETFD, pidfd, child_fd, 0usize) };
         if raw < 0 {
             let err = io::Error::last_os_error();
             if err.raw_os_error() == Some(libc::EBADF) {

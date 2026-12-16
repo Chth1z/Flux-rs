@@ -10,7 +10,7 @@
 #   * A running Flux daemon is stopped for the duration and started again on
 #     every exit path, INT and TERM included. In between, selected apps are
 #     direct. The module switch (the `disable` file) is never touched.
-#   * Created and removed: Flux's own rules (pref 8999 and 9000), tables
+#   * Created and removed: Flux's own rules (pref 8990..8996), tables
 #     (20260 and 20261), anchor (flux0) and steering link. Nothing of netd's
 #     is touched; no sysctl, iptables or SELinux state changes.
 #   * One scenario kills a daemon with a policy in force, on purpose, and

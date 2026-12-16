@@ -72,15 +72,50 @@ mod tests {
     use std::process::{Child, Command, Stdio};
     use std::time::{Duration, Instant};
 
-    use flux_core::control_wire::{Response, State, Traffic};
+    use flux_core::control_wire::{EngineStatus, Response, State, Traffic};
+    use flux_core::selector::AppSelectionSummary;
 
     const FLUXD: &str = env!("CARGO_BIN_EXE_fluxd");
 
     /// Stands in for a proxy credential inside template.json.
     const CONFIG_SENTINEL: &str = "credential-sentinel-7b2b";
 
-    /// The one app the fixture package database holds and `flux.toml` selects.
+    /// Primary and secondary apps in the fixture package database.
     const SELECTED_PACKAGE: &str = "com.example.selected";
+    const SECOND_PACKAGE: &str = "com.example.second";
+
+    fn engine_running(engine: EngineStatus) -> bool {
+        matches!(engine, EngineStatus::Running { .. })
+    }
+
+    fn engine_pid(engine: EngineStatus) -> Option<u32> {
+        match engine {
+            EngineStatus::Running { pid, .. } => Some(pid),
+            EngineStatus::Stopped => None,
+        }
+    }
+
+    fn engine_sockets_verified(engine: EngineStatus) -> u8 {
+        match engine {
+            EngineStatus::Running {
+                sockets_verified, ..
+            } => sockets_verified,
+            EngineStatus::Stopped => 0,
+        }
+    }
+
+    fn assert_no_disk_effective_configs(root: &Path) {
+        let leftovers: Vec<String> = std::fs::read_dir(root.join("run"))
+            .expect("read run dir")
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.starts_with("sing-box."))
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "memfd engine delivery must write zero sing-box.* files to run/: {leftovers:?}"
+        );
+    }
 
     struct Env {
         root: PathBuf,
@@ -166,7 +201,10 @@ mod tests {
 
         std::fs::write(
             root.join("packages.list"),
-            format!("{SELECTED_PACKAGE} 10123 0 /data/user/0/{SELECTED_PACKAGE} default 3003 0 0 1 @null\n"),
+            format!(
+                "{SELECTED_PACKAGE} 10123 0 /data/user/0/{SELECTED_PACKAGE} default 3003 0 0 1 @null\n\
+                 {SECOND_PACKAGE} 10124 0 /data/user/0/{SECOND_PACKAGE} default 3003 0 0 1 @null\n"
+            ),
         )
         .unwrap();
         std::fs::write(
@@ -206,6 +244,7 @@ mod tests {
                 scenario_multiple_sources(&env);
                 scenario_at_file_inotify_reload(&env);
             }
+            scenario_ui_url_and_open_ui(&env);
             scenario_bugreport(&env);
             scenario_stop(&env, &mut daemon, &root);
         }));
@@ -234,7 +273,7 @@ mod tests {
         let deadline = Instant::now() + Duration::from_secs(10);
         let response = loop {
             let response = env.status();
-            if !full || response.engine.running || Instant::now() >= deadline {
+            if !full || engine_running(response.engine) || Instant::now() >= deadline {
                 break response;
             }
             std::thread::sleep(Duration::from_millis(100));
@@ -254,6 +293,18 @@ mod tests {
             status_value.get("ssid"),
             Some(&serde_json::Value::Null),
             "status.ssid must be present and null when the list is empty"
+        );
+        assert!(
+            status_value.get("network").is_some() && status_value.get("capture").is_none(),
+            "wire JSON must expose `network` instead of legacy `capture`: {status_value}"
+        );
+        assert!(
+            status_value.get("nodes").is_some(),
+            "wire JSON must expose `nodes` summary: {status_value}"
+        );
+        assert!(
+            status_value["engine"].get("effective_config").is_none(),
+            "EngineStatus wire JSON must not expose `effective_config`: {status_value}"
         );
         assert_no_netlink_generic(reactor_pid(env));
         assert!(
@@ -275,20 +326,20 @@ mod tests {
             }
         );
         if full {
-            assert!(response.engine.running, "engine must be running");
-            assert_eq!(response.engine.sockets_verified, 4, "4/4 sockets");
-            assert_eq!(response.generation, 1);
+            assert!(engine_running(response.engine), "engine must be running");
             assert_eq!(
-                response.engine.effective_config, None,
-                "committed effective_config must be None (file unlinked)"
+                status_value["engine"]["state"],
+                serde_json::json!("running")
             );
-            assert!(
-                !env.root.join("run/sing-box.1.json").exists(),
-                "run/sing-box.1.json must be unlinked once committed"
+            assert_eq!(engine_sockets_verified(response.engine), 4, "4/4 sockets");
+            assert_eq!(response.generation, 1);
+            assert_no_disk_effective_configs(&env.root);
+            println!(
+                "PASS cold start via daemon (pid {:?})",
+                engine_pid(response.engine)
             );
-            println!("PASS cold start via daemon (pid {:?})", response.engine.pid);
         } else {
-            assert!(!response.engine.running);
+            assert!(!engine_running(response.engine));
             assert!(
                 response.last_error.is_some(),
                 "the failed start must be reported"
@@ -311,11 +362,19 @@ mod tests {
             }),
             "{stdout}"
         );
+        assert!(
+            stdout.contains("network:    wifi on, cellular on"),
+            "{stdout}"
+        );
+        assert!(
+            !stdout.contains("capture:"),
+            "legacy `capture:` label must be gone: {stdout}"
+        );
         assert!(stdout.contains("warning:"), "{stdout}");
         wait_prop(
             env,
             if full {
-                "[RUNNING] proxied ·"
+                " — 🥰 [RUNNING] proxied · whitelist (1 app)"
             } else {
                 "[ERROR]"
             },
@@ -427,16 +486,19 @@ mod tests {
         let response = env.status();
         assert_eq!(response.state, State::Disabled);
         assert_eq!(response.traffic, Traffic::Direct, "disabled => direct");
-        assert!(!response.engine.running, "disabled => engine stopped");
+        assert!(
+            !engine_running(response.engine),
+            "disabled => engine stopped"
+        );
         assert!(env.root.join("disable").exists(), "the C9 switch file");
-        wait_prop(env, "[DISABLED] direct · module disabled");
+        wait_prop(env, " — 😴 [DISABLED] direct · module disabled");
 
         let (code, _, stderr) = env.run(&["enable"]);
         assert_eq!(code, 0, "enable: {stderr}");
         let deadline = Instant::now() + Duration::from_secs(10);
         let response = loop {
             let response = env.status();
-            if !full || response.engine.running || Instant::now() >= deadline {
+            if !full || engine_running(response.engine) || Instant::now() >= deadline {
                 break response;
             }
             std::thread::sleep(Duration::from_millis(100));
@@ -455,8 +517,12 @@ mod tests {
             }
         );
         if full {
-            assert!(response.engine.running, "enable => engine restarted");
+            assert!(
+                engine_running(response.engine),
+                "enable => engine restarted"
+            );
             assert!(response.generation >= 2, "a fresh generation after enable");
+            assert_no_disk_effective_configs(&env.root);
         }
         println!("PASS disable/enable flips the switch file and the engine");
     }
@@ -480,7 +546,7 @@ mod tests {
             response.last_error.as_deref() == Some("engine_config_invalid")
         });
         assert_eq!(direct.state, State::Inactive);
-        assert!(!direct.engine.running);
+        assert!(!engine_running(direct.engine));
         assert_eq!(
             direct.traffic,
             Traffic::Direct,
@@ -508,12 +574,13 @@ mod tests {
             response.last_error.as_deref() == Some("engine_check_failed")
         });
         assert_eq!(check_failed.state, State::Inactive);
-        assert!(!check_failed.engine.running);
+        assert!(!engine_running(check_failed.engine));
         assert_eq!(
             check_failed.traffic,
             Traffic::Direct,
             "Decision 1A: cold-start `sing-box check` failure must stay Direct"
         );
+        assert_no_disk_effective_configs(&env.root);
         let check_line = wait_prop(env, "[ERROR] direct · engine check failed");
         assert!(
             !check_line.contains("apps offline"),
@@ -599,7 +666,7 @@ mod tests {
         }
 
         let active = wait_status(env, Duration::from_secs(15), |response| {
-            response.state == State::Active && response.engine.running
+            response.state == State::Active && engine_running(response.engine)
         });
         assert_eq!(active.traffic, Traffic::Proxied);
         assert!(provider.count() >= 1, "bootstrap fetch must have run");
@@ -618,12 +685,7 @@ mod tests {
         wait_prop(env, "[RUNNING]");
 
         let eff = dump_effective(env);
-        assert!(
-            !env.root
-                .join(format!("run/sing-box.{}.json", active.generation))
-                .exists(),
-            "committed effective config must be unlinked"
-        );
+        assert_no_disk_effective_configs(&env.root);
         let outbounds = eff["outbounds"].as_array().expect("outbounds");
         let proxy = outbounds
             .iter()
@@ -654,12 +716,50 @@ mod tests {
         let flux_path = env.root.join("config/flux.toml");
         let prev_flux = std::fs::read(&flux_path).expect("flux.toml");
 
-        // Whitelist with bare package across users 0 and 95 -> 2 UIDs, 2 ranges.
+        // Whitelist with 1 bare package across users 0 and 95 -> 1 app, 2 UIDs, 2 ranges.
         let wl = env.status();
-        assert_eq!(wl.policy.selected, 2, "bare pkg covers user 0 and user 95");
+        assert_eq!(
+            wl.policy.selected(),
+            2,
+            "bare pkg covers user 0 and user 95"
+        );
+        assert_eq!(
+            wl.policy.selection,
+            AppSelectionSummary::Whitelist {
+                matched_apps: 1,
+                uid_slots: 2,
+            }
+        );
         assert_eq!(
             wl.policy.uid_ranges, 2,
             "two single-UID ranges across users 0 and 95"
+        );
+        wait_prop(env, "whitelist (1 app)");
+
+        // Dual-user whitelist with 2 distinct bare packages -> 2 matched apps, 4 UID slots.
+        std::fs::write(
+            &flux_path,
+            format!(
+                "[apps]\nmode = 'whitelist'\nlist = ['{SELECTED_PACKAGE}', '{SECOND_PACKAGE}']\n"
+            ),
+        )
+        .expect("write 2-app whitelist flux.toml");
+        let (code, stdout, stderr) = env.run(&["reload"]);
+        assert_eq!(code, 0, "2-app whitelist reload: {stdout} {stderr}");
+        let wl2 = wait_status(env, Duration::from_secs(10), |response| {
+            response.policy.selected() == 4
+        });
+        assert_eq!(
+            wl2.policy.selection,
+            AppSelectionSummary::Whitelist {
+                matched_apps: 2,
+                uid_slots: 4,
+            }
+        );
+        let wl2_prop = wait_prop(env, "whitelist (2 apps)");
+        assert!(
+            !wl2_prop.contains("4 apps"),
+            "dual-user whitelist must report 2 matched apps, not 4 UID slots: {wl2_prop}"
         );
 
         // Blacklist excluding SELECTED_PACKAGE plus a non-existent package.
@@ -678,7 +778,14 @@ mod tests {
             response.policy.uid_ranges == 4
         });
         assert_eq!(bl.state, State::Active);
-        assert_eq!(bl.policy.selected, 19_998, "(10000 - 1) * 2 active users");
+        assert_eq!(bl.policy.selected(), 19_998, "(10000 - 1) * 2 active users");
+        assert_eq!(
+            bl.policy.selection,
+            AppSelectionSummary::Blacklist {
+                excluded_apps: 1,
+                uid_slots: 19_998,
+            }
+        );
         assert_eq!(bl.last_error, None);
         assert!(
             bl.warnings
@@ -687,30 +794,60 @@ mod tests {
             "missing package in blacklist must warn: {:?}",
             bl.warnings
         );
-        wait_prop(env, "[RUNNING]");
+        let bl_prop = wait_prop(env, "blacklist (1 excluded)");
+        assert!(
+            !bl_prop.contains("19998"),
+            "blacklist module.prop must report excluded count, not 19998 UID slots: {bl_prop}"
+        );
+
+        // Blacklist with empty exclusion list -> all apps across both active users.
+        std::fs::write(
+            &flux_path,
+            "[apps]\nmode = 'blacklist'\nlist = []\n[log]\nlevel = 'info'\n",
+        )
+        .expect("write all-apps blacklist flux.toml");
+        let (code, stdout, stderr) = env.run(&["reload"]);
+        assert_eq!(code, 0, "all-apps blacklist reload: {stdout} {stderr}");
+        let bl_all = wait_status(env, Duration::from_secs(10), |response| {
+            response.policy.selected() == 20_000
+        });
+        assert_eq!(
+            bl_all.policy.selection,
+            AppSelectionSummary::Blacklist {
+                excluded_apps: 0,
+                uid_slots: 20_000,
+            }
+        );
+        wait_prop(env, "blacklist (all apps)");
 
         std::fs::write(&flux_path, prev_flux).expect("restore flux.toml");
         let (code, stdout, stderr) = env.run(&["reload"]);
         assert_eq!(code, 0, "restore reload: {stdout} {stderr}");
-        println!("PASS multi-user blacklist range subtraction (4 ranges / 19998 UIDs) + missing-app warning");
+        println!(
+            "PASS multi-user whitelist/blacklist app counts (2 apps vs 4 UIDs, 1 excluded vs 19998 UIDs, all apps)"
+        );
     }
 
     fn scenario_reload_hot_switch(env: &Env) {
         let before = env.status();
         let old_generation = before.generation;
-        let old_pid = before.engine.pid;
+        let old_pid = engine_pid(before.engine);
 
         // §28.6: an unchanged template must not rotate. Restarting the engine
         // for identical bytes would drop live connections to prove nothing.
         let (code, stdout, stderr) = env.run(&["reload"]);
         assert_eq!(code, 0, "reload failed: {stdout} {stderr}");
         let unchanged = env.status();
-        assert!(unchanged.engine.running, "engine survives a reload");
+        assert!(engine_running(unchanged.engine), "engine survives a reload");
         assert_eq!(
             unchanged.generation, old_generation,
             "an unchanged template must not rotate"
         );
-        assert_eq!(unchanged.engine.pid, old_pid, "nor restart the engine");
+        assert_eq!(
+            engine_pid(unchanged.engine),
+            old_pid,
+            "nor restart the engine"
+        );
 
         // A template that does generate different bytes must rotate.
         std::fs::write(
@@ -726,25 +863,33 @@ mod tests {
         let (code, stdout, stderr) = env.run(&["reload"]);
         assert_eq!(code, 0, "reload failed: {stdout} {stderr}");
         let response = env.status();
-        assert!(response.engine.running, "engine survives a reload");
+        assert!(engine_running(response.engine), "engine survives a reload");
         assert!(
             response.generation > old_generation,
             "changed content must advance the generation ({} -> {})",
             old_generation,
             response.generation
         );
-        assert_ne!(response.engine.pid, old_pid, "a fresh engine process");
-        assert_eq!(response.engine.sockets_verified, 4);
+        assert_ne!(
+            engine_pid(response.engine),
+            old_pid,
+            "a fresh engine process"
+        );
+        assert_eq!(engine_sockets_verified(response.engine), 4);
+        assert_no_disk_effective_configs(&env.root);
         println!(
             "PASS reload hot switch (generation {} -> {}, pid {:?} -> {:?})",
-            old_generation, response.generation, old_pid, response.engine.pid
+            old_generation,
+            response.generation,
+            old_pid,
+            engine_pid(response.engine)
         );
     }
 
     fn scenario_engine_crash_backoff(env: &Env) {
         let mut previous = env.status();
         for expected_backoff in [1, 2] {
-            let pid = previous.engine.pid.expect("promoted engine pid");
+            let pid = engine_pid(previous.engine).expect("promoted engine pid");
             let generation = previous.generation;
             // SAFETY: `pid` is the exact supervised fake-engine child reported
             // by this test daemon. The daemon remains alive and reaps it via
@@ -752,7 +897,7 @@ mod tests {
             assert_eq!(unsafe { libc::kill(pid as i32, libc::SIGKILL) }, 0);
 
             let inactive = wait_status(env, Duration::from_secs(2), |response| {
-                !response.engine.running
+                !engine_running(response.engine)
                     && response
                         .last_error
                         .as_deref()
@@ -778,9 +923,9 @@ mod tests {
             );
 
             previous = wait_status(env, Duration::from_secs(10), |response| {
-                response.engine.running && response.generation > generation
+                engine_running(response.engine) && response.generation > generation
             });
-            assert_ne!(previous.engine.pid, Some(pid));
+            assert_ne!(engine_pid(previous.engine), Some(pid));
             assert_eq!(previous.backoff_seconds, 0);
         }
         println!(
@@ -792,7 +937,7 @@ mod tests {
     fn scenario_reactor_crash_recovery(env: &Env, daemon: &mut Child) {
         let supervisor_pid = daemon.id();
         let before = env.status();
-        let old_engine_pid = before.engine.pid.expect("promoted engine pid");
+        let old_engine_pid = engine_pid(before.engine).expect("promoted engine pid");
         let old_reactor_pid = reactor_pid(env);
         assert_ne!(old_reactor_pid, supervisor_pid);
 
@@ -814,8 +959,9 @@ mod tests {
                     Ok(response) => {
                         if let Some(new_reactor_pid) = try_reactor_pid(env) {
                             if new_reactor_pid != old_reactor_pid
-                                && response.engine.running
-                                && response.engine.pid.is_some_and(|pid| pid != old_engine_pid)
+                                && engine_running(response.engine)
+                                && engine_pid(response.engine)
+                                    .is_some_and(|pid| pid != old_engine_pid)
                             {
                                 break (response, new_reactor_pid);
                             }
@@ -845,17 +991,17 @@ mod tests {
             "the original supervisor must still own the recovered reactor"
         );
         assert_ne!(new_reactor_pid, supervisor_pid);
-        assert_ne!(recovered.engine.pid, Some(old_engine_pid));
+        assert_ne!(engine_pid(recovered.engine), Some(old_engine_pid));
         println!(
             "PASS reactor SIGKILL recovery (reactor {old_reactor_pid} -> {new_reactor_pid}, engine {old_engine_pid} -> {:?})",
-            recovered.engine.pid
+            engine_pid(recovered.engine)
         );
     }
 
     fn scenario_policy_domain_hot_reload(env: &Env) {
         let before = env.status();
         let generation = before.generation;
-        let pid = before.engine.pid;
+        let pid = engine_pid(before.engine);
         let initial_v4 = before.policy.cidrs_v4;
 
         std::fs::write(
@@ -870,7 +1016,18 @@ mod tests {
             updated.generation, generation,
             "policy must not restart engine"
         );
-        assert_eq!(updated.engine.pid, pid, "policy must preserve engine pid");
+        assert_eq!(
+            engine_pid(updated.engine),
+            pid,
+            "policy must preserve engine pid"
+        );
+        assert_eq!(updated.policy.selected(), 0);
+        assert_eq!(
+            updated.traffic,
+            Traffic::Direct,
+            "empty [apps] whitelist must report Traffic::Direct"
+        );
+        wait_prop(env, " — 🥱 [IDLE] direct · no apps selected");
 
         std::fs::write(
             env.root.join("config/flux.toml"),
@@ -885,7 +1042,7 @@ mod tests {
             "invalid candidate must preserve the committed policy"
         );
         assert_eq!(rejected.generation, generation);
-        assert_eq!(rejected.engine.pid, pid);
+        assert_eq!(engine_pid(rejected.engine), pid);
 
         std::fs::write(
             env.root.join("config/template.json"),
@@ -899,12 +1056,13 @@ mod tests {
         )
         .expect("write updated engine config");
         let engine_updated = wait_status(env, Duration::from_secs(10), |response| {
-            response.engine.running
+            engine_running(response.engine)
                 && response.generation > generation
                 && response.last_error.as_deref() == Some("flux_config_invalid")
         });
         assert_ne!(
-            engine_updated.engine.pid, pid,
+            engine_pid(engine_updated.engine),
+            pid,
             "engine update must switch pid"
         );
         assert_eq!(
@@ -925,7 +1083,8 @@ mod tests {
             "policy repair must not advance generation"
         );
         assert_eq!(
-            repaired.engine.pid, engine_updated.engine.pid,
+            engine_pid(repaired.engine),
+            engine_pid(engine_updated.engine),
             "policy repair must not restart engine"
         );
         println!(
@@ -955,7 +1114,7 @@ mod tests {
         // proves the first transaction is in its inactive switch window.
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
-            if !env.status().engine.running {
+            if !engine_running(env.status().engine) {
                 break;
             }
             assert!(
@@ -991,13 +1150,17 @@ mod tests {
         );
 
         let after = env.status();
-        assert!(after.engine.running, "queued convergence must be terminal");
+        assert!(
+            engine_running(after.engine),
+            "queued convergence must be terminal"
+        );
         assert!(
             after.generation >= before.generation + 2,
             "queued client returned before its generation converged ({} -> {})",
             before.generation,
             after.generation
         );
+        assert_no_disk_effective_configs(&env.root);
         println!(
             "PASS overlapping reloads converged through generation {}",
             after.generation
@@ -1042,7 +1205,7 @@ mod tests {
             "failed requests must not stop the configured refresh schedule"
         );
         assert!(
-            env.status().engine.running,
+            engine_running(env.status().engine),
             "failed refresh preserves the existing generation"
         );
 
@@ -1210,14 +1373,29 @@ mod tests {
             "all sources attempted"
         );
         assert!(
-            env.status().engine.running,
+            engine_running(env.status().engine),
             "rejected pool retains running engine"
         );
 
         second.node("second");
         let _ = env.run(&["subscribe"]);
         wait(&|| current_tags() == serde_json::json!(["duplicate", "second", "manual"]));
-        let generation = env.status().generation;
+        let merged = env.status();
+        assert_eq!(merged.nodes.total, 3);
+        assert_eq!(merged.nodes.subscriptions, 2);
+        assert_eq!(merged.nodes.manual, 1);
+        let (status_code, status_stdout, _) = env.run(&["status"]);
+        assert_eq!(status_code, 0);
+        assert!(
+            status_stdout.contains("nodes:      3 (2 subscriptions, 1 manual)"),
+            "human status must report merged nodes summary: {status_stdout}"
+        );
+        assert!(
+            status_stdout.contains("network:    wifi on, cellular on")
+                && !status_stdout.contains("capture:"),
+            "human status must report network policy: {status_stdout}"
+        );
+        let generation = merged.generation;
         let _ = env.run(&["subscribe"]);
         assert_eq!(
             env.status().generation,
@@ -1306,7 +1484,7 @@ mod tests {
         .unwrap();
         let _ = env.run(&["reload"]);
         let initial = wait_status(env, Duration::from_secs(10), |s| {
-            s.state == State::Active && s.policy.selected == 0 && s.engine.running
+            s.state == State::Active && s.policy.selected() == 0 && engine_running(s.engine)
         });
         let eff_one = dump_effective(env);
         assert_eq!(
@@ -1316,7 +1494,7 @@ mod tests {
 
         // Edit @apps.txt and @nodes.txt directly WITHOUT touching flux.toml or calling reload.
         std::fs::write(&apps_file, format!("{SELECTED_PACKAGE}\n")).unwrap();
-        wait_status(env, Duration::from_secs(10), |s| s.policy.selected == 2);
+        wait_status(env, Duration::from_secs(10), |s| s.policy.selected() == 2);
 
         let gen_before = initial.generation;
         std::fs::write(
@@ -1325,7 +1503,7 @@ mod tests {
         )
         .unwrap();
         wait_status(env, Duration::from_secs(10), |s| {
-            s.state == State::Active && s.generation > gen_before && s.engine.running
+            s.state == State::Active && s.generation > gen_before && engine_running(s.engine)
         });
         let eff_two = dump_effective(env);
         assert_eq!(
@@ -1343,6 +1521,116 @@ mod tests {
             "restore reload after @file test: {stdout} {stderr}"
         );
         println!("PASS editing @apps.txt and @nodes.txt directly triggers live inotify reload");
+    }
+
+    fn scenario_ui_url_and_open_ui(env: &Env) {
+        // Default live template.json has no clash_api -> exit 3 on both subcommands.
+        for sub in ["ui-url", "open-ui"] {
+            let (code, stdout, stderr) = env.run(&[sub]);
+            assert_eq!(
+                code, 3,
+                "`fluxd {sub}` without clash_api must exit 3: stdout={stdout} stderr={stderr}"
+            );
+            assert!(
+                stderr.contains("no Clash control panel configured"),
+                "`fluxd {sub}` stderr: {stderr}"
+            );
+        }
+
+        // Exercise remaining exit codes & IPv6 percent-encoding against an isolated
+        // layout root so the live daemon's inotify watcher is not disturbed.
+        let ui_root = env.root.join("ui-fixture");
+        let ui_cfg = ui_root.join("config");
+        std::fs::create_dir_all(&ui_cfg).expect("create ui-fixture/config");
+        for dir in [&ui_root, &ui_cfg] {
+            std::fs::set_permissions(dir, std::os::unix::fs::PermissionsExt::from_mode(0o700))
+                .expect("chmod ui-fixture");
+        }
+        let tpl = ui_cfg.join("template.json");
+        let run_ui = |args: &[&str]| -> (i32, String, String) {
+            let out = Command::new(FLUXD)
+                .args(args)
+                .env("FLUX_RUNTIME_ROOT", &ui_root)
+                .env("FLUX_MODULE_DIR", &ui_root)
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .output()
+                .expect("spawn fluxd ui");
+            (
+                out.status.code().unwrap_or(-1),
+                String::from_utf8_lossy(&out.stdout).into_owned(),
+                String::from_utf8_lossy(&out.stderr).into_owned(),
+            )
+        };
+
+        // Exit 4: invalid external_controller.
+        std::fs::write(
+            &tpl,
+            r#"{"experimental":{"clash_api":{"external_controller":"not-a-host-port"}}}"#,
+        )
+        .unwrap();
+        let (code, _, stderr) = run_ui(&["ui-url"]);
+        assert_eq!(code, 4, "invalid controller must exit 4: {stderr}");
+        assert!(stderr.contains("invalid external_controller"), "{stderr}");
+
+        // Exit 5: controller present, external_ui absent.
+        std::fs::write(
+            &tpl,
+            r#"{"experimental":{"clash_api":{"external_controller":"127.0.0.1:9090"}}}"#,
+        )
+        .unwrap();
+        let (code, _, stderr) = run_ui(&["ui-url"]);
+        assert_eq!(code, 5, "missing external_ui must exit 5: {stderr}");
+        assert!(stderr.contains("no external_ui configured"), "{stderr}");
+
+        // Exit 0: `:9090` wildcard maps to 127.0.0.1, and `open-ui` never leaks secret.
+        const UI_SECRET: &str = "ui-secret-canary-8891";
+        std::fs::write(
+            &tpl,
+            serde_json::json!({
+                "experimental": {
+                    "clash_api": {
+                        "external_controller": ":9090",
+                        "external_ui": "ui",
+                        "secret": UI_SECRET
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let (code, stdout, stderr) = run_ui(&["ui-url"]);
+        assert_eq!(code, 0, "wildcard controller must exit 0: {stderr}");
+        assert_eq!(
+            stdout.trim(),
+            format!(
+                "http://127.0.0.1:9090/ui/?hostname=127.0.0.1&port=9090&secret={UI_SECRET}#/setup?hostname=127.0.0.1&port=9090&secret={UI_SECRET}"
+            )
+        );
+        let (_, open_stdout, open_stderr) = run_ui(&["open-ui"]);
+        assert!(
+            !open_stdout.contains(UI_SECRET) && !open_stderr.contains(UI_SECRET),
+            "`fluxd open-ui` must never leak the Clash secret on stdout/stderr"
+        );
+
+        // Exit 0 on IPv6 `[::1]:9090`: bracketed authority + `hostname=%3A%3A1`.
+        std::fs::write(
+            &tpl,
+            r#"{"experimental":{"clash_api":{"external_controller":"[::1]:9090","external_ui":"ui","secret":"v6-sec"}}}"#,
+        )
+        .unwrap();
+        let (code, stdout, stderr) = run_ui(&["ui-url"]);
+        assert_eq!(code, 0, "IPv6 controller must exit 0: {stderr}");
+        assert_eq!(
+            stdout.trim(),
+            "http://[::1]:9090/ui/?hostname=%3A%3A1&port=9090&secret=v6-sec#/setup?hostname=%3A%3A1&port=9090&secret=v6-sec"
+        );
+
+        let _ = std::fs::remove_dir_all(&ui_root);
+        println!(
+            "PASS fluxd ui-url & open-ui exit codes (0/3/4/5), IPv6 encoding & secret redaction"
+        );
     }
 
     fn scenario_bugreport(env: &Env) {
@@ -1422,15 +1710,21 @@ mod tests {
             !root.join("run/control.sock").exists(),
             "control socket unlinked on clean exit"
         );
-        let leftovers: Vec<_> = std::fs::read_dir(root.join("run"))
-            .expect("run dir")
-            .flatten()
-            .map(|e| e.file_name().to_string_lossy().into_owned())
-            .filter(|n| n.starts_with("sing-box."))
-            .collect();
+        assert_no_disk_effective_configs(root);
         assert!(
-            leftovers.is_empty(),
-            "no effective files left: {leftovers:?}"
+            !root.join("disable").exists(),
+            "clean `fluxd stop` must not create a disable file"
+        );
+        let prop = std::fs::read_to_string(root.join("module.prop")).expect("read module.prop");
+        let desc = prop
+            .lines()
+            .find(|line| line.starts_with("description="))
+            .expect("module.prop description=");
+        assert!(
+            desc.contains(" — 😴 [STOPPED] direct · daemon stopped")
+                && !desc.contains("module disabled")
+                && !desc.contains("\\n"),
+            "clean `fluxd stop` without disable file must write STOPPED suffix: {desc}"
         );
 
         // Idempotent stop; readable status refusal.
@@ -1481,6 +1775,10 @@ mod tests {
                 assert!(
                     prop.starts_with("id=flux-rs\nname=Flux-rs\n"),
                     "every other key is left alone: {prop}"
+                );
+                assert!(
+                    line.contains(" — ") && !line.contains("\\n"),
+                    "module.prop description= must use single-line ` — ` separator without literal `\\n`: {line}"
                 );
                 return line;
             }

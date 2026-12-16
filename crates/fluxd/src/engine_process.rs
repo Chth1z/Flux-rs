@@ -7,11 +7,12 @@
 //!
 //! Higher-level generation transitions and recovery live in [`crate::engine_fsm`].
 
+use std::ffi::{CStr, CString};
 use std::fs;
-use std::io::{self, Write};
+use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, TcpListener, UdpSocket};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -21,6 +22,9 @@ use flux_core::engine_config::{
 };
 
 use crate::layout::Layout;
+#[cfg(test)]
+use crate::limits::ENGINE_KILL_WAIT;
+use crate::limits::{ENGINE_POLL_INTERVAL, ENGINE_REAP_POLL};
 use crate::listeners::SocketExpectation;
 
 /// Grace period between `SIGTERM` and `SIGKILL` on a normal stop (§9.4 step 3).
@@ -51,7 +55,7 @@ const OUTPUT_READ_BUDGET: u32 = 16;
 /// command may instead drive [`finish`](Self::finish) in a bounded loop.
 #[derive(Debug)]
 pub struct EngineCheck {
-    child: std::process::Child,
+    pid: libc::pid_t,
     pidfd: OwnedFd,
     output: OwnedFd,
     captured: Vec<u8>,
@@ -102,23 +106,34 @@ impl EngineCheck {
     /// returns the completed check result. This method never waits for exit.
     pub fn finish(&mut self) -> Result<Option<Result<(), EngineError>>, EngineError> {
         self.drain_output();
-        let status = match self.child.try_wait() {
-            Ok(Some(status)) => status,
-            Ok(None) => return Ok(None),
+        let status = loop {
+            let mut status = 0;
+            // SAFETY: `self.pid` is our own check child; `WNOHANG` never blocks.
+            let rc = unsafe { libc::waitpid(self.pid, &mut status, libc::WNOHANG) };
+            if rc == self.pid {
+                break status;
+            }
+            if rc == 0 {
+                return Ok(None);
+            }
+            let e = io::Error::last_os_error();
+            if e.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
             // Another wait path cannot exist in the single-threaded daemon,
             // but ECHILD still means there is nothing left to reap and must
             // not strand the transaction forever.
-            Err(e) if e.raw_os_error() == Some(libc::ECHILD) => {
-                return Ok(Some(Err(EngineError::Io(e))))
+            if e.raw_os_error() == Some(libc::ECHILD) {
+                return Ok(Some(Err(EngineError::Io(e))));
             }
-            Err(e) => return Err(EngineError::Io(e)),
+            return Err(EngineError::Io(e));
         };
         self.drain_output();
-        if status.success() {
+        if libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0 {
             Ok(Some(Ok(())))
         } else {
             Ok(Some(Err(EngineError::CheckFailed {
-                exit: describe_exit(status),
+                exit: format_wait_status(status),
                 output_head: head_lines(&self.captured, 8),
             })))
         }
@@ -127,11 +142,7 @@ impl EngineCheck {
     /// Sends SIGKILL to a still-running check. Reaping remains event-driven
     /// through [`finish`](Self::finish).
     pub fn kill(&mut self) -> io::Result<()> {
-        match self.child.kill() {
-            Ok(()) => Ok(()),
-            Err(e) if e.kind() == io::ErrorKind::InvalidInput => Ok(()),
-            Err(e) => Err(e),
-        }
+        pidfd_kill(&self.pidfd, libc::SIGKILL)
     }
 
     /// Builds the stable timeout result from output captured so far.
@@ -155,7 +166,7 @@ pub(crate) struct LineBuffer {
 impl LineBuffer {
     pub(crate) fn drain_child(&mut self, child: &EngineChild, log: &mut dyn FnMut(&str)) {
         let mut chunk = [0u8; 4096];
-        loop {
+        for _ in 0..OUTPUT_READ_BUDGET {
             // SAFETY: valid non-blocking pipe fd and buffer.
             let n = unsafe {
                 libc::read(
@@ -164,6 +175,9 @@ impl LineBuffer {
                     chunk.len(),
                 )
             };
+            if n < 0 && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
             if n <= 0 {
                 break;
             }
@@ -258,14 +272,22 @@ impl EngineSpec {
     /// The production spec: module-shipped binary, fixed listener addresses
     /// (loopback overrides honoured only via the documented test hooks).
     pub fn product(layout: &Layout) -> Self {
-        let listen_v4 = std::env::var(LISTEN_V4_ENV)
-            .ok()
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(LISTEN_V4);
-        let listen_v6 = std::env::var(LISTEN_V6_ENV)
-            .ok()
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(LISTEN_V6);
+        let listen_v4 = if cfg!(debug_assertions) {
+            std::env::var(LISTEN_V4_ENV)
+                .ok()
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(LISTEN_V4)
+        } else {
+            LISTEN_V4
+        };
+        let listen_v6 = if cfg!(debug_assertions) {
+            std::env::var(LISTEN_V6_ENV)
+                .ok()
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(LISTEN_V6)
+        } else {
+            LISTEN_V6
+        };
         let test_bypass = cfg!(debug_assertions)
             && std::env::var_os("FLUX_TEST_SKIP_DATAPLANE").as_deref()
                 == Some(std::ffi::OsStr::new("1"));
@@ -332,8 +354,6 @@ pub struct EngineChild {
     /// this final identity check.
     pub identity_verified: bool,
     pub params: EngineParams,
-    /// The immutable generation file this child was started from.
-    pub effective: PathBuf,
     /// Non-blocking read end of the child's merged stdout+stderr (§13.3
     /// requires capturing it; the reactor drains it into the log).
     pub output: OwnedFd,
@@ -461,8 +481,27 @@ pub fn describe_config_error(e: &EngineConfigError) -> String {
 /// either protocol.
 pub fn draw_ports() -> io::Result<(u16, u16)> {
     let v4 = reserve_random_port(IpAddr::V4(Ipv4Addr::UNSPECIFIED), None)?;
-    let v6 = reserve_random_port(IpAddr::V6(Ipv6Addr::UNSPECIFIED), Some(v4.port))?;
-    Ok((v4.port, v6.port))
+    let v6_port = match reserve_random_port(IpAddr::V6(Ipv6Addr::UNSPECIFIED), Some(v4.port)) {
+        Ok(v6) => v6.port,
+        Err(error) if error.raw_os_error() == Some(libc::EAFNOSUPPORT) => {
+            draw_distinct_port(Some(v4.port))?
+        }
+        Err(error) => return Err(error),
+    };
+    Ok((v4.port, v6_port))
+}
+
+fn draw_distinct_port(excluded: Option<u16>) -> io::Result<u16> {
+    for _ in 0..PORT_DRAW_ATTEMPTS {
+        let port = draw_port()?;
+        if excluded != Some(port) {
+            return Ok(port);
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AddrInUse,
+        "could not draw a distinct listener port",
+    ))
 }
 
 const PORT_DRAW_ATTEMPTS: usize = 128;
@@ -516,8 +555,18 @@ fn draw_port() -> io::Result<u16> {
         let mut bytes = [0u8; 2];
         // SAFETY: the buffer is valid for its length; getrandom fills it.
         let rc = unsafe { libc::getrandom(bytes.as_mut_ptr().cast(), 2, 0) };
+        if rc < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(err);
+        }
         if rc != 2 {
-            return Err(io::Error::last_os_error());
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "short read from getrandom",
+            ));
         }
         let draw = u32::from(u16::from_ne_bytes(bytes));
         if draw < limit {
@@ -526,115 +575,105 @@ fn draw_port() -> io::Result<u16> {
     }
 }
 
-/// §9.4 step 1: writes `run/sing-box.<generation>.json` with
-/// `O_CREAT|O_EXCL|O_NOFOLLOW|O_CLOEXEC` and mode 0600. The path is immutable
-/// for the life of the generation.
-///
-/// No `fsync` is performed: effective files are purely ephemeral derived
-/// artifacts that cold start unconditionally deletes (`clean_stale_effective`),
-/// so flash-barrier syncs add stall latency to the single-threaded reactor
-/// without providing durability value.
-pub fn write_effective(
-    layout: &Layout,
-    effective: &serde_json::Value,
-    generation: u64,
-) -> Result<PathBuf, EngineError> {
-    let path = layout.effective_path(generation);
-    let bytes = serde_json::to_vec_pretty(effective)
-        .map_err(|e| EngineError::WriteEffective(io::Error::new(io::ErrorKind::InvalidData, e)))?;
-
-    let mut file = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true) // O_CREAT | O_EXCL
-        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-        .mode(0o600)
-        .open(&path)
-        .map_err(EngineError::WriteEffective)?;
-
-    if let Err(e) = file.write_all(&bytes) {
-        let _ = fs::remove_file(&path);
-        return Err(EngineError::WriteEffective(e));
+/// Creates a `MFD_CLOEXEC | MFD_ALLOW_SEALING` anonymous memory file (adding
+/// `MFD_NOEXEC_SEAL` on Linux 6.3+ for `vm.memfd_noexec = 2` compatibility)
+/// holding `bytes`, rewinds to offset `0`, and seals it permanently against
+/// writes, resizes, and further seal changes.
+pub fn create_sealed_config_memfd(bytes: &[u8]) -> io::Result<OwnedFd> {
+    // Linux 6.3+ `MFD_NOEXEC_SEAL` (required when `vm.memfd_noexec = 2`).
+    const MFD_NOEXEC_SEAL: libc::c_ulong = 0x0008;
+    let base_flags = (libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING) as libc::c_ulong;
+    // SAFETY: static NUL-terminated name and valid memfd_create flags; the
+    // returned descriptor is wrapped in `OwnedFd` immediately.
+    let raw = unsafe {
+        libc::syscall(
+            libc::SYS_memfd_create,
+            c"flux-singbox-cfg".as_ptr(),
+            base_flags | MFD_NOEXEC_SEAL,
+        )
+    };
+    let raw = if raw < 0 {
+        let err = io::Error::last_os_error();
+        if err.raw_os_error() == Some(libc::EINVAL) {
+            // SAFETY: static NUL-terminated name and valid memfd_create flags
+            // for pre-6.3 kernels that reject `MFD_NOEXEC_SEAL`; the returned
+            // descriptor is wrapped in `OwnedFd` immediately.
+            let retry = unsafe {
+                libc::syscall(
+                    libc::SYS_memfd_create,
+                    c"flux-singbox-cfg".as_ptr(),
+                    base_flags,
+                )
+            };
+            if retry < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            retry
+        } else {
+            return Err(err);
+        }
+    } else {
+        raw
+    };
+    // SAFETY: freshly created descriptor owned exclusively by this call.
+    let fd = unsafe { OwnedFd::from_raw_fd(raw as RawFd) };
+    let mut written = 0usize;
+    while written < bytes.len() {
+        // SAFETY: `bytes[written..]` is valid for the duration of `write`.
+        let n = unsafe {
+            libc::write(
+                fd.as_raw_fd(),
+                bytes[written..].as_ptr().cast(),
+                bytes.len() - written,
+            )
+        };
+        if n > 0 {
+            written += n as usize;
+        } else if n == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::WriteZero,
+                "short write to config memfd",
+            ));
+        } else {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(err);
+        }
     }
-    Ok(path)
+    // SAFETY: `fd` is a valid seekable memfd.
+    if unsafe { libc::lseek(fd.as_raw_fd(), 0, libc::SEEK_SET) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let seals = libc::F_SEAL_WRITE | libc::F_SEAL_SHRINK | libc::F_SEAL_GROW | libc::F_SEAL_SEAL;
+    // SAFETY: `fd` was created with `MFD_ALLOW_SEALING`.
+    if unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_ADD_SEALS, seals) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(fd)
 }
 
-/// Starts §9.4 step 1's `sing-box check -c <exact path>` subprocess with a
-/// pidfd and one non-blocking merged output pipe. The child uses the same
-/// working directory as [`spawn`], resets the daemon's blocked signal mask,
-/// and binds its lifetime to the daemon via `PR_SET_PDEATHSIG(SIGKILL)`.
-pub fn spawn_check(spec: &EngineSpec, config: &Path) -> Result<EngineCheck, EngineError> {
-    use std::os::unix::process::CommandExt;
-
-    if !spec.binary.exists() {
-        return Err(EngineError::BinaryMissing(spec.binary.clone()));
-    }
-    let (output, writer) = pipe2_cloexec().map_err(EngineError::Io)?;
-    let stdout = fs::File::from(writer);
-    let stderr = stdout.try_clone().map_err(EngineError::Io)?;
-    // SAFETY: getpid has no preconditions and cannot fail.
-    let parent_pid = unsafe { libc::getpid() };
-
-    let mut command = std::process::Command::new(&spec.binary);
-    command
-        .arg("check")
-        .arg("-c")
-        .arg(config)
-        .current_dir(&spec.workdir)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::from(stdout))
-        .stderr(std::process::Stdio::from(stderr));
-
-    // SAFETY: only async-signal-safe libc/prctl calls run between fork and exec.
-    unsafe {
-        command.pre_exec(move || {
-            for sig in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP, libc::SIGPIPE] {
-                libc::signal(sig, libc::SIG_DFL);
-            }
-            let mut empty: libc::sigset_t = std::mem::zeroed();
-            if libc::sigemptyset(&mut empty) != 0 {
-                return Err(io::Error::last_os_error());
-            }
-            if libc::sigprocmask(libc::SIG_SETMASK, &empty, std::ptr::null_mut()) != 0 {
-                return Err(io::Error::last_os_error());
-            }
-            if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL, 0, 0, 0) != 0 {
-                return Err(io::Error::last_os_error());
-            }
-            if libc::getppid() != parent_pid {
-                libc::_exit(124);
-            }
-            crate::epoll::mark_high_fds_cloexec();
-            Ok(())
-        });
-    }
-
-    let mut child = command
-        .spawn()
-        .map_err(|e| EngineError::SpawnFailed(format!("{}: {e}", spec.binary.display())))?;
-
-    let pid = i32::try_from(child.id()).map_err(|_| {
-        let _ = child.kill();
-        let _ = child.wait();
-        EngineError::SpawnFailed("check pid does not fit i32".to_string())
-    })?;
-    let pidfd = pidfd_open(pid).map_err(|e| {
-        let _ = child.kill();
-        let _ = child.wait();
-        EngineError::Io(e)
-    })?;
+/// Starts §9.4 step 1's `sing-box check -c /proc/self/fd/3` subprocess backed
+/// by a sealed anonymous memfd (no disk file), with a pidfd and one
+/// non-blocking merged output pipe. The child uses the same working directory
+/// as [`spawn`], resets the daemon's blocked signal mask, and binds its
+/// lifetime to the daemon via `PR_SET_PDEATHSIG(SIGKILL)`.
+pub fn spawn_check(spec: &EngineSpec, config_bytes: &[u8]) -> Result<EngineCheck, EngineError> {
+    let (pid, pidfd, output) = fork_exec_with_config(spec, c"check", config_bytes, false)?;
     set_nonblocking(output.as_raw_fd());
     Ok(EngineCheck {
-        child,
+        pid,
         pidfd,
         output,
         captured: Vec::new(),
     })
 }
 
-/// Runs a check to completion for CLI/tests. The daemon uses
-/// [`spawn_check`] directly so its reactor never sleeps or waits.
-pub fn run_check(spec: &EngineSpec, config: &Path) -> Result<(), EngineError> {
-    let mut check = spawn_check(spec, config)?;
+/// Runs a check to completion for CLI/tests from in-memory JSON bytes. The
+/// daemon uses [`spawn_check`] directly so its reactor never sleeps or waits.
+pub fn run_check_bytes(spec: &EngineSpec, config_bytes: &[u8]) -> Result<(), EngineError> {
+    let mut check = spawn_check(spec, config_bytes)?;
     let deadline = Instant::now() + CHECK_DEADLINE;
     loop {
         if let Some(result) = check.finish()? {
@@ -648,16 +687,27 @@ pub fn run_check(spec: &EngineSpec, config: &Path) -> Result<(), EngineError> {
             }
             return Err(timeout);
         }
-        std::thread::sleep(Duration::from_millis(20));
+        std::thread::sleep(ENGINE_REAP_POLL);
     }
 }
 
-fn describe_exit(status: std::process::ExitStatus) -> String {
-    use std::os::unix::process::ExitStatusExt;
-    match (status.code(), status.signal()) {
-        (Some(code), _) => format!("code={code}"),
-        (None, Some(sig)) => format!("signal={sig}"),
-        (None, None) => "unknown".to_string(),
+/// Runs a check to completion for CLI/tests by reading `config` into a sealed
+/// memfd. The daemon uses [`spawn_check`] directly.
+pub fn run_check(spec: &EngineSpec, config: &Path) -> Result<(), EngineError> {
+    if !spec.binary.exists() {
+        return Err(EngineError::BinaryMissing(spec.binary.clone()));
+    }
+    let bytes = fs::read(config).map_err(EngineError::Io)?;
+    run_check_bytes(spec, &bytes)
+}
+
+fn format_wait_status(status: libc::c_int) -> String {
+    if libc::WIFEXITED(status) {
+        format!("code={}", libc::WEXITSTATUS(status))
+    } else if libc::WIFSIGNALED(status) {
+        format!("signal={}", libc::WTERMSIG(status))
+    } else {
+        "unknown".to_string()
     }
 }
 
@@ -692,23 +742,25 @@ fn pipe2_cloexec() -> io::Result<(OwnedFd, OwnedFd)> {
     Ok(unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) })
 }
 
-/// §9.4 step 4: fork/exec the candidate in the fixed §13.3 order — restore
-/// signal dispositions, `setsid()`, clear supplementary groups,
-/// `PR_SET_PDEATHSIG(SIGKILL)`, re-check the parent pid, prepare fds, `execve`.
-///
-/// `PDEATHSIG` is `SIGKILL`, not `SIGTERM`: after an abnormal fluxd death
-/// nobody is left to run a graceful deadline, and the engine owns no kernel
-/// state that needs cleanup. Its listeners vanish at once; the capture routes
-/// went with the daemon's anchor, and what the policy sent to the proxy meets
-/// the floor (§8.8).
-pub fn spawn(
-    spec: &EngineSpec,
-    effective: &Path,
-    params: EngineParams,
-) -> Result<EngineChild, EngineError> {
-    use std::ffi::CString;
-    use std::os::unix::ffi::OsStrExt;
+/// Moves `fd` strictly above `3` (`F_DUPFD_CLOEXEC, 4`) so subsequent
+/// `dup2(..., 0..=3)` calls cannot clobber another source descriptor or turn
+/// `dup2(fd, fd)` into a no-op that preserves `FD_CLOEXEC`.
+unsafe fn relocate_above_3(fd: RawFd) -> Option<RawFd> {
+    if fd > 3 {
+        return Some(fd);
+    }
+    // SAFETY: `fd` is an open descriptor in the post-fork child; `fcntl` with
+    // `F_DUPFD_CLOEXEC` is async-signal-safe and returns a fresh fd `>= 4`.
+    let moved = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 4) };
+    (moved >= 0).then_some(moved)
+}
 
+fn fork_exec_with_config(
+    spec: &EngineSpec,
+    subcommand: &CStr,
+    config_bytes: &[u8],
+    isolate_run: bool,
+) -> Result<(libc::pid_t, OwnedFd, OwnedFd), EngineError> {
     if !spec.binary.exists() {
         return Err(EngineError::BinaryMissing(spec.binary.clone()));
     }
@@ -716,17 +768,13 @@ pub fn spawn(
     // Everything the child needs, allocated before fork.
     let binary = CString::new(spec.binary.as_os_str().as_bytes())
         .map_err(|_| EngineError::SpawnFailed("binary path contains NUL".to_string()))?;
-    let config = CString::new(effective.as_os_str().as_bytes())
-        .map_err(|_| EngineError::SpawnFailed("config path contains NUL".to_string()))?;
     let workdir = CString::new(spec.workdir.as_os_str().as_bytes())
         .map_err(|_| EngineError::SpawnFailed("workdir contains NUL".to_string()))?;
-    let arg_run = CString::new("run").unwrap();
-    let arg_c = CString::new("-c").unwrap();
     let argv: [*const libc::c_char; 5] = [
         binary.as_ptr(),
-        arg_run.as_ptr(),
-        arg_c.as_ptr(),
-        config.as_ptr(),
+        subcommand.as_ptr(),
+        c"-c".as_ptr(),
+        c"/proc/self/fd/3".as_ptr(),
         std::ptr::null(),
     ];
 
@@ -735,6 +783,8 @@ pub fn spawn(
         .read(true)
         .open("/dev/null")
         .map_err(EngineError::Io)?;
+    let cfg_memfd =
+        create_sealed_config_memfd(config_bytes).map_err(EngineError::WriteEffective)?;
 
     // SAFETY: getpid has no preconditions and cannot fail.
     let parent_pid = unsafe { libc::getpid() };
@@ -749,12 +799,18 @@ pub fn spawn(
 
     if pid == 0 {
         // === child ===
-        // SAFETY: only async-signal-safe calls until execve/_exit.
+        // SAFETY: only async-signal-safe calls until execv/_exit.
         unsafe {
             // 1. Restore signal dispositions (SIGKILL/SIGSTOP cannot change)
             //    and unblock everything the daemon's signalfd mask blocked.
-            for sig in 1..=31 {
-                if sig != libc::SIGKILL && sig != libc::SIGSTOP {
+            if isolate_run {
+                for sig in 1..=31 {
+                    if sig != libc::SIGKILL && sig != libc::SIGSTOP {
+                        libc::signal(sig, libc::SIG_DFL);
+                    }
+                }
+            } else {
+                for sig in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP, libc::SIGPIPE] {
                     libc::signal(sig, libc::SIG_DFL);
                 }
             }
@@ -762,18 +818,20 @@ pub fn spawn(
             libc::sigemptyset(&mut empty);
             libc::sigprocmask(libc::SIG_SETMASK, &empty, std::ptr::null_mut());
 
-            // 2. Own session and process group, so the group can be signalled.
-            if libc::setsid() < 0 {
-                report_exec_failure(out_write.as_raw_fd());
-            }
+            if isolate_run {
+                // 2. Own session and process group, so the group can be signalled.
+                if libc::setsid() < 0 {
+                    report_exec_failure(out_write.as_raw_fd());
+                }
 
-            // 3. Clear supplementary groups via raw `SYS_setgroups` (bypasses
-            //    glibc's non-async-signal-safe `setxid` lock when worker
-            //    threads exist). EPERM (not root, e.g. host tests) is tolerable.
-            if libc::syscall(libc::SYS_setgroups, 0usize, std::ptr::null::<libc::gid_t>()) != 0
-                && libc::geteuid() == 0
-            {
-                report_exec_failure(out_write.as_raw_fd());
+                // 3. Clear supplementary groups via raw `SYS_setgroups` (bypasses
+                //    glibc's non-async-signal-safe `setxid` lock when worker
+                //    threads exist). EPERM (not root, e.g. host tests) is tolerable.
+                if libc::syscall(libc::SYS_setgroups, 0usize, std::ptr::null::<libc::gid_t>()) != 0
+                    && libc::geteuid() == 0
+                {
+                    report_exec_failure(out_write.as_raw_fd());
+                }
             }
 
             // 4. Die with the parent, immediately.
@@ -787,34 +845,34 @@ pub fn spawn(
                 libc::_exit(124);
             }
 
-            // 6. Prepare fds: stdin /dev/null, stdout+stderr into the pipe.
-            //    Relocate source fds above 2 first so `dup2(fd, fd)` can never
-            //    be a no-op that preserves `FD_CLOEXEC` when the daemon itself
-            //    was launched with fd 0/1/2 closed.
-            let mut out_fd = out_write.as_raw_fd();
-            if out_fd <= 2 {
-                out_fd = libc::fcntl(out_fd, libc::F_DUPFD_CLOEXEC, 3);
-                if out_fd < 0 {
-                    report_exec_failure(out_write.as_raw_fd());
-                }
-            }
-            let mut in_fd = devnull.as_raw_fd();
-            if in_fd <= 2 {
-                in_fd = libc::fcntl(in_fd, libc::F_DUPFD_CLOEXEC, 3);
-                if in_fd < 0 {
-                    report_exec_failure(out_fd);
-                }
-            }
+            // 6. Prepare fds: stdin /dev/null, stdout+stderr into the pipe,
+            //    sealed config memfd on fd 3 (`/proc/self/fd/3`). Relocate all
+            //    three strictly above 3 first so no `dup2` can clobber another
+            //    source or become a no-op that preserves `FD_CLOEXEC`.
+            let Some(out_fd) = relocate_above_3(out_write.as_raw_fd()) else {
+                report_exec_failure(out_write.as_raw_fd());
+            };
+            let Some(in_fd) = relocate_above_3(devnull.as_raw_fd()) else {
+                report_exec_failure(out_fd);
+            };
+            let Some(cfg_fd) = relocate_above_3(cfg_memfd.as_raw_fd()) else {
+                report_exec_failure(out_fd);
+            };
             if libc::chdir(workdir.as_ptr()) != 0 {
                 report_exec_failure(out_fd);
             }
-            if libc::dup2(in_fd, 0) < 0 || libc::dup2(out_fd, 1) < 0 || libc::dup2(out_fd, 2) < 0 {
+            if libc::dup2(in_fd, 0) < 0
+                || libc::dup2(out_fd, 1) < 0
+                || libc::dup2(out_fd, 2) < 0
+                || libc::dup2(cfg_fd, 3) < 0
+            {
                 report_exec_failure(out_fd);
             }
 
-            // 7. Ensure no leaked non-CLOEXEC caller FDs >= 3 survive execv,
-            //    while keeping `out_fd` open until exec succeeds for error reporting.
-            crate::epoll::mark_high_fds_cloexec();
+            // 7. Ensure no leaked non-CLOEXEC caller FDs >= 4 survive execv,
+            //    while keeping `out_fd` open until exec succeeds for error
+            //    reporting and keeping `0..=3` open for the child.
+            crate::epoll::mark_fds_cloexec_from(4);
             libc::execv(binary.as_ptr(), argv.as_ptr());
             report_exec_failure(out_fd);
         }
@@ -824,6 +882,7 @@ pub fn spawn(
     // === parent ===
     drop(out_write);
     drop(devnull);
+    drop(cfg_memfd);
 
     let pidfd = pidfd_open(pid).map_err(|e| {
         // SAFETY: plain kill(2) on our own unreaped child.
@@ -831,9 +890,34 @@ pub fn spawn(
         reap_and_ignore(pid);
         EngineError::Io(e)
     })?;
+    Ok((pid, pidfd, out_read))
+}
+
+/// §9.4 step 4: fork/exec the candidate in the fixed §13.3 order — restore
+/// signal dispositions, `setsid()`, clear supplementary groups,
+/// `PR_SET_PDEATHSIG(SIGKILL)`, re-check the parent pid, prepare fds (with the
+/// sealed config memfd on fd 3), `execv`.
+///
+/// `PDEATHSIG` is `SIGKILL`, not `SIGTERM`: after an abnormal fluxd death
+/// nobody is left to run a graceful deadline, and the engine owns no kernel
+/// state that needs cleanup. Its listeners vanish at once; the capture routes
+/// went with the daemon's anchor, and what the policy sent to the proxy meets
+/// the floor (§8.8).
+pub fn spawn(
+    spec: &EngineSpec,
+    config_bytes: &[u8],
+    params: EngineParams,
+) -> Result<EngineChild, EngineError> {
+    let (pid, pidfd, out_read) = fork_exec_with_config(spec, c"run", config_bytes, true)?;
     let start_time = match proc_start_time(pid).filter(|time| *time != 0) {
         Some(start_time) => start_time,
         None => {
+            if has_exited(&pidfd) {
+                set_nonblocking(out_read.as_raw_fd());
+                let output_head = drain_fd_head(out_read.as_raw_fd());
+                let exit = reap_exited(&pidfd, pid).unwrap_or_else(|| reap_pid(pid));
+                return Err(EngineError::Exited { exit, output_head });
+            }
             let _ = pidfd_kill(&pidfd, libc::SIGKILL);
             reap_and_ignore(pid);
             return Err(EngineError::SpawnFailed(
@@ -849,7 +933,6 @@ pub fn spawn(
         start_time,
         identity_verified: false,
         params,
-        effective: effective.to_path_buf(),
         output: out_read,
         spawned_at: Instant::now(),
         sockets_verified: 0,
@@ -875,10 +958,13 @@ fn reap_and_ignore(pid: i32) {
         let mut status = 0;
         for _ in 0..100 {
             let rc = libc::waitpid(pid, &mut status, libc::WNOHANG);
+            if rc < 0 && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
             if rc != 0 {
                 return;
             }
-            std::thread::sleep(Duration::from_millis(10));
+            std::thread::sleep(ENGINE_POLL_INTERVAL);
         }
     }
 }
@@ -929,14 +1015,33 @@ pub fn has_exited(pidfd: &OwnedFd) -> bool {
 }
 
 fn poll_readable(fd: RawFd, timeout: Duration) -> bool {
-    let mut pfd = libc::pollfd {
-        fd,
-        events: libc::POLLIN,
-        revents: 0,
-    };
-    // SAFETY: pfd is valid for the duration of the call.
-    let rc = unsafe { libc::poll(&mut pfd, 1, timeout.as_millis() as i32) };
-    rc > 0 && (pfd.revents & libc::POLLIN) != 0
+    let deadline = (!timeout.is_zero()).then(|| Instant::now() + timeout);
+    loop {
+        let wait_ms = match deadline {
+            None => 0,
+            Some(d) => d
+                .saturating_duration_since(Instant::now())
+                .as_millis()
+                .min(i32::MAX as u128) as i32,
+        };
+        let mut pfd = libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: pfd is valid for the duration of the call.
+        let rc = unsafe { libc::poll(&mut pfd, 1, wait_ms) };
+        if rc < 0 {
+            if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+                if deadline.is_some_and(|d| Instant::now() >= d) {
+                    return false;
+                }
+                continue;
+            }
+            return false;
+        }
+        return rc > 0 && (pfd.revents & libc::POLLIN) != 0;
+    }
 }
 
 /// `starttime` (field 22) from `/proc/<pid>/stat`, located from the LAST `)`
@@ -1001,17 +1106,18 @@ pub fn verify_process_identity(child: &mut EngineChild, spec: &EngineSpec) -> io
 
 /// Drains whatever the child has written so far, for error context.
 pub fn drain_output_head(child: &mut EngineChild) -> String {
+    drain_fd_head(child.output.as_raw_fd())
+}
+
+fn drain_fd_head(fd: RawFd) -> String {
     let mut buf = Vec::new();
     let mut chunk = [0u8; 4096];
     for _ in 0..OUTPUT_READ_BUDGET {
         // SAFETY: valid fd and buffer; the fd is non-blocking.
-        let n = unsafe {
-            libc::read(
-                child.output.as_raw_fd(),
-                chunk.as_mut_ptr().cast(),
-                chunk.len(),
-            )
-        };
+        let n = unsafe { libc::read(fd, chunk.as_mut_ptr().cast(), chunk.len()) };
+        if n < 0 && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+            continue;
+        }
         if n <= 0 || buf.len() >= OUTPUT_CAP {
             break;
         }
@@ -1020,32 +1126,59 @@ pub fn drain_output_head(child: &mut EngineChild) -> String {
     head_lines(&buf, 8)
 }
 
-fn reap(child: &EngineChild) -> String {
-    // SAFETY: waitpid on our own child after pidfd reported exit.
-    unsafe {
-        let mut status = 0;
-        let rc = libc::waitpid(child.pid, &mut status, 0);
-        if rc != child.pid {
-            return "unknown".to_string();
-        }
-        if libc::WIFEXITED(status) {
-            format!("code={}", libc::WEXITSTATUS(status))
-        } else if libc::WIFSIGNALED(status) {
-            format!("signal={}", libc::WTERMSIG(status))
-        } else {
-            "unknown".to_string()
-        }
+/// Non-blocking reap of an already-exited child (`waitpid(WNOHANG)` with
+/// `EINTR` retry). Returns `None` if the child has not exited yet (so callers
+/// on exit paths never accidentally signal or block on a live process).
+pub fn reap_exited(pidfd: &OwnedFd, pid: libc::pid_t) -> Option<String> {
+    if !has_exited(pidfd) {
+        return None;
     }
+    loop {
+        let mut status = 0;
+        // SAFETY: `pid` is our own child whose exit `pidfd` confirmed; `WNOHANG` never blocks.
+        let rc = unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) };
+        if rc == pid {
+            return Some(format_wait_status(status));
+        }
+        if rc == 0 {
+            return None;
+        }
+        if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+            continue;
+        }
+        return None;
+    }
+}
+
+fn reap_pid(pid: libc::pid_t) -> String {
+    loop {
+        let mut status = 0;
+        // SAFETY: waitpid on our own child after pidfd reported exit.
+        let rc = unsafe { libc::waitpid(pid, &mut status, 0) };
+        if rc == pid {
+            return format_wait_status(status);
+        }
+        if rc < 0 && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+            continue;
+        }
+        return "unknown".to_string();
+    }
+}
+
+#[cfg(test)]
+fn reap(child: &EngineChild) -> String {
+    reap_pid(child.pid)
 }
 
 /// Normal termination: `SIGTERM` → grace deadline → `SIGKILL`, exit confirmed
 /// via pidfd, child reaped (§9.4 step 3). Returns the exit description.
+#[cfg(test)]
 pub fn terminate(child: &EngineChild, grace: Duration) -> io::Result<String> {
     if !has_exited(&child.pidfd) {
         pidfd_kill(&child.pidfd, libc::SIGTERM)?;
         if !poll_readable(child.pidfd.as_raw_fd(), grace) {
             pidfd_kill(&child.pidfd, libc::SIGKILL)?;
-            if !poll_readable(child.pidfd.as_raw_fd(), Duration::from_secs(2)) {
+            if !poll_readable(child.pidfd.as_raw_fd(), ENGINE_KILL_WAIT) {
                 return Err(io::Error::new(
                     io::ErrorKind::TimedOut,
                     "child survived SIGKILL confirmation window",
@@ -1119,29 +1252,25 @@ mod tests {
     }
 
     #[test]
-    fn effective_file_is_exclusive_0600_and_immutable_path() {
-        use std::os::unix::fs::PermissionsExt;
-        let mut root = std::env::temp_dir();
-        // SAFETY: getpid has no preconditions and cannot fail.
-        root.push(format!("flux-engine-eff-{}", unsafe { libc::getpid() }));
-        let _ = fs::remove_dir_all(&root);
-        let layout = Layout::at(root.clone());
-        layout.ensure().unwrap();
+    fn sealed_config_memfd_is_readable_cloexec_and_immutable() {
+        let payload = br#"{"outbounds":[{"type":"direct","tag":"DIRECT"}]}"#;
+        let fd = create_sealed_config_memfd(payload).expect("create_sealed_config_memfd");
+        // SAFETY: valid owned memfd queried via fcntl(F_GETFD).
+        let fd_flags = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GETFD) };
+        assert!(fd_flags >= 0 && (fd_flags & libc::FD_CLOEXEC) != 0);
+        let expected_seals =
+            libc::F_SEAL_WRITE | libc::F_SEAL_SHRINK | libc::F_SEAL_GROW | libc::F_SEAL_SEAL;
+        // SAFETY: valid owned memfd queried via fcntl(F_GET_SEALS).
+        let seals = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GET_SEALS) };
+        assert_eq!(seals & expected_seals, expected_seals);
 
-        let cfg = serde_json::json!({ "outbounds": [] });
-        let path = write_effective(&layout, &cfg, 3).expect("first write");
-        assert_eq!(path, layout.effective_path(3));
-        let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode, 0o600);
+        let read_back = fs::read(format!("/proc/self/fd/{}", fd.as_raw_fd())).expect("read memfd");
+        assert_eq!(read_back, payload);
 
-        // O_EXCL: the same generation can never be overwritten.
-        match write_effective(&layout, &cfg, 3) {
-            Err(EngineError::WriteEffective(e)) => {
-                assert_eq!(e.kind(), io::ErrorKind::AlreadyExists)
-            }
-            other => panic!("expected AlreadyExists, got {other:?}"),
-        }
-        fs::remove_dir_all(&root).unwrap();
+        // SAFETY: valid memfd and 1-byte buffer; must fail with EPERM due to F_SEAL_WRITE.
+        let rc = unsafe { libc::write(fd.as_raw_fd(), b"x".as_ptr().cast(), 1) };
+        assert_eq!(rc, -1);
+        assert_eq!(io::Error::last_os_error().raw_os_error(), Some(libc::EPERM));
     }
 
     #[test]
@@ -1175,16 +1304,24 @@ mod tests {
         }
 
         let cwd_bin = dir.join("cwd-engine");
-        fs::write(&cwd_bin, "#!/bin/sh\npwd > seen_cwd\nexit 0\n").unwrap();
+        fs::write(
+            &cwd_bin,
+            "#!/bin/sh\npwd > seen_cwd\ncat \"$3\" > seen_cfg\nexit 0\n",
+        )
+        .unwrap();
         fs::set_permissions(&cwd_bin, perm).unwrap();
         let workdir = dir.join("work");
         fs::create_dir_all(&workdir).unwrap();
         let cwd_spec = EngineSpec::for_binary(cwd_bin, workdir.clone());
-        run_check(&cwd_spec, Path::new("/dev/null")).expect("cwd check");
+        run_check_bytes(&cwd_spec, br#"{"check":true}"#).expect("cwd check");
         let seen = fs::read_to_string(workdir.join("seen_cwd")).unwrap();
         assert_eq!(
             Path::new(seen.trim()).canonicalize().unwrap(),
             workdir.canonicalize().unwrap()
+        );
+        assert_eq!(
+            fs::read_to_string(workdir.join("seen_cfg")).unwrap(),
+            r#"{"check":true}"#
         );
         fs::remove_dir_all(&dir).unwrap();
     }
@@ -1201,14 +1338,12 @@ mod tests {
         let script = dir.join("print-stdio.sh");
         fs::write(
             &script,
-            "#!/bin/sh\necho STDOUT_OK\necho STDERR_OK >&2\nexit 0\n",
+            "#!/bin/sh\necho STDOUT_OK\necho STDERR_OK >&2\necho \"CFG=$(cat \"$3\")\"\nexit 0\n",
         )
         .unwrap();
         let mut perm = fs::metadata(&script).unwrap().permissions();
         perm.set_mode(0o755);
         fs::set_permissions(&script, perm).unwrap();
-        let cfg = dir.join("effective.json");
-        fs::write(&cfg, "{}").unwrap();
         let out_file = dir.join("captured.txt");
 
         // Fork an isolated helper so we can close fds 0, 1, 2 without
@@ -1229,13 +1364,14 @@ mod tests {
                 port_v4: 50011,
                 port_v6: 50012,
             };
-            let result = match spawn(&spec, &cfg, params) {
+            let result = match spawn(&spec, br#"{"ok":true}"#, params) {
                 Ok(mut child) => {
                     let _ = poll_readable(child.pidfd.as_raw_fd(), Duration::from_secs(5));
                     let head = drain_output_head(&mut child);
                     let _ = terminate(&child, Duration::from_secs(1));
                     head
                 }
+                Err(EngineError::Exited { output_head, .. }) => output_head,
                 Err(err) => format!("SPAWN_ERR:{err:?}"),
             };
             let _ = fs::write(&out_file, result.as_bytes());
@@ -1249,8 +1385,10 @@ mod tests {
         let captured = fs::read_to_string(&out_file).expect("captured output file");
         let _ = fs::remove_dir_all(&dir);
         assert!(
-            captured.contains("STDOUT_OK") && captured.contains("STDERR_OK"),
-            "child spawned with closed stdio must keep both stdout and stderr open across exec; got: {captured:?}"
+            captured.contains("STDOUT_OK")
+                && captured.contains("STDERR_OK")
+                && captured.contains(r#"CFG={"ok":true}"#),
+            "child spawned with closed stdio must keep stdout, stderr, and fd 3 config open across exec; got: {captured:?}"
         );
     }
 
@@ -1360,14 +1498,12 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
 
-        let cfg = dir.join("effective.json");
-        fs::write(&cfg, "{}").unwrap();
         let out_file = dir.join("result.txt");
 
         // Isolate the leaked non-CLOEXEC pipe inside a helper child so parallel
         // tests in this process never observe our extra descriptor.
         // SAFETY: single-purpose helper creates a non-CLOEXEC pipe, exercises
-        // `spawn`, `run_check`, and `close_inherited_high_fds`, writes results, and exits.
+        // `spawn`, `run_check_bytes`, and `close_inherited_high_fds`, writes results, and exits.
         let pid = unsafe { libc::fork() };
         assert!(pid >= 0, "fork failed");
         if pid == 0 {
@@ -1378,6 +1514,7 @@ mod tests {
                 unsafe { libc::_exit(2) };
             }
             let leak_fd = pipe_fds[0].max(pipe_fds[1]);
+            assert!(leak_fd >= 4);
             let script = dir.join("check-fd.sh");
             let body = format!(
                 "#!/bin/sh\nif [ -e /proc/self/fd/{leak_fd} ]; then echo FD_INHERITED; exit 1; else echo FD_CLOSED; exit 0; fi\n"
@@ -1395,16 +1532,17 @@ mod tests {
                 port_v6: 50022,
             };
 
-            let spawn_res = match spawn(&spec, &cfg, params) {
+            let spawn_res = match spawn(&spec, b"{}", params) {
                 Ok(mut child) => {
                     let _ = poll_readable(child.pidfd.as_raw_fd(), Duration::from_secs(5));
                     let head = drain_output_head(&mut child);
                     let _ = terminate(&child, Duration::from_secs(1));
                     head
                 }
+                Err(EngineError::Exited { output_head, .. }) => output_head,
                 Err(err) => format!("SPAWN_ERR:{err:?}"),
             };
-            let check_ok = run_check(&spec, &cfg).is_ok();
+            let check_ok = run_check_bytes(&spec, b"{}").is_ok();
 
             // Helper itself still owns `leak_fd` until `close_inherited_high_fds()`.
             // SAFETY: valid fd query via fcntl(F_GETFD).

@@ -9,6 +9,7 @@ use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
 use flux_core::config::FluxConfig;
+use flux_core::control_wire::NodesStatus;
 use flux_core::engine_config::{self, GeneratedConfig};
 use flux_core::subscription::RemoteSource;
 
@@ -22,6 +23,27 @@ pub(crate) struct PolicyCandidate {
     pub flux: FluxConfig,
     pub desired: crate::dataplane::Policy,
     pub warnings: Vec<String>,
+}
+
+/// Precedence-ordered error domain slots inside [`DomainDiagnostics`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(usize)]
+pub(crate) enum ErrorSlot {
+    Capability = 0,
+    Policy = 1,
+    Dataplane = 2,
+    Subscription = 3,
+    Engine = 4,
+}
+
+impl ErrorSlot {
+    pub const ALL: [Self; 5] = [
+        Self::Capability,
+        Self::Policy,
+        Self::Dataplane,
+        Self::Subscription,
+        Self::Engine,
+    ];
 }
 
 /// Unified per-domain diagnostics replacing scattered error/warning fields.
@@ -38,16 +60,20 @@ pub(crate) struct DomainDiagnostics {
 }
 
 impl DomainDiagnostics {
+    pub fn slot(&self, slot: ErrorSlot) -> &Option<(String, Option<String>)> {
+        match slot {
+            ErrorSlot::Capability => &self.capability_error,
+            ErrorSlot::Policy => &self.policy_error,
+            ErrorSlot::Dataplane => &self.dataplane_error,
+            ErrorSlot::Subscription => &self.subscription_error,
+            ErrorSlot::Engine => &self.engine_error,
+        }
+    }
+
     pub fn status_error(&self) -> Option<&str> {
-        [
-            &self.capability_error,
-            &self.policy_error,
-            &self.dataplane_error,
-            &self.subscription_error,
-            &self.engine_error,
-        ]
-        .into_iter()
-        .find_map(|slot| slot.as_ref().map(|(token, _)| token.as_str()))
+        ErrorSlot::ALL
+            .into_iter()
+            .find_map(|slot| self.slot(slot).as_ref().map(|(token, _)| token.as_str()))
     }
 
     pub fn overall_ok(&self) -> bool {
@@ -56,6 +82,17 @@ impl DomainDiagnostics {
 
     pub fn clear_on_disable(&mut self, preserve_dataplane: bool) {
         self.capability_error = None;
+        self.policy_error = None;
+        if !preserve_dataplane {
+            self.dataplane_error = None;
+        }
+        self.subscription_error = None;
+        self.engine_error = None;
+        self.config_warnings.clear();
+        self.source_warnings.clear();
+    }
+
+    pub fn clear_on_ssid_pause(&mut self, preserve_dataplane: bool) {
         if !preserve_dataplane {
             self.dataplane_error = None;
         }
@@ -63,14 +100,8 @@ impl DomainDiagnostics {
     }
 
     pub fn push_error_details(&self, out: &mut Vec<String>) {
-        for slot in [
-            &self.capability_error,
-            &self.policy_error,
-            &self.dataplane_error,
-            &self.subscription_error,
-            &self.engine_error,
-        ] {
-            if let Some((_, Some(detail))) = slot {
+        for slot in ErrorSlot::ALL {
+            if let Some((_, Some(detail))) = self.slot(slot) {
                 if !out.iter().any(|existing| existing == detail) {
                     out.push(detail.clone());
                 }
@@ -203,8 +234,9 @@ pub(crate) fn read_policy_config(
     packages: &mut crate::packages::PackagesCache,
 ) -> Result<PolicyCandidate, (String, Option<String>)> {
     let flux = crate::configuration::load(layout)?;
-    let (uid_ranges, mut warnings) = checks::resolve_app_policy_with_cache(&flux, packages)?;
-    if !flux.capture.wifi && !flux.capture.cellular {
+    let (uid_ranges, selection, mut warnings) =
+        checks::resolve_app_policy_with_cache(&flux, packages)?;
+    if !flux.network.wifi && !flux.network.cellular {
         warnings.push(
             "capture_all_off: [network] wifi and cellular are both false; selected apps are never proxied"
                 .to_string(),
@@ -212,10 +244,11 @@ pub(crate) fn read_policy_config(
     }
     let desired = crate::dataplane::Policy {
         uid_ranges,
+        selection,
         cidr_mode: flux.cidr_mode,
         cidrs_v4: flux.bypass_v4.clone(),
         cidrs_v6: flux.bypass_v6.clone(),
-        capture: flux.capture,
+        network: flux.network,
     };
     Ok(PolicyCandidate {
         flux,
@@ -224,18 +257,18 @@ pub(crate) fn read_policy_config(
     })
 }
 
-/// Compiles the engine configuration candidate and synchronizes source warnings
-/// on `diag`.
+/// Compiles the engine configuration candidate, returning the generated config
+/// and node-source summary while synchronizing source warnings on `diag`.
 pub(crate) fn compile_engine_config(
     layout: &Layout,
     flux: &FluxConfig,
     pending_raw: Option<&BTreeMap<RemoteSource, Vec<u8>>>,
     diag: &mut DomainDiagnostics,
-) -> Result<GeneratedConfig, (String, Option<String>)> {
+) -> Result<(GeneratedConfig, NodesStatus), (String, Option<String>)> {
     match checks::compile_engine_candidate(layout, Some(flux), pending_raw) {
         Ok(compiled) => {
             diag.source_warnings = compiled.source_warnings;
-            Ok(compiled.generated)
+            Ok((compiled.generated, compiled.nodes))
         }
         Err(err) => {
             diag.source_warnings = err.source_warnings;
@@ -297,10 +330,13 @@ pub(crate) fn refresh_config_warnings(
     if let Some(user) = current_user {
         diag.config_warnings.extend(checks::sing_box_warnings(user));
         if !engine_config::has_dns_hijack_rule(user) {
-            diag.config_warnings.push(
-                "no hijack-dns rule; selected apps' DNS will be forwarded verbatim and domain rules will not apply"
-                    .to_string(),
-            );
+            diag.config_warnings
+                .push(checks::NO_HIJACK_DNS_WARNING.to_string());
+        }
+        let insecure_count = engine_config::count_insecure_tls_outbounds(user);
+        if insecure_count > 0 {
+            diag.config_warnings
+                .push(checks::insecure_tls_warning(insecure_count));
         }
         if let Some(policy) = current_policy {
             diag.config_warnings
@@ -333,18 +369,39 @@ mod tests {
     fn domain_diagnostics_preserve_dataplane_error_on_incomplete_disable() {
         let mut diag = DomainDiagnostics {
             capability_error: Some(("cap".into(), None)),
+            policy_error: Some(("flux_config_invalid".into(), Some("typo".into()))),
             dataplane_error: Some(("withdraw_incomplete".into(), Some("floors held".into()))),
+            subscription_error: Some(("subscription_fetch_failed:dns".into(), None)),
             engine_error: Some(("engine_exited:1".into(), None)),
+            config_warnings: vec!["w1".into()],
+            source_warnings: vec!["w2".into()],
             ..DomainDiagnostics::default()
         };
         diag.clear_on_disable(true);
         assert!(diag.capability_error.is_none());
+        assert!(diag.policy_error.is_none());
+        assert!(diag.subscription_error.is_none());
         assert!(diag.engine_error.is_none());
+        assert!(diag.config_warnings.is_empty());
+        assert!(diag.source_warnings.is_empty());
         assert_eq!(diag.status_error(), Some("withdraw_incomplete"));
         assert!(!diag.overall_ok());
 
         diag.clear_on_disable(false);
         assert!(diag.overall_ok());
+
+        let mut paused_diag = DomainDiagnostics {
+            policy_error: Some(("flux_config_invalid".into(), None)),
+            dataplane_error: Some(("withdraw_incomplete".into(), None)),
+            engine_error: Some(("engine_exited:1".into(), None)),
+            ..DomainDiagnostics::default()
+        };
+        paused_diag.clear_on_ssid_pause(true);
+        assert!(paused_diag.engine_error.is_none());
+        assert!(paused_diag.policy_error.is_some());
+        assert!(paused_diag.dataplane_error.is_some());
+        paused_diag.clear_on_ssid_pause(false);
+        assert!(paused_diag.dataplane_error.is_none());
     }
 
     #[test]

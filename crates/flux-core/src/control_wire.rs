@@ -11,7 +11,8 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::config::{CaptureConfig, ListMode};
+use crate::config::{ListMode, NetworkPolicy};
+use crate::selector::AppSelectionSummary;
 use crate::steer::{Outcome, Slot};
 
 /// Maximum accepted request size. Larger requests close the connection.
@@ -51,13 +52,16 @@ impl Traffic {
     /// force, how many UIDs it selects, and the uplinks the kernel reported.
     ///
     /// A policy that selects nobody sends nothing to the proxy, and
-    /// `[capture]` can switch every network the device is on off. Both are
-    /// direct by configuration whatever the lifecycle says.
+    /// `[network]` can switch every network the device is on off. Both are
+    /// direct by configuration whatever the lifecycle says. When no uplink is
+    /// present at all (e.g. airplane mode), no capture routes are installed and
+    /// only the unreachable floor remains, so an active policy reports
+    /// [`Self::Held`].
     pub fn of(state: State, in_force: bool, selected: u32, uplinks: &[UplinkStatus]) -> Self {
         let switched_off = !uplinks.is_empty() && uplinks.iter().all(|uplink| !uplink.admitted);
         if !in_force || selected == 0 || switched_off {
             Self::Direct
-        } else if state == State::Active {
+        } else if state == State::Active && !uplinks.is_empty() {
             Self::Proxied
         } else {
             Self::Held
@@ -100,31 +104,44 @@ pub enum Request {
 }
 
 /// The engine child's status (blueprint §24.1).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct EngineStatus {
-    /// Whether a sing-box child is running.
-    pub running: bool,
-    /// The child pid, if running.
-    #[serde(skip_serializing_if = "Option::is_none", default)]
-    pub pid: Option<u32>,
-    /// How many of the four expected listener sockets were verified; fewer than
-    /// four means readiness did not close (blueprint §9.5).
-    pub sockets_verified: u8,
-    /// The effective config path in use, if any.
-    #[serde(skip_serializing_if = "Option::is_none", default)]
-    pub effective_config: Option<String>,
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "lowercase")]
+pub enum EngineStatus {
+    /// No sing-box child is running.
+    #[default]
+    Stopped,
+    /// A sing-box child is running.
+    Running {
+        /// The child pid.
+        pid: u32,
+        /// How many of the four expected listener sockets were verified; fewer than
+        /// four means readiness did not close (blueprint §9.5).
+        sockets_verified: u8,
+    },
+}
+
+/// Summary of configured node sources (blueprint §24.1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct NodesStatus {
+    /// Total assembled node count.
+    pub total: u32,
+    /// Number of configured remote subscription sources.
+    pub subscriptions: u32,
+    /// Number of configured manual node sources.
+    pub manual: u32,
+    /// Configured subscription refresh interval in seconds (`0` disables scheduled refresh).
+    pub refresh_interval: u64,
 }
 
 /// Policy population counts (blueprint §24.1).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PolicyCounts {
-    /// App list direction currently in force (§27.2.2).
-    pub apps_mode: ListMode,
+    /// Resolved app selection mode, distinct app count, and UID-slot count (§27.2.2).
+    pub selection: AppSelectionSummary,
     /// Destination CIDR list direction currently in force (§27.2.2).
     pub cidr_mode: ListMode,
-    /// Selected UIDs covered by the active ranges.
-    pub selected: u32,
     /// Number of canonical kernel UID ranges (`uidrange` rules per transport/question).
     pub uid_ranges: u32,
     /// The user's IPv4 prefixes. The reserved set is not counted.
@@ -138,14 +155,25 @@ pub struct PolicyCounts {
 impl Default for PolicyCounts {
     fn default() -> Self {
         Self {
-            apps_mode: ListMode::Blacklist,
+            selection: AppSelectionSummary::default(),
             cidr_mode: ListMode::Blacklist,
-            selected: 0,
             uid_ranges: 0,
             cidrs_v4: 0,
             cidrs_v6: 0,
             self_addresses: 0,
         }
+    }
+}
+
+impl PolicyCounts {
+    /// App list direction currently in force (§27.2.2).
+    pub const fn apps_mode(self) -> ListMode {
+        self.selection.mode()
+    }
+
+    /// Selected UIDs covered by the active ranges.
+    pub const fn selected(self) -> u32 {
+        self.selection.uid_slots()
     }
 }
 
@@ -201,7 +229,7 @@ pub struct UplinkStatus {
     pub name: String,
     /// `wifi` / `cellular` / `downstream` / `other`.
     pub class: String,
-    /// Whether `[capture]` proxies while the default network is of this class.
+    /// Whether `[network]` proxies while the default network is of this class.
     pub admitted: bool,
 }
 
@@ -223,6 +251,16 @@ impl SlotCounts {
     /// Sum over the four slots.
     pub const fn total(self) -> u64 {
         self.tcp4 + self.udp4 + self.tcp6 + self.udp6
+    }
+
+    /// Component-wise saturating subtraction (`self - rhs`).
+    pub const fn saturating_sub(self, rhs: Self) -> Self {
+        Self {
+            tcp4: self.tcp4.saturating_sub(rhs.tcp4),
+            udp4: self.udp4.saturating_sub(rhs.udp4),
+            tcp6: self.tcp6.saturating_sub(rhs.tcp6),
+            udp6: self.udp6.saturating_sub(rhs.udp6),
+        }
     }
 
     fn set(&mut self, slot: Slot, value: u64) {
@@ -273,11 +311,20 @@ impl Counters {
     pub const fn observed(self) -> bool {
         self.steered.total() + self.miss.total() + self.error.total() > 0
     }
+
+    /// Component-wise saturating subtraction (`self - rhs`).
+    pub const fn saturating_sub(self, rhs: Self) -> Self {
+        Self {
+            steered: self.steered.saturating_sub(rhs.steered),
+            miss: self.miss.saturating_sub(rhs.miss),
+            error: self.error.saturating_sub(rhs.error),
+        }
+    }
 }
 
 /// One sentence per counter class (blueprint §24.4).
 /// Combinations of counters MUST NOT be used to infer a second cause.
-pub fn counter_hints(state: State, counters: &Counters) -> Vec<String> {
+pub fn counter_hints(traffic: Traffic, counters: &Counters) -> Vec<String> {
     let mut hints = Vec::new();
     if counters.miss.total() > 0 {
         hints.push(
@@ -291,7 +338,7 @@ pub fn counter_hints(state: State, counters: &Counters) -> Vec<String> {
                 .to_string(),
         );
     }
-    if state == State::Active && !counters.observed() {
+    if traffic == Traffic::Proxied && !counters.observed() {
         hints.push(
             "no selected traffic observed; verify the app list resolves to the UIDs you expect"
                 .to_string(),
@@ -325,12 +372,15 @@ pub struct Response {
     pub engine: EngineStatus,
     /// Policy population counts.
     pub policy: PolicyCounts,
+    /// Configured node source counts and refresh interval.
+    #[serde(default)]
+    pub nodes: NodesStatus,
     /// Conditional Wi-Fi activation status; null when `[ssid]` is empty.
     #[serde(default)]
     pub ssid: Option<SsidStatus>,
-    /// `[capture]` roles currently in the candidate. Defaults are on/on.
+    /// `[network]` roles currently in the candidate. Defaults are on/on.
     #[serde(default)]
-    pub capture: CaptureConfig,
+    pub network: NetworkPolicy,
     /// The engine's uplink per family. Derivative of a kernel route query.
     #[serde(default)]
     pub uplinks: Vec<UplinkStatus>,
@@ -405,27 +455,33 @@ mod tests {
                 version: "1.0.5".to_string(),
                 runtime_mode: "lkm".to_string(),
             },
-            engine: EngineStatus {
-                running: true,
-                pid: Some(1234),
+            engine: EngineStatus::Running {
+                pid: 1234,
                 sockets_verified: 4,
-                effective_config: Some("run/sing-box.7.json".to_string()),
             },
             policy: PolicyCounts {
-                apps_mode: ListMode::Whitelist,
+                selection: AppSelectionSummary::Whitelist {
+                    matched_apps: 2,
+                    uid_slots: 3,
+                },
                 cidr_mode: ListMode::Blacklist,
-                selected: 3,
                 uid_ranges: 2,
                 cidrs_v4: 12,
                 cidrs_v6: 6,
                 self_addresses: 4,
+            },
+            nodes: NodesStatus {
+                total: 10,
+                subscriptions: 1,
+                manual: 2,
+                refresh_interval: 86_400,
             },
             ssid: Some(SsidStatus {
                 connected: Some(true),
                 paused: false,
                 matched_entry: None,
             }),
-            capture: CaptureConfig::default(),
+            network: NetworkPolicy::default(),
             uplinks: vec![UplinkStatus {
                 family: "ipv4".to_string(),
                 ifindex: 22,
@@ -454,6 +510,24 @@ mod tests {
         assert!(!line.contains('\n'), "a frame must be a single line");
         let back: Response = from_line(&line).expect("deserialise");
         assert_eq!(response, back);
+        assert_eq!(back.policy.apps_mode(), ListMode::Whitelist);
+        assert_eq!(back.policy.selected(), 3);
+        let mut without_nodes: serde_json::Value = serde_json::from_str(&line).unwrap();
+        without_nodes.as_object_mut().unwrap().remove("nodes");
+        let decoded_without_nodes: Response = serde_json::from_value(without_nodes).unwrap();
+        assert_eq!(decoded_without_nodes.nodes, NodesStatus::default());
+        assert_eq!(
+            to_line(&EngineStatus::default()).unwrap(),
+            r#"{"state":"stopped"}"#
+        );
+        assert_eq!(
+            to_line(&EngineStatus::Running {
+                pid: 1234,
+                sockets_verified: 4,
+            })
+            .unwrap(),
+            r#"{"state":"running","pid":1234,"sockets_verified":4}"#
+        );
     }
 
     #[test]
@@ -478,18 +552,19 @@ mod tests {
                 Traffic::Direct
             );
         }
-        // In force: proxied with a committed engine, held without one. No
-        // network at all is still "in force".
+        // In force: proxied with a committed engine and at least one uplink,
+        // held without one (including airplane mode where only floors exist).
         assert_eq!(
             Traffic::of(State::Active, true, 3, &[uplink(true)]),
             Traffic::Proxied
         );
+        assert_eq!(Traffic::of(State::Active, true, 3, &[]), Traffic::Held);
         assert_eq!(
             Traffic::of(State::Inactive, true, 3, &[uplink(true)]),
             Traffic::Held
         );
         assert_eq!(Traffic::of(State::Inactive, true, 3, &[]), Traffic::Held);
-        // `[capture]` switched off every network the device is on.
+        // `[network]` switched off every network the device is on.
         assert_eq!(
             Traffic::of(State::Active, true, 3, &[uplink(false), uplink(false)]),
             Traffic::Direct
@@ -559,12 +634,62 @@ mod tests {
     }
 
     #[test]
+    fn counters_saturating_sub_clamps_underflow_to_zero() {
+        let a = Counters {
+            steered: SlotCounts {
+                tcp4: 10,
+                udp4: 2,
+                tcp6: 0,
+                udp6: 5,
+            },
+            miss: SlotCounts {
+                tcp4: 3,
+                ..SlotCounts::default()
+            },
+            error: SlotCounts {
+                udp6: 1,
+                ..SlotCounts::default()
+            },
+        };
+        let b = Counters {
+            steered: SlotCounts {
+                tcp4: 4,
+                udp4: 9,
+                tcp6: 1,
+                udp6: 5,
+            },
+            miss: SlotCounts {
+                tcp4: 10,
+                ..SlotCounts::default()
+            },
+            error: SlotCounts::default(),
+        };
+        assert_eq!(
+            a.saturating_sub(b),
+            Counters {
+                steered: SlotCounts {
+                    tcp4: 6,
+                    udp4: 0,
+                    tcp6: 0,
+                    udp6: 0,
+                },
+                miss: SlotCounts::default(),
+                error: SlotCounts {
+                    udp6: 1,
+                    ..SlotCounts::default()
+                },
+            }
+        );
+    }
+
+    #[test]
     fn status_hints_are_one_sentence_per_counter_class() {
-        let empty = counter_hints(State::Active, &Counters::default());
+        let empty = counter_hints(Traffic::Proxied, &Counters::default());
         assert_eq!(empty.len(), 1);
         assert!(empty[0].starts_with("no selected traffic observed"));
-        // The same silence while inactive says nothing about the app list.
-        assert!(counter_hints(State::Inactive, &Counters::default()).is_empty());
+        // Silence while held or direct says nothing about the app list.
+        assert!(counter_hints(Traffic::Held, &Counters::default()).is_empty());
+        assert!(counter_hints(Traffic::Direct, &Counters::default()).is_empty());
 
         let steering = Counters {
             steered: SlotCounts {
@@ -573,7 +698,7 @@ mod tests {
             },
             ..Counters::default()
         };
-        assert!(counter_hints(State::Active, &steering).is_empty());
+        assert!(counter_hints(Traffic::Proxied, &steering).is_empty());
 
         let missing = Counters {
             miss: SlotCounts {
@@ -582,7 +707,7 @@ mod tests {
             },
             ..steering
         };
-        let hints = counter_hints(State::Active, &missing);
+        let hints = counter_hints(Traffic::Proxied, &missing);
         assert_eq!(hints.len(), 1);
         assert!(hints[0].contains("found no engine listener"));
 
@@ -593,7 +718,7 @@ mod tests {
             },
             ..steering
         };
-        let hints = counter_hints(State::Active, &refused);
+        let hints = counter_hints(Traffic::Proxied, &refused);
         assert_eq!(hints.len(), 1);
         assert!(hints[0].contains("refused"));
     }

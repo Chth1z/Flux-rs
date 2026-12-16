@@ -30,6 +30,8 @@
 #[cfg(any(target_os = "linux", target_os = "android"))]
 mod bpf;
 mod dataplane;
+#[cfg_attr(not(any(target_os = "linux", target_os = "android")), allow(dead_code))]
+mod limits;
 mod packages;
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -108,6 +110,7 @@ COMMANDS:
     status     Ask the daemon for its state (--json for the raw response)
     check      Validate config and engine (--dump prints effective JSON, incl. node credentials, to stdout)
     ui-url     Print the configured Clash control-panel URL (read from template.json)
+    open-ui    Open the configured Clash control-panel URL via Android's intent viewer
     reload     Ask the daemon to re-read configuration and converge
     subscribe  Fetch the subscription once and rotate only when output changes
     stop       Take Flux out of the kernel, stop the engine and the daemon
@@ -155,14 +158,14 @@ fn dispatch(command: &str, rest: &[String]) -> ExitCode {
     use std::io::{Read, Write};
     use std::time::Duration;
 
-    use flux_core::control_wire::{Request, Response, State, Traffic};
+    use flux_core::control_wire::{EngineStatus, Request, Response, State, Traffic};
 
     use crate::engine_process::EngineSpec;
     use crate::layout::Layout;
 
     /// One request against the running daemon, or a readable refusal.
     fn ask(layout: &Layout, request: Request) -> Result<Response, String> {
-        ask_with_timeout(layout, request, Duration::from_secs(30))
+        ask_with_timeout(layout, request, crate::limits::CLI_REQUEST_TIMEOUT)
     }
 
     fn ask_with_timeout(
@@ -203,28 +206,32 @@ fn dispatch(command: &str, rest: &[String]) -> ExitCode {
         if response.backoff_seconds > 0 {
             println!("backoff:    {}s", response.backoff_seconds);
         }
-        match (response.engine.running, response.engine.pid) {
-            (true, Some(pid)) => {
-                println!(
-                    "engine:     running (pid {pid}, {}/4 sockets verified)",
-                    response.engine.sockets_verified
-                );
-                if let Some(config) = &response.engine.effective_config {
-                    println!("            config {config}");
-                }
+        match response.engine {
+            EngineStatus::Running {
+                pid,
+                sockets_verified,
+            } => {
+                println!("engine:     running (pid {pid}, {sockets_verified}/4 sockets verified)");
             }
-            _ => println!("engine:     not running"),
+            EngineStatus::Stopped => println!("engine:     not running"),
         }
+        let range_word = if response.policy.uid_ranges == 1 {
+            "range"
+        } else {
+            "ranges"
+        };
         println!(
-            "policy:     apps {} ({} selected, {} ranges); cidr {} ({} v4, {} v6); {} self addresses",
-            response.policy.apps_mode.as_str(),
-            response.policy.selected,
+            "policy:     apps {}, {} {range_word}; cidr {} ({} v4, {} v6); {} self addresses",
+            format_selection_status(response.policy.selection),
             response.policy.uid_ranges,
             response.policy.cidr_mode.as_str(),
             response.policy.cidrs_v4,
             response.policy.cidrs_v6,
             response.policy.self_addresses
         );
+        if let Some(nodes_line) = format_nodes_status(response.nodes) {
+            println!("nodes:      {nodes_line}");
+        }
         if let Some(ssid) = response.ssid {
             let wifi = match (ssid.connected, ssid.paused, ssid.matched_entry) {
                 (None, _, _) => "unreadable".to_string(),
@@ -239,11 +246,11 @@ fn dispatch(command: &str, rest: &[String]) -> ExitCode {
             };
             println!("wifi:       {wifi}");
         }
-        let capture = response.capture;
+        let network = response.network;
         println!(
-            "capture:    wifi {}, cellular {}",
-            if capture.wifi { "on" } else { "off" },
-            if capture.cellular { "on" } else { "off" }
+            "network:    wifi {}, cellular {}",
+            if network.wifi { "on" } else { "off" },
+            if network.cellular { "on" } else { "off" }
         );
         for uplink in &response.uplinks {
             println!(
@@ -447,6 +454,14 @@ fn dispatch(command: &str, rest: &[String]) -> ExitCode {
             run_ui_url(&layout)
         }
 
+        "open-ui" => {
+            if !rest.is_empty() {
+                eprintln!("fluxd open-ui: unexpected argument `{}`", rest[0]);
+                return ExitCode::from(2);
+            }
+            run_open_ui(&layout)
+        }
+
         "reload" => match ask(&layout, Request::Reload) {
             Ok(response) => {
                 print_status(&response);
@@ -466,7 +481,7 @@ fn dispatch(command: &str, rest: &[String]) -> ExitCode {
             match ask_with_timeout(
                 &layout,
                 Request::Subscribe,
-                crate::subscription::MAX_FETCH_BATCH + Duration::from_secs(5),
+                crate::limits::CLI_SUBSCRIBE_TIMEOUT,
             ) {
                 Ok(response) => {
                     print_status(&response);
@@ -663,30 +678,75 @@ fn dispatch(command: &str, rest: &[String]) -> ExitCode {
     }
 }
 
+#[cfg(any(target_os = "linux", target_os = "android", test))]
+fn format_selection_status(selection: flux_core::selector::AppSelectionSummary) -> String {
+    use flux_core::selector::AppSelectionSummary;
+    let uid_word = |n: u32| if n == 1 { "UID" } else { "UIDs" };
+    match selection {
+        AppSelectionSummary::Whitelist {
+            matched_apps,
+            uid_slots,
+        } => {
+            let app_word = if matched_apps == 1 { "app" } else { "apps" };
+            format!(
+                "whitelist ({matched_apps} {app_word}, {uid_slots} {})",
+                uid_word(uid_slots)
+            )
+        }
+        AppSelectionSummary::Blacklist {
+            excluded_apps: 0,
+            uid_slots,
+        } => format!("blacklist (all apps, {uid_slots} {})", uid_word(uid_slots)),
+        AppSelectionSummary::Blacklist {
+            excluded_apps,
+            uid_slots,
+        } => format!(
+            "blacklist ({excluded_apps} excluded, {uid_slots} {})",
+            uid_word(uid_slots)
+        ),
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "android", test))]
+fn format_nodes_status(nodes: flux_core::control_wire::NodesStatus) -> Option<String> {
+    if nodes.total == 0 && nodes.subscriptions == 0 {
+        return None;
+    }
+    let sub_word = if nodes.subscriptions == 1 {
+        "subscription"
+    } else {
+        "subscriptions"
+    };
+    Some(format!(
+        "{} ({} {sub_word}, {} manual)",
+        nodes.total, nodes.subscriptions, nodes.manual
+    ))
+}
+
 #[cfg(any(target_os = "linux", target_os = "android"))]
-fn run_ui_url(layout: &layout::Layout) -> ExitCode {
+fn resolve_ui_url(layout: &layout::Layout) -> Result<String, ExitCode> {
     use flux_core::engine_config::{parse_jsonc, MAX_ENGINE_CONFIG_BYTES};
     let path = layout.template_json();
     let bytes = match layout::read_capped(&path, MAX_ENGINE_CONFIG_BYTES + 1) {
         Ok(bytes) => bytes,
         Err(e) => {
-            eprintln!("fluxd ui-url: cannot read {}: {e}", path.display());
-            return ExitCode::FAILURE;
+            eprintln!("fluxd: cannot read {}: {e}", path.display());
+            return Err(ExitCode::FAILURE);
         }
     };
     if bytes.len() > MAX_ENGINE_CONFIG_BYTES {
-        eprintln!("fluxd ui-url: template.json exceeds {MAX_ENGINE_CONFIG_BYTES} bytes");
-        return ExitCode::FAILURE;
+        eprintln!("fluxd: template.json exceeds {MAX_ENGINE_CONFIG_BYTES} bytes");
+        return Err(ExitCode::FAILURE);
     }
     let Ok(text) = std::str::from_utf8(&bytes) else {
-        eprintln!("fluxd ui-url: template.json is not valid UTF-8");
-        return ExitCode::FAILURE;
+        eprintln!("fluxd: template.json is not valid UTF-8");
+        return Err(ExitCode::FAILURE);
     };
     let value = match parse_jsonc(text) {
         Ok(value) => value,
         Err(e) => {
-            eprintln!("fluxd ui-url: invalid JSONC in template.json: {e}");
-            return ExitCode::FAILURE;
+            eprintln!("fluxd: invalid JSONC in template.json: {e}");
+            return Err(ExitCode::FAILURE);
         }
     };
     let clash = value.pointer("/experimental/clash_api");
@@ -697,11 +757,11 @@ fn run_ui_url(layout: &layout::Layout) -> ExitCode {
         .filter(|s| !s.is_empty())
     else {
         eprintln!("no Clash control panel configured");
-        return ExitCode::from(3);
+        return Err(ExitCode::from(3));
     };
     let Some((host, port)) = parse_controller(raw) else {
         eprintln!("invalid external_controller: {raw}");
-        return ExitCode::from(4);
+        return Err(ExitCode::from(4));
     };
     let has_ui = clash
         .and_then(|c| c.get("external_ui"))
@@ -710,14 +770,74 @@ fn run_ui_url(layout: &layout::Layout) -> ExitCode {
         .is_some_and(|s| !s.is_empty());
     if !has_ui {
         eprintln!("controller={raw} (no external_ui configured)");
-        return ExitCode::from(5);
+        return Err(ExitCode::from(5));
     }
     let secret = clash
         .and_then(|c| c.get("secret"))
         .and_then(|v| v.as_str())
         .unwrap_or("");
-    println!("{}", format_ui_url(&host, port, secret));
-    ExitCode::SUCCESS
+    Ok(format_ui_url(&host, port, secret))
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn run_ui_url(layout: &layout::Layout) -> ExitCode {
+    match resolve_ui_url(layout) {
+        Ok(url) => {
+            println!("{url}");
+            ExitCode::SUCCESS
+        }
+        Err(code) => code,
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "android", test))]
+fn am_output_has_error(bytes: &[u8]) -> bool {
+    bytes.windows(6).any(|w| w == b"Error:")
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn run_open_ui(layout: &layout::Layout) -> ExitCode {
+    use std::process::{Command, Stdio};
+    let url = match resolve_ui_url(layout) {
+        Ok(url) => url,
+        Err(code) => return code,
+    };
+    match Command::new("/system/bin/am")
+        .args([
+            "start",
+            "--user",
+            "current",
+            "-a",
+            "android.intent.action.VIEW",
+            "-d",
+            &url,
+        ])
+        .stdin(Stdio::null())
+        .output()
+    {
+        Ok(output)
+            if output.status.success()
+                && !am_output_has_error(&output.stderr)
+                && !am_output_has_error(&output.stdout) =>
+        {
+            ExitCode::SUCCESS
+        }
+        Ok(output) if output.status.success() => {
+            eprintln!("fluxd open-ui: activity manager reported an intent launch error");
+            ExitCode::FAILURE
+        }
+        Ok(output) => {
+            eprintln!(
+                "fluxd open-ui: activity manager exited with {}",
+                output.status
+            );
+            ExitCode::FAILURE
+        }
+        Err(e) => {
+            eprintln!("fluxd open-ui: cannot launch /system/bin/am: {e}");
+            ExitCode::FAILURE
+        }
+    }
 }
 
 #[cfg(any(target_os = "linux", target_os = "android", test))]
@@ -783,7 +903,7 @@ fn format_ui_url(host: &str, port: u16, secret: &str) -> String {
     } else {
         mapped.to_string()
     };
-    let h = percent_encode(&authority);
+    let h = percent_encode(mapped);
     let p = percent_encode(&port.to_string());
     let s = percent_encode(secret);
     let query = format!("hostname={h}&port={p}&secret={s}");
@@ -817,6 +937,7 @@ mod tests {
         );
         assert_eq!(parse_controller("[::]:9090"), Some(("::".into(), 9090)));
         assert_eq!(parse_controller("[::1]:8080"), Some(("::1".into(), 8080)));
+        assert_eq!(parse_controller("[::1]:9090"), Some(("::1".into(), 9090)));
         for bad in ["", ":", ":0", "9090", "::1:9090", "[::1]", "bad host:9090"] {
             assert_eq!(parse_controller(bad), None, "accepted {bad:?}");
         }
@@ -826,11 +947,73 @@ mod tests {
         );
         assert_eq!(
             format_ui_url("::1", 8080, ""),
-            "http://[::1]:8080/ui/?hostname=%5B%3A%3A1%5D&port=8080&secret=#/setup?hostname=%5B%3A%3A1%5D&port=8080&secret="
+            "http://[::1]:8080/ui/?hostname=%3A%3A1&port=8080&secret=#/setup?hostname=%3A%3A1&port=8080&secret="
+        );
+        let (v6_host, v6_port) = parse_controller("[::1]:9090").unwrap();
+        assert_eq!(
+            format_ui_url(&v6_host, v6_port, "s"),
+            "http://[::1]:9090/ui/?hostname=%3A%3A1&port=9090&secret=s#/setup?hostname=%3A%3A1&port=9090&secret=s"
         );
         assert_eq!(
             format_ui_url("::", 9090, "s"),
             "http://127.0.0.1:9090/ui/?hostname=127.0.0.1&port=9090&secret=s#/setup?hostname=127.0.0.1&port=9090&secret=s"
         );
+    }
+
+    #[test]
+    fn status_formatters_render_selection_and_nodes_cleanly() {
+        use flux_core::control_wire::NodesStatus;
+        use flux_core::selector::AppSelectionSummary;
+
+        assert_eq!(
+            format_selection_status(AppSelectionSummary::Whitelist {
+                matched_apps: 17,
+                uid_slots: 34,
+            }),
+            "whitelist (17 apps, 34 UIDs)"
+        );
+        assert_eq!(
+            format_selection_status(AppSelectionSummary::Blacklist {
+                excluded_apps: 2,
+                uid_slots: 19_996,
+            }),
+            "blacklist (2 excluded, 19996 UIDs)"
+        );
+        assert_eq!(
+            format_selection_status(AppSelectionSummary::Blacklist {
+                excluded_apps: 0,
+                uid_slots: 20_000,
+            }),
+            "blacklist (all apps, 20000 UIDs)"
+        );
+
+        assert_eq!(format_nodes_status(NodesStatus::default()), None);
+        assert_eq!(
+            format_nodes_status(NodesStatus {
+                total: 103,
+                subscriptions: 1,
+                manual: 3,
+                refresh_interval: 3600,
+            })
+            .as_deref(),
+            Some("103 (1 subscription, 3 manual)")
+        );
+        assert_eq!(
+            format_nodes_status(NodesStatus {
+                total: 0,
+                subscriptions: 2,
+                manual: 0,
+                refresh_interval: 0,
+            })
+            .as_deref(),
+            Some("0 (2 subscriptions, 0 manual)")
+        );
+
+        assert!(!am_output_has_error(
+            b"Starting: Intent { act=android.intent.action.VIEW }"
+        ));
+        assert!(am_output_has_error(
+            b"Starting: Intent { ... }\nError: Activity not started, unable to resolve Intent"
+        ));
     }
 }

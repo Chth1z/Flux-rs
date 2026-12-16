@@ -14,7 +14,8 @@ use super::wire::{
 };
 #[cfg(any(target_os = "linux", target_os = "android"))]
 use super::wire::{
-    DrainResult, NonblockingSocket, RequestSocket, NLMSG_ERROR, NLM_F_DUMP, NLM_F_REQUEST,
+    DrainResult, NonblockingSocket, RequestSocket, DUMP_ATTEMPTS, NLMSG_ERROR, NLM_F_DUMP,
+    NLM_F_REQUEST,
 };
 
 // Values below are derived from
@@ -33,6 +34,7 @@ const CTRL_ATTR_MCAST_GRP_ID: u16 = 2;
 // NEW_BEACON = START_AP do not advance the enum value.
 const NL80211_CMD_GET_INTERFACE: u8 = 5;
 const NL80211_CMD_NEW_INTERFACE: u8 = 7;
+const NL80211_CMD_ASSOCIATE: u8 = 38;
 const NL80211_CMD_DEAUTHENTICATE: u8 = 39;
 const NL80211_CMD_DISASSOCIATE: u8 = 40;
 const NL80211_CMD_CONNECT: u8 = 46;
@@ -44,7 +46,8 @@ const NL80211_ATTR_SSID: u16 = 52;
 pub const NL80211_IFTYPE_STATION: u32 = 2;
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
-const CHANGE_COMMANDS: [u8; 5] = [
+const CHANGE_COMMANDS: [u8; 6] = [
+    NL80211_CMD_ASSOCIATE,
     NL80211_CMD_DEAUTHENTICATE,
     NL80211_CMD_DISASSOCIATE,
     NL80211_CMD_CONNECT,
@@ -127,7 +130,6 @@ impl GenlRequest {
     /// Retries boundedly when the kernel marks the dump interrupted
     /// (`NLM_F_DUMP_INTR`) during concurrent wireless link/station changes.
     pub fn dump_interfaces(&mut self, family: u16) -> io::Result<Vec<WirelessInterface>> {
-        const DUMP_ATTEMPTS: usize = 8;
         let header = GenlMsgHdr {
             cmd: NL80211_CMD_GET_INTERFACE,
             version: 1,

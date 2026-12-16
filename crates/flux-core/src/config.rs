@@ -18,8 +18,8 @@ use serde::{Deserialize, Serialize};
 use crate::admission::{uid_ranges, MAX_CIDRS, MAX_UID_RANGES};
 use crate::cidr::{reserved_v4, reserved_v6, CidrError, Ipv4Cidr, Ipv6Cidr};
 use crate::selector::{
-    compose_uid, is_system_app_id, AppSelector, PackageIndex, ResolvedApps, SelectionWarning,
-    SelectorError, UidRange, UserScope, USER_ID_MAX,
+    compose_uid, is_system_app_id, AppSelectionSummary, AppSelector, PackageIndex, ResolvedApps,
+    SelectionWarning, SelectorError, UidRange, UserScope, APP_ID_MAX, APP_ID_MIN, USER_ID_MAX,
 };
 use crate::subscription::{NodePolicy, NodeSource, RemoteSource};
 
@@ -177,12 +177,12 @@ pub struct LogConfig {
     pub level: LogLevel,
 }
 
-/// Role booleans for the two capture identities (Decision 5A, §27.2).
+/// Role booleans for the `[network]` table (Decision 5A, §27.2).
 ///
 /// Table absence uses these defaults (`wifi = true`, `cellular = true`).
 /// Interface names, ifindexes and `hotspot` are not representable here.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CaptureConfig {
+pub struct NetworkPolicy {
     /// Proxy selected apps while the default network is Wi-Fi.
     #[serde(default = "default_true")]
     pub wifi: bool,
@@ -191,7 +191,7 @@ pub struct CaptureConfig {
     pub cellular: bool,
 }
 
-impl Default for CaptureConfig {
+impl Default for NetworkPolicy {
     fn default() -> Self {
         Self {
             wifi: true,
@@ -335,8 +335,8 @@ pub struct FluxConfig {
     pub ssid_mode: ListMode,
     /// Exact SSIDs compared byte-for-byte by the daemon (§29.1).
     pub ssids: Vec<String>,
-    /// Two capture-identity roles (`wifi`, `cellular`). Absent table = on/on.
-    pub capture: CaptureConfig,
+    /// Two `[network]` role booleans (`wifi`, `cellular`). Absent table = on/on.
+    pub network: NetworkPolicy,
     /// Ordered sources with compiled fetch, refinement and grouping policy.
     pub nodes: NodeConfig,
     /// Daemon log retention.
@@ -353,7 +353,7 @@ impl Default for FluxConfig {
             bypass_v6: Vec::new(),
             ssid_mode: ListMode::Blacklist,
             ssids: Vec::new(),
-            capture: CaptureConfig::default(),
+            network: NetworkPolicy::default(),
             nodes: NodeConfig::default(),
             log: LogConfig::default(),
         }
@@ -384,7 +384,7 @@ impl FluxConfig {
         let (cidr_mode, raw_cidrs) = dimension(table, "cidr", ListMode::Blacklist, &mut read_file)?;
         let (ssid_mode, raw_ssids) = dimension(table, "ssid", ListMode::Blacklist, &mut read_file)?;
         let (bypass_v4, bypass_v6) = parse_cidrs(&raw_cidrs)?;
-        let capture = parse_network(table)?;
+        let network = parse_network(table)?;
         let nodes = parse_nodes(table, &mut read_file)?;
         let log = parse_log(table)?;
 
@@ -396,7 +396,7 @@ impl FluxConfig {
             bypass_v6,
             ssid_mode,
             ssids: deduplicate_strings(&raw_ssids)?,
-            capture,
+            network,
             nodes,
             log,
         })
@@ -450,6 +450,7 @@ impl FluxConfig {
             });
 
         let mut listed_uids = BTreeSet::new();
+        let mut summary_app_ids = BTreeSet::new();
         let mut warnings = Vec::new();
         for selector in &self.apps {
             let Some(app_id) = packages.app_id(selector.package()) else {
@@ -470,10 +471,25 @@ impl FluxConfig {
                 UserScope::AllActive => active.iter().copied().collect(),
             };
             let mut representative_uid = None;
+            let mut touched_active = false;
             for user_id in target_users {
                 let uid = compose_uid(user_id, app_id)?;
                 representative_uid.get_or_insert(uid);
                 listed_uids.insert(uid);
+                if active.contains(&user_id) {
+                    touched_active = true;
+                }
+            }
+            match self.apps_mode {
+                ListMode::Whitelist if representative_uid.is_some() => {
+                    summary_app_ids.insert(app_id);
+                }
+                ListMode::Blacklist
+                    if (APP_ID_MIN..=APP_ID_MAX).contains(&app_id) && touched_active =>
+                {
+                    summary_app_ids.insert(app_id);
+                }
+                _ => {}
             }
             if is_system_app_id(app_id) {
                 if let Some(uid) = representative_uid {
@@ -521,10 +537,24 @@ impl FluxConfig {
             return Err(ConfigError::TooManyApps(ranges.len()));
         }
 
+        let uid_slots = UidRange::count_uids(&ranges);
+        let app_count = u32::try_from(summary_app_ids.len()).unwrap_or(u32::MAX);
+        let summary = match self.apps_mode {
+            ListMode::Whitelist => AppSelectionSummary::Whitelist {
+                matched_apps: app_count,
+                uid_slots,
+            },
+            ListMode::Blacklist => AppSelectionSummary::Blacklist {
+                excluded_apps: app_count,
+                uid_slots,
+            },
+        };
+
         Ok(ResolvedApps {
             ranges,
             users: reported_users.into_iter().collect(),
             warnings,
+            summary,
         })
     }
 
@@ -698,12 +728,12 @@ fn deduplicate_strings(raw: &[String]) -> Result<Vec<String>, ConfigError> {
     Ok(raw.to_vec())
 }
 
-fn parse_network(table: &toml::value::Table) -> Result<CaptureConfig, ConfigError> {
+fn parse_network(table: &toml::value::Table) -> Result<NetworkPolicy, ConfigError> {
     let Some(network) = optional_table(table, "network", "")? else {
-        return Ok(CaptureConfig::default());
+        return Ok(NetworkPolicy::default());
     };
     reject_unknown_keys(network, "network", NETWORK_KEYS)?;
-    Ok(CaptureConfig {
+    Ok(NetworkPolicy {
         wifi: optional_bool(network, "wifi", true, "network")?,
         cellular: optional_bool(network, "cellular", true, "network")?,
     })
@@ -1214,7 +1244,7 @@ max_tag_length = 48
         assert_eq!(config.bypass_v4[0].to_string(), "192.0.2.0/24");
         assert_eq!(config.bypass_v6[0].to_string(), "2001:db8:10::/48");
         assert_eq!(config.ssid_mode, ListMode::Whitelist);
-        assert_eq!(config.capture, CaptureConfig::default());
+        assert_eq!(config.network, NetworkPolicy::default());
         assert_eq!(config.nodes.fetch.interval, 0);
         assert_eq!(config.nodes.fetch.user_agent, "custom-ua/1.0");
         assert_eq!(FluxConfig::parse(b"").unwrap(), FluxConfig::default());
@@ -1227,8 +1257,8 @@ max_tag_length = 48
     #[test]
     fn network_table_is_two_role_booleans_and_rejects_unknown_keys() {
         let config = FluxConfig::parse(b"[network]\nwifi = false\ncellular = true\n").unwrap();
-        assert!(!config.capture.wifi);
-        assert!(config.capture.cellular);
+        assert!(!config.network.wifi);
+        assert!(config.network.cellular);
         assert!(matches!(
             FluxConfig::parse(b"[capture]\nwifi = true\n"),
             Err(ConfigError::UnknownKey { ref key, .. }) if key == "capture"
@@ -1369,6 +1399,13 @@ max_tag_length = 48
             ]
         );
         assert_eq!(resolved.selected_uid_count(), 19_998);
+        assert_eq!(
+            resolved.summary,
+            AppSelectionSummary::Blacklist {
+                excluded_apps: 1,
+                uid_slots: 19_998,
+            }
+        );
         // The absent captive-portal sibling is suppressed because the device
         // already has the GMS captive-portal package installed.
         assert!(resolved.warnings.is_empty(), "{:?}", resolved.warnings);
@@ -1382,6 +1419,13 @@ max_tag_length = 48
         .unwrap();
         let resolved_u0 = with_inactive_user.resolve_apps(&packages, &[0]).unwrap();
         assert_eq!(resolved_u0.users, vec![0]);
+        assert_eq!(
+            resolved_u0.summary,
+            AppSelectionSummary::Blacklist {
+                excluded_apps: 0,
+                uid_slots: 10_000,
+            }
+        );
         assert_eq!(
             resolved_u0.ranges,
             vec![UidRange {
@@ -1426,6 +1470,42 @@ max_tag_length = 48
     }
 
     #[test]
+    fn resolve_apps_summary_counts_distinct_apps_separately_from_uid_slots() {
+        let packages = PackageIndex::parse(
+            "com.keep 10231 0 /data/user/0/com.keep default none 0\n\
+             com.shared.a 10500 0 /data/user/0/com.shared.a default none 0\n\
+             com.shared.b 10500 0 /data/user/0/com.shared.b default none 0\n\
+             android 1000 0 /data/system default none 0\n",
+        );
+
+        let wl = FluxConfig::parse(
+            b"[apps]\nmode = \"whitelist\"\nlist = [\"com.keep\", \"0:com.keep\", \"com.shared.a\", \"com.shared.b\", \"com.missing\"]\n",
+        )
+        .unwrap();
+        let wl_res = wl.resolve_apps(&packages, &[0, 95]).unwrap();
+        assert_eq!(
+            wl_res.summary,
+            AppSelectionSummary::Whitelist {
+                matched_apps: 2,
+                uid_slots: 4,
+            }
+        );
+
+        let bl = FluxConfig::parse(
+            b"[apps]\nmode = \"blacklist\"\nlist = [\"com.keep\", \"0:com.keep\", \"99:com.shared.a\", \"com.missing\", \"android\"]\n",
+        )
+        .unwrap();
+        let bl_res = bl.resolve_apps(&packages, &[0, 95]).unwrap();
+        assert_eq!(
+            bl_res.summary,
+            AppSelectionSummary::Blacklist {
+                excluded_apps: 1,
+                uid_slots: 19_998,
+            }
+        );
+    }
+
+    #[test]
     fn whitelist_warns_on_missing_and_refuses_only_when_non_empty_resolves_to_zero() {
         let packages = PackageIndex::parse(
             "com.keep 10231 0 /data/user/0/com.keep default none 0\n\
@@ -1456,6 +1536,13 @@ max_tag_length = 48
         let empty_res = empty.resolve_apps(&packages, &[0]).unwrap();
         assert!(empty_res.ranges.is_empty());
         assert_eq!(empty_res.selected_uid_count(), 0);
+        assert_eq!(
+            empty_res.summary,
+            AppSelectionSummary::Whitelist {
+                matched_apps: 0,
+                uid_slots: 0,
+            }
+        );
 
         // Root appId 0 is ALWAYS refused.
         let root =

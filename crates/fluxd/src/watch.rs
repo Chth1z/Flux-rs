@@ -48,9 +48,14 @@ pub const IN_MOVE_SELF: u32 = 0x0000_0800;
 pub const IN_Q_OVERFLOW: u32 = 0x0000_4000;
 /// Linux `IN_IGNORED`.
 pub const IN_IGNORED: u32 = 0x0000_8000;
+/// Linux `IN_MASK_ADD` (OR mask into an existing watch on the same inode).
+#[cfg(any(target_os = "linux", target_os = "android"))]
+const IN_MASK_ADD: u32 = 0x2000_0000;
 
 /// The watched object itself went away or was replaced.
 const SELF_GONE: u32 = IN_MOVE_SELF | IN_DELETE_SELF | IN_IGNORED;
+/// Events that indicate `settings_global.xml` was written or replaced.
+const SETTINGS_EVENT_MASK: u32 = IN_CLOSE_WRITE | IN_MOVED_TO | IN_CREATE;
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
 const MODULE_MASK: u32 = IN_CREATE | IN_DELETE | IN_MOVED_TO | IN_MOVED_FROM | SELF_GONE;
@@ -69,6 +74,10 @@ const PACKAGES_PARENT_MASK: u32 = IN_CREATE | IN_MOVED_TO | SELF_GONE;
 /// rate is zero).
 #[cfg(any(target_os = "linux", target_os = "android"))]
 const USERS_DIR_MASK: u32 = IN_CREATE | IN_DELETE | IN_MOVED_TO | IN_MOVED_FROM | SELF_GONE;
+/// On `/data/system/users/0` (when present): watch for `settings_global.xml`
+/// updates to keep the Private DNS warning fresh without reloading policy.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+const SETTINGS_PARENT_MASK: u32 = SETTINGS_EVENT_MASK | SELF_GONE;
 
 /// One parsed `inotify_event`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -90,10 +99,49 @@ pub enum WatchAction {
     Config,
     /// `packages.list` changed, appeared or was replaced.
     Policy,
+    /// `settings_global.xml` changed; refresh Private DNS warning only.
+    PrivateDns,
     /// A watched directory was replaced or the watch was dropped; rebuild.
     Rebuild,
     /// Queue overflow: reread every authority from the parent directories.
     Overflow,
+}
+
+/// Aggregated flags decoded from one inotify drain.
+#[allow(dead_code)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct WatchEvents {
+    /// The manager `disable` file appeared or disappeared.
+    pub switch: bool,
+    /// A file under `config/` changed; policy and engine both recompute.
+    pub config: bool,
+    /// `packages.list` or a numeric user directory changed.
+    pub policy: bool,
+    /// `settings_global.xml` changed; refresh Private DNS warning only.
+    pub private_dns: bool,
+    /// A watched directory was replaced or the watch was dropped; rebuild.
+    pub rebuild: bool,
+    /// Queue overflow: reread every authority from the parent directories.
+    pub overflow: bool,
+}
+
+impl WatchEvents {
+    /// Summarises decoded [`WatchAction`] values into boolean flags.
+    #[allow(dead_code)]
+    pub fn from_actions(actions: &[WatchAction]) -> Self {
+        let mut out = Self::default();
+        for &action in actions {
+            match action {
+                WatchAction::Switch => out.switch = true,
+                WatchAction::Config => out.config = true,
+                WatchAction::Policy => out.policy = true,
+                WatchAction::PrivateDns => out.private_dns = true,
+                WatchAction::Rebuild => out.rebuild = true,
+                WatchAction::Overflow => out.overflow = true,
+            }
+        }
+        out
+    }
 }
 
 /// What `packages.list` is currently watched through.
@@ -144,6 +192,7 @@ pub fn classify(
 
 /// Maps one inotify event onto a [`WatchAction`], including watches on Android
 /// per-user root directories (`/data/user_de`, `/data/user`).
+#[cfg(test)]
 pub fn classify_with_users(
     event: &WatchEvent,
     module_wd: i32,
@@ -153,6 +202,38 @@ pub fn classify_with_users(
     packages_name: &str,
     user_wds: &[i32],
 ) -> Option<WatchAction> {
+    classify_all(
+        event,
+        -1,
+        "",
+        module_wd,
+        root_wd,
+        config_wd,
+        packages,
+        packages_name,
+        user_wds,
+        -1,
+        "",
+        -1,
+    )
+}
+
+#[cfg(any(target_os = "linux", target_os = "android", test))]
+#[allow(clippy::too_many_arguments)]
+fn classify_all(
+    event: &WatchEvent,
+    module_parent_wd: i32,
+    module_name: &str,
+    module_wd: i32,
+    root_wd: i32,
+    config_wd: i32,
+    packages: PackagesWatch,
+    packages_name: &str,
+    user_wds: &[i32],
+    settings_wd: i32,
+    settings_name: &str,
+    system_users_wd: i32,
+) -> Option<WatchAction> {
     if event.mask & IN_Q_OVERFLOW != 0 {
         return Some(WatchAction::Overflow);
     }
@@ -160,49 +241,74 @@ pub fn classify_with_users(
         // Written, replaced, moved away or removed: each means "read it
         // again", from wherever the path now leads.
         PackagesWatch::File(wd) if event.wd == wd => return Some(WatchAction::Policy),
-        PackagesWatch::Parent(wd) if event.wd == wd => {
-            let arrived = event.name == packages_name;
-            return (arrived || event.mask & SELF_GONE != 0).then_some(WatchAction::Policy);
+        PackagesWatch::Parent(wd)
+            if event.wd == wd && (event.name == packages_name || event.mask & SELF_GONE != 0) =>
+        {
+            return Some(WatchAction::Policy);
         }
         _ => {}
+    }
+    if settings_wd >= 0 && event.wd == settings_wd {
+        if event.mask & SELF_GONE != 0 {
+            return Some(WatchAction::Rebuild);
+        }
+        if !settings_name.is_empty()
+            && event.name == settings_name
+            && event.mask & SETTINGS_EVENT_MASK != 0
+        {
+            return Some(WatchAction::PrivateDns);
+        }
+    }
+    if module_parent_wd >= 0 && event.wd == module_parent_wd {
+        if event.mask & SELF_GONE != 0 {
+            return Some(WatchAction::Rebuild);
+        }
+        if !module_name.is_empty() && event.name == module_name {
+            return Some(WatchAction::Rebuild);
+        }
     }
     if user_wds.contains(&event.wd) {
         if event.mask & SELF_GONE != 0 {
             return Some(WatchAction::Rebuild);
         }
-        return crate::packages::parse_user_id(&event.name).map(|_| WatchAction::Policy);
+        if crate::packages::parse_user_id(&event.name).is_some() {
+            return Some(WatchAction::Policy);
+        }
+    }
+    if system_users_wd >= 0 && event.wd == system_users_wd {
+        if event.mask & SELF_GONE != 0 {
+            return Some(WatchAction::Rebuild);
+        }
+        if crate::packages::is_user_xml_name(&event.name) {
+            return Some(WatchAction::Policy);
+        }
     }
     if event.wd != module_wd && event.wd != root_wd && event.wd != config_wd {
-        // A watch that has since been replaced. Its last words are not news.
+        // A watch that has since been replaced, or an unrelated sibling.
         return None;
     }
     if event.mask & SELF_GONE != 0 {
         return Some(WatchAction::Rebuild);
     }
-    if event.wd == module_wd {
-        if event.name == "disable" {
-            return Some(WatchAction::Switch);
-        }
-        // In test layouts where module_dir == runtime_root, `module_wd == root_wd`.
-        if root_wd == module_wd && event.name == "config" {
-            return Some(WatchAction::Rebuild);
-        }
-        return None;
+    if event.wd == module_wd && event.name == "disable" {
+        return Some(WatchAction::Switch);
     }
-    if event.wd == root_wd {
-        if event.name == "config" {
-            return Some(WatchAction::Rebuild);
-        }
-        return None;
+    if event.wd == root_wd && event.name == "config" {
+        return Some(WatchAction::Rebuild);
     }
-    // Filename does not decide the domain: generated-byte equality does.
-    (!event.name.is_empty()).then_some(WatchAction::Config)
+    if event.wd == config_wd {
+        // Filename does not decide the domain: generated-byte equality does.
+        return (!event.name.is_empty()).then_some(WatchAction::Config);
+    }
+    None
 }
 
 /// Owns the inotify fd and the current watch descriptors.
 #[cfg(any(target_os = "linux", target_os = "android"))]
 pub struct WatchSet {
     fd: OwnedFd,
+    module_parent_wd: i32,
+    module_name: String,
     module_wd: i32,
     root_wd: i32,
     config_wd: i32,
@@ -213,23 +319,62 @@ pub struct WatchSet {
     packages: PackagesWatch,
     user_dirs: Vec<PathBuf>,
     user_wds: Vec<i32>,
+    settings_path: PathBuf,
+    settings_name: String,
+    settings_wd: i32,
+    system_users_dir: PathBuf,
+    system_users_wd: i32,
 }
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
 impl WatchSet {
     /// Creates the fd and installs the initial watches.
     pub fn open(layout: &Layout) -> io::Result<Self> {
-        Self::open_with(
+        Self::open_with_paths(
             layout,
             &crate::packages::path(),
             crate::packages::user_dirs(),
+            &crate::packages::settings_global_path(),
+            Path::new(crate::packages::SYSTEM_USERS_DIR),
         )
     }
 
+    #[cfg(test)]
     fn open_with(
         layout: &Layout,
         packages_path: &Path,
         user_dirs: Vec<PathBuf>,
+    ) -> io::Result<Self> {
+        Self::open_with_settings(
+            layout,
+            packages_path,
+            user_dirs,
+            Path::new(crate::packages::SETTINGS_GLOBAL_PATH),
+        )
+    }
+
+    #[cfg(test)]
+    fn open_with_settings(
+        layout: &Layout,
+        packages_path: &Path,
+        user_dirs: Vec<PathBuf>,
+        settings_path: &Path,
+    ) -> io::Result<Self> {
+        Self::open_with_paths(
+            layout,
+            packages_path,
+            user_dirs,
+            settings_path,
+            Path::new(crate::packages::SYSTEM_USERS_DIR),
+        )
+    }
+
+    fn open_with_paths(
+        layout: &Layout,
+        packages_path: &Path,
+        user_dirs: Vec<PathBuf>,
+        settings_path: &Path,
+        system_users_dir: &Path,
     ) -> io::Result<Self> {
         // SAFETY: inotify_init1; the fd is owned immediately.
         let fd = unsafe { libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC) };
@@ -240,19 +385,23 @@ impl WatchSet {
         let fd = unsafe { OwnedFd::from_raw_fd(fd) };
         let mut set = Self {
             fd,
+            module_parent_wd: -1,
+            module_name: file_name_string(layout.module_dir()),
             module_wd: -1,
             root_wd: -1,
             config_wd: -1,
             packages_path: packages_path.to_path_buf(),
-            packages_name: packages_path
-                .file_name()
-                .map(|name| name.to_string_lossy().into_owned())
-                .unwrap_or_default(),
+            packages_name: file_name_string(packages_path),
             packages: PackagesWatch::Absent,
             user_dirs,
             user_wds: Vec::new(),
+            settings_path: settings_path.to_path_buf(),
+            settings_name: file_name_string(settings_path),
+            settings_wd: -1,
+            system_users_dir: system_users_dir.to_path_buf(),
+            system_users_wd: -1,
         };
-        set.rebuild(layout)?;
+        set.rebuild_inner(layout, false)?;
         Ok(set)
     }
 
@@ -262,57 +411,168 @@ impl WatchSet {
     }
 
     /// Re-adds watches on the current inodes, removing stale descriptors and
-    /// watching `RUNTIME_ROOT` so replacing `config/` never blinds the daemon.
+    /// watching both `RUNTIME_ROOT` and `module_dir().parent()` so replacing
+    /// `config/` or `module_dir` never blinds the daemon.
     pub fn rebuild(&mut self, layout: &Layout) -> io::Result<()> {
-        let fd = self.fd.as_raw_fd();
-        let old_wds = [self.module_wd, self.root_wd, self.config_wd];
+        self.rebuild_inner(layout, true)
+    }
 
-        let new_module_wd = add_watch(fd, layout.module_dir(), MODULE_MASK)?;
+    fn rebuild_inner(&mut self, layout: &Layout, allow_missing_module: bool) -> io::Result<()> {
+        let fd = self.fd.as_raw_fd();
+        let mut old_wds = vec![
+            self.module_parent_wd,
+            self.module_wd,
+            self.root_wd,
+            self.config_wd,
+            self.settings_wd,
+            self.system_users_wd,
+        ];
+        if let Some(wd) = self.packages.wd() {
+            old_wds.push(wd);
+        }
+        old_wds.extend_from_slice(&self.user_wds);
+
+        let mut added = Vec::new();
+        let cleanup_added = |wds: &[i32]| {
+            for &wd in wds {
+                if wd >= 0 && !old_wds.contains(&wd) {
+                    // SAFETY: removing a watch newly added to this inotify instance; EINVAL is harmless.
+                    unsafe { libc::inotify_rm_watch(fd, wd as _) };
+                }
+            }
+        };
+
+        let module_name = file_name_string(layout.module_dir());
+        let new_module_parent_wd = if module_name.is_empty() {
+            -1
+        } else {
+            layout
+                .module_dir()
+                .parent()
+                .filter(|parent| !parent.as_os_str().is_empty())
+                .and_then(|parent| add_watch(fd, parent, MODULE_MASK).ok())
+                .unwrap_or(-1)
+        };
+        added.push(new_module_parent_wd);
+        // If `module_dir` was moved away mid-swap, keep `module_parent_wd`
+        // armed so its recreation triggers another rebuild instead of leaving
+        // `module_wd` stuck on the dead inode.
+        let new_module_wd = match add_watch(fd, layout.module_dir(), MODULE_MASK) {
+            Ok(wd) => wd,
+            Err(err)
+                if allow_missing_module
+                    && err.kind() == io::ErrorKind::NotFound
+                    && new_module_parent_wd >= 0 =>
+            {
+                -1
+            }
+            Err(err) => {
+                cleanup_added(&added);
+                return Err(err);
+            }
+        };
+        added.push(new_module_wd);
         let new_root_wd = if layout.root() == layout.module_dir() {
             new_module_wd
         } else {
-            add_watch(fd, layout.root(), MODULE_MASK)?
+            match add_watch(fd, layout.root(), MODULE_MASK | IN_MASK_ADD) {
+                Ok(wd) => wd,
+                Err(err) => {
+                    cleanup_added(&added);
+                    return Err(err);
+                }
+            }
         };
+        added.push(new_root_wd);
         // If `config/` was moved away mid-swap, keep `root_wd` armed so its
         // recreation triggers another rebuild instead of aborting `rebuild()`.
-        let new_config_wd = match add_watch(fd, &layout.config_dir(), CONFIG_MASK) {
+        let new_config_wd = match add_watch(fd, &layout.config_dir(), CONFIG_MASK | IN_MASK_ADD) {
             Ok(wd) => wd,
             Err(err) if err.kind() == io::ErrorKind::NotFound => -1,
-            Err(err) => return Err(err),
+            Err(err) => {
+                cleanup_added(&added);
+                return Err(err);
+            }
         };
 
-        let active = [new_module_wd, new_root_wd, new_config_wd];
-        for old in old_wds {
-            if old >= 0 && !active.contains(&old) {
-                // SAFETY: removing a watch of this inotify instance; EINVAL is harmless.
-                unsafe { libc::inotify_rm_watch(fd, old as _) };
-            }
-        }
+        self.module_name = module_name;
+        self.module_parent_wd = new_module_parent_wd;
         self.module_wd = new_module_wd;
         self.root_wd = new_root_wd;
         self.config_wd = new_config_wd;
         self.arm_packages();
         self.arm_user_dirs();
+        self.arm_settings();
+        self.arm_system_users();
+
+        for old in old_wds {
+            if old >= 0 && !self.wd_in_use(old) {
+                // SAFETY: removing a watch of this inotify instance; EINVAL is harmless.
+                unsafe { libc::inotify_rm_watch(fd, old as _) };
+            }
+        }
         Ok(())
+    }
+
+    fn wd_in_use(&self, wd: i32) -> bool {
+        wd == self.module_parent_wd
+            || wd == self.module_wd
+            || wd == self.root_wd
+            || wd == self.config_wd
+            || wd == self.settings_wd
+            || wd == self.system_users_wd
+            || self.packages.wd() == Some(wd)
+            || self.user_wds.contains(&wd)
+    }
+
+    fn arm_system_users(&mut self) {
+        let fd = self.fd.as_raw_fd();
+        let next = if self.system_users_dir.is_dir() {
+            add_watch(fd, &self.system_users_dir, USERS_DIR_MASK | IN_MASK_ADD).unwrap_or(-1)
+        } else {
+            -1
+        };
+        let old = self.system_users_wd;
+        self.system_users_wd = next;
+        if old >= 0 && old != next && !self.wd_in_use(old) {
+            // SAFETY: removing a watch of this inotify instance; EINVAL is harmless.
+            unsafe { libc::inotify_rm_watch(fd, old as _) };
+        }
+    }
+
+    fn arm_settings(&mut self) {
+        let fd = self.fd.as_raw_fd();
+        let next = self
+            .settings_path
+            .parent()
+            .filter(|parent| parent.is_dir())
+            .and_then(|parent| add_watch(fd, parent, SETTINGS_PARENT_MASK | IN_MASK_ADD).ok())
+            .unwrap_or(-1);
+        let old = self.settings_wd;
+        self.settings_wd = next;
+        if old >= 0 && old != next && !self.wd_in_use(old) {
+            // SAFETY: removing a watch of this inotify instance; EINVAL is harmless.
+            unsafe { libc::inotify_rm_watch(fd, old as _) };
+        }
     }
 
     fn arm_user_dirs(&mut self) {
         let fd = self.fd.as_raw_fd();
         let mut next = Vec::new();
         for dir in &self.user_dirs {
-            if let Ok(wd) = add_watch(fd, dir, USERS_DIR_MASK) {
+            if let Ok(wd) = add_watch(fd, dir, USERS_DIR_MASK | IN_MASK_ADD) {
                 if !next.contains(&wd) {
                     next.push(wd);
                 }
             }
         }
-        for old in &self.user_wds {
-            if !next.contains(old) {
+        let previous = std::mem::replace(&mut self.user_wds, next);
+        for old in previous {
+            if old >= 0 && !self.wd_in_use(old) {
                 // SAFETY: removing a watch of this inotify instance; EINVAL is harmless.
-                unsafe { libc::inotify_rm_watch(fd, *old as _) };
+                unsafe { libc::inotify_rm_watch(fd, old as _) };
             }
         }
-        self.user_wds = next;
     }
 
     /// Points the package-list watch at whatever the path leads to now.
@@ -321,22 +581,23 @@ impl WatchSet {
     /// between the two is seen by the new watch rather than lost.
     fn arm_packages(&mut self) {
         let fd = self.fd.as_raw_fd();
-        let next = match add_watch(fd, &self.packages_path, PACKAGES_FILE_MASK) {
+        let next = match add_watch(fd, &self.packages_path, PACKAGES_FILE_MASK | IN_MASK_ADD) {
             Ok(wd) => PackagesWatch::File(wd),
             Err(_) => self
                 .packages_path
                 .parent()
-                .and_then(|parent| add_watch(fd, parent, PACKAGES_PARENT_MASK).ok())
+                .and_then(|parent| add_watch(fd, parent, PACKAGES_PARENT_MASK | IN_MASK_ADD).ok())
                 .map_or(PackagesWatch::Absent, PackagesWatch::Parent),
         };
-        if let Some(old) = self.packages.wd().filter(|old| Some(*old) != next.wd()) {
+        let old = self.packages.wd();
+        self.packages = next;
+        if let Some(old) = old.filter(|old| Some(*old) != next.wd() && !self.wd_in_use(*old)) {
             // SAFETY: removing a watch of this inotify instance. The kernel
             // has usually dropped it already, which is the EINVAL ignored
             // here. The descriptor's type differs between libcs, hence the
             // inferred cast.
             unsafe { libc::inotify_rm_watch(fd, old as _) };
         }
-        self.packages = next;
     }
 
     /// Drain the current inotify queue into decoded actions.
@@ -361,14 +622,19 @@ impl WatchSet {
             }
             let mut packages_changed = false;
             for event in parse_inotify(&buf[..n as usize]) {
-                let action = classify_with_users(
+                let action = classify_all(
                     &event,
+                    self.module_parent_wd,
+                    &self.module_name,
                     self.module_wd,
                     self.root_wd,
                     self.config_wd,
                     self.packages,
                     &self.packages_name,
                     &self.user_wds,
+                    self.settings_wd,
+                    &self.settings_name,
+                    self.system_users_wd,
                 );
                 let is_packages_event = self.packages.wd() == Some(event.wd);
                 packages_changed |= is_packages_event && action == Some(WatchAction::Policy);
@@ -383,10 +649,24 @@ impl WatchSet {
         Ok(actions)
     }
 
+    /// Drain the current inotify queue into aggregated [`WatchEvents`] flags.
+    #[allow(dead_code)]
+    pub fn drain_events(&mut self) -> io::Result<WatchEvents> {
+        self.drain()
+            .map(|actions| WatchEvents::from_actions(&actions))
+    }
+
     #[cfg(test)]
     fn packages(&self) -> PackagesWatch {
         self.packages
     }
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn file_name_string(path: &Path) -> String {
+    path.file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default()
 }
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -815,6 +1095,88 @@ mod tests {
 
             // Removing it also triggers a policy refresh.
             fs::remove_dir(&user95).expect("remove user 95");
+            assert!(poll_readable(set.as_raw_fd(), 2_000).is_some());
+            assert!(set.drain().expect("drain").contains(&WatchAction::Policy));
+        }
+
+        #[test]
+        fn replacing_module_directory_rearms_watches_via_parent() {
+            let fixture = Fixture::new("mod-swap");
+            let modules_root = fixture.root.join("modules");
+            let module_dir = modules_root.join("flux-rs");
+            fs::create_dir_all(&module_dir).expect("module dir");
+            let layout = fixture.layout.clone().with_module_dir(module_dir.clone());
+            let mut set = WatchSet::open_with(&layout, &fixture.list, vec![]).expect("inotify");
+
+            let moved = modules_root.join("flux-rs.old");
+            fs::rename(&module_dir, &moved).expect("move module out");
+            assert!(poll_readable(set.as_raw_fd(), 2_000).is_some());
+            assert!(set.drain().expect("drain").contains(&WatchAction::Rebuild));
+            set.rebuild(&layout)
+                .expect("rebuild during absent module_dir");
+
+            fs::create_dir(&module_dir).expect("recreate module dir");
+            assert!(poll_readable(set.as_raw_fd(), 2_000).is_some());
+            assert!(set.drain().expect("drain").contains(&WatchAction::Rebuild));
+            set.rebuild(&layout).expect("rebuild after recreate");
+
+            fs::write(layout.disable_file(), b"").expect("create disable");
+            assert!(poll_readable(set.as_raw_fd(), 2_000).is_some());
+            assert!(set.drain_events().expect("drain_events").switch);
+        }
+
+        #[test]
+        fn settings_global_xml_sets_private_dns_without_neighbor_noise() {
+            let fixture = Fixture::new("settings");
+            let settings_dir = fixture.root.join("users0");
+            fs::create_dir_all(&settings_dir).expect("settings dir");
+            let settings_path = settings_dir.join("settings_global.xml");
+            let mut set = WatchSet::open_with_settings(
+                &fixture.layout,
+                &fixture.list,
+                vec![],
+                &settings_path,
+            )
+            .expect("inotify");
+
+            fs::write(settings_dir.join("other.xml"), b"x").expect("other");
+            let _ = poll_readable(set.as_raw_fd(), 150);
+            assert_eq!(set.drain_events().expect("drain"), WatchEvents::default());
+
+            let tmp = settings_dir.join("settings_global.xml.tmp");
+            fs::write(&tmp, b"<settings/>").expect("tmp");
+            fs::rename(&tmp, &settings_path).expect("rename");
+            assert!(poll_readable(set.as_raw_fd(), 2_000).is_some());
+            let events = set.drain_events().expect("drain");
+            assert!(events.private_dns);
+            assert!(!events.config && !events.policy && !events.switch);
+        }
+
+        #[test]
+        fn system_users_xml_events_trigger_policy_without_unrelated_noise() {
+            let fixture = Fixture::new("sys-users");
+            let sys_users = fixture.root.join("system_users");
+            fs::create_dir_all(&sys_users).expect("sys_users dir");
+            let mut set = WatchSet::open_with_paths(
+                &fixture.layout,
+                &fixture.list,
+                vec![],
+                &fixture.root.join("absent/settings_global.xml"),
+                &sys_users,
+            )
+            .expect("inotify");
+
+            fs::write(sys_users.join("userlist.xml"), b"<users/>").expect("userlist");
+            fs::write(sys_users.join("00.xml"), b"<user/>").expect("leading zero");
+            let _ = poll_readable(set.as_raw_fd(), 150);
+            assert_eq!(set.drain_events().expect("drain"), WatchEvents::default());
+
+            let xml = sys_users.join("95.xml");
+            fs::write(&xml, b"<user id=\"95\"/>").expect("create 95.xml");
+            assert!(poll_readable(set.as_raw_fd(), 2_000).is_some());
+            assert!(set.drain().expect("drain").contains(&WatchAction::Policy));
+
+            fs::remove_file(&xml).expect("remove 95.xml");
             assert!(poll_readable(set.as_raw_fd(), 2_000).is_some());
             assert!(set.drain().expect("drain").contains(&WatchAction::Policy));
         }

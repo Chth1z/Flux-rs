@@ -101,9 +101,9 @@ main() {
 	ip -4 rule show 2>/dev/null | awk -F: '$1+0>0 && $1+0<10000'
 	ip -6 rule show 2>/dev/null | awk -F: '$1+0>0 && $1+0<10000'
 	echo "  (nothing listed means 1..9999 is entirely free)"
-	echo "--- Flux's priorities, 8999 (name lookups) and 9000 (traffic)"
-	echo "  v4 rules: $(ip -4 rule show 2>/dev/null | grep -cE '^(8999|9000):')"
-	echo "  v6 rules: $(ip -6 rule show 2>/dev/null | grep -cE '^(8999|9000):')"
+	echo "--- Flux's priorities, 8990..8996 (FR_ACT_GOTO dispatcher; legacy 8999/9000 included)"
+	echo "  v4 rules: $(ip -4 rule show 2>/dev/null | grep -cE '^(899[0-69]|9000):')"
+	echo "  v6 rules: $(ip -6 rule show 2>/dev/null | grep -cE '^(899[0-69]|9000):')"
 	echo "--- Flux's tables, 20260 (traffic) and 20261 (name lookups)"
 	echo "  v4 routes: $(ip -4 route show table 20260 2>/dev/null | wc -l) and $(ip -4 route show table 20261 2>/dev/null | wc -l)"
 	echo "  v6 routes: $(ip -6 route show table 20260 2>/dev/null | wc -l) and $(ip -6 route show table 20261 2>/dev/null | wc -l)"

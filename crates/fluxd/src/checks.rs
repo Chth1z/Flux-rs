@@ -17,13 +17,25 @@ use crate::configuration::describe_flux_error;
 use flux_core::admission::UidRange;
 use flux_core::cidr::{Ipv4Cidr, Ipv6Cidr, PRIVATE_PREFIXES};
 use flux_core::config::{ConfigError, FluxConfig, ListMode};
+use flux_core::control_wire::NodesStatus;
 use flux_core::engine_config::{self, EngineParams, GeneratedConfig, MAX_ENGINE_CONFIG_BYTES};
-use flux_core::selector::PackageIndex;
-use flux_core::subscription::RemoteSource;
+use flux_core::selector::{AppSelectionSummary, PackageIndex};
+use flux_core::subscription::{NodeSource, RemoteSource};
 
 use crate::engine_process::{self as engine, EngineSpec};
 use crate::layout::{read_capped, Layout};
 use crate::subscription::{source_snapshots, subscription_error_status};
+
+/// Canonical warning emitted when `route.rules` lacks a `hijack-dns` action.
+pub(crate) const NO_HIJACK_DNS_WARNING: &str =
+    "no hijack-dns rule in route.rules; port 53 queries may not be intercepted";
+
+/// Canonical warning emitted when one or more outbounds disable TLS certificate verification.
+pub(crate) fn insecure_tls_warning(count: usize) -> String {
+    format!(
+        "insecure_tls:{count} outbound(s) have tls.insecure = true (TLS certificate verification disabled)"
+    )
+}
 
 /// The findings of one check pass. `errors` non-empty means the check failed
 /// (CLI exit code non-zero, `ok=false` on the wire); `warnings` never fail it.
@@ -231,14 +243,14 @@ fn check_flux_toml(layout: &Layout, report: &mut CheckReport) -> Option<FluxConf
             return None;
         }
     };
-    if !config.capture.wifi && !config.capture.cellular {
+    if !config.network.wifi && !config.network.cellular {
         report.warnings.push(
             "capture_all_off: [network] wifi and cellular are both false; selected apps are never proxied"
                 .to_string(),
         );
     }
     match resolve_app_policy(&config) {
-        Ok((_ranges, warnings)) => report.warnings.extend(warnings),
+        Ok((_ranges, _selection, warnings)) => report.warnings.extend(warnings),
         Err((token, Some(detail))) => report.errors.push(format!("{token}: {detail}")),
         Err((token, None)) => report.errors.push(token),
     }
@@ -267,8 +279,20 @@ fn check_kernel(report: &mut CheckReport) {
     }
 }
 
-/// Resolved UID ranges plus non-fatal warnings, or a `(token, detail)` error.
-pub type AppPolicyResolution = Result<(Vec<UidRange>, Vec<String>), (String, Option<String>)>;
+/// Resolved UID ranges, human selection summary, and non-fatal warnings, or a `(token, detail)` error.
+pub type AppPolicyResolution =
+    Result<(Vec<UidRange>, AppSelectionSummary, Vec<String>), (String, Option<String>)>;
+
+fn empty_whitelist_resolution() -> AppPolicyResolution {
+    Ok((
+        Vec::new(),
+        AppSelectionSummary::Whitelist {
+            matched_apps: 0,
+            uid_slots: 0,
+        },
+        vec!["flux.toml selects no apps: nothing will be proxied".to_string()],
+    ))
+}
 
 /// Resolves `[apps]` into canonical kernel UID ranges and non-fatal warnings
 /// using `/data/system/packages.list` and active Android user IDs (Decisions
@@ -276,10 +300,7 @@ pub type AppPolicyResolution = Result<(Vec<UidRange>, Vec<String>), (String, Opt
 /// identical multi-user and missing-package semantics.
 pub fn resolve_app_policy(flux: &FluxConfig) -> AppPolicyResolution {
     if flux.apps_mode == ListMode::Whitelist && flux.apps.is_empty() {
-        return Ok((
-            Vec::new(),
-            vec!["flux.toml selects no apps: nothing will be proxied".to_string()],
-        ));
+        return empty_whitelist_resolution();
     }
     let text = crate::packages::read()
         .map_err(|e| ("packages_list_unreadable".to_string(), Some(e.to_string())))?;
@@ -296,10 +317,7 @@ pub fn resolve_app_policy_with_cache(
     packages: &mut crate::packages::PackagesCache,
 ) -> AppPolicyResolution {
     if flux.apps_mode == ListMode::Whitelist && flux.apps.is_empty() {
-        return Ok((
-            Vec::new(),
-            vec!["flux.toml selects no apps: nothing will be proxied".to_string()],
-        ));
+        return empty_whitelist_resolution();
     }
     let index = packages
         .index()
@@ -315,10 +333,7 @@ fn resolve_app_policy_from(
     active_users: &[u32],
 ) -> AppPolicyResolution {
     if flux.apps_mode == ListMode::Whitelist && flux.apps.is_empty() {
-        return Ok((
-            Vec::new(),
-            vec!["flux.toml selects no apps: nothing will be proxied".to_string()],
-        ));
+        return empty_whitelist_resolution();
     }
     let index = PackageIndex::parse(packages_text);
     resolve_app_policy_with_index(flux, &index, active_users)
@@ -330,10 +345,7 @@ fn resolve_app_policy_with_index(
     active_users: &[u32],
 ) -> AppPolicyResolution {
     if flux.apps_mode == ListMode::Whitelist && flux.apps.is_empty() {
-        return Ok((
-            Vec::new(),
-            vec!["flux.toml selects no apps: nothing will be proxied".to_string()],
-        ));
+        return empty_whitelist_resolution();
     }
     let resolved = flux.resolve_apps(index, active_users).map_err(|error| {
         let token = match error {
@@ -352,13 +364,36 @@ fn resolve_app_policy_with_index(
         .iter()
         .map(|warning| warning.render(effect))
         .collect();
-    Ok((resolved.ranges, warnings))
+    Ok((resolved.ranges, resolved.summary, warnings))
+}
+
+/// Builds [`NodesStatus`] counts for a node configuration and assembled node total.
+pub(crate) fn nodes_status_for(
+    nodes_cfg: &flux_core::config::NodeConfig,
+    total: usize,
+) -> NodesStatus {
+    let subscriptions = u32::try_from(nodes_cfg.remote_sources().count()).unwrap_or(u32::MAX);
+    let manual = u32::try_from(
+        nodes_cfg
+            .sources
+            .iter()
+            .filter(|source| matches!(source, NodeSource::Manual { .. }))
+            .count(),
+    )
+    .unwrap_or(u32::MAX);
+    NodesStatus {
+        total: u32::try_from(total).unwrap_or(u32::MAX),
+        subscriptions,
+        manual,
+        refresh_interval: nodes_cfg.fetch.interval,
+    }
 }
 
 /// Output of [`compile_engine_candidate`], the single compilation path shared
 /// by `fluxd check` and the daemon reactor.
 pub(crate) struct CompiledCandidate {
     pub generated: GeneratedConfig,
+    pub nodes: NodesStatus,
     pub source_warnings: Vec<String>,
 }
 
@@ -464,6 +499,10 @@ pub(crate) fn compile_engine_candidate(
         None => Vec::new(),
     };
 
+    let nodes_status = flux.map_or_else(NodesStatus::default, |flux| {
+        nodes_status_for(&flux.nodes, nodes.len())
+    });
+
     let mut generated = match engine_config::generate_from_template(&template, &nodes) {
         Ok(generated) => generated,
         Err(error) => {
@@ -523,6 +562,7 @@ pub(crate) fn compile_engine_candidate(
 
     Ok(CompiledCandidate {
         generated,
+        nodes: nodes_status,
         source_warnings,
     })
 }
@@ -552,10 +592,11 @@ fn check_template_json(
     }
     let generated = compiled.generated.value;
     if !engine_config::has_dns_hijack_rule(&generated) {
-        report.warnings.push(
-            "template.json has no hijack-dns rule: selected apps' captured :53 DNS traffic will be forwarded verbatim instead of routed by domain rules"
-                .to_string(),
-        );
+        report.warnings.push(NO_HIJACK_DNS_WARNING.to_string());
+    }
+    let insecure_count = engine_config::count_insecure_tls_outbounds(&generated);
+    if insecure_count > 0 {
+        report.warnings.push(insecure_tls_warning(insecure_count));
     }
     report.warnings.extend(sing_box_warnings(&generated));
     Some(generated)
@@ -1234,7 +1275,14 @@ com.example.beta 10200 0 /data/user/0/com.example.beta\n";
             b"[apps]\nmode = \"blacklist\"\nlist = [\"com.google.android.captiveportallogin\", \"com.android.captiveportallogin\"]\n",
         )
         .unwrap();
-        let (ranges, warnings) = resolve_app_policy_from(&bl, pkgs, &[0, 95]).unwrap();
+        let (ranges, summary, warnings) = resolve_app_policy_from(&bl, pkgs, &[0, 95]).unwrap();
+        assert_eq!(
+            summary,
+            AppSelectionSummary::Blacklist {
+                excluded_apps: 1,
+                uid_slots: 19_998,
+            }
+        );
         assert_eq!(
             ranges,
             vec![
@@ -1264,7 +1312,7 @@ com.example.beta 10200 0 /data/user/0/com.example.beta\n";
             b"[apps]\nmode = \"blacklist\"\nlist = [\"com.google.android.captiveportallogin\", \"com.example.missing\"]\n",
         )
         .unwrap();
-        let (_, missing_warnings) = resolve_app_policy_from(&bl_missing, pkgs, &[0]).unwrap();
+        let (_, _, missing_warnings) = resolve_app_policy_from(&bl_missing, pkgs, &[0]).unwrap();
         assert!(missing_warnings
             .iter()
             .any(|w| w.starts_with("app_not_installed:com.example.missing")));
@@ -1282,7 +1330,14 @@ com.example.beta 10200 0 /data/user/0/com.example.beta\n";
             b"[apps]\nmode = \"whitelist\"\nlist = [\"0:android\", \"0:com.android.shell\", \"0:com.example.alpha\", \"com.missing\"]\n",
         )
         .unwrap();
-        let (ranges, warnings) = resolve_app_policy_from(&wl_mixed, pkgs, &[0]).unwrap();
+        let (ranges, summary, warnings) = resolve_app_policy_from(&wl_mixed, pkgs, &[0]).unwrap();
+        assert_eq!(
+            summary,
+            AppSelectionSummary::Whitelist {
+                matched_apps: 3,
+                uid_slots: 3,
+            }
+        );
         assert_eq!(
             ranges,
             vec![
@@ -1334,6 +1389,31 @@ com.example.beta 10200 0 /data/user/0/com.example.beta\n";
         assert_eq!(
             generated["outbounds"][1]["outbounds"],
             serde_json::json!(["JP"])
+        );
+        std::fs::remove_dir_all(layout.root()).unwrap();
+    }
+
+    #[test]
+    fn insecure_tls_outbound_emits_explicit_warning_on_check() {
+        let layout = tmp_layout("insecure-tls");
+        std::fs::write(
+            layout.template_json(),
+            r#"{"outbounds":[{"type":"selector","tag":"PROXY","outbounds":[]}]}"#,
+        )
+        .unwrap();
+        let flux = FluxConfig::parse(
+            b"[nodes]\nlist = ['trojan://pw@example.invalid:443?allowInsecure=1#Node1']\n",
+        )
+        .unwrap();
+        let mut report = CheckReport::default();
+        let _ = check_template_json(&layout, Some(&flux), &mut report).unwrap();
+        assert!(
+            report
+                .warnings
+                .iter()
+                .any(|w| w == &insecure_tls_warning(1)),
+            "{:?}",
+            report.warnings
         );
         std::fs::remove_dir_all(layout.root()).unwrap();
     }

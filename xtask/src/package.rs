@@ -134,12 +134,19 @@ pub fn release(tag: &str) -> Result<(), String> {
         .file_name()
         .and_then(|name| name.to_str())
         .ok_or_else(|| "Corresponding Source artifact name is not UTF-8".to_string())?;
+    let update_json = render_update_json(&version)?;
+    let update_bytes = update_json.as_bytes();
+    util::write_bytes(&root.join("dist/update.json"), update_bytes)?;
+    let update_digest = sha256::digest(update_bytes);
     util::write_bytes(
         &sums,
-        format!("{module_sum}{}  {source_name}\n", sha256::hex(&digest)).as_bytes(),
+        format!(
+            "{module_sum}{}  {source_name}\n{}  update.json\n",
+            sha256::hex(&digest),
+            sha256::hex(&update_digest),
+        )
+        .as_bytes(),
     )?;
-    let update_json = render_update_json(&version)?;
-    util::write_bytes(&root.join("dist/update.json"), update_json.as_bytes())?;
     println!("release: OK — {tag}, {zip_name}, {source_name}, update.json, and SHA256SUMS agree");
     Ok(())
 }

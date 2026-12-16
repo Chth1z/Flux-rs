@@ -9,7 +9,7 @@ use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 
 use flux_core::bpf::Insn;
-use flux_core::steer::MapSpec;
+use flux_core::steer::{MapKind, MapSpec};
 
 // `enum bpf_cmd`.
 const BPF_MAP_CREATE: u32 = 0;
@@ -130,10 +130,24 @@ fn object_name(name: &str) -> [u8; BPF_OBJ_NAME_LEN] {
 pub struct Map {
     fd: OwnedFd,
     spec: MapSpec,
+    expected_lookup_len: usize,
 }
 
 impl Map {
     pub fn create(spec: MapSpec) -> io::Result<Self> {
+        let expected_lookup_len = match spec.kind {
+            MapKind::PercpuArray => {
+                let stride = (spec.value_size as usize).div_ceil(8).checked_mul(8);
+                let cpus = possible_cpus()?;
+                stride.and_then(|s| s.checked_mul(cpus)).ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "per-CPU map value size overflow",
+                    )
+                })?
+            }
+            MapKind::Hash | MapKind::Sockmap => spec.value_size as usize,
+        };
         let mut attr = MapCreate {
             map_type: spec.kind as u32,
             key_size: spec.key_size,
@@ -143,7 +157,11 @@ impl Map {
             ..MapCreate::default()
         };
         let fd = owned(bpf(BPF_MAP_CREATE, &mut attr)?);
-        Ok(Self { fd, spec })
+        Ok(Self {
+            fd,
+            spec,
+            expected_lookup_len,
+        })
     }
 
     pub fn as_raw_fd(&self) -> RawFd {
@@ -179,7 +197,11 @@ impl Map {
             Ok(_) => Ok(()),
             // A SOCKMAP slot reports EINVAL once its socket has already
             // removed itself; a hash reports ENOENT.
-            Err(error) if matches!(error.raw_os_error(), Some(libc::ENOENT | libc::EINVAL)) => {
+            Err(error)
+                if error.raw_os_error() == Some(libc::ENOENT)
+                    || (matches!(self.spec.kind, MapKind::Sockmap)
+                        && error.raw_os_error() == Some(libc::EINVAL)) =>
+            {
                 Ok(())
             }
             Err(error) => Err(error),
@@ -189,6 +211,13 @@ impl Map {
     /// Reads one entry into `value`. `Ok(false)` means the key is absent.
     /// For a per-CPU map `value` holds one slot per possible CPU.
     pub fn lookup(&self, key: &[u8], value: &mut [u8]) -> io::Result<bool> {
+        assert!(
+            value.len() >= self.expected_lookup_len,
+            "{}: lookup buffer too small ({} < {})",
+            self.spec.name,
+            value.len(),
+            self.expected_lookup_len
+        );
         let mut attr = self.elem(key, value.as_mut_ptr() as usize as u64);
         match bpf(BPF_MAP_LOOKUP_ELEM, &mut attr) {
             Ok(_) => Ok(true),

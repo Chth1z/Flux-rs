@@ -102,17 +102,17 @@ pub fn parse_private_dns_mode(bytes: &[u8]) -> Option<PrivateDnsMode> {
 
 fn classify_setting_value(
     value: Option<&str>,
-    value_base64: bool,
+    value_base64: Option<&str>,
     default_value: Option<&str>,
-    default_value_base64: bool,
+    default_value_base64: Option<&str>,
 ) -> Option<PrivateDnsMode> {
     let effective = value
         .filter(|v| !v.eq_ignore_ascii_case("null") && !v.trim().is_empty())
-        .or(value_base64.then_some("<base64>"))
+        .or(value_base64)
         .or_else(|| {
             default_value.filter(|v| !v.eq_ignore_ascii_case("null") && !v.trim().is_empty())
         })
-        .or(default_value_base64.then_some("<base64>"))?;
+        .or(default_value_base64)?;
 
     let trimmed = effective.trim();
     if trimmed.eq_ignore_ascii_case("off") {
@@ -141,9 +141,9 @@ struct SettingCapture {
     active: bool,
     name: Option<String>,
     value: Option<String>,
-    value_base64: bool,
+    value_base64: Option<&'static str>,
     default_value: Option<String>,
-    default_value_base64: bool,
+    default_value_base64: Option<&'static str>,
 }
 
 impl SettingCapture {
@@ -151,9 +151,9 @@ impl SettingCapture {
         self.active = is_setting;
         self.name = None;
         self.value = None;
-        self.value_base64 = false;
+        self.value_base64 = None;
         self.default_value = None;
-        self.default_value_base64 = false;
+        self.default_value_base64 = None;
     }
 
     /// Mirrors AOSP `ConnectivitySettingsUtils.getPrivateDnsMode()`: prefer
@@ -192,11 +192,24 @@ impl SettingCapture {
         match attr_name {
             "name" => self.name = attr_value,
             "value" => self.value = attr_value,
-            "valueBase64" => self.value_base64 = attr_value.is_some(),
+            "valueBase64" => self.value_base64 = classify_base64_attr(attr_value.as_deref()),
             "defaultValue" => self.default_value = attr_value,
-            "defaultValueBase64" => self.default_value_base64 = attr_value.is_some(),
+            "defaultValueBase64" => {
+                self.default_value_base64 = classify_base64_attr(attr_value.as_deref());
+            }
             _ => {}
         }
+    }
+}
+
+fn classify_base64_attr(attr_value: Option<&str>) -> Option<&'static str> {
+    let trimmed = attr_value?.trim();
+    if trimmed.is_empty() {
+        None
+    } else if trimmed.eq_ignore_ascii_case("off") {
+        Some("off")
+    } else {
+        Some("<base64>")
     }
 }
 
@@ -238,6 +251,13 @@ impl<'a> AbxReader<'a> {
         }
         self.pos = end;
         Some(())
+    }
+
+    fn read_bytes(&mut self, len: usize) -> Option<&'a [u8]> {
+        let end = self.pos.checked_add(len)?;
+        let slice = self.data.get(self.pos..end)?;
+        self.pos = end;
+        Some(slice)
     }
 
     fn read_utf(&mut self) -> Option<String> {
@@ -356,8 +376,16 @@ fn parse_abx_private_dns_mode(bytes: &[u8]) -> Option<PrivateDnsMode> {
                     TYPE_STRING_INTERNED => Some(reader.read_interned_utf()?),
                     TYPE_BYTES_HEX | TYPE_BYTES_BASE64 => {
                         let len = usize::from(reader.read_u16_be()?);
-                        reader.skip(len)?;
-                        Some(String::new())
+                        let raw = reader.read_bytes(len)?;
+                        if raw.is_empty() {
+                            None
+                        } else if dtype == TYPE_BYTES_BASE64
+                            && raw.trim_ascii().eq_ignore_ascii_case(b"off")
+                        {
+                            Some("off".to_string())
+                        } else {
+                            Some("<base64>".to_string())
+                        }
                     }
                     TYPE_INT | TYPE_INT_HEX | TYPE_FLOAT => {
                         reader.skip(4)?;
@@ -544,7 +572,7 @@ fn unescape_xml(raw: &str) -> String {
     while let Some(amp) = rest.find('&') {
         out.push_str(&rest[..amp]);
         rest = &rest[amp + 1..];
-        if let Some(semi) = rest.find(';') {
+        if let Some(semi) = rest.bytes().take(10).position(|b| b == b';') {
             match &rest[..semi] {
                 "amp" => out.push('&'),
                 "lt" => out.push('<'),
@@ -564,7 +592,6 @@ fn unescape_xml(raw: &str) -> String {
             rest = &rest[semi + 1..];
         } else {
             out.push('&');
-            break;
         }
     }
     out.push_str(rest);
@@ -1317,5 +1344,63 @@ mod tests {
                 Some(PrivateDnsMode::Active(weird_entity.to_string()))
             );
         }
+    }
+
+    #[test]
+    fn abx_bytes_base64_empty_and_off_and_bounded_unescape() {
+        let build_setting = |dtype: u8, payload: &[u8], default_val: Option<&str>| {
+            let mut b = AbxBuilder::new();
+            b.start_tag("settings");
+            b.start_tag("setting");
+            b.attr_str("name", "private_dns_mode");
+            b.buf.push(TOKEN_ATTRIBUTE | dtype);
+            b.write_interned("valueBase64");
+            b.buf
+                .extend_from_slice(&(payload.len() as u16).to_be_bytes());
+            b.buf.extend_from_slice(payload);
+            if let Some(dv) = default_val {
+                b.attr_str("defaultValue", dv);
+            }
+            b.end_tag("setting");
+            b.end_tag("settings");
+            b.finish()
+        };
+
+        assert_eq!(
+            parse_private_dns_mode(&build_setting(TYPE_BYTES_BASE64, b"", None)),
+            Some(PrivateDnsMode::DefaultOpportunistic)
+        );
+        assert_eq!(
+            parse_private_dns_mode(&build_setting(TYPE_BYTES_BASE64, b"", Some("off"))),
+            Some(PrivateDnsMode::Off)
+        );
+        assert_eq!(
+            parse_private_dns_mode(&build_setting(TYPE_BYTES_HEX, b"", None)),
+            Some(PrivateDnsMode::DefaultOpportunistic)
+        );
+        assert_eq!(
+            parse_private_dns_mode(&build_setting(TYPE_BYTES_BASE64, b"off", Some("hostname"))),
+            Some(PrivateDnsMode::Off)
+        );
+        assert_eq!(
+            parse_private_dns_mode(&build_setting(
+                TYPE_BYTES_BASE64,
+                b"  OFF\n",
+                Some("hostname")
+            )),
+            Some(PrivateDnsMode::Off)
+        );
+        assert_eq!(
+            parse_private_dns_mode(&build_setting(TYPE_BYTES_BASE64, b"hostname", None)),
+            Some(PrivateDnsMode::Active("<base64>".to_string()))
+        );
+
+        assert_eq!(
+            unescape_xml("&not_an_entity_at_all &amp; &#111;&#102;&#102;"),
+            "&not_an_entity_at_all & off"
+        );
+        assert_eq!(unescape_xml("&#1114111;&#x10FFFF;"), "\u{10FFFF}\u{10FFFF}");
+        let amps = "&".repeat(4096);
+        assert_eq!(unescape_xml(&amps), amps);
     }
 }

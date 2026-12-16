@@ -55,14 +55,17 @@ where
     for entry in entries {
         let crc = crc32(&entry.data);
         let name = entry.name.as_bytes();
-        let uncompressed_size = entry.data.len() as u32;
+        let name_len = u16::try_from(name.len()).expect("ZIP entry name exceeds u16::MAX");
+        let uncompressed_size =
+            u32::try_from(entry.data.len()).expect("ZIP entry exceeds ZIP32 size limit");
         let compressed = compress(&entry.data).filter(|c| c.len() < entry.data.len());
         let (method, payload): (u16, &[u8]) = match compressed.as_deref() {
             Some(bytes) => (8, bytes),
             None => (0, &entry.data),
         };
-        let compressed_size = payload.len() as u32;
-        let offset = out.len() as u32;
+        let compressed_size =
+            u32::try_from(payload.len()).expect("ZIP compressed entry exceeds ZIP32 size limit");
+        let offset = u32::try_from(out.len()).expect("ZIP local header offset exceeds ZIP32 limit");
 
         // Local file header.
         out.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
@@ -74,7 +77,7 @@ where
         out.extend_from_slice(&crc.to_le_bytes());
         out.extend_from_slice(&compressed_size.to_le_bytes());
         out.extend_from_slice(&uncompressed_size.to_le_bytes());
-        out.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        out.extend_from_slice(&name_len.to_le_bytes());
         out.extend_from_slice(&0u16.to_le_bytes()); // extra len
         out.extend_from_slice(name);
         out.extend_from_slice(payload);
@@ -90,7 +93,7 @@ where
         central.extend_from_slice(&crc.to_le_bytes());
         central.extend_from_slice(&compressed_size.to_le_bytes());
         central.extend_from_slice(&uncompressed_size.to_le_bytes());
-        central.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        central.extend_from_slice(&name_len.to_le_bytes());
         central.extend_from_slice(&0u16.to_le_bytes()); // extra len
         central.extend_from_slice(&0u16.to_le_bytes()); // comment len
         central.extend_from_slice(&0u16.to_le_bytes()); // disk number
@@ -101,19 +104,23 @@ where
         central.extend_from_slice(name);
     }
 
-    let cd_offset = out.len() as u32;
-    let cd_size = central.len() as u32;
+    let cd_offset =
+        u32::try_from(out.len()).expect("ZIP central directory offset exceeds ZIP32 limit");
+    let cd_size =
+        u32::try_from(central.len()).expect("ZIP central directory size exceeds ZIP32 limit");
+    let entry_count = u16::try_from(entries.len()).expect("ZIP entry count exceeds u16::MAX");
+    let comment_len = u16::try_from(comment.len()).expect("ZIP comment exceeds u16::MAX");
     out.extend_from_slice(&central);
 
     // End of central directory.
     out.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
     out.extend_from_slice(&0u16.to_le_bytes()); // this disk
     out.extend_from_slice(&0u16.to_le_bytes()); // cd disk
-    out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
-    out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+    out.extend_from_slice(&entry_count.to_le_bytes());
+    out.extend_from_slice(&entry_count.to_le_bytes());
     out.extend_from_slice(&cd_size.to_le_bytes());
     out.extend_from_slice(&cd_offset.to_le_bytes());
-    out.extend_from_slice(&(comment.len() as u16).to_le_bytes());
+    out.extend_from_slice(&comment_len.to_le_bytes());
     out.extend_from_slice(comment);
 
     out
@@ -152,23 +159,33 @@ fn civil_from_days(z: i64) -> (i64, u32, u32) {
     (year, month, day)
 }
 
-/// CRC-32 (IEEE 802.3), the standard ZIP checksum.
-pub fn crc32(data: &[u8]) -> u32 {
+const CRC32_TABLE: [u32; 256] = make_crc32_table();
+
+const fn make_crc32_table() -> [u32; 256] {
     let mut table = [0u32; 256];
-    for (i, slot) in table.iter_mut().enumerate() {
+    let mut i = 0usize;
+    while i < 256 {
         let mut c = i as u32;
-        for _ in 0..8 {
+        let mut bit = 0;
+        while bit < 8 {
             c = if c & 1 != 0 {
                 0xEDB8_8320 ^ (c >> 1)
             } else {
                 c >> 1
             };
+            bit += 1;
         }
-        *slot = c;
+        table[i] = c;
+        i += 1;
     }
+    table
+}
+
+/// CRC-32 (IEEE 802.3), the standard ZIP checksum.
+pub fn crc32(data: &[u8]) -> u32 {
     let mut crc = 0xFFFF_FFFFu32;
     for &b in data {
-        crc = table[((crc ^ u32::from(b)) & 0xFF) as usize] ^ (crc >> 8);
+        crc = CRC32_TABLE[((crc ^ u32::from(b)) & 0xFF) as usize] ^ (crc >> 8);
     }
     !crc
 }

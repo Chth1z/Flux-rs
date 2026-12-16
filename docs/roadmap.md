@@ -1,6 +1,6 @@
 # Flux-rs 路线图
 
-> 当前工作区版本：`1.0.0-rc.7`（`versionCode` 10000007）。唯一数据面：**B1+ 加固路由准入**（策略路由 `uidrange` + `ipproto` → 表 `20260`/`20261` `throw`/`local`/`unreachable` 地板 → `flux0` TAP 锚 → `sk_lookup` → 官方未修改 `sing-box`）。
+> 当前工作区版本：`1.0.0-rc.7`（`versionCode` 10000007）。唯一数据面：**B1+ 加固路由准入**（策略路由 `FR_ACT_GOTO` `8990..=8996` → 加权双色 ORTC 表 `20260`/`20261` `throw`/`local`/`unreachable` 地板 → `flux0` TAP 锚 → `sk_lookup` → 官方未修改 `sing-box`）。
 >
 > 已完成基线：全部 rc.7 纯软件合同已闭环（含 C15 持闭地板、C16 私网配置化与 `:53` 进引擎、C17 能力/引导门控 + 多用户范围减法 + 单文件 `flux.toml` + 动态 ELF 页对齐、无 Binder Private DNS ABX/XML 与 `VpnService` 诊断、SM-S9180 5.15.211 真机回归与托管 CI 5/5 全绿）。
 
@@ -29,6 +29,7 @@
 | **Phase 2 / Wave C · 缓存、状态机性质测试与真实引擎 `netns` E2E** | **已完成** | `PackagesCache` 按 stat 缓存 `packages.list`、`ready_deadline_for` 对齐官方默认 `cache.db`、1,000 组确定性事件交错状态机性质测试（捕获并修复 `reactor.rs` 撤出未完成时过早清 `ever_armed` 的隐性缺陷）、全量文档同步，以及零外网真实官方 `sing-box` Linux `netns` 7 场景端到端套件（`singbox_netns`，接入 `verify.yml` CI） |
 | **SM-S9180 高强度真机压测与 Android 16 修复** | **已完成** | 在 `SM-S9180`（`5.15.211` / Android 16 / SELinux Enforcing）完成 30s 零唤醒、10k/20k CIDR（no-op 65/93 ms）、50 次 reload（22 ms 均值 / `ΔFD=0`）、512 路跨用户 `SOCK_DESTROY`（110 ms 全清）、C15 零泄漏风暴、ARM64 10 Gbps / +0.11 ms UDP A/B/C 压测、纯私网 v4 DNS、WPA3-SAE `[ssid]`、`execveat` 自愈、`bugreport` 0/7 泄漏与 Wi-Fi ↔ 双栈 5G 切换（765 ms / 1,731 ms）；现场捕获并修复 Android 14–16 `<namespaceHashes>` ABX 解析、高位继承 FD `SYS_close_range` 清理，实测确认 Android 16 休眠/禁用 UID 封禁边界，并在 `§2.2.1` 公开 TCP `TIME_WAIT` 0 字节 `ACK`/`RST` 边界 |
 | **RC 历史包袱清理与接口收口** | **已完成** | 删除 pre-1.0 自我迁移层（`migration.rs`、`toml_edit`、`advanced.toml`、`flux_rs` 接管、`--legacy-config`）与 `SYS_setresuid` UID 冒用拉取（`proxy = "auto"`），收敛英文零隐藏键 `flux.toml`（`[network]`、`[nodes] subscriptions/list/refresh_interval/user_agent`、`[log] level`）；统一 `id=flux-rs`、`/data/adb/modules/flux-rs`、`cache/` 与 `run/service.log`（启动 64 KiB 截断 + 纳入 `bugreport`）、`/data/adb/service.d/flux-rs.sh` 薄启动器；激活提交后立即 `unlink` `run/sing-box.<gen>.json`（回滚重建），新增 `fluxd ui-url` 与 `fluxd check --dump`；统一英文 `module.prop` 状态语法，`xtask` 启用确定性 DEFLATE/STORE 压缩并生成 `update.json`（`-rc.` 自动标 `--prerelease`） |
+| **Phase 1 · 架构精炼、零落盘密封配置与管理器交互加固** | **已完成** | ① 策略路由升级为 7 级 `FR_ACT_GOTO` 分发器（`8990..=8996`，每族 `R + 6` 条规则，较 `4R` 缩减 4×，严格先目标后跳转防 `FIB_RULE_UNRESOLVED`、兼容 Linux 6.12+ `FRA_DPORT_MASK = 0xffff` 并安全接管旧 `8999`/`9000`）与加权双色 ORTC 最小 FIB 覆盖（`::/127` 保留聚合、空 UID 或被排除族零路由、最长前缀优先写 / 最短前缀优先删）；② `flux_steer` 瘦身至单段版本无关 `107` 槽 / `16 B` 栈；③ 引擎生效配置改经 `memfd_create` + `F_ADD_SEALS`（`-c /proc/self/fd/3`）全程零落盘交付；④ `module.prop` 统一单行 `" — "` 分隔符、多用户去重 `AppSelectionSummary` 与 `[STOPPED]`/`[IDLE]`/`[PAUSED]`/`[STOPPING]` 精确语义；⑤ `webroot/index.html` 驻留原域渲染状态卡片并新增 `fluxd open-ui`（`am start`，杜绝 KSU 明文 HTTP 拒连与 `window.ksu` 暴露）；⑥ 控制协议升级 `Response.{network,nodes}`、标签枚举 `EngineStatus`、按代差值 `counter_hints`、5 跳 SSRF 重定向防护、独立 `withdraw_timer` + `3s` 防饿死上限，以及 `SHA256SUMS` 覆盖 `update.json` |
 
 ## 3. 正式 `1.0.0` 发布前剩余硬件与实网门（§20）
 

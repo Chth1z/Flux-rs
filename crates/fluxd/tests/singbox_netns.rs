@@ -54,7 +54,7 @@ mod linux {
     use std::thread;
     use std::time::{Duration, Instant};
 
-    use flux_core::control_wire::{Response, State, Traffic};
+    use flux_core::control_wire::{EngineStatus, Response, State, Traffic};
 
     const FLUXD: &str = env!("CARGO_BIN_EXE_fluxd");
     const SELECTED_UID: u32 = 10_050;
@@ -1445,6 +1445,26 @@ list = ["socks5://{SOCKS_V4}:{SOCKS_PORT}#HK-Initial"]
 
     // ------------------------------------------------------------- test helpers
 
+    fn engine_pid(engine: EngineStatus) -> Option<u32> {
+        match engine {
+            EngineStatus::Running { pid, .. } => Some(pid),
+            EngineStatus::Stopped => None,
+        }
+    }
+
+    fn assert_no_disk_effective_configs(root: &Path) {
+        let leftovers: Vec<String> = fs::read_dir(root.join("run"))
+            .expect("read run dir")
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.starts_with("sing-box."))
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "memfd engine delivery must write zero sing-box.* files to run/: {leftovers:?}"
+        );
+    }
+
     fn wait_active(env: &Env, min_generation: u64, timeout: Duration) -> Response {
         let deadline = Instant::now() + timeout;
         loop {
@@ -1453,8 +1473,13 @@ list = ["socks5://{SOCKS_V4}:{SOCKS_PORT}#HK-Initial"]
                 if let Ok(resp) = serde_json::from_str::<Response>(&stdout) {
                     if resp.state == State::Active
                         && resp.traffic == Traffic::Proxied
-                        && resp.engine.running
-                        && resp.engine.sockets_verified == 4
+                        && matches!(
+                            resp.engine,
+                            EngineStatus::Running {
+                                sockets_verified: 4,
+                                ..
+                            }
+                        )
                         && resp.generation >= min_generation
                     {
                         return resp;
@@ -1583,10 +1608,19 @@ list = ["socks5://{SOCKS_V4}:{SOCKS_PORT}#HK-Initial"]
         // ------------------------------------------------------------------
         let s1 = wait_active(&env, 1, Duration::from_secs(15));
         assert_eq!(s1.generation, 1);
-        let gen1_pid = s1.engine.pid.expect("gen-1 sing-box pid");
+        let EngineStatus::Running {
+            pid: gen1_pid,
+            sockets_verified: 4,
+        } = s1.engine
+        else {
+            panic!(
+                "expected running gen-1 sing-box with 4/4 sockets: {:?}",
+                s1.engine
+            );
+        };
         supervisor_guard.set_engine_pid(gen1_pid);
-        assert_eq!(s1.engine.sockets_verified, 4);
-        println!("PASS [1/6] cold start with real official sing-box (pid {gen1_pid}, 4/4 transparent listeners)");
+        assert_no_disk_effective_configs(&root);
+        println!("PASS [1/7] cold start with real official sing-box via memfd (pid {gen1_pid}, 4/4 transparent listeners, 0 disk configs)");
 
         // ------------------------------------------------------------------
         // Scenario 2: LOOKUP_TABLE (:53 over bypassed CIDR 10.0.0.53:53) ->
@@ -1626,7 +1660,7 @@ list = ["socks5://{SOCKS_V4}:{SOCKS_PORT}#HK-Initial"]
             !wan_after_s2.contains("DNS_TRAP:"),
             "selected UID :53 over bypassed 10.0.0.53 leaked past LOOKUP_TABLE:\n{wan_after_s2}"
         );
-        println!("PASS [2/6] LOOKUP_TABLE :53 over bypassed 10.0.0.53 -> hijack-dns FakeIP A={fake_v4} AAAA={fake_v6}");
+        println!("PASS [2/7] LOOKUP_TABLE :53 over bypassed 10.0.0.53 -> hijack-dns FakeIP A={fake_v4} AAAA={fake_v6}");
 
         // ------------------------------------------------------------------
         // Scenario 3: FakeIP TCP + UDP (IPv4 & IPv6) -> sk_lookup -> real
@@ -1718,7 +1752,7 @@ list = ["socks5://{SOCKS_V4}:{SOCKS_PORT}#HK-Initial"]
             "expected >=2 SOCKS5 DOMAIN TCP and >=2 UDP unmappings for proxy.test, got tcp={socks_tcp_domain} udp={socks_udp_domain}\nwan:\n{wan_after_s3}"
         );
         println!(
-            "PASS [3/6] FakeIP TCP+UDP (v4+v6) unmapped to ATYP=0x03 proxy.test & TProxy write-back preserved original dst"
+            "PASS [3/7] FakeIP TCP+UDP (v4+v6) unmapped to ATYP=0x03 proxy.test & TProxy write-back preserved original dst"
         );
 
         // ------------------------------------------------------------------
@@ -1763,7 +1797,7 @@ list = ["socks5://{SOCKS_V4}:{SOCKS_PORT}#HK-Initial"]
             counters_after_unselected, counters_before_unselected,
             "unselected UID {UNSELECTED_UID} must bypass BPF sk_lookup completely"
         );
-        println!("PASS [4/6] direct.test -> dns_direct -> DIRECT (peer={PHONE_V4}) & unselected UID {UNSELECTED_UID} bypassed sk_lookup");
+        println!("PASS [4/7] direct.test -> dns_direct -> DIRECT (peer={PHONE_V4}) & unselected UID {UNSELECTED_UID} bypassed sk_lookup");
 
         // ------------------------------------------------------------------
         // Scenario 5: fluxd reload + experimental.cache_file (store_fakeip:
@@ -1789,8 +1823,18 @@ list = ["socks5://{SOCKS_V4}:{SOCKS_PORT}#HK-Initial"]
         );
         let s2 = wait_active(&env, 2, Duration::from_secs(15));
         assert_eq!(s2.generation, 2);
-        let gen2_pid = s2.engine.pid.expect("gen-2 sing-box pid");
+        let EngineStatus::Running {
+            pid: gen2_pid,
+            sockets_verified: 4,
+        } = s2.engine
+        else {
+            panic!(
+                "expected running gen-2 sing-box with 4/4 sockets: {:?}",
+                s2.engine
+            );
+        };
         supervisor_guard.set_engine_pid(gen2_pid);
+        assert_no_disk_effective_configs(&root);
         assert_ne!(
             gen2_pid, gen1_pid,
             "reload must rotate to a new sing-box PID"
@@ -1829,11 +1873,118 @@ list = ["socks5://{SOCKS_V4}:{SOCKS_PORT}#HK-Initial"]
             "unexpected Gen 2 cached FakeIP v6 reply: {udp6_g2_body}"
         );
         println!(
-            "PASS [5/6] fluxd reload handed off bbolt cache.db (pid {gen1_pid} -> {gen2_pid}) & Gen 2 unmapped Gen 1 FakeIPs without DNS"
+            "PASS [5/7] fluxd reload handed off bbolt cache.db (pid {gen1_pid} -> {gen2_pid}) & Gen 2 unmapped Gen 1 FakeIPs without DNS"
         );
 
         // ------------------------------------------------------------------
-        // Scenario 6: fluxd stop -> clean kernel (flux0 + proto 202 gone) +
+        // Scenario 6: Hot-reload rollback under real official sing-box with
+        // zero disk configs:
+        //   (a) schema-invalid candidate rejected by `sing-box check -c` via
+        //       memfd preserves Gen 2 PID uninterrupted;
+        //   (b) candidate that passes `sing-box check -c` but fails runtime
+        //       startup (`EADDRINUSE` on clash_api controller) triggers
+        //       `StartRole::Recovery` rollback via a freshly materialized
+        //       sealed memfd, keeping Active Proxied capture and 0 disk files.
+        // ------------------------------------------------------------------
+        let saved_gen2_tpl =
+            fs::read_to_string(root.join("config/template.json")).expect("read gen-2 template");
+
+        // (a) Schema-invalid candidate fails `sing-box check -c /proc/self/fd/3`.
+        fs::write(
+            root.join("config/template.json"),
+            r#"{"outbounds":[{"type":"not-a-valid-singbox-outbound","tag":"DIRECT"},{"type":"selector","tag":"PROXY","outbounds":[]}]}"#,
+        )
+        .expect("write schema-failing template");
+        let (bad_check_code, _, _) = env.run(&["reload"]);
+        assert_ne!(
+            bad_check_code, 0,
+            "schema-invalid template must fail `fluxd reload`"
+        );
+        let after_bad_check = env.status();
+        assert_eq!(after_bad_check.state, State::Active);
+        assert_eq!(after_bad_check.traffic, Traffic::Proxied);
+        assert_eq!(
+            engine_pid(after_bad_check.engine),
+            Some(gen2_pid),
+            "check-rejected reload must leave Gen 2 sing-box PID untouched"
+        );
+        assert_eq!(
+            after_bad_check.last_error.as_deref(),
+            Some("engine_check_failed")
+        );
+        assert_no_disk_effective_configs(&root);
+
+        // (b) Hold a local TCP port in ns_phone so `sing-box check -c` passes
+        //     while `sing-box run` fails bind() and rolls back to Gen 2.
+        let occupied = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind occupied port");
+        let occupied_port = occupied.local_addr().expect("occupied addr").port();
+        let mut conflict_tpl: serde_json::Value =
+            serde_json::from_str(&saved_gen2_tpl).expect("parse saved gen-2 template");
+        conflict_tpl["experimental"]["clash_api"] = serde_json::json!({
+            "external_controller": format!("127.0.0.1:{occupied_port}")
+        });
+        fs::write(root.join("config/template.json"), conflict_tpl.to_string())
+            .expect("write runtime-conflicting template");
+        let (rollback_code, rollback_out, rollback_err) = env.run(&["reload"]);
+        assert_ne!(
+            rollback_code, 0,
+            "runtime-failing candidate must fail `fluxd reload`: stdout={rollback_out} stderr={rollback_err}"
+        );
+        drop(occupied);
+
+        let rolled_back = wait_active(&env, 2, Duration::from_secs(15));
+        assert_eq!(
+            rolled_back.generation, 2,
+            "rollback must restore committed generation 2"
+        );
+        let recovered_pid = engine_pid(rolled_back.engine).expect("recovered sing-box pid");
+        supervisor_guard.set_engine_pid(recovered_pid);
+        assert_ne!(
+            recovered_pid, gen2_pid,
+            "runtime rollback after stop-before-start must spawn a recovered sing-box PID"
+        );
+        assert!(
+            rolled_back
+                .last_error
+                .as_deref()
+                .is_some_and(|e| e.starts_with("engine_exited:")),
+            "rollback status must surface candidate exit error: {:?}",
+            rolled_back.last_error
+        );
+        assert_no_disk_effective_configs(&root);
+
+        let tcp4_rb = probe_tcp_echo_as_uid(SELECTED_UID, fake_v4_dst, "after-memfd-rollback")
+            .unwrap_or_else(|e| {
+                panic!(
+                    "FakeIP TCP v4 after memfd hot-reload rollback failed: {e}\nlog:\n{}\nwan:\n{}",
+                    env.read_daemon_log(),
+                    env.read_wan_events()
+                )
+            });
+        assert!(
+            tcp4_rb.contains(&format!("peer={SOCKS_V4}"))
+                && tcp4_rb.contains("body=after-memfd-rollback"),
+            "unexpected FakeIP TCP v4 reply after rollback: {tcp4_rb}"
+        );
+
+        // Restore clean Gen 2 template before shutdown check.
+        fs::write(root.join("config/template.json"), saved_gen2_tpl)
+            .expect("restore clean gen-2 template");
+        let (restore_code, restore_out, restore_err) = env.run(&["reload"]);
+        assert_eq!(
+            restore_code, 0,
+            "restoring clean gen-2 template must succeed: stdout={restore_out} stderr={restore_err}"
+        );
+        let active_final = wait_active(&env, 2, Duration::from_secs(10));
+        let final_pid = engine_pid(active_final.engine).expect("final active sing-box pid");
+        supervisor_guard.set_engine_pid(final_pid);
+        assert_no_disk_effective_configs(&root);
+        println!(
+            "PASS [6/7] hot-reload check rejection + runtime bind-conflict rollback recovered via sealed memfd (pid {gen2_pid} -> {recovered_pid}, 0 disk configs)"
+        );
+
+        // ------------------------------------------------------------------
+        // Scenario 7: fluxd stop -> clean kernel (flux0 + proto 202 gone) +
         // zero zombie sing-box.
         // ------------------------------------------------------------------
         let (code, stdout, stderr) = env.run(&["stop"]);
@@ -1845,10 +1996,11 @@ list = ["socks5://{SOCKS_V4}:{SOCKS_PORT}#HK-Initial"]
         );
         let mut supervisor = supervisor_guard.take().expect("supervisor running");
         wait_child_exit(&mut supervisor, Duration::from_secs(10));
-        wait_pid_gone(gen2_pid, Duration::from_secs(5));
+        wait_pid_gone(final_pid, Duration::from_secs(5));
+        assert_no_disk_effective_configs(&root);
         assert_kernel_clean();
         println!(
-            "PASS [6/6] fluxd stop left kernel clean and zero zombie sing-box (total {:.2}s)",
+            "PASS [7/7] fluxd stop left kernel clean and zero zombie sing-box (total {:.2}s)",
             started.elapsed().as_secs_f64()
         );
 

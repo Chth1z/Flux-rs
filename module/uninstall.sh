@@ -16,7 +16,7 @@ SERVICE_D=${FLUX_SERVICE_D:-/data/adb/service.d}
 rm -f "$SERVICE_D/flux-rs.sh"
 
 if [ -x "$FLUXD" ]; then
-	"$FLUXD" stop >/dev/null 2>&1
+	"$FLUXD" stop >/dev/null 2>&1 || true
 fi
 
 rm -rf "$RUNTIME_ROOT"

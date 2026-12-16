@@ -358,7 +358,7 @@ pub fn assemble_nodes_with_warnings<'a>(
 ) -> Result<AssembledNodes, SubscriptionError> {
     let mut nodes = Vec::new();
     let mut warnings = Vec::new();
-    let mut tags = BTreeMap::<String, String>::new();
+    let mut tags = BTreeMap::<String, (&str, usize)>::new();
     for input in &config.sources {
         let (batch, position) = match input {
             NodeSource::Manual { node, position } => (vec![node.clone()], position),
@@ -380,12 +380,13 @@ pub fn assemble_nodes_with_warnings<'a>(
             }
         };
         for (index, node) in batch.into_iter().enumerate() {
-            let location = format!("{position}, node {}", index + 1);
             let tag = node.outbound["tag"].as_str().expect("parsed node has tag");
-            if let Some(first) = tags.insert(tag.to_owned(), location.clone()) {
+            if let Some((first_pos, first_idx)) =
+                tags.insert(tag.to_owned(), (position.as_str(), index + 1))
+            {
                 return Err(SubscriptionError::DuplicateTag {
-                    first,
-                    second: location,
+                    first: format!("{first_pos}, node {first_idx}"),
+                    second: format!("{position}, node {}", index + 1),
                 });
             }
             nodes.push(node);

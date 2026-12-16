@@ -120,8 +120,8 @@ impl<'a> ParsedUri<'a> {
         self.fragment
     }
 
-    pub(crate) fn query_pairs(&self) -> FormUrlEncodedIter<'a> {
-        FormUrlEncodedIter {
+    fn raw_query_pairs(&self) -> RawQueryIter<'a> {
+        RawQueryIter {
             remaining: self.query.unwrap_or(""),
         }
     }
@@ -258,16 +258,16 @@ fn percent_decode_strict_utf8(raw: &str) -> Result<Cow<'_, str>, &'static str> {
 /// Percent-decodes a URI component (preserving literal `+`), replacing invalid
 /// UTF-8 sequences with `U+FFFD`.
 pub(crate) fn decode_url_component(raw: &str) -> String {
-    percent_decode_bytes(raw, false)
+    percent_decode_bytes(raw, false).into_owned()
 }
 
-fn percent_decode_bytes(raw: &str, plus_as_space: bool) -> String {
+fn percent_decode_bytes(raw: &str, plus_as_space: bool) -> Cow<'_, str> {
     let bytes = raw.as_bytes();
     if !bytes
         .iter()
         .any(|&b| b == b'%' || (plus_as_space && b == b'+'))
     {
-        return raw.to_string();
+        return Cow::Borrowed(raw);
     }
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
@@ -287,16 +287,15 @@ fn percent_decode_bytes(raw: &str, plus_as_space: bool) -> String {
         out.push(bytes[i]);
         i += 1;
     }
-    String::from_utf8_lossy(&out).into_owned()
+    Cow::Owned(String::from_utf8_lossy(&out).into_owned())
 }
 
-/// Streaming `application/x-www-form-urlencoded` key-value iterator.
-pub(crate) struct FormUrlEncodedIter<'a> {
+struct RawQueryIter<'a> {
     remaining: &'a str,
 }
 
-impl<'a> Iterator for FormUrlEncodedIter<'a> {
-    type Item = (String, String);
+impl<'a> Iterator for RawQueryIter<'a> {
+    type Item = (&'a str, &'a str);
 
     fn next(&mut self) -> Option<Self::Item> {
         while !self.remaining.is_empty() {
@@ -308,18 +307,31 @@ impl<'a> Iterator for FormUrlEncodedIter<'a> {
             if segment.is_empty() {
                 continue;
             }
-            let (raw_k, raw_v) = segment.split_once('=').unwrap_or((segment, ""));
-            return Some((
-                percent_decode_bytes(raw_k, true),
-                percent_decode_bytes(raw_v, true),
-            ));
+            return Some(segment.split_once('=').unwrap_or((segment, "")));
         }
         None
     }
 }
 
+/// Streaming `application/x-www-form-urlencoded` key-value iterator.
+pub(crate) struct FormUrlEncodedIter<'a> {
+    raw: RawQueryIter<'a>,
+}
+
+impl<'a> Iterator for FormUrlEncodedIter<'a> {
+    type Item = (Cow<'a, str>, Cow<'a, str>);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        self.raw
+            .next()
+            .map(|(k, v)| (percent_decode_bytes(k, true), percent_decode_bytes(v, true)))
+    }
+}
+
 pub(crate) fn parse_form_urlencoded(query: &str) -> FormUrlEncodedIter<'_> {
-    FormUrlEncodedIter { remaining: query }
+    FormUrlEncodedIter {
+        raw: RawQueryIter { remaining: query },
+    }
 }
 
 fn encode_form_component(input: &str, out: &mut String) {
@@ -337,7 +349,7 @@ fn encode_form_component(input: &str, out: &mut String) {
     }
 }
 
-fn serialize_form_pairs(pairs: &[(String, String)]) -> String {
+fn serialize_form_pairs(pairs: &[(Cow<'_, str>, Cow<'_, str>)]) -> String {
     let mut out = String::new();
     for (idx, (k, v)) in pairs.iter().enumerate() {
         if idx > 0 {
@@ -635,9 +647,7 @@ fn parse_shadowsocks(line: &str) -> Result<Value, String> {
     outbound.insert("method".to_string(), Value::String(method.to_string()));
     outbound.insert("password".to_string(), Value::String(password.to_string()));
     if let Some(plugin_spec) = query_value(&endpoint_url, &["plugin"]) {
-        let (plugin, options) = plugin_spec
-            .split_once(';')
-            .unwrap_or((plugin_spec.as_str(), ""));
+        let (plugin, options) = plugin_spec.split_once(';').unwrap_or((&plugin_spec, ""));
         if !plugin.is_empty() {
             outbound.insert("plugin".to_string(), Value::String(plugin.to_string()));
         }
@@ -656,6 +666,7 @@ fn parse_hysteria_fields(
     url: &ParsedUri<'_>,
 ) -> Result<(), String> {
     let auth = query_value(url, &["auth", "auth_str"])
+        .map(Cow::into_owned)
         .or_else(|| userinfo(url))
         .filter(|value| !value.is_empty())
         .ok_or_else(|| "hysteria URI has no authentication value".to_string())?;
@@ -680,7 +691,7 @@ fn parse_hysteria2_fields(
         return Err("unsupported hysteria2 query parameter 'pinSHA256'".to_string());
     }
     let password = userinfo(url)
-        .or_else(|| query_value(url, &["password", "auth"]))
+        .or_else(|| query_value(url, &["password", "auth"]).map(Cow::into_owned))
         .filter(|value| !value.is_empty())
         .ok_or_else(|| "hysteria2 URI has no password".to_string())?;
     outbound.insert("password".to_string(), Value::String(password));
@@ -701,11 +712,11 @@ fn parse_hysteria2_fields(
     )?;
     if let Some(obfs_type) = query_value(url, &["obfs"]).filter(|value| !value.is_empty()) {
         let mut obfs = Map::new();
-        obfs.insert("type".to_string(), Value::String(obfs_type));
+        obfs.insert("type".to_string(), Value::String(obfs_type.into_owned()));
         if let Some(password) =
             query_value(url, &["obfs-password", "obfs_password", "obfsPassword"])
         {
-            obfs.insert("password".to_string(), Value::String(password));
+            obfs.insert("password".to_string(), Value::String(password.into_owned()));
         }
         outbound.insert("obfs".to_string(), Value::Object(obfs));
     }
@@ -757,7 +768,11 @@ fn parse_tuic_fields(outbound: &mut Map<String, Value>, url: &ParsedUri<'_>) -> 
         .password()
         .map(decode_url_component)
         .filter(|value| !value.is_empty())
-        .or_else(|| query_value(url, &["password"]).filter(|value| !value.is_empty()))
+        .or_else(|| {
+            query_value(url, &["password"])
+                .filter(|value| !value.is_empty())
+                .map(Cow::into_owned)
+        })
         .ok_or_else(|| "tuic URI has no password".to_string())?;
     outbound.insert("password".to_string(), Value::String(password));
     insert_query_string(
@@ -850,10 +865,14 @@ fn required_userinfo(url: &ParsedUri<'_>, what: &str) -> Result<String, String> 
     userinfo(url).ok_or_else(|| format!("URI has no {what}"))
 }
 
-fn query_value(url: &ParsedUri<'_>, names: &[&str]) -> Option<String> {
-    url.query_pairs()
-        .find(|(key, _)| names.iter().any(|name| key.eq_ignore_ascii_case(name)))
-        .map(|(_, value)| value)
+fn query_value<'a>(url: &ParsedUri<'a>, names: &[&str]) -> Option<Cow<'a, str>> {
+    url.raw_query_pairs().find_map(|(raw_k, raw_v)| {
+        let key = percent_decode_bytes(raw_k, true);
+        names
+            .iter()
+            .any(|name| key.eq_ignore_ascii_case(name))
+            .then(|| percent_decode_bytes(raw_v, true))
+    })
 }
 
 fn insert_query_string(
@@ -863,7 +882,7 @@ fn insert_query_string(
     names: &[&str],
 ) {
     if let Some(value) = query_value(url, names).filter(|value| !value.is_empty()) {
-        object.insert(field.to_string(), Value::String(value));
+        object.insert(field.to_string(), Value::String(value.into_owned()));
     }
 }
 
@@ -895,10 +914,10 @@ fn insert_query_bool(
 }
 
 fn query_bool(value: &str) -> bool {
-    matches!(
-        value.to_ascii_lowercase().as_str(),
-        "1" | "true" | "yes" | "on"
-    )
+    value == "1"
+        || value.eq_ignore_ascii_case("true")
+        || value.eq_ignore_ascii_case("yes")
+        || value.eq_ignore_ascii_case("on")
 }
 
 fn apply_transport(outbound: &mut Map<String, Value>, url: &ParsedUri<'_>) -> Result<(), String> {
@@ -912,11 +931,17 @@ fn apply_transport(outbound: &mut Map<String, Value>, url: &ParsedUri<'_>) -> Re
     match kind.as_str() {
         "ws" => {
             transport.insert("type".to_string(), Value::String("ws".to_string()));
-            apply_ws_path_and_early_data(&mut transport, query_value(url, &["path"]));
+            apply_ws_path_and_early_data(
+                &mut transport,
+                query_value(url, &["path"]).map(Cow::into_owned),
+            );
             if let Some(host) = query_value(url, &["host"]).filter(|host| !host.is_empty()) {
                 transport.insert(
                     "headers".to_string(),
-                    Value::Object(Map::from_iter([("Host".to_string(), Value::String(host))])),
+                    Value::Object(Map::from_iter([(
+                        "Host".to_string(),
+                        Value::String(host.into_owned()),
+                    )])),
                 );
             }
             insert_query_u64_lossless(
@@ -936,6 +961,7 @@ fn apply_transport(outbound: &mut Map<String, Value>, url: &ParsedUri<'_>) -> Re
             transport.insert("type".to_string(), Value::String("grpc".to_string()));
             let service_name = query_value(url, &["serviceName", "service_name"])
                 .filter(|value| !value.is_empty())
+                .map(Cow::into_owned)
                 .or_else(|| {
                     query_value(url, &["path"])
                         .map(|path| path.strip_prefix('/').unwrap_or(&path).to_string())
@@ -949,7 +975,10 @@ fn apply_transport(outbound: &mut Map<String, Value>, url: &ParsedUri<'_>) -> Re
             transport.insert("type".to_string(), Value::String("http".to_string()));
             insert_query_string(&mut transport, "path", url, &["path"]);
             if let Some(host) = query_value(url, &["host"]).filter(|host| !host.is_empty()) {
-                transport.insert("host".to_string(), Value::Array(vec![Value::String(host)]));
+                transport.insert(
+                    "host".to_string(),
+                    Value::Array(vec![Value::String(host.into_owned())]),
+                );
             }
         }
         "httpupgrade" => {
@@ -1042,7 +1071,10 @@ fn apply_tls(
     if let Some(server_name) =
         query_value(url, &["sni", "peer", "server_name"]).filter(|value| !value.is_empty())
     {
-        tls.insert("server_name".to_string(), Value::String(server_name));
+        tls.insert(
+            "server_name".to_string(),
+            Value::String(server_name.into_owned()),
+        );
     }
     if let Some(insecure) = query_value(url, &["allowInsecure", "allow_insecure", "insecure"]) {
         tls.insert("insecure".to_string(), Value::Bool(query_bool(&insecure)));
@@ -1061,7 +1093,7 @@ fn apply_tls(
     if let Some(fingerprint) =
         query_value(url, &["fp", "fingerprint"]).filter(|value| !value.is_empty())
     {
-        tls.insert("utls".to_string(), utls(fingerprint));
+        tls.insert("utls".to_string(), utls(fingerprint.into_owned()));
     }
     if is_reality {
         let mut reality = Map::new();

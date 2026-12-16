@@ -34,6 +34,9 @@ pub const USER_DE_DIR: &str = "/data/user_de";
 /// Credential-encrypted per-user storage roots scanned alongside [`USER_DE_DIR`].
 pub const USER_CE_DIR: &str = "/data/user";
 
+/// Android user-metadata directory holding `<id>.xml` for live users.
+pub const SYSTEM_USERS_DIR: &str = "/data/system/users";
+
 /// Directories scanned and watched for active Android user IDs.
 pub fn user_dirs() -> Vec<PathBuf> {
     if cfg!(debug_assertions) {
@@ -49,8 +52,9 @@ pub fn user_dirs() -> Vec<PathBuf> {
 ///
 /// Discovers multi-user profiles (Work Profile `10`, Private Space `11+`,
 /// Dual Apps `95`/`999`) by listing numeric entries under `/data/user_de` and
-/// `/data/user` with zero Binder dependency. Debug builds accept a
-/// comma-separated `FLUX_TEST_USERS` override for host E2E tests.
+/// `/data/user` with zero Binder dependency, cross-checking `<id>.xml` under
+/// `/data/system/users` when present. Debug builds accept a comma-separated
+/// `FLUX_TEST_USERS` override for host E2E tests.
 pub fn active_users() -> Vec<u32> {
     if cfg!(debug_assertions) {
         if let Ok(raw) = std::env::var("FLUX_TEST_USERS") {
@@ -59,7 +63,11 @@ pub fn active_users() -> Vec<u32> {
     }
     let dirs = user_dirs();
     let refs: Vec<&Path> = dirs.iter().map(PathBuf::as_path).collect();
-    active_users_in(&refs)
+    let using_test_dir =
+        cfg!(debug_assertions) && std::env::var_os("FLUX_TEST_USERS_DIR").is_some();
+    let sys_path = Path::new(SYSTEM_USERS_DIR);
+    let system_users = (!using_test_dir && sys_path.is_dir()).then_some(sys_path);
+    active_users_in_with_system(&refs, system_users)
 }
 
 fn parse_user_csv(raw: &str) -> Vec<u32> {
@@ -73,33 +81,48 @@ fn parse_user_csv(raw: &str) -> Vec<u32> {
 }
 
 pub(crate) fn parse_user_id(name: &str) -> Option<u32> {
-    if name.is_empty() || !name.bytes().all(|b| b.is_ascii_digit()) {
+    if name.is_empty()
+        || (name.len() > 1 && name.starts_with('0'))
+        || !name.bytes().all(|b| b.is_ascii_digit())
+    {
         return None;
     }
     name.parse::<u32>().ok().filter(|&id| id <= USER_ID_MAX)
 }
 
+#[cfg(any(target_os = "linux", target_os = "android", test))]
+pub(crate) fn is_user_xml_name(name: &str) -> bool {
+    name.strip_suffix(".xml").and_then(parse_user_id).is_some()
+}
+
+#[cfg(test)]
 pub(crate) fn active_users_in(dirs: &[&Path]) -> Vec<u32> {
+    active_users_in_with_system(dirs, None)
+}
+
+pub(crate) fn active_users_in_with_system(dirs: &[&Path], system_users: Option<&Path>) -> Vec<u32> {
     let mut users = BTreeSet::from([0u32]);
     for dir in dirs {
         let Ok(entries) = std::fs::read_dir(dir) else {
             continue;
         };
         for entry in entries.flatten() {
-            let Ok(kind) = entry.file_type() else {
-                continue;
-            };
-            // `/data/user/0` is a symlink to `/data/data` on Android; accept
-            // both real directories and symlinks.
-            if !kind.is_dir() && !kind.is_symlink() {
+            // `Path::is_dir` follows valid symlinks (e.g. `/data/user/0 -> /data/data`)
+            // while rejecting regular files and dangling symlinks.
+            if !entry.path().is_dir() {
                 continue;
             }
-            let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+            let file_name = entry.file_name();
+            let Some(name) = file_name.to_str() else {
                 continue;
             };
-            if let Some(id) = parse_user_id(&name) {
-                users.insert(id);
+            let Some(id) = parse_user_id(name) else {
+                continue;
+            };
+            if id != 0 && system_users.is_some_and(|sys| !sys.join(format!("{id}.xml")).is_file()) {
+                continue;
             }
+            users.insert(id);
         }
     }
     users.into_iter().collect()
@@ -128,8 +151,19 @@ pub fn read() -> io::Result<String> {
     read_from(&path())
 }
 
+fn open_readonly_nofollow(path: &Path) -> io::Result<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+    }
+    options.open(path)
+}
+
 pub(crate) fn read_from(path: &Path) -> io::Result<String> {
-    let file = std::fs::File::open(path)?;
+    let file = open_readonly_nofollow(path)?;
     read_file_capped(file)
 }
 
@@ -147,16 +181,119 @@ fn read_file_capped(file: std::fs::File) -> io::Result<String> {
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "packages.list is not UTF-8"))
 }
 
+#[cfg(any(target_os = "linux", target_os = "android"))]
+type FileStamp = (PathBuf, u64, u64, i64, i64, u64);
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn file_stamp(path: &Path, meta: &std::fs::Metadata) -> FileStamp {
+    use std::os::unix::fs::MetadataExt;
+    (
+        path.to_path_buf(),
+        meta.dev(),
+        meta.ino(),
+        meta.mtime(),
+        meta.mtime_nsec(),
+        meta.len(),
+    )
+}
+
+/// Shared stat-validated cache for capped, parsed system files.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+#[derive(Debug)]
+struct StatCache<T> {
+    stamp: Option<FileStamp>,
+    value: Option<T>,
+    #[cfg(test)]
+    reads: usize,
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+impl<T> Default for StatCache<T> {
+    fn default() -> Self {
+        Self {
+            stamp: None,
+            value: None,
+            #[cfg(test)]
+            reads: 0,
+        }
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+impl<T> StatCache<T> {
+    fn load(
+        &mut self,
+        path: &Path,
+        max_bytes: usize,
+        too_large_msg: &str,
+        parse: impl FnOnce(Vec<u8>) -> io::Result<T>,
+    ) -> io::Result<&T> {
+        let meta = match std::fs::symlink_metadata(path) {
+            Ok(meta) => meta,
+            Err(err) => {
+                self.clear();
+                return Err(err);
+            }
+        };
+        let stamp = file_stamp(path, &meta);
+        if self.stamp.as_ref() != Some(&stamp) || self.value.is_none() {
+            let mut file = match open_readonly_nofollow(path) {
+                Ok(file) => file,
+                Err(err) => {
+                    self.clear();
+                    return Err(err);
+                }
+            };
+            let mut bytes = Vec::new();
+            if let Err(err) = file
+                .by_ref()
+                .take((max_bytes + 1) as u64)
+                .read_to_end(&mut bytes)
+            {
+                self.clear();
+                return Err(err);
+            }
+            if bytes.len() > max_bytes {
+                self.clear();
+                return Err(io::Error::new(io::ErrorKind::InvalidData, too_large_msg));
+            }
+            let read_len = bytes.len() as u64;
+            let fmeta = file.metadata().ok();
+            let parsed = match parse(bytes) {
+                Ok(parsed) => parsed,
+                Err(err) => {
+                    self.clear();
+                    return Err(err);
+                }
+            };
+            // Pin the exact `fstat` stamp only when it matches the byte length
+            // we actually parsed; if the file mutated mid-read, leave `stamp`
+            // unset so the next call re-reads cleanly.
+            self.stamp = fmeta
+                .filter(|m| m.len() == read_len)
+                .map(|m| file_stamp(path, &m));
+            self.value = Some(parsed);
+            #[cfg(test)]
+            {
+                self.reads += 1;
+            }
+        }
+        Ok(self.value.as_ref().expect("populated above"))
+    }
+
+    fn clear(&mut self) {
+        self.stamp = None;
+        self.value = None;
+    }
+}
+
 /// Stat-cached reader for `/data/system/packages.list` so non-package policy
 /// reloads on the reactor thread pay a single `stat(2)` instead of reading and
 /// parsing up to 8 MiB on every `flux.toml` edit or reload.
 #[cfg(any(target_os = "linux", target_os = "android"))]
 #[derive(Debug, Default)]
 pub struct PackagesCache {
-    stamp: Option<(PathBuf, u64, u64, i64, i64, u64)>,
-    index: Option<flux_core::selector::PackageIndex>,
-    #[cfg(test)]
-    reads: usize,
+    inner: StatCache<flux_core::selector::PackageIndex>,
 }
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -170,83 +307,22 @@ impl PackagesCache {
         &mut self,
         path: &Path,
     ) -> io::Result<&flux_core::selector::PackageIndex> {
-        use std::os::unix::fs::MetadataExt;
-        let meta = match std::fs::metadata(path) {
-            Ok(meta) => meta,
-            Err(err) => {
-                self.clear();
-                return Err(err);
-            }
-        };
-        let stamp = (
-            path.to_path_buf(),
-            meta.dev(),
-            meta.ino(),
-            meta.mtime(),
-            meta.mtime_nsec(),
-            meta.len(),
-        );
-        if self.stamp.as_ref() != Some(&stamp) || self.index.is_none() {
-            let mut file = match std::fs::File::open(path) {
-                Ok(file) => file,
-                Err(err) => {
-                    self.clear();
-                    return Err(err);
-                }
-            };
-            let mut bytes = Vec::new();
-            if let Err(err) = file
-                .by_ref()
-                .take((MAX_PACKAGES_BYTES + 1) as u64)
-                .read_to_end(&mut bytes)
-            {
-                self.clear();
-                return Err(err);
-            }
-            if bytes.len() > MAX_PACKAGES_BYTES {
-                self.clear();
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "packages.list exceeds the 8 MiB limit",
-                ));
-            }
-            let fmeta = file.metadata().ok();
-            let text = match String::from_utf8(bytes) {
-                Ok(text) => text,
-                Err(_) => {
-                    self.clear();
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "packages.list is not UTF-8",
-                    ));
-                }
-            };
-            let parsed = flux_core::selector::PackageIndex::parse(&text);
-            // Pin the exact `fstat` stamp only when it matches the byte length
-            // we actually parsed; if the file mutated mid-read, leave `stamp`
-            // unset so the next call re-reads cleanly.
-            self.stamp = fmeta.filter(|m| m.len() == text.len() as u64).map(|m| {
-                (
-                    path.to_path_buf(),
-                    m.dev(),
-                    m.ino(),
-                    m.mtime(),
-                    m.mtime_nsec(),
-                    m.len(),
-                )
-            });
-            self.index = Some(parsed);
-            #[cfg(test)]
-            {
-                self.reads += 1;
-            }
-        }
-        Ok(self.index.as_ref().expect("populated above"))
+        self.inner.load(
+            path,
+            MAX_PACKAGES_BYTES,
+            "packages.list exceeds the 8 MiB limit",
+            |bytes| {
+                let text = String::from_utf8(bytes).map_err(|_| {
+                    io::Error::new(io::ErrorKind::InvalidData, "packages.list is not UTF-8")
+                })?;
+                Ok(flux_core::selector::PackageIndex::parse(&text))
+            },
+        )
     }
 
+    #[allow(dead_code)]
     pub fn clear(&mut self) {
-        self.stamp = None;
-        self.index = None;
+        self.inner.clear();
     }
 }
 
@@ -277,8 +353,7 @@ pub fn private_dns_warning() -> Option<String> {
 #[cfg(any(target_os = "linux", target_os = "android"))]
 #[derive(Debug, Default)]
 pub struct PrivateDnsCache {
-    stamp: Option<(PathBuf, u64, u64, i64, i64, u64)>,
-    warning: Option<String>,
+    inner: StatCache<Option<String>>,
 }
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -289,30 +364,24 @@ impl PrivateDnsCache {
     }
 
     pub(crate) fn warning_from(&mut self, path: &Path) -> Option<String> {
-        use std::os::unix::fs::MetadataExt;
-        let Ok(meta) = std::fs::metadata(path) else {
-            self.stamp = None;
-            self.warning = None;
-            return None;
-        };
-        let stamp = (
-            path.to_path_buf(),
-            meta.dev(),
-            meta.ino(),
-            meta.mtime(),
-            meta.mtime_nsec(),
-            meta.len(),
-        );
-        if self.stamp.as_ref() != Some(&stamp) {
-            self.warning = private_dns_warning_from(path);
-            self.stamp = Some(stamp);
-        }
-        self.warning.clone()
+        self.inner
+            .load(
+                path,
+                MAX_SETTINGS_GLOBAL_BYTES,
+                "settings_global.xml exceeds the 4 MiB limit",
+                |bytes| {
+                    Ok(flux_core::android::parse_private_dns_mode(&bytes)
+                        .and_then(|mode| mode.warning())
+                        .map(str::to_string))
+                },
+            )
+            .ok()
+            .and_then(Clone::clone)
     }
 }
 
 pub(crate) fn private_dns_warning_from(path: &Path) -> Option<String> {
-    let file = std::fs::File::open(path).ok()?;
+    let file = open_readonly_nofollow(path).ok()?;
     let mut bytes = Vec::new();
     file.take((MAX_SETTINGS_GLOBAL_BYTES + 1) as u64)
         .read_to_end(&mut bytes)
@@ -377,8 +446,13 @@ pub fn query_vpn_service_packages(users: &[u32]) -> BTreeSet<(u32, String)> {
                 budget,
             )
         } else {
+            let cmd_bin = if Path::new("/system/bin/cmd").exists() {
+                "/system/bin/cmd"
+            } else {
+                "cmd"
+            };
             query_vpn_service_packages_with(
-                "cmd",
+                cmd_bin,
                 &[
                     "package",
                     "query-services",
@@ -405,7 +479,7 @@ pub(crate) fn query_vpn_service_packages_with(
 ) -> BTreeSet<String> {
     use std::os::unix::io::AsRawFd;
     use std::process::{Command, Stdio};
-    use std::time::{Duration, Instant};
+    use std::time::Instant;
 
     let Ok(mut child) = Command::new(program)
         .args(args)
@@ -484,7 +558,7 @@ pub(crate) fn query_vpn_service_packages_with(
                     let _ = child.wait();
                     break None;
                 }
-                std::thread::sleep(Duration::from_millis(10));
+                std::thread::sleep(crate::limits::VPN_QUERY_POLL_INTERVAL);
             }
             Err(_) => {
                 let _ = child.kill();
@@ -517,6 +591,9 @@ mod tests {
         assert_eq!(parse_user_id("95"), Some(95));
         assert_eq!(parse_user_id("999"), Some(999));
         assert_eq!(parse_user_id("1000"), None);
+        assert_eq!(parse_user_id("00"), None);
+        assert_eq!(parse_user_id("01"), None);
+        assert_eq!(parse_user_id("010"), None);
         assert_eq!(parse_user_id(""), None);
         assert_eq!(parse_user_id("user0"), None);
         assert_eq!(parse_user_id("-1"), None);
@@ -540,15 +617,74 @@ mod tests {
         let de = root.join("user_de");
         let ce = root.join("user");
         fs::create_dir_all(de.join("0")).unwrap();
+        fs::create_dir_all(de.join("010")).unwrap();
         fs::create_dir_all(de.join("95")).unwrap();
         fs::create_dir_all(de.join("not-a-user")).unwrap();
         fs::create_dir_all(de.join("1000")).unwrap();
         fs::write(de.join("11"), b"regular file").unwrap();
         fs::create_dir_all(ce.join("10")).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(root.join("does-not-exist"), de.join("77")).unwrap();
 
         let missing = root.join("nonexistent");
         assert_eq!(active_users_in(&[&de, &ce, &missing]), vec![0, 10, 95]);
         assert_eq!(active_users_in(&[&missing]), vec![0]);
+
+        let sys_users = root.join("system_users");
+        fs::create_dir_all(&sys_users).unwrap();
+        fs::write(sys_users.join("95.xml"), b"<user id=\"95\"/>").unwrap();
+        assert_eq!(
+            active_users_in_with_system(&[&de, &ce], Some(&sys_users)),
+            vec![0, 95]
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn active_users_in_with_system_filters_orphans_leading_zeros_and_dangling_links() {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let root = std::env::temp_dir().join(format!(
+            "flux-users-sys-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let users_dir = root.join("user_de");
+        let sys_users = root.join("system_users");
+        fs::create_dir_all(users_dir.join("00")).unwrap();
+        fs::create_dir_all(users_dir.join("01")).unwrap();
+        fs::create_dir_all(users_dir.join("55")).unwrap();
+        fs::create_dir_all(users_dir.join("95")).unwrap();
+        fs::create_dir_all(&sys_users).unwrap();
+        // Deliberately omit `0.xml` and `55.xml`; user 0 is always kept.
+        fs::write(sys_users.join("01.xml"), b"<user id=\"1\"/>").unwrap();
+        fs::write(sys_users.join("95.xml"), b"<user id=\"95\"/>").unwrap();
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(root.join("missing-target"), users_dir.join("88")).unwrap();
+            fs::write(sys_users.join("88.xml"), b"<user id=\"88\"/>").unwrap();
+        }
+
+        assert_eq!(
+            active_users_in_with_system(&[&users_dir], Some(&sys_users)),
+            vec![0, 95]
+        );
+        assert_eq!(active_users_in(&[&users_dir]), vec![0, 55, 95]);
+
+        assert!(is_user_xml_name("0.xml"));
+        assert!(is_user_xml_name("95.xml"));
+        assert!(is_user_xml_name("999.xml"));
+        for bad in [
+            "00.xml",
+            "01.xml",
+            "1000.xml",
+            "userlist.xml",
+            "95.xml.tmp",
+            "95",
+        ] {
+            assert!(!is_user_xml_name(bad), "{bad}");
+        }
 
         let _ = fs::remove_dir_all(&root);
     }
@@ -653,12 +789,12 @@ printf '1 services found:\n  Service #0:\n    ServiceInfo:\n      packageName=co
         let idx = cache.index_from(&pkg_path).expect("initial load");
         assert_eq!(idx.app_id("com.example.one"), Some(10100));
         assert_eq!(idx.app_id("com.example.two"), None);
-        assert_eq!(cache.reads, 1);
+        assert_eq!(cache.inner.reads, 1);
 
         // 2. Unchanged file stat hits cache without re-reading.
         let idx = cache.index_from(&pkg_path).expect("cache hit");
         assert_eq!(idx.app_id("com.example.one"), Some(10100));
-        assert_eq!(cache.reads, 1);
+        assert_eq!(cache.inner.reads, 1);
 
         // 3. Atomic rename (new inode, even with identical byte length) invalidates and reloads.
         let tmp_path = root.join("packages.list.new");
@@ -671,7 +807,7 @@ printf '1 services found:\n  Service #0:\n    ServiceInfo:\n      packageName=co
         let idx = cache.index_from(&pkg_path).expect("reload after rename");
         assert_eq!(idx.app_id("com.example.one"), None);
         assert_eq!(idx.app_id("com.example.two"), Some(10101));
-        assert_eq!(cache.reads, 2);
+        assert_eq!(cache.inner.reads, 2);
 
         // 4. Content update (length change) invalidates and reloads cleanly.
         fs::write(
@@ -683,7 +819,7 @@ printf '1 services found:\n  Service #0:\n    ServiceInfo:\n      packageName=co
         let idx = cache.index_from(&pkg_path).expect("reload after update");
         assert_eq!(idx.app_id("com.example.one"), Some(10100));
         assert_eq!(idx.app_id("com.example.two"), Some(10101));
-        assert_eq!(cache.reads, 3);
+        assert_eq!(cache.inner.reads, 3);
 
         // 5. Invalid UTF-8 clears cached stamp and index so subsequent calls retry cleanly.
         fs::write(&pkg_path, [0xffu8, 0xfe, 0xfd]).unwrap();
@@ -691,8 +827,8 @@ printf '1 services found:\n  Service #0:\n    ServiceInfo:\n      packageName=co
             .index_from(&pkg_path)
             .expect_err("invalid UTF-8 must fail");
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
-        assert!(cache.stamp.is_none());
-        assert!(cache.index.is_none());
+        assert!(cache.inner.stamp.is_none());
+        assert!(cache.inner.value.is_none());
 
         // 6. Removal clears cache cleanly; recreating reloads cleanly.
         fs::remove_file(&pkg_path).unwrap();
@@ -700,8 +836,8 @@ printf '1 services found:\n  Service #0:\n    ServiceInfo:\n      packageName=co
             .index_from(&pkg_path)
             .expect_err("removed file must fail");
         assert_eq!(err.kind(), io::ErrorKind::NotFound);
-        assert!(cache.stamp.is_none());
-        assert!(cache.index.is_none());
+        assert!(cache.inner.stamp.is_none());
+        assert!(cache.inner.value.is_none());
 
         fs::write(
             &pkg_path,
@@ -710,7 +846,7 @@ printf '1 services found:\n  Service #0:\n    ServiceInfo:\n      packageName=co
         .unwrap();
         let idx = cache.index_from(&pkg_path).expect("reload after recreate");
         assert_eq!(idx.app_id("com.example.three"), Some(10102));
-        assert_eq!(cache.reads, 4);
+        assert_eq!(cache.inner.reads, 4);
 
         let _ = fs::remove_dir_all(&root);
     }

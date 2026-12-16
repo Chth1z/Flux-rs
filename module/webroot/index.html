@@ -8,7 +8,12 @@
     :root { color-scheme: light dark; font: 15px/1.5 system-ui, sans-serif; }
     body { margin: 0; padding: 1.25rem; background: Canvas; color: CanvasText; }
     main { max-width: 44rem; margin: 2rem auto; }
-    h1 { font-size: 1.35rem; margin: 0 0 .5rem; }
+    .header { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: .75rem; margin-bottom: .5rem; }
+    h1 { font-size: 1.35rem; margin: 0; }
+    .actions { display: flex; flex-wrap: wrap; gap: .5rem; }
+    button { font: inherit; font-weight: 600; padding: .45rem .85rem; border-radius: .5rem; border: 1px solid color-mix(in srgb, CanvasText 22%, Canvas); background: color-mix(in srgb, CanvasText 9%, Canvas); color: CanvasText; cursor: pointer; }
+    button.primary { background: CanvasText; color: Canvas; border-color: CanvasText; }
+    button:disabled { opacity: .55; cursor: default; }
     #message { font-size: 1rem; margin: 0 0 1rem; }
     #status { display: grid; gap: .75rem; margin-bottom: 1rem; }
     .card { padding: .85rem 1rem; border-radius: .6rem; background: color-mix(in srgb, CanvasText 7%, Canvas); }
@@ -22,8 +27,14 @@
 </head>
 <body>
   <main>
-    <h1>Flux-rs</h1>
-    <p id="message" role="status" aria-live="polite">Reading the current configuration…</p>
+    <div class="header">
+      <h1>Flux-rs</h1>
+      <div id="actions" class="actions" hidden>
+        <button id="open-ui" class="primary" type="button" hidden>Open Clash UI</button>
+        <button id="refresh" type="button">Refresh</button>
+      </div>
+    </div>
+    <p id="message" role="status" aria-live="polite">Reading current status…</p>
     <section id="status" hidden></section>
     <pre id="detail" hidden></pre>
   </main>
@@ -34,8 +45,10 @@
       const message = document.getElementById("message");
       const statusBox = document.getElementById("status");
       const detail = document.getElementById("detail");
+      const actions = document.getElementById("actions");
+      const openUiBtn = document.getElementById("open-ui");
+      const refreshBtn = document.getElementById("refresh");
       const fluxd = "/data/adb/modules/flux-rs/bin/fluxd";
-      let lastStatus = null;
 
       function show(summary, explanation) {
         message.textContent = summary;
@@ -69,40 +82,70 @@
         grid.appendChild(item);
       }
 
+      function formatSelection(policy) {
+        const sel = policy && policy.selection;
+        if (!sel || typeof sel !== "object") return "blacklist · all apps";
+        if (sel.mode === "whitelist") {
+          const apps = Number(sel.matched_apps || 0);
+          const uids = Number(sel.uid_slots || 0);
+          const appWord = apps === 1 ? "app" : "apps";
+          const uidWord = uids === 1 ? "UID" : "UIDs";
+          return "whitelist · " + apps + " " + appWord + " (" + uids + " " + uidWord + ")";
+        }
+        const excluded = Number(sel.excluded_apps || 0);
+        if (excluded === 0) return "blacklist · all apps";
+        return "blacklist · " + excluded + " excluded";
+      }
+
+      function formatNodes(nodes) {
+        const n = nodes && typeof nodes === "object" ? nodes : {};
+        const total = Number(n.total || 0);
+        const subs = Number(n.subscriptions || 0);
+        const manual = Number(n.manual || 0);
+        const subWord = subs === 1 ? "sub" : "subs";
+        return total + " (" + subs + " " + subWord + ", " + manual + " manual)";
+      }
+
+      function formatNetwork(network) {
+        const net = network && typeof network === "object" ? network : {};
+        return "wifi " + (net.wifi ? "on" : "off") + ", cellular " + (net.cellular ? "on" : "off");
+      }
+
       function renderStatus(status) {
         statusBox.textContent = "";
         if (!status || typeof status !== "object") {
           statusBox.hidden = true;
+          openUiBtn.hidden = true;
           return;
         }
         statusBox.hidden = false;
+
+        const eng = status.engine && typeof status.engine === "object" ? status.engine : {};
+        const running = eng.state === "running";
+        openUiBtn.hidden = !running;
 
         addCard(statusBox, null, (card) => {
           const grid = document.createElement("div");
           grid.className = "grid";
           addMetric(grid, "State", String(status.state || "Inactive"));
-          addMetric(grid, "Traffic", String(status.traffic || "Direct"));
+          addMetric(grid, "Traffic", String(status.traffic || "direct"));
           addMetric(grid, "Generation", String(status.generation || 0));
-          const eng = status.engine || {};
           addMetric(
             grid,
             "Engine",
-            eng.running
+            running
               ? "PID " + eng.pid + " (" + (eng.sockets_verified || 0) + "/4 sockets)"
               : "stopped"
           );
           if (status.policy && typeof status.policy === "object") {
-            addMetric(
-              grid,
-              "Selection",
-              String(status.policy.apps_mode || "blacklist") +
-                " · " + (status.policy.selected || 0) + " UIDs"
-            );
+            addMetric(grid, "Selection", formatSelection(status.policy));
           }
+          addMetric(grid, "Nodes", formatNodes(status.nodes));
+          addMetric(grid, "Network", formatNetwork(status.network));
           if (status.counters && status.counters.steered) {
             const s = status.counters.steered;
             const total = (s.tcp4 || 0) + (s.udp4 || 0) + (s.tcp6 || 0) + (s.udp6 || 0);
-            addMetric(grid, "Steered Flows", String(total));
+            addMetric(grid, "Steered Lookups", String(total));
           }
           card.appendChild(grid);
         });
@@ -156,19 +199,12 @@
         );
       }
 
-      function configUnavailable(reason) {
-        renderStatus(lastStatus);
-        const note = reason ? String(reason).trim() + "\n" : "";
-        show(
-          "The control-panel configuration could not be read.",
-          note + "Run " + fluxd + " status for details, then reopen this page."
-        );
-      }
-
       function execute(command, callback) {
         try {
           window.ksu.exec(command, JSON.stringify({}), callback);
         } catch (error) {
+          refreshBtn.disabled = false;
+          openUiBtn.disabled = false;
           show(
             "Your root manager refused to run a command for this page.",
             String(error) + "\nRun " + fluxd + " status in a terminal instead."
@@ -176,17 +212,13 @@
         }
       }
 
-      function noController() {
-        renderStatus(lastStatus);
-        show(
-          "Flux-rs status (no Clash control panel configured).",
-          "To open an external Clash UI from this button, uncomment experimental.clash_api " +
-            "at the end of /data/adb/flux-rs/config/template.json, set a non-empty secret, " +
-            "run " + fluxd + " check, and reopen this page."
-        );
+      function refreshStatus() {
+        refreshBtn.disabled = true;
+        execute(fluxd + " status --json", "fluxStatusCallback");
       }
 
       window.fluxStatusCallback = function (errno, stdout, _stderr) {
+        refreshBtn.disabled = false;
         if (Number(errno) !== 0) return notRunning();
         let status;
         try {
@@ -195,47 +227,64 @@
           return notRunning();
         }
         if (!status || typeof status !== "object") return notRunning();
-        lastStatus = status;
 
-        const engine = status.engine;
-        if (!engine || !engine.running) {
-          renderStatus(status);
-          return show(
-            "Flux is " + String(status.state || "Inactive") + " (" + String(status.traffic || "Direct") + ").",
+        renderStatus(status);
+        const eng = status.engine && typeof status.engine === "object" ? status.engine : {};
+        const stateText = String(status.state || "Inactive");
+        const trafficText = String(status.traffic || "direct");
+        if (eng.state === "running") {
+          show("Flux is " + stateText + " (" + trafficText + ").", "");
+        } else {
+          show(
+            "Flux is " + stateText + " (" + trafficText + ").",
             "Run " + fluxd + " check in a terminal for full diagnostics."
           );
         }
-        execute(fluxd + " ui-url", "fluxUiUrlCallback");
       };
 
-      window.fluxUiUrlCallback = function (errno, stdout, stderr) {
+      window.fluxOpenUiCallback = function (errno, _stdout, stderr) {
+        openUiBtn.disabled = false;
         const code = Number(errno);
         const info = String(stderr || "").trim();
         if (code === 0) {
-          const url = String(stdout || "").trim();
-          if (url.startsWith("http://") || url.startsWith("https://")) {
-            window.location.replace(url);
-            return;
-          }
-          return configUnavailable();
+          return show("Opened Clash control panel in your browser.", "");
         }
-        if (code === 3) return noController();
+        if (code === 3) {
+          return show(
+            "No Clash control panel configured.",
+            "To open an external Clash UI from this button, configure experimental.clash_api " +
+              "in /data/adb/flux-rs/config/template.json, set a non-empty secret, " +
+              "run " + fluxd + " check, and reload."
+          );
+        }
         if (code === 4) {
-          renderStatus(lastStatus);
           return show(
             "The control-panel address is invalid.",
-            info + "\nRun " + fluxd + " check, correct external_controller, then reopen this page."
+            (info ? info + "\n" : "") +
+              "Run " + fluxd + " check, correct external_controller in template.json, and reload."
           );
         }
         if (code === 5) {
-          renderStatus(lastStatus);
           return show(
             "No panel is served at /ui/.",
-            info + "\nPoint your own control panel at this controller."
+            (info ? info + "\n" : "") +
+              "Configure experimental.clash_api.external_ui in template.json, or point your own panel at this controller."
           );
         }
-        configUnavailable(info);
+        show(
+          "Could not open the Clash control panel.",
+          (info ? info + "\n" : "") + "Run " + fluxd + " status in a terminal for details."
+        );
       };
+
+      openUiBtn.addEventListener("click", () => {
+        openUiBtn.disabled = true;
+        execute(fluxd + " open-ui", "fluxOpenUiCallback");
+      });
+
+      refreshBtn.addEventListener("click", () => {
+        refreshStatus();
+      });
 
       if (typeof ksu === "undefined" || typeof ksu.exec !== "function") {
         show(
@@ -243,7 +292,8 @@
           "Magisk has no built-in entry for this page; use a launcher such as KsuWebUI."
         );
       } else {
-        execute(fluxd + " status --json", "fluxStatusCallback");
+        actions.hidden = false;
+        refreshStatus();
       }
     })();
   </script>

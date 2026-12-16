@@ -65,7 +65,7 @@ fn stop_and_lock(layout: &Layout) -> Result<(InstanceLock, InstanceLock), String
             return Err("daemon still holds its lock after installation stop request; no configuration was changed".into());
         }
         // Deadline-bounded shutdown wait, not a runtime polling mechanism.
-        std::thread::sleep(Duration::from_millis(50));
+        std::thread::sleep(crate::limits::INSTALL_POLL_INTERVAL);
     }
 }
 
@@ -246,15 +246,11 @@ mod tests {
                 generation: 0,
                 backoff_seconds: 0,
                 root_manager: RootManagerStatus::default(),
-                engine: EngineStatus {
-                    running: false,
-                    pid: None,
-                    sockets_verified: 0,
-                    effective_config: None,
-                },
+                engine: EngineStatus::Stopped,
                 policy: PolicyCounts::default(),
+                nodes: Default::default(),
                 ssid: None,
-                capture: Default::default(),
+                network: Default::default(),
                 uplinks: vec![],
                 counters: Counters::default(),
                 warnings: vec![],

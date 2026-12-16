@@ -104,7 +104,7 @@ traffic.
 | The module is installed or upgraded over a daemon that had been killed | the installer holds the daemon's lock | It removes every tagged rule and route before anything else (§13.2.3); a failure is reported and does not fail the installation | None |
 | The supervisor itself is killed | Nothing changes for traffic: the reactor keeps running and keeps the lock, only unsupervised. A later `fluxd daemon` is rejected as a second instance | None |
 | Device reboots | No object of Flux's is persistent | None |
-| Module is uninstalled | `uninstall.sh` removes `/data/adb/service.d/flux-rs.sh`, synchronously requests `fluxd stop`, then deletes only `/data/adb/flux-rs` | None: `stop` removes a dead daemon's leftovers as well as a living one's. **The script itself MUST NOT flush anything** |
+| Module is uninstalled | `uninstall.sh` removes `/data/adb/service.d/flux-rs.sh`, synchronously requests `fluxd stop` (best-effort), then deletes only `/data/adb/flux-rs` so credentials are never orphaned on disk after the manager removes the module directory | None once `stop` succeeds (or after the post-uninstall reboot): `stop` removes a dead daemon's leftovers as well as a living one's. **The script itself MUST NOT flush anything** |
 
 **Invariant across the entire table**: `status` MUST NOT report a state cleaner than the one it has proven. "Nothing of Flux remains in the kernel" is a claim about a fresh dump of the tagged objects and the absence of the anchor, and only the reconciliation that just emptied them may make it. If that cannot be shown, `status` MUST NOT make a cleanup claim and MUST include the first concrete error.
 
@@ -127,24 +127,29 @@ traffic.
   "root_manager": {                   // Supplied by service.sh at boot (§13.2.0)
     "name": "kernelsu", "version": "…", "runtime_mode": "lkm"
   },
-  "engine": {
-    "running": true, "pid": 1234,
-    "sockets_verified": 4,            // Expect 4; fewer than 4 means readiness has not closed
-    "effective_config": null          // Transient path while checking/starting; null once unlinked on commit (§9.4)
+  "engine": {                         // Tagged enum: {"state":"stopped"} when no child is running
+    "state": "running", "pid": 1234,
+    "sockets_verified": 4             // Expect 4; fewer than 4 means readiness has not closed (§9.5)
   },
   "policy": {
-    "apps_mode": "blacklist", "cidr_mode": "blacklist",
-    "selected": 19998,                // Selected kernel UIDs across active Android users
-    "uid_ranges": 4,                  // Canonical UID ranges written as kernel policy rules
-    "cidrs_v4": 12, "cidrs_v6": 6,    // The user's prefixes; the reserved set is not counted
+    "selection": {                    // Deduplicated app count + multi-user UID slots (§27.2.2)
+      "mode": "blacklist", "excluded_apps": 0, "uid_slots": 19998
+      // or: { "mode": "whitelist", "matched_apps": 17, "uid_slots": 34 }
+    },
+    "cidr_mode": "blacklist",
+    "uid_ranges": 2,                  // Canonical UID ranges written at priority 8990
+    "cidrs_v4": 3, "cidrs_v6": 1,     // The user's prefixes; the reserved set is not counted
     "self_addresses": 11              // Addresses of this device the steering program knows
   },
-  "ssid": {                            // The [ssid] dimension of §29; null when its list is empty
-    "connected": true,                 // A station interface has a BSS; null when nl80211 could not be read
-    "paused": false,                   // The dimension is holding Flux Inactive (§29.5)
-    "matched_entry": null              // 1-based position in the expanded list of the entry that caused a pause
-  },                                   // The SSID itself never appears here (§29.5)
-  "capture": { "wifi": true, "cellular": true },
+  "nodes": {                          // Assembled node pool and source counts (§28.2)
+    "total": 42, "subscriptions": 1, "manual": 2, "refresh_interval": 86400
+  },
+  "ssid": {                           // The [ssid] dimension of §29; null when its list is empty
+    "connected": true,                // A station interface has a BSS; null when nl80211 could not be read
+    "paused": false,                  // The dimension is holding Flux Inactive (§29.5)
+    "matched_entry": null             // 1-based position in the expanded list of the entry that caused a pause
+  },                                  // The SSID itself never appears here (§29.5)
+  "network": { "wifi": true, "cellular": true },
   "uplinks": [                         // The kernel's answer for uid 0, per family (§8.6); not a writable policy
     { "family": "ipv4", "ifindex": 22, "name": "wlan0", "class": "wifi", "admitted": true },
     { "family": "ipv6", "ifindex": 22, "name": "wlan0", "class": "wifi", "admitted": true }
@@ -164,9 +169,9 @@ traffic.
 
 | `traffic` | When | What the app sees |
 |---|---|---|
-| `direct` | no policy is in force — `Disabled`, an `[ssid]` pause, or cold-start capability/bootstrap gate not yet satisfied (§23.1, C17) —, or the policy selects no UID, or every family with a default network has it in a class `[network]` turned off | Android's own route. Flux is not on the path |
-| `proxied` | a policy is in force and `state` is `Active` | the engine |
-| `held` | a policy is in force and `state` is not `Active` | a timeout, a reset or "host unreachable": the flow does not leave the device (§2.2.2) |
+| `direct` | no policy is in force — `Disabled`, an `[ssid]` pause, or cold-start capability/bootstrap gate not yet satisfied (§23.1, C17) —, or the policy selects no UID (`uid_slots == 0`), or at least one uplink exists and every present uplink has `admitted: false` under `[network]` | Android's own route. Flux is not on the path |
+| `proxied` | a policy with `uid_slots > 0` is in force, `state` is `Active`, and at least one uplink is admitted (`!uplinks.is_empty()` and not all `admitted: false`) | the engine |
+| `held` | a policy with `uid_slots > 0` is in force and either `state` is not `Active` or `uplinks` is empty (e.g. airplane mode, where `0` `RTN_LOCAL` capture routes exist and the `RTN_UNREACHABLE` floors answer) | a timeout, a reset or "host unreachable": the flow does not leave the device (§2.2.2) |
 
 `state: Inactive` therefore reads two ways, and `traffic` is what tells them apart. A family is not a flow: with `traffic: proxied`, a family that has no uplink still has no route, and the `uplinks` rows say so.
 
@@ -198,14 +203,16 @@ There is no per-interface array. `status` reports the engine's uplink per family
 |---|---|
 | A selected package declares `BIND_VPN_SERVICE` (best-effort detection) | `"0:com.foo declares BIND_VPN_SERVICE; its outer socket will be captured"` |
 | A selected UID has other shared-UID sibling packages | `"uid 10231 also covers: com.bar, com.baz"` |
-| User JSON lacks :53 handling | `"no hijack-dns rule; selected apps' DNS will be forwarded verbatim and domain rules will not apply"` (§1.3.4) |
+| User JSON lacks :53 handling | `"no hijack-dns rule in route.rules; port 53 queries may not be intercepted"` (§1.3.4) |
 | System Private DNS is not `off` | `"system private DNS is on; name resolution bypasses Flux"` (§1.3.3 boundary ①) |
 | The user set outbound `routing_mark` / `bind_interface` | `"user-set outbound routing_mark/bind_interface: Android network consequences are yours"` |
-| A family's default network is of a class `[network]` turned off | `"capture_off: the ipv4 default network is cellular and [network] cellular is false; selected apps are not proxied there"` |
+| One or more generated outbounds disable TLS certificate verification | `"insecure_tls:<count> outbound(s) have tls.insecure = true (TLS certificate verification disabled)"` |
+| A family's default network is of a class `[network]` turned off | `"network_off: the ipv4 default network is cellular and [network] cellular is false; selected apps are not proxied there"` |
 | A configured package in `[apps]` is not installed | `"app_not_installed:<pkg> (<selector> is not installed)"` (non-fatal in blacklist; fatal in whitelist only if zero UIDs remain) |
 | A template regional group matched zero nodes | `"region_empty:<tag>: no nodes matched regional group `<tag>`; pruned from parent selectors or bound to block"` (§28.2) |
 | Isolated capability probe fell back because `unshare(CLONE_NEWNET)` was denied | `"probe_unshare_denied: isolated netns capability probe was denied; fell back to unattached checks"` (§12.5) |
 | `[network]` wifi and cellular are both false | `"capture_all_off: [network] wifi and cellular are both false; selected apps are never proxied"` |
+| `[cidr]` is a whitelist with zero entries | `"cidr_whitelist_empty: [cidr] mode is whitelist with no entries; traffic is direct while port 53 DNS is still routed to the engine"` |
 | `[cidr]` is a blacklist that does not cover all of private address space, and the engine configuration has no `ip_is_private` rule | `"private_follows_final: private address space is not listed as direct in [cidr] and template.json has no ip_is_private rule; a selected app's local-network traffic follows the engine's final outbound"` (§11.2.3) |
 | Live TCP or connected UDP was reset because capture was withdrawn from it | `"sock_destroy: destroyed=2 gone=0"` |
 | A complete `SOCK_DIAG` dump could not be assembled when withdrawing capture | `"sock_destroy_incomplete: live flows leaving the proxy were not all reset"` |
@@ -219,13 +226,13 @@ There is no per-interface array. `status` reports the engine's uplink per family
 
 The opposite of zero observability is not "print more numbers"; it is to **name the class the kernel already counted**. Combinations of counters MUST NOT be used to infer a second cause. Each class produces at most one sentence, independently of the others:
 
-| Counter | Hint |
+| Counter (generation delta) | Hint |
 |---|---|
 | any `miss` > 0 | `"admitted flows found no engine listener and were dropped; the engine was restarting or had just exited"` |
 | any `error` > 0 | `"the kernel refused to hand admitted flows to the engine; another sk_lookup program may have chosen first"` |
-| All counters are 0 and `state == Active` | `"no selected traffic observed; verify the app list resolves to the UIDs you expect"` |
+| All generation-delta counters are 0 and `traffic == "proxied"` | `"no selected traffic observed; verify the app list resolves to the UIDs you expect"` |
 
-`steered > 0` does not suppress a `miss` or `error` sentence: those classes can coexist on the same generation. The no-traffic sentence MUST NOT be produced when any counter is non-zero. Counters belong to the steering objects and restart from zero when those are recreated — at `enable`, after a pause, and at a daemon start. They are not reset by an engine generation: the steering objects outlive it, so `miss` counts what was held across every gap since.
+`steered > 0` does not suppress a `miss` or `error` sentence: those classes can coexist on the same generation. The no-traffic sentence MUST NOT be produced when any generation-delta counter is non-zero or when `traffic != "proxied"` (for example when `uplinks` is empty, `[network]` excludes every active uplink, or zero UIDs are selected). `Response.counters` always reports the cumulative kernel counters since the steering objects were created — restarting from zero only when those objects are recreated (`enable`, after a pause, or at daemon start) — while `hints` evaluates `counters.saturating_sub(counter_baseline)` against the snapshot captured when the current generation committed, so historical `miss` counts from an earlier switch do not stick to a healthy new generation.
 
 A flow refused by the floor is in no counter. It never reached the steering program: the kernel had no route for it, which is why the app is told at once instead of timing out.
 

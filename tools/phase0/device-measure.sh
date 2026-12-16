@@ -60,11 +60,12 @@ reactor() {
 
 switches() { awk '/^voluntary_ctxt/{v=$2} /^nonvoluntary_ctxt/{n=$2} END{print v, n}' "/proc/$1/status"; }
 
-# What carries Flux's tag: rules into its two tables, the routes in them by
-# kind, the anchor, the steering link, the engine.
+# What carries Flux's tag: rules in its 8990..8996 dispatcher (plus legacy
+# 8999/9000), the routes in its two tables by kind, the anchor, the steering
+# link, the engine.
 objects() {
-	r4=$(ip -4 rule | grep -cE 'lookup 2026[01]')
-	r6=$(ip -6 rule | grep -cE 'lookup 2026[01]')
+	r4=$(ip -4 rule | grep -cE '^(899[0-69]|9000):')
+	r6=$(ip -6 rule | grep -cE '^(899[0-69]|9000):')
 	t4=$( (
 		ip -4 route show table 20260
 		ip -4 route show table 20261
@@ -84,7 +85,7 @@ state() { "$F" status 2>/dev/null | grep -E '^(state|traffic|generation|last err
 
 # The first UID a rule of Flux's selects.
 selected_uid() {
-	ip -4 rule | grep -E 'lookup 20260' | grep -oE 'uidrange [0-9]+' | head -n 1 | cut -d' ' -f2
+	ip -4 rule | grep -E '^(8990:|.*lookup 20260)' | grep -oE 'uidrange [0-9]+' | head -n 1 | cut -d' ' -f2
 }
 
 # What the kernel answers a TCP flow of that UID to a public test address:

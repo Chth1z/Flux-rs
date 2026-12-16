@@ -1,6 +1,6 @@
 //! The class of an uplink: `(name, kind, nl80211 iftype) → class`.
 //!
-//! `[capture]` speaks in roles — Wi-Fi, cellular — and never in interface
+//! `[network]` speaks in roles — Wi-Fi, cellular — and never in interface
 //! names. This module is the mechanism table for that translation: a token
 //! list, not a user policy. The interface it is asked about is the one the
 //! kernel says the engine would leave through (`crate::admission::Uplink`),
@@ -75,9 +75,8 @@ pub fn clat_base(name: &str) -> Option<&str> {
 
 fn name_is_cellular(name: &str) -> bool {
     prefix_token(name, "rmnet")
-        || prefix_token(name, "rmnet_data")
         || prefix_token(name, "ccmni")
-        || prefix_token(name, "pdp_ip")
+        || prefix_token(name, "pdp")
         || prefix_token(name, "wwan")
         || prefix_token(name, "seth_lte")
 }
@@ -86,6 +85,7 @@ fn name_is_downstream(name: &str) -> bool {
     prefix_token(name, "ap")
         || prefix_token(name, "swlan")
         || prefix_token(name, "rndis")
+        || prefix_token(name, "ncm")
         || prefix_token(name, "usb")
         || prefix_token(name, "bt-pan")
         || prefix_token(name, "bnep")
@@ -129,9 +129,12 @@ mod tests {
             classify("rmnet_data0", Some("rmnet"), None),
             EgressClass::Cellular
         );
+        assert_eq!(classify("rmnet_data0", None, None), EgressClass::Cellular);
         assert_eq!(classify("rmnet0", None, None), EgressClass::Cellular);
         assert_eq!(classify("ccmni0", None, None), EgressClass::Cellular);
+        assert_eq!(classify("pdp0", None, None), EgressClass::Cellular);
         assert_eq!(classify("pdp_ip0", None, None), EgressClass::Cellular);
+        assert_eq!(classify("pdpx", None, None), EgressClass::Other);
         assert_eq!(classify("wwan0", None, None), EgressClass::Cellular);
         assert_eq!(classify("seth_lte0", None, None), EgressClass::Cellular);
         assert_eq!(
@@ -155,13 +158,14 @@ mod tests {
 
     #[test]
     fn tether_names_are_downstream_when_nl80211_is_absent() {
-        for name in ["ap0", "swlan0", "rndis0", "usb0", "bt-pan", "bnep0"] {
+        for name in ["ap0", "swlan0", "rndis0", "ncm0", "usb0", "bt-pan", "bnep0"] {
             assert_eq!(
                 classify(name, None, None),
                 EgressClass::Downstream,
                 "{name}"
             );
         }
+        assert_eq!(classify("ncmnet", None, None), EgressClass::Other);
         assert_eq!(
             classify("br0", Some("bridge"), None),
             EgressClass::Downstream

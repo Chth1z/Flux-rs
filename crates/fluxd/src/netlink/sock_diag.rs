@@ -14,21 +14,19 @@
 use std::collections::HashSet;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
-use std::os::fd::RawFd;
 use std::time::{Duration, Instant};
 
 use super::wire::{
-    feed_dump, DumpAcc, DumpFeed, MessageBuilder, RawMessage, RequestSocket, NLMSG_DONE,
-    NLMSG_ERROR, NLM_F_ACK, NLM_F_DUMP, NLM_F_REQUEST,
+    MessageBuilder, RequestSocket, SlabMessage, NLM_F_ACK, NLM_F_DUMP, NLM_F_REQUEST,
 };
 
 const SOCK_DIAG_BY_FAMILY: u16 = 20;
 const SOCK_DESTROY: u16 = 21;
 const INET_DIAG_REQ_V2_LEN: usize = 56;
 const INET_DIAG_MSG_MIN_LEN: usize = 72;
-const DIAG_DUMP_DEADLINE: Duration = Duration::from_secs(3);
-const DIAG_DUMP_DATAGRAMS: u32 = 1024;
 const DIAG_DUMP_ATTEMPTS: usize = 4;
+const DIAG_BATCH_SIZE: usize = 128;
+const DIAG_SWEEP_DEADLINE: Duration = Duration::from_secs(2);
 
 const TCP_ESTABLISHED: u8 = 1;
 const TCP_SYN_SENT: u8 = 2;
@@ -139,10 +137,7 @@ pub fn destroy_flows_where(
                     continue;
                 }
             };
-            for message in items {
-                let Some(diag) = parse_diag_flow(&message.payload, protocol) else {
-                    continue;
-                };
+            for diag in items {
                 if require_tcp_uid0_mirror
                     && protocol == libc::IPPROTO_TCP as u8
                     && diag.uid == 0
@@ -220,10 +215,7 @@ pub fn destroy_connected_udp_from(
                 continue;
             }
         };
-        for message in items {
-            let Some(diag) = parse_diag_flow(&message.payload, libc::IPPROTO_UDP as u8) else {
-                continue;
-            };
+        for diag in items {
             if !diag.is_resettable_client() || !selected_uid(diag.uid) {
                 continue;
             }
@@ -252,20 +244,28 @@ fn filter_tcp_by_uid0_mirrors(
     });
 }
 
-fn destroy_targets(socket: &mut RequestSocket, targets: &[DiagFlow]) -> DestroyReport {
-    if targets.is_empty() {
-        return DestroyReport::default();
-    }
-    let mut report = DestroyReport::default();
-    if targets.len() > SOCK_DESTROY_MAX {
-        report.truncated = u32::try_from(targets.len() - SOCK_DESTROY_MAX).unwrap_or(u32::MAX);
-    }
-    for diag in targets.iter().take(SOCK_DESTROY_MAX) {
-        let seq = socket.next_seq();
-        match socket.ack(
-            &destroy_request(diag.family, diag.protocol, &diag.sockid, seq),
-            seq,
-        ) {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BatchDisposition {
+    Continue,
+    SkipRemainingUdp,
+    AbortAll(usize),
+}
+
+fn count_remaining_failures(targets: &[DiagFlow], udp_unsupported: bool) -> u32 {
+    let count = targets
+        .iter()
+        .filter(|diag| !(udp_unsupported && diag.protocol == libc::IPPROTO_UDP as u8))
+        .count();
+    u32::try_from(count).unwrap_or(u32::MAX)
+}
+
+fn fold_batch_results(
+    protocol: u8,
+    results: &[io::Result<()>],
+    report: &mut DestroyReport,
+) -> BatchDisposition {
+    for (idx, result) in results.iter().enumerate() {
+        match result {
             Ok(()) => report.destroyed = report.destroyed.saturating_add(1),
             Err(error)
                 if matches!(
@@ -275,15 +275,91 @@ fn destroy_targets(socket: &mut RequestSocket, targets: &[DiagFlow]) -> DestroyR
             {
                 report.already_gone = report.already_gone.saturating_add(1);
             }
-            // Some kernels enable TCP SOCK_DESTROY without UDP diag destroy.
-            // Do not mark the sweep failed when UDP destroy is unsupported.
-            Err(error)
-                if diag.protocol == libc::IPPROTO_UDP as u8
-                    && error.raw_os_error() == Some(libc::EOPNOTSUPP) => {}
+            Err(error) if error.raw_os_error() == Some(libc::EPERM) => {
+                return BatchDisposition::AbortAll(idx);
+            }
+            Err(error) if error.raw_os_error() == Some(libc::EOPNOTSUPP) => {
+                if protocol == libc::IPPROTO_UDP as u8 {
+                    // Some kernels enable TCP SOCK_DESTROY without UDP diag
+                    // destroy. Stop sending remaining UDP targets without
+                    // marking the sweep failed; keep processing TCP.
+                    return BatchDisposition::SkipRemainingUdp;
+                }
+                return BatchDisposition::AbortAll(idx);
+            }
+            Err(error) if error.kind() == io::ErrorKind::TimedOut => {
+                return BatchDisposition::AbortAll(idx);
+            }
             Err(_) => {
                 report.failed = report.failed.saturating_add(1);
             }
         }
+    }
+    BatchDisposition::Continue
+}
+
+fn destroy_targets(socket: &mut RequestSocket, targets: &[DiagFlow]) -> DestroyReport {
+    if targets.is_empty() {
+        return DestroyReport::default();
+    }
+    let mut report = DestroyReport::default();
+    let cap = targets.len().min(SOCK_DESTROY_MAX);
+    if targets.len() > cap {
+        report.truncated = u32::try_from(targets.len() - cap).unwrap_or(u32::MAX);
+    }
+    let capped = &targets[..cap];
+    let deadline = Instant::now() + DIAG_SWEEP_DEADLINE;
+    let mut udp_unsupported = false;
+    let mut slab = Vec::new();
+    let mut entries = Vec::new();
+
+    let mut pos = 0usize;
+    while pos < capped.len() {
+        let protocol = capped[pos].protocol;
+        let limit = (pos + DIAG_BATCH_SIZE).min(capped.len());
+        let mut end = pos + 1;
+        while end < limit && capped[end].protocol == protocol {
+            end += 1;
+        }
+        if protocol == libc::IPPROTO_UDP as u8 && udp_unsupported {
+            pos = end;
+            continue;
+        }
+        if Instant::now() >= deadline {
+            report.failed = report
+                .failed
+                .saturating_add(count_remaining_failures(&capped[pos..], udp_unsupported));
+            break;
+        }
+        slab.clear();
+        entries.clear();
+        for diag in &capped[pos..end] {
+            let seq = socket.next_seq();
+            let (offset, len) = destroy_request_into(&mut slab, diag, seq);
+            entries.push((offset, len, seq));
+        }
+        match socket.ack_batch_slab_with_deadline(&slab, &entries, Some(deadline)) {
+            Ok(results) => match fold_batch_results(protocol, &results, &mut report) {
+                BatchDisposition::Continue => {}
+                BatchDisposition::SkipRemainingUdp => {
+                    udp_unsupported = true;
+                }
+                BatchDisposition::AbortAll(idx) => {
+                    report.failed = report.failed.saturating_add(count_remaining_failures(
+                        &capped[pos + idx..],
+                        udp_unsupported,
+                    ));
+                    break;
+                }
+            },
+            Err(_) => {
+                report.failed = report
+                    .failed
+                    .saturating_add(count_remaining_failures(&capped[pos..], udp_unsupported));
+                break;
+            }
+        }
+        pos = end;
     }
     report
 }
@@ -308,6 +384,15 @@ fn dump_flow_request(family: u8, protocol: u8, states_mask: u32, seq: u32) -> Ve
     MessageBuilder::new(SOCK_DIAG_BY_FAMILY, NLM_F_REQUEST | NLM_F_DUMP, seq, &req).finish()
 }
 
+fn destroy_request_into(slab: &mut Vec<u8>, diag: &DiagFlow, seq: u32) -> (usize, usize) {
+    let mut req = [0u8; INET_DIAG_REQ_V2_LEN];
+    req[0] = diag.family;
+    req[1] = diag.protocol;
+    req[8..56].copy_from_slice(&diag.sockid);
+    SlabMessage::begin(slab, SOCK_DESTROY, NLM_F_REQUEST | NLM_F_ACK, seq, &req).finish()
+}
+
+#[cfg(test)]
 fn destroy_request(family: u8, protocol: u8, sockid: &[u8; 48], seq: u32) -> Vec<u8> {
     let mut req = [0u8; INET_DIAG_REQ_V2_LEN];
     req[0] = family;
@@ -321,74 +406,32 @@ fn dump_flow_family(
     family: u8,
     protocol: u8,
     states_mask: u32,
-) -> io::Result<Vec<RawMessage>> {
+) -> io::Result<Vec<DiagFlow>> {
+    let mut flows = Vec::new();
     let mut attempts_left = DIAG_DUMP_ATTEMPTS;
     loop {
+        let seq = socket.next_seq();
+        let request = dump_flow_request(family, protocol, states_mask, seq);
         attempts_left -= 1;
-        match dump_flow_family_once(socket, family, protocol, states_mask) {
-            Err(error) if error.kind() == io::ErrorKind::Interrupted && attempts_left > 0 => {}
-            result => return result,
-        }
-    }
-}
-
-fn dump_flow_family_once(
-    socket: &mut RequestSocket,
-    family: u8,
-    protocol: u8,
-    states_mask: u32,
-) -> io::Result<Vec<RawMessage>> {
-    let seq = socket.next_seq();
-    socket.send(&dump_flow_request(family, protocol, states_mask, seq))?;
-    let mut acc = DumpAcc::default();
-    let deadline = Instant::now() + DIAG_DUMP_DEADLINE;
-    let mut datagrams = 0u32;
-    loop {
-        if datagrams >= DIAG_DUMP_DATAGRAMS || Instant::now() >= deadline {
-            let _ = socket.reopen();
-            return Err(incomplete_diag());
-        }
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
-            let _ = socket.reopen();
-            return Err(incomplete_diag());
-        }
-        match poll_readable(socket.as_raw_fd(), remaining) {
-            Ok(true) => {}
-            Ok(false) => {
-                let _ = socket.reopen();
-                return Err(incomplete_diag());
-            }
-            Err(error) => {
-                let _ = socket.reopen();
-                return Err(error);
-            }
-        }
-        datagrams += 1;
-        let messages = match socket.try_recv(seq) {
-            Ok(messages) => messages,
-            Err(error) if error.kind() == io::ErrorKind::WouldBlock => continue,
-            Err(error) => {
-                let _ = socket.reopen();
-                return Err(error);
-            }
-        };
-        let saw_terminal = messages
-            .iter()
-            .any(|m| m.kind == NLMSG_DONE || m.kind == NLMSG_ERROR);
-        match feed_dump(acc, &messages, false) {
-            Ok(DumpFeed::NeedMore(next)) => acc = next,
-            Ok(DumpFeed::Complete(items)) => return Ok(items),
-            Err(error) => {
-                if !saw_terminal {
-                    let _ = socket.reopen();
+        flows.clear();
+        match socket.dump_with(&request, seq, |kind, payload| {
+            if kind == SOCK_DIAG_BY_FAMILY {
+                if let Some(diag) = parse_diag_flow(payload, protocol) {
+                    flows.push(diag);
                 }
-                return Err(error);
+            }
+            Ok(())
+        }) {
+            Err(error) if error.kind() == io::ErrorKind::Interrupted && attempts_left > 0 => {}
+            result => {
+                result?;
+                return Ok(flows);
             }
         }
     }
 }
 
+#[derive(Clone, Copy)]
 struct DiagFlow {
     family: u8,
     protocol: u8,
@@ -479,36 +522,6 @@ fn tcp_is_live_client(state: u8) -> bool {
             | TCP_LAST_ACK
             | TCP_CLOSING
     )
-}
-
-fn incomplete_diag() -> io::Error {
-    io::Error::new(
-        io::ErrorKind::InvalidData,
-        "incomplete sock_diag dump (no NLMSG_DONE)",
-    )
-}
-
-fn poll_readable(fd: RawFd, timeout: Duration) -> io::Result<bool> {
-    let mut pfd = libc::pollfd {
-        fd,
-        events: libc::POLLIN,
-        revents: 0,
-    };
-    let ms = i32::try_from(timeout.as_millis()).unwrap_or(i32::MAX);
-    loop {
-        // SAFETY: pfd is valid for the duration of the call.
-        let rc = unsafe { libc::poll(&mut pfd, 1, ms) };
-        if rc > 0 {
-            return Ok(true);
-        }
-        if rc == 0 {
-            return Ok(false);
-        }
-        let error = io::Error::last_os_error();
-        if error.kind() != io::ErrorKind::Interrupted {
-            return Err(error);
-        }
-    }
 }
 
 #[cfg(test)]
@@ -654,16 +667,14 @@ mod tests {
             Err(error) => panic!("dump tcp: {error}"),
         };
         let diag = items
-            .iter()
-            .find_map(|message| {
-                let diag = parse_diag_flow(&message.payload, libc::IPPROTO_TCP as u8)?;
-                let sport = u16::from_be_bytes(diag.sockid[0..2].try_into().ok()?);
-                let dport = u16::from_be_bytes(diag.sockid[2..4].try_into().ok()?);
-                (diag.family == libc::AF_INET as u8
+            .into_iter()
+            .find(|diag| {
+                let sport = diag.source_port();
+                let dport = diag.destination_port();
+                diag.family == libc::AF_INET as u8
                     && tcp_is_live_client(diag.state)
                     && sport == client_port
-                    && dport == server_port)
-                    .then_some(diag)
+                    && dport == server_port
             })
             .expect("connected client must appear in a complete TCP dump");
         let seq = socket.next_seq();
@@ -716,13 +727,9 @@ mod tests {
             }
             Err(error) => panic!("dump udp: {error}"),
         };
-        let found = items.iter().any(|message| {
-            let Some(diag) = parse_diag_flow(&message.payload, libc::IPPROTO_UDP as u8) else {
-                return false;
-            };
-            let sport = u16::from_be_bytes(diag.sockid[0..2].try_into().unwrap());
+        let found = items.iter().any(|diag| {
             diag.state == TCP_ESTABLISHED
-                && sport == client_port
+                && diag.source_port() == client_port
                 && diag.destination_port() == server_addr.port()
         });
         assert!(
@@ -807,5 +814,62 @@ mod tests {
         filter_tcp_by_uid0_mirrors(&mut targets, &mirrors);
         assert_eq!(targets.len(), 1);
         assert_eq!(targets[0].source_port(), 50_001);
+    }
+
+    #[test]
+    fn fold_batch_results_aborts_on_eperm_and_tcp_eopnotsupp_but_skips_udp_eopnotsupp() {
+        let mut r = DestroyReport::default();
+        let results = vec![
+            Ok(()),
+            Err(io::Error::from_raw_os_error(libc::ENOENT)),
+            Err(io::Error::from_raw_os_error(libc::EPERM)),
+            Ok(()),
+        ];
+        assert_eq!(
+            fold_batch_results(libc::IPPROTO_TCP as u8, &results, &mut r),
+            BatchDisposition::AbortAll(2)
+        );
+        assert_eq!((r.destroyed, r.already_gone, r.failed), (1, 1, 0));
+
+        let mut r = DestroyReport::default();
+        let results = vec![
+            Ok(()),
+            Err(io::Error::from_raw_os_error(libc::EOPNOTSUPP)),
+            Ok(()),
+        ];
+        assert_eq!(
+            fold_batch_results(libc::IPPROTO_TCP as u8, &results, &mut r),
+            BatchDisposition::AbortAll(1)
+        );
+        assert_eq!((r.destroyed, r.failed), (1, 0));
+
+        let mut r = DestroyReport::default();
+        assert_eq!(
+            fold_batch_results(libc::IPPROTO_UDP as u8, &results, &mut r),
+            BatchDisposition::SkipRemainingUdp
+        );
+        assert_eq!((r.destroyed, r.failed), (1, 0));
+
+        let mut r = DestroyReport::default();
+        let results = vec![Err(io::Error::new(io::ErrorKind::TimedOut, "timeout"))];
+        assert_eq!(
+            fold_batch_results(libc::IPPROTO_UDP as u8, &results, &mut r),
+            BatchDisposition::AbortAll(0)
+        );
+
+        let tcp = DiagFlow {
+            family: libc::AF_INET as u8,
+            protocol: libc::IPPROTO_TCP as u8,
+            state: TCP_ESTABLISHED,
+            sockid: [0; 48],
+            uid: 10_000,
+        };
+        let udp = DiagFlow {
+            protocol: libc::IPPROTO_UDP as u8,
+            ..tcp
+        };
+        let slice = [udp, tcp, udp];
+        assert_eq!(count_remaining_failures(&slice, false), 3);
+        assert_eq!(count_remaining_failures(&slice, true), 1);
     }
 }

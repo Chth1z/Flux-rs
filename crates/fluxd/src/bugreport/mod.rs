@@ -87,8 +87,11 @@ pub fn run(layout: &Layout, options: &BugreportOptions) -> io::Result<PathBuf> {
     ));
 
     // Daemon log tail. The engine's captured output lives here too (§13.3).
-    let log_tail = tail_file(&layout.log_file(), LOG_TAIL_BYTES)
-        .unwrap_or_else(|e| format!("(log unreadable: {e})\n"));
+    let log_tail = match tail_file(&layout.log_file(), LOG_TAIL_BYTES) {
+        Ok(text) => text,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => "(absent)\n".to_string(),
+        Err(e) => format!("(log unreadable: {e})\n"),
+    };
     entries.push(zip_entry(
         "fluxd.log.txt",
         maybe_redact(&log_tail, redact_on).into_bytes(),
@@ -114,8 +117,11 @@ pub fn run(layout: &Layout, options: &BugreportOptions) -> io::Result<PathBuf> {
     ));
 
     // Installed Magisk/KernelSU modules: id/name/version plus flag files.
-    // No redaction needed — module.prop carries no addresses.
-    entries.push(zip_entry("modules.txt", modules_inventory().into_bytes()));
+    // Redact by default because third-party descriptions may carry URLs or IPs.
+    entries.push(zip_entry(
+        "modules.txt",
+        maybe_redact(&modules_inventory(), redact_on).into_bytes(),
+    ));
 
     // Read-only network observation is collected in-process. The manual Phase
     // 0 probe feeds its output through this binary's same redactor.
@@ -134,7 +140,7 @@ pub fn run(layout: &Layout, options: &BugreportOptions) -> io::Result<PathBuf> {
     }
 
     // dmesg needs root on Android; a failure is recorded, not fatal.
-    let dmesg = capture_command("dmesg", &[], CAPTURE_DEADLINE)
+    let dmesg = capture_command(system_bin("dmesg"), &[], CAPTURE_DEADLINE)
         .unwrap_or_else(|e| format!("(dmesg failed: {e})\n"));
     // Default reports must not become a device-wide activity transcript.
     // Keep only kernel lines that can diagnose this data plane. `--raw` is an
@@ -150,7 +156,7 @@ pub fn run(layout: &Layout, options: &BugreportOptions) -> io::Result<PathBuf> {
     ));
 
     if options.with_logcat {
-        let logcat = capture_command("logcat", &["-d", "-b", "all"], CAPTURE_DEADLINE)
+        let logcat = capture_command(system_bin("logcat"), &["-d", "-b", "all"], CAPTURE_DEADLINE)
             .map(|out| filter_flux_lines(&out))
             .unwrap_or_else(|e| format!("(logcat failed: {e})\n"));
         entries.push(zip_entry(
@@ -248,18 +254,26 @@ fn control_status(layout: &Layout) -> io::Result<String> {
 }
 
 fn modules_inventory() -> String {
+    modules_inventory_from(Path::new("/data/adb/modules"))
+}
+
+fn modules_inventory_from(root: &Path) -> String {
     let mut out = String::new();
-    let Ok(entries) = fs::read_dir("/data/adb/modules") else {
+    let Ok(entries) = fs::read_dir(root) else {
         out.push_str("(no /data/adb/modules: not a rooted Android device?)\n");
         return out;
     };
     for entry in entries.flatten() {
-        let dir = entry.path();
-        if !dir.is_dir() {
+        if !entry.file_type().is_ok_and(|ft| ft.is_dir()) {
             continue;
         }
+        let dir = entry.path();
         out.push_str(&format!("[{}]\n", entry.file_name().to_string_lossy()));
-        if let Ok(prop) = fs::read_to_string(dir.join("module.prop")) {
+        if let Ok(bytes) = crate::layout::read_capped(
+            &dir.join("module.prop"),
+            crate::limits::MAX_MODULE_PROP_BYTES,
+        ) {
+            let prop = String::from_utf8_lossy(&bytes);
             for line in prop.lines().take(8) {
                 out.push_str(&format!("  {line}\n"));
             }
@@ -276,8 +290,18 @@ fn modules_inventory() -> String {
     out
 }
 
+fn system_bin(name: &'static str) -> &'static str {
+    match name {
+        "dmesg" if Path::new("/system/bin/dmesg").exists() => "/system/bin/dmesg",
+        "logcat" if Path::new("/system/bin/logcat").exists() => "/system/bin/logcat",
+        "ip" if Path::new("/system/bin/ip").exists() => "/system/bin/ip",
+        _ => name,
+    }
+}
+
 /// Runs an external capture command with a hard deadline; output capped.
 fn capture_command(program: &str, args: &[&str], deadline: Duration) -> io::Result<String> {
+    use std::os::unix::process::CommandExt;
     use std::process::{Command, Stdio};
     let mut command = Command::new(program);
     command
@@ -285,6 +309,17 @@ fn capture_command(program: &str, args: &[&str], deadline: Duration) -> io::Resu
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
+    // SAFETY: `setsid(2)` is async-signal-safe and takes no pointer arguments;
+    // giving the child its own session/process group lets a timeout kill
+    // grandchildren that inherited stdout so `reader.join()` cannot hang.
+    unsafe {
+        command.pre_exec(|| {
+            if libc::setsid() == -1 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
     let mut child = command.spawn()?;
     let start = std::time::Instant::now();
     let mut stdout = child.stdout.take().expect("stdout piped");
@@ -295,15 +330,31 @@ fn capture_command(program: &str, args: &[&str], deadline: Duration) -> io::Resu
         let _ = stdout.by_ref().take(4 * 1024 * 1024).read_to_end(&mut buf);
         buf
     });
+    let pgid = child.id() as libc::pid_t;
+    let kill_pgid = || {
+        if pgid > 1 {
+            // SAFETY: `pgid` is the child's own session/process-group leader
+            // created by `setsid(2)`; signalling the group ends any
+            // backgrounded grandchild still holding stdout so `reader.join()`
+            // cannot hang.
+            unsafe {
+                libc::kill(-pgid, libc::SIGKILL);
+            }
+        }
+    };
     loop {
         match child.try_wait()? {
-            Some(_) => break,
+            Some(_) => {
+                kill_pgid();
+                break;
+            }
             None if start.elapsed() >= deadline => {
+                kill_pgid();
                 let _ = child.kill();
                 let _ = child.wait();
                 break;
             }
-            None => std::thread::sleep(Duration::from_millis(50)),
+            None => std::thread::sleep(crate::limits::BUGREPORT_POLL_INTERVAL),
         }
     }
     if let Ok(buf) = reader.join() {
@@ -348,7 +399,7 @@ fn capture_network_observation() -> String {
         ("bpf-links", "bpftool", &["link", "show"][..]),
     ] {
         output.push_str(&format!("########## {heading}\n"));
-        match capture_command(program, args, CAPTURE_DEADLINE) {
+        match capture_command(system_bin(program), args, CAPTURE_DEADLINE) {
             Ok(text) => output.push_str(&text),
             Err(error) => output.push_str(&format!("({program} failed: {error})\n")),
         }
@@ -419,7 +470,11 @@ fn readme_text(options: &BugreportOptions) -> String {
 
 fn tail_file(path: &Path, max: u64) -> io::Result<String> {
     use std::io::Seek;
-    let mut file = fs::File::open(path)?;
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(path)?;
     let len = file.metadata()?.len();
     let seeked = len > max;
     if seeked {
@@ -577,6 +632,72 @@ mod tests {
         assert!(!filtered.contains("app launch"));
         assert!(filtered.contains("verifier rejected"));
         assert!(filtered.contains("fluxd denied"));
+    }
+
+    #[test]
+    fn tail_file_rejects_symlinks_and_missing_is_not_found() {
+        let dir = std::env::temp_dir().join(format!("flux-tail-link-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("real.log");
+        fs::write(&target, "hello\n").unwrap();
+        let link = dir.join("link.log");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let err = tail_file(&link, 128).expect_err("symlink must be rejected");
+        assert_eq!(err.raw_os_error(), Some(libc::ELOOP));
+        assert_eq!(
+            tail_file(&dir.join("absent.log"), 128).unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn capture_command_kills_grandchild_holding_stdout_on_timeout() {
+        let started = std::time::Instant::now();
+        let _ = capture_command(
+            "/bin/sh",
+            &["-c", "sleep 30 & sleep 30"],
+            Duration::from_millis(80),
+        )
+        .unwrap();
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "grandchild holding stdout hung capture_command"
+        );
+    }
+
+    #[test]
+    fn capture_command_kills_grandchild_holding_stdout_after_fast_child_exit() {
+        let started = std::time::Instant::now();
+        let _ = capture_command("/bin/sh", &["-c", "sleep 30 &"], Duration::from_secs(5)).unwrap();
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "grandchild holding stdout after child exit hung capture_command"
+        );
+    }
+
+    #[test]
+    fn modules_inventory_caps_prop_and_redacts_addresses() {
+        let dir = std::env::temp_dir().join(format!("flux-modinv-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let mod_dir = dir.join("sample");
+        fs::create_dir_all(&mod_dir).unwrap();
+        let mut prop = String::from("id=sample\ndescription=server 192.168.1.9\n");
+        prop.push_str(&"x".repeat(crate::limits::MAX_MODULE_PROP_BYTES * 2));
+        fs::write(mod_dir.join("module.prop"), prop).unwrap();
+        let outside = dir.join("outside-target");
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join("module.prop"), "id=outside\n").unwrap();
+        let scan_root = dir.join("modules");
+        fs::create_dir_all(&scan_root).unwrap();
+        fs::rename(&mod_dir, scan_root.join("sample")).unwrap();
+        std::os::unix::fs::symlink(&outside, scan_root.join("linked")).unwrap();
+        let inv = maybe_redact(&modules_inventory_from(&scan_root), true);
+        assert!(inv.len() <= crate::limits::MAX_MODULE_PROP_BYTES + 256);
+        assert!(!inv.contains("192.168.1.9") && inv.contains("192.x.x.x"));
+        assert!(!inv.contains("outside"));
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

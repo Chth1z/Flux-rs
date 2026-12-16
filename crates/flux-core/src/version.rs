@@ -159,10 +159,13 @@ pub fn module_prop(version: &str) -> Option<String> {
     ))
 }
 
-/// The two-character escape the root managers render as a line break inside
-/// `description=`. It is a literal backslash followed by `n`, not a newline:
-/// `module.prop` is strictly one key per physical line.
-const DESCRIPTION_BREAK: &str = "\\n";
+/// Separator inserted between the base description and the daemon's live status
+/// inside `description=`.
+///
+/// Magisk reads `module.prop` strictly as single-line without unescaping `\n`,
+/// so `" — "` renders cleanly across all managers (while `ksud` unescapes `\n`
+/// via `java_properties`).
+const DESCRIPTION_BREAK: &str = " — ";
 
 /// The base description with any previously appended status line removed.
 ///
@@ -364,7 +367,7 @@ mod tests {
                 "updateJson"
             ]
         );
-        assert!(out.contains("description=Seamlessly redirect your network Flux.\\n[Active] gen 7"));
+        assert!(out.contains("description=Seamlessly redirect your network Flux. — [Active] gen 7"));
         assert!(!out.contains('\r'));
         assert!(out.ends_with('\n') && !out.ends_with("\n\n"));
     }
@@ -376,7 +379,7 @@ mod tests {
         let twice = module_prop_with_status(&once, "[Disabled]");
         let thrice = module_prop_with_status(&twice, "[Disabled]");
         assert_eq!(twice, thrice);
-        assert_eq!(twice.matches("\\n").count(), 1);
+        assert_eq!(twice.matches(DESCRIPTION_BREAK).count(), 1);
         assert_eq!(
             description_base(&thrice),
             Some(MODULE_DESCRIPTION),
@@ -388,18 +391,18 @@ mod tests {
     fn status_rewrite_recovers_from_a_missing_or_empty_description() {
         let out = module_prop_with_status("id=flux_rs\nversion=v0.9.0\n", "[Inactive]");
         assert!(out.starts_with("id=flux_rs\nversion=v0.9.0\n"));
-        assert!(out.ends_with(&format!("description={MODULE_DESCRIPTION}\\n[Inactive]\n")));
+        assert!(out.ends_with(&format!("description={MODULE_DESCRIPTION} — [Inactive]\n")));
 
         let blank = module_prop_with_status("description=\n", "[Inactive]");
         assert_eq!(
             blank,
-            format!("description={MODULE_DESCRIPTION}\\n[Inactive]\n")
+            format!("description={MODULE_DESCRIPTION} — [Inactive]\n")
         );
     }
 
     #[test]
     fn description_base_strips_only_the_status_suffix() {
-        assert_eq!(description_base("description=A B\\n[Active]"), Some("A B"));
+        assert_eq!(description_base("description=A B — [Active]"), Some("A B"));
         assert_eq!(description_base("description=  A B  "), Some("A B"));
         assert_eq!(description_base("name=x\n"), None);
     }

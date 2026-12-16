@@ -557,15 +557,17 @@ stated in prose; the constants are `MAX_UID_RANGES` and `MAX_CIDRS` in
 
 | Object | Capacity | Basis |
 |---|---:|---|
-| Canonical UID ranges | 1024 | blacklist range subtraction over active users (§1.4) emits ~4–32 ranges even on multi-user devices with >1000 apps; ceiling bounds worst-case rule count (4096 rules/family) |
-| User prefixes | 65 536 per family | §1.6.1; each is one route, or a capture route and the floor under it |
+| Canonical UID ranges | 1024 | blacklist range subtraction over active users (§1.4) emits ~4–32 ranges even on multi-user devices with >1000 apps; ceiling bounds worst-case rule count (1030 rules/family under the `R + 6` `FR_ACT_GOTO` dispatcher, §8.3) |
+| User prefixes | 65 536 per family | §1.6.1; weighted 2-color ORTC compresses redundant subtree routes before emission (§8.3) |
 | Addresses of this device | 1024 per family | a phone carries a few dozen; the maps are preallocated, so the figure is also their fixed size |
 
-Contiguous UIDs share a rule (§8.3), so the number of rules is the number of
-*ranges*, times two transports, times the two questions a flow can ask, in
-each family's rule list. With range subtraction in blacklist mode, selecting
-every app across active users emits one range per user plus one split per
-excluded app; the worst case — 1024 disjoint ranges — is 4096 rules per family.
+Contiguous UIDs share an entry rule at priority `8990` (§8.3) that jumps into
+four shared protocol/port dispatch rules across `8992..=8995` (while `8991`
+skips unselected UIDs straight to `8996`), so each family carries `R + 6` rules
+when `R > 0` (and `0` rules when `R == 0`). With range subtraction in blacklist
+mode, selecting every app across active users emits one range per user plus one
+split per excluded app; the worst case — 1024 disjoint ranges — is 1030 rules
+per family (4× fewer than `4R` flat rules).
 What a rule costs is §2.2.4.
 
 Exceeding a capacity refuses the candidate policy and keeps the current one
@@ -615,15 +617,18 @@ address the kernel reports, and the rest of the block must not depend on that.
 ```
 a selected app's socket: connect() / sendmsg()
  └─(1) the kernel's output route lookup for that flow                            §8.3
-        rule pref 8999   uidrange ∋ sk_uid, ipproto tcp | udp, dport 53 → table 20261   a name lookup
-        rule pref 9000   uidrange ∋ sk_uid, ipproto tcp | udp           → table 20260   anything else
+        rule pref 8990      uidrange ∋ sk_uid                       → goto 8992
+        rule pref 8991      from all                                → goto 8996   unselected skip
+        rule pref 8992/8993 ipproto tcp | udp, dport 53             → table 20261 a name lookup
+        rule pref 8994/8995 ipproto tcp | udp                       → table 20260 anything else
+        rule pref 8996      nop
           throw        <what the table sends direct>   → next rule: Android's own answer (Direct)
           local        <what it sends to the proxy>  dev flux0  src <uplink address>   metric 1
                                               → local delivery: out on lo, source = the uplink's address
           unreachable  <the same destination>                                          metric 2
                                               → answers only while the local route is not there: no route
-        no rule selects the flow (another UID, uid 0, ICMP, …)
-                                              → Android's own answer; Flux's tables are never consulted
+        no UID rule selects the flow (another UID, uid 0) or non-TCP/UDP (ICMP, …)
+                                              → pref 8991 jumps to 8996 (or falls past 8995): Android's own answer
  └─(2) loopback: transmitted on lo and received again with headers, GSO state and dst intact
  └─(3) socket lookup on receive
         a TCP SYN, or a UDP datagram no connected socket claims → sk_lookup program flux_steer   §7
@@ -656,6 +661,9 @@ Four properties hold along the whole path:
 
 1. A rule matches on `flowi_uid` (`net/core/fib_rules.c:280-281`) and on the
    flow's transport (`net/ipv4/fib_rules.c:191`, `net/ipv6/fib6_rules.c:333`).
+   `FR_ACT_GOTO` advances the scan directly to `rule->target`
+   (`net/core/fib_rules.c:308-323`) and `FR_ACT_NOP` continues to the next rule
+   (`:305-306`).
    `throw` makes the table answer `-EAGAIN` (`net/ipv4/fib_semantics.c:134-137`,
    `net/ipv6/route.c:1042`), and `fib_rules_lookup` goes on to the next rule on
    exactly that value (`net/core/fib_rules.c:329`). `unreachable` makes it
@@ -971,20 +979,22 @@ When there is to be no other daemon, the user says so: `fluxd stop` and
 Unselected traffic is **not** untouched, and saying so to users was wrong.
 There is no per-packet cost. There are two per-lookup costs:
 
-- **Every route lookup on the device compares the flow's UID against each of
-  Flux's rules** until one matches or the list ends: four rules per range of
-  selected UIDs in each family (§1.6.3). **Measured** on SM-S9180,
-  2026-10-01: 5.4 to 7.4 ns per rule per lookup, from 16 to 1024 rules. A
-  connected socket pays it when it connects, not per packet; an unconnected UDP
-  socket pays it per datagram sent; and a received packet that is not matched
-  to an established socket pays it on the input side. Android's own rule list,
-  several dozen entries long, is walked the same way.
+- **Every route lookup on the device compares the flow's UID against Flux's
+  entry rules at priority `8990`** until one jumps to `8992` or priority `8991`
+  jumps straight to `8996`: at most `R + 1` rule evaluations per family (`R`
+  UID-range rules plus one `goto` skip jump, §1.6.3, §8.3) rather than `4R`.
+  **Measured** on SM-S9180, 2026-10-01: 5.4 to 7.4 ns per rule per lookup, from
+  16 to 1024 rules. A connected socket pays it when it connects, not per packet;
+  an unconnected UDP socket pays it per datagram sent; and a received packet
+  that is not matched to an established socket pays it on the input side.
+  Android's own rule list, several dozen entries long, is walked the same way.
 - **Every listener lookup on the device runs the steering program** while the
   daemon is enabled: an incoming TCP SYN, and a UDP datagram that no connected
-  socket claims. For traffic that is not Flux's it ends after one hash lookup,
-  on finding that the destination is this device's (§7). Android's resolver
-  and QUIC stacks use connected UDP sockets, which the kernel matches before
-  any program runs. (**Inferred** from §7; not measured separately.)
+  socket claims. For traffic that is not Flux's it exits after inline
+  loopback/link-local checks or at most one hash lookup, on finding that the
+  destination is this device's (§7). Android's resolver and QUIC stacks use
+  connected UDP sockets, which the kernel matches before any program runs.
+  (**Inferred** from §7; not measured separately.)
 
 So the honest user-facing sentence is "not taken over, does not enter the
 proxy". The sentence "the kernel never even looks at it" is false.
@@ -1095,7 +1105,7 @@ mark for itself, MUST NOT flush, reorder or reuse a netd rule, and MUST NOT
 assume that the `main` table or the current default route is the app's real
 network. Three consequences shape the design:
 
-- **Flux's rules sit just below netd's whole block, at 8999 and 9000 (§8.3).**
+- **Flux's rules sit just below netd's whole block, at 8990..=8996 (§8.3).**
   They are consulted first, they answer only for the flows they select, and
   every other lookup reaches netd's rules unchanged.
 - **Network facts are asked, not read.** Which interface the engine would use
@@ -1328,7 +1338,7 @@ with `CONFIG_BPF_SYSCALL` alone (`net/core/Makefile:37`).
 
 | Mechanism | Where in 5.15 | Purpose | Consequence of failure |
 |---|---|---|---|
-| Policy rules selecting on `FRA_UID_RANGE`, `FRA_IP_PROTO` and `FRA_DPORT_RANGE`, tagged with `FRA_PROTOCOL`, IPv4 and IPv6 | `net/core/fib_rules.c`, `net/ipv4/fib_rules.c:191-199`, `net/ipv6/fib6_rules.c:333-341` | select a flow by UID, transport and, for a name lookup, port; own what was written | Inactive overall, and nothing in force |
+| Policy rules (`FR_ACT_TO_TBL`, `FR_ACT_GOTO` with `FRA_GOTO`, `FR_ACT_NOP`) selecting on `FRA_UID_RANGE`, `FRA_IP_PROTO` and `FRA_DPORT_RANGE`, tagged with `FRA_PROTOCOL`, IPv4 and IPv6 | `net/core/fib_rules.c:305-323`, `net/ipv4/fib_rules.c:191-199`, `net/ipv6/fib6_rules.c:333-341` | select a flow by UID, skip unselected UIDs in one jump, dispatch by transport and port, and own what was written | Inactive overall, and nothing in force |
 | `RTN_THROW`, `RTN_LOCAL` and `RTN_UNREACHABLE` routes, told apart by metric, in tables of Flux's own | `net/ipv4/fib_semantics.c:126-137`, `net/ipv4/route.c:2812`, `net/ipv6/route.c:1010-1099` | the three answers a lookup can get | Inactive overall, and nothing in force |
 | `RTM_GETROUTE` with `RTA_UID` | `net/ipv4/route.c:3305-3335` | ask the kernel what uid 0 would use | Inactive overall |
 | `NETLINK_GET_STRICT_CHK` dumps with a protocol filter | `net/ipv4/fib_frontend.c:913-979` | dump only the routes that carry the tag, and be refused when a request was not understood | Inactive overall |
@@ -1357,11 +1367,14 @@ domain with SELinux enforcing, with no policy injected
 (`tools/phase0/results/2026-12-16-sm-s9180-b1plus-c17.txt`). Magisk and APatch
 have not been measured (§20 item 10).
 
-**The context the program reads has no ingress interface on 5.15.**
-`struct bpf_sk_lookup` ends at `local_port` (`include/uapi/linux/bpf.h:6263-6278`);
-`ingress_ifindex` came later. The steering predicate therefore uses addresses
-only (§7), and any future identity that needs "which interface did this arrive
-on" has to find another way on the baseline.
+**The context the program reads uses no ingress interface, on 5.15 or later.**
+`struct bpf_sk_lookup` ends at `local_port` (`include/uapi/linux/bpf.h:6263-6278`)
+on 5.15–5.16; `ingress_ifindex` arrived in Linux 5.17, and **Measured** on Linux
+6.18.58.1 (`plane`), a packet delivered locally by `RTN_LOCAL dev flux0` carries
+`rt_iif = flux0` (whose `ifindex` changes whenever the anchor is recreated), not
+`lo` — so gating on `ingress_ifindex == lo` bypasses steering completely. Flux
+therefore loads one version-agnostic 107-slot / `16 B` stack program whose
+predicate uses addresses only (§7).
 
 ---
 
@@ -1398,28 +1411,30 @@ Flux-rs/
 │   │       └── version.rs         # SemVer to versionCode and artifact name
 │   └── fluxd/                     # the Linux/Android runtime: one product binary
 │       ├── src/
-│       │   ├── main.rs            # CLI dispatch
+│       │   ├── main.rs            # CLI dispatch (including ui-url and open-ui)
+│       │   ├── limits.rs          # runtime timing, capacity & size constants
 │       │   ├── layout.rs          # directories, permissions, single-instance lock
 │       │   ├── epoll.rs           # epoll, signalfd, timerfd, non-blocking fd helpers
 │       │   ├── ssid.rs            # nl80211 SSID cache, 1-shot timer, pause verdict
 │       │   ├── control.rs         # SOCK_SEQPACKET server, client, session FSM
-│   │       ├── reactor.rs         # level-triggered epoll reconciler over DesiredMode
-│   │       ├── converge.rs        # pure policy/engine planning, diagnostics, DirtyFlags, ShutdownPhase
-│   │       ├── status_view.rs     # read-only JSON status & module.prop projection
-│   │       ├── watch.rs           # inotify WatchSet: runtime root, config/, packages.list, /data/user_de/
-│   │       ├── packages.rs        # stat-cached PackagesCache & PrivateDnsCache, /data/user_de/, check-only VPN query
-│   │       ├── netlink/           # rtnetlink, SOCK_DIAG, generic netlink; framing lives here only
-│   │       ├── bpf.rs             # raw bpf(2): maps, program load, netns link; nowhere else
-│   │       ├── dataplane/         # isolated probe, anchor, steering objects, 3-step self_addr & reconcile
-│   │       ├── engine_process.rs  # config write-out, port draw, check, fork/exec, pidfd signalling & identity
-│   │       ├── engine_fsm.rs      # algebraic §9.4 EngineState FSM with ownership-moved PendingSubBytes
-│   │       ├── subscription.rs    # fetch worker + schedule/staging coordinator
-│   │       ├── configuration.rs   # path I/O over flux-core parsers
-│   │       ├── install.rs         # stop/sweep, layout init, missing-default seeding & flux.toml check
-│   │       ├── supervisor.rs      # fork/execveat/restart policy holding run/supervisor.lock; no Flux state
-│   │       ├── logger.rs          # write-time log retention with unlinked-inode recovery
-│   │       ├── bugreport/         # the diagnostic archive and the shared zero-alloc redactor
-│   │       └── checks.rs          # shared binary/policy/capability checks without mutating runtime
+│       │   ├── reactor.rs         # level-triggered epoll reconciler over DesiredMode
+│       │   ├── converge.rs        # pure policy/engine planning, diagnostics, DirtyFlags, ShutdownPhase
+│       │   ├── status_view.rs     # read-only JSON status & module.prop projection
+│       │   ├── watch.rs           # inotify WatchSet: runtime root, config/, packages.list, /data/user_de/
+│       │   ├── packages.rs        # stat-cached PackagesCache & PrivateDnsCache, /data/user_de/, check-only VPN query
+│       │   ├── netlink/           # rtnetlink, SOCK_DIAG, generic netlink; framing lives here only
+│       │   ├── bpf.rs             # raw bpf(2): maps, program load, netns link; nowhere else
+│       │   ├── dataplane/         # isolated probe, anchor, steering objects, 3-step self_addr & reconcile
+│       │   ├── listeners.rs       # /proc/<pid>/fd + pidfd_getfd transparent listener verification
+│       │   ├── engine_process.rs  # sealed memfd config, port draw, check, fork/exec, pidfd signalling & identity
+│       │   ├── engine_fsm.rs      # algebraic §9.4 EngineState FSM with ownership-moved PendingSubBytes
+│       │   ├── subscription.rs    # SSRF-guarded direct fetch worker + schedule/staging coordinator
+│       │   ├── configuration.rs   # path I/O over flux-core parsers
+│       │   ├── install.rs         # stop/sweep, layout init, missing-default seeding & flux.toml check
+│       │   ├── supervisor.rs      # fork/execveat/restart policy holding run/supervisor.lock; no Flux state
+│       │   ├── logger.rs          # write-time log retention with unlinked-inode recovery
+│       │   ├── bugreport/         # the diagnostic archive and the shared zero-alloc redactor
+│       │   └── checks.rs          # shared binary/policy/capability checks without mutating runtime
 │   │   └── tests/
 │   │       ├── plane.rs           # the data plane against a real kernel (netns or device)
 │   │       ├── daemon_netns.rs    # real daemon + real BPF/flux0/TPROXY data plane in root netns
@@ -1443,7 +1458,7 @@ and text-processing dependencies are declared in `crates/flux-core/Cargo.toml`;
 and **no trait abstraction may be created for a single implementation.**
 
 Module dependencies inside `fluxd`:
-`main → {supervisor, reactor} → {layout, control, packages, netlink, bpf,
+`main → {supervisor, reactor} → {limits, layout, control, packages, netlink, bpf,
 dataplane, listeners, engine_process, engine_fsm, subscription, configuration,
 install, logger}`,
 with no reverse edge back to `reactor`. The pure desired-mode precedence,
@@ -1583,7 +1598,7 @@ Monotonically increasing from 1 within a boot, **never reused and never reset**.
 A cold daemon start begins at 1. It is a `u64` and cannot wrap within the
 product's lifetime. Only the engine candidate switch of §9.4 increments it.
 
-A generation names an engine child and its configuration file. It is not in
+A generation names an engine child and its in-memory configuration snapshot. It is not in
 the kernel and no packet carries it: flows of a previous generation end when
 the engine that held their other half exits (§9.4), not by comparing numbers
 on the packet path.
@@ -1599,8 +1614,13 @@ algorithm is the one the kernel runs for every route lookup on the device:
 
 ```
 A0  for each rule in priority order:
-A1      rule 8999 (Flux): uid ∈ range ∧ proto ∈ {tcp, udp} ∧ dport = 53 → table 20261
-        rule 9000 (Flux): uid ∈ range ∧ proto ∈ {tcp, udp}              → table 20260
+A1      rule 8990 (Flux): uid ∈ range                               → goto 8992
+        rule 8991 (Flux): from all                                  → goto 8996   (unselected UIDs skip 8992..8995)
+        rule 8992 (Flux): proto = tcp ∧ dport = 53                  → table 20261
+        rule 8993 (Flux): proto = udp ∧ dport = 53                  → table 20261
+        rule 8994 (Flux): proto = tcp                               → table 20260
+        rule 8995 (Flux): proto = udp                               → table 20260
+        rule 8996 (Flux): nop
         else next rule
 A2      in that table, longest prefix match on the destination, lowest metric first:
             local …      → DELIVER LOCALLY, source = the route's
@@ -1610,19 +1630,21 @@ A2      in that table, longest prefix match on the destination, lowest metric fi
 A3  netd's rules, 10000 and up: Android's answer
 ```
 
-A name lookup that table 20261 throws is asked about again by rule 9000 and
-thrown again: what is reserved in one table is reserved in the other.
+A name lookup that table 20261 throws is asked about again by rule 8994 or 8995
+and thrown again (or falls out of table 20260): what is reserved in one table is
+direct in the other.
 
 **Steering** is the program `flux_steer`, type `sk_lookup`, attached to the
-network namespace. It runs when the kernel looks for the socket of a new flow
-(§2.1 step 3):
+network namespace (`107` `Insn` slots and a `16 B` stack frame across all 5.15+
+kernels). It runs when the kernel looks for the socket of a new flow (§2.1 step
+3):
 
 ```
 S0  family ∉ {AF_INET, AF_INET6}                              → PASS
 S1  destination ∈ self                                        → PASS   ordinary local traffic
-    (IPv4: also any 127.0.0.0/8, by value)
+    (by value: IPv4 127.0.0.0/8; IPv6 ::, ::1, fe80::/10)
 S2  source ∉ self                                             → PASS   arrived from the network
-    (IPv4: 127.0.0.0/8 counts as self)
+    (by value: IPv4 127.0.0.0/8; IPv6 ::1, fe80::/10 count as self; :: is not self)
 S3  protocol = TCP → slot = family × 2
     protocol = UDP → slot = family × 2 + 1
     otherwise                                                 → PASS
@@ -1874,38 +1896,55 @@ the one kind of device whose lifetime is a file descriptor's.
 
 **Admission is these objects and nothing else.**
 
-A flow of a selected app asks one of two questions, and each is selected by
-rules of its own into a table of its own:
+A flow of a selected app asks one of two questions, dispatched through a
+seven-priority `FR_ACT_GOTO` ladder (`8990..=8996`) into two tables:
 
-| Question | Who asks | Priority | Table | What decides |
+| Question | Who asks | Dispatch priorities | Table | What decides |
 |---|---|---|---|---|
-| "what is the address of this name?" | a flow to port 53 | 8999 | 20261 | nothing but the reserved set: the engine answers, wherever the question was addressed |
-| "where does this go?" | every other TCP or UDP flow | 9000 | 20260 | the configuration's destination list |
+| "what is the address of this name?" | a selected TCP or UDP flow to port 53 | `8990 → 8992` (TCP) / `8993` (UDP) | 20261 | nothing but the reserved set: the engine answers, wherever the question was addressed |
+| "where does this go?" | every other selected TCP or UDP flow | `8990 → 8994` (TCP) / `8995` (UDP) | 20260 | the configuration's destination list |
 
-For each maximal range `A–B` of selected UIDs, eight rules — per family, the
-four below:
-
-```text
-8999:  from all uidrange A-B ipproto tcp dport 53 lookup 20261 proto 202
-8999:  from all uidrange A-B ipproto udp dport 53 lookup 20261 proto 202
-9000:  from all uidrange A-B ipproto tcp          lookup 20260 proto 202
-9000:  from all uidrange A-B ipproto udp          lookup 20260 proto 202
-```
-
-Table `20260`, per family:
+When the effective selection has `R > 0` maximal UID ranges `A–B`, each family
+carries `R + 6` rules (`0` rules and `0` routes when `R == 0`):
 
 ```text
-throw       <prefix>                                 metric 1  proto 202   # each reserved prefix
-throw       <prefix>                                 metric 1  proto 202   # blacklist: each listed prefix
-local       default   dev flux0  src <uplink addr>   metric 1  proto 202   # blacklist, with an anchor and an uplink
-unreachable default                                  metric 2  proto 202   # blacklist: the floor under it
-local       <prefix>  dev flux0  src <uplink addr>   metric 1  proto 202   # whitelist: each listed prefix, likewise
-unreachable <prefix>                                 metric 2  proto 202   # whitelist: the floor under each
+8990:  from all uidrange A-B goto 8992                     proto 202   # one per maximal range (R rules)
+8991:  from all              goto 8996                     proto 202   # unselected UIDs skip 8992..8995
+8992:  from all ipproto tcp dport 53 lookup 20261          proto 202
+8993:  from all ipproto udp dport 53 lookup 20261          proto 202
+8994:  from all ipproto tcp          lookup 20260          proto 202
+8995:  from all ipproto udp          lookup 20260          proto 202
+8996:  from all              nop                           proto 202   # FR_ACT_NOP jump target
 ```
 
-Table `20261`, per family, is the blacklist shape with an empty list: a
-`throw` for each reserved prefix, and `local default` over `unreachable
-default`. `cidr.mode` and the user's prefixes do not appear in it.
+(`FRA_INVERT` on `uidrange` cannot replace `8990..8991`: with `R >= 2` disjoint
+ranges, `not [A1, B1]` followed by `not [A2, B2]` takes the union of
+complements and matches *every* UID.)
+
+Table `20260`, per family (when `R > 0` and `[network]` admits that family's
+uplink class; `0` routes otherwise), emits the **minimal FIB cover** computed by
+iterative weighted 2-color ORTC (`w(Direct) = 1`, `w(Proxied) = 2`, with an
+implicit `Direct` fallback at `0/0` because falling out of table `20260`
+continues to `netd`'s rules at `10000+`, and adjacent reserved prefixes
+aggregated first, e.g. `::/128 + ::1/128 → ::/127`):
+
+```text
+throw       <prefix>                                 metric 1  proto 202   # Direct override under a Proxied ancestor (weight 1)
+local       <prefix>  dev flux0  src <uplink addr>   metric 1  proto 202   # Proxied node, with an anchor and an uplink (weight 2: local + floor)
+unreachable <prefix>                                 metric 2  proto 202   # the floor under every Proxied node
+```
+
+In `blacklist` mode the root `0/0` chooses `Proxied` (`local default` +
+`unreachable default`) with `throw` routes only for Direct subtrees not already
+merged; in `whitelist` mode `0/0` stays implicit `Direct` (`0` routes at root)
+unless a wide listed prefix makes root `Proxied` + complement `throw`s strictly
+cheaper, with `throw` routes emitted only where a reserved prefix lies inside a
+listed `Proxied` prefix.
+
+Table `20261`, per family (when `R > 0` and `[network]` admits that family; `0`
+routes otherwise), is the blacklist shape with an empty user list: aggregated
+reserved `throw` routes, and `local default` over `unreachable default`.
+`cidr.mode` and the user's prefixes do not appear in it.
 
 What each choice is for:
 
@@ -1967,11 +2006,12 @@ cleanup provable.**
 
 - netd's lowest rule priority is 10000 (`clone/aosp-netd/server/RouteController.h:34`),
   and explicit-network rules (`android_setsocknetwork()`, used by Chrome/Cronet
-  and WebRTC) sit at 16000. Priorities 8999 and 9000 sit just below netd's
-  block so explicit-network sockets cannot silently leak Direct (`../decisions.md`),
-  leaving 1–8998 free for more specific user tools. Flux replaces what
-  Android's default routing would have answered, and nothing more specific than
-  that.
+  and WebRTC) sit at 16000. Priorities `8990..=8996` sit strictly below legacy
+  flat `8999`/`9000` rules (so live upgrades install the new dispatcher before
+  removing legacy tagged rules) and just below netd's block so explicit-network
+  sockets cannot silently leak Direct (`../decisions.md`), leaving `1–8989` free
+  for more specific user tools. Flux replaces what Android's default routing
+  would have answered, and nothing more specific than that.
 - netd's per-interface tables are `1000 + ifindex`
   (`RouteController.h:100`). 20260 and 20261 are far outside them.
 - Flux MUST NOT choose any of them dynamically: an object at an address chosen
@@ -2018,9 +2058,9 @@ interface the kernel named:
 | Evidence, in order | Class |
 |---|---|
 | nl80211 reports it as a station or P2P client | `wifi` |
-| nl80211 reports it as an AP or P2P group owner | `downstream` |
-| name or link kind is one a tethering downstream uses (`ap`, `swlan`, `rndis`, `usb`, `bt-pan`, `bnep`; kinds `rndis`, `usb`, `bridge`) | `downstream` |
-| name or link kind is a cellular one (`rmnet`, `rmnet_data`, `ccmni`, `pdp_ip`; kind `rmnet`) | `cellular` |
+| nl80211 reports it as an AP (`IFTYPE_AP`, `IFTYPE_AP_VLAN`) or P2P group owner | `downstream` |
+| name or link kind is one a tethering downstream uses (`ap`, `swlan`, `rndis`, `ncm`, `usb`, `bt-pan`, `bnep`; kinds `rndis`, `rndis_host`, `usb`, `bridge`) | `downstream` |
+| name or link kind is a cellular one (`rmnet`, `ccmni`, `pdp`, `wwan`, `seth_lte`; kind `rmnet`) | `cellular` |
 | a `v4-<base>` CLAT interface | the class of `<base>` (§3.4) |
 | anything else, including an interface merely *named* `wlan0` that nl80211 does not know | `other` |
 
@@ -2032,8 +2072,8 @@ duty of the mechanism. The class of an interface is asked once and remembered
 for as long as that interface exists.
 
 `[network]` then decides per family: a family whose uplink is of a class the
-user turned off gets no capture route and no floor — it is direct by
-configuration (§2.2.3(5)) — and `status` says so with `capture_off`.
+user turned off gets no capture route and no floor in either table — it is
+direct by configuration (§2.2.3(5)) — and `status` says so with `network_off`.
 
 **Which events re-ask.** The daemon subscribes to link, address, route and rule
 changes of both families before it reads anything (§10.4.1). Any of them is a
@@ -2262,29 +2302,40 @@ disappears, and that is the state the delete asked for.
 fib_rule_hdr {
   family   = AF_INET (or AF_INET6)
   dst_len  = 0, src_len = 0, tos = 0
-  table    = RT_TABLE_UNSPEC           /* likewise travels in FRA_TABLE */
-  action   = FR_ACT_TO_TBL             /* = 1 */
+  table    = RT_TABLE_UNSPEC           /* travels in FRA_TABLE for FR_ACT_TO_TBL */
+  action   = FR_ACT_TO_TBL (1) | FR_ACT_GOTO (2) | FR_ACT_NOP (6)
   flags    = 0
 }
-  FRA_PRIORITY    = 9000 | 8999
-  FRA_TABLE       = 20260 | 20261
+  FRA_PRIORITY    = 8990..=8996
   FRA_PROTOCOL    = 202                /* u8: the owner tag */
-  FRA_UID_RANGE   = { start, end }     /* two u32, inclusive, host byte order */
-  FRA_IP_PROTO    = 6 | 17             /* u8 */
-  FRA_DPORT_RANGE = { 53, 53 }         /* two u16, inclusive, host byte order; 8999 only */
+  FRA_GOTO        = 8992 | 8996        /* u32 target priority; FR_ACT_GOTO only (type 4) */
+  FRA_TABLE       = 20260 | 20261      /* u32 table id; FR_ACT_TO_TBL only */
+  FRA_UID_RANGE   = { start, end }     /* two u32, inclusive, host byte order; 8990 only */
+  FRA_IP_PROTO    = 6 | 17             /* u8; 8992..=8995 only */
+  FRA_DPORT_RANGE = { 53, 53 }         /* two u16, inclusive, host byte order; 8992..=8993 only */
 ```
 
 `EEXIST` is success: the kernel permits duplicate rules unless `NLM_F_EXCL` is
-given, and a duplicate is not something the plan can express.
+given, and a duplicate is not something the plan can express. Adding a
+`FR_ACT_GOTO` rule whose target priority does not yet hold at least one rule in
+the kernel sets `FIB_RULE_UNRESOLVED`, so rule additions MUST install jump
+targets before jumps (`8996` `nop` → `8991` `goto 8996` → `8992..=8995` table
+rules → `8990` `uidrange goto 8992`) and full teardown MUST delete jumps before
+their targets (`8990` → `8992..=8995` → `8991` → `8996`, §10.5).
 
-**The rules carry no `FRA_FWMARK` and no interface selector.** A mark would
-consume Android fwmark space (§3.1); `iif lo`, which is how netd expresses
-"locally generated", is not needed because a forwarded packet's lookup carries
-uid 0 and no rule selects that (§2.3).
+**The rules carry no `FRA_FWMARK`, no `FRA_INVERT`, and no interface selector.**
+A mark would consume Android fwmark space (§3.1); `iif lo`, which is how netd
+expresses "locally generated", is not needed because a forwarded packet's lookup
+carries uid 0 and no rule selects that (§2.3).
 
-Deletion uses `RTM_DELRULE` and **MUST carry every selector the rule was
-observed with** — priority, table, protocol tag, UID range, transport, port
-range. Priority alone would delete somebody else's rule.
+Deletion uses `RTM_DELRULE` and **MUST carry every selector and action target
+the rule was observed with** — priority, action, `FRA_TABLE` or `FRA_GOTO`,
+protocol tag, UID range, transport, port range (including any stale tagged rules
+left at legacy priorities such as `8999`/`9000`). Priority alone would delete
+somebody else's rule. Linux 6.12+ additionally dumps `FRA_DPORT_MASK = 0xffff`
+(attribute `29`, `u16`) on every `FRA_DPORT_RANGE` rule (**Measured** on
+6.18.58.1); the dump parser MUST accept `0xffff` as trivial while classifying any
+non-`0xffff` port mask as a foreign selector.
 
 ### 8.9.6 The one sysctl
 
@@ -2435,7 +2486,7 @@ living in two places — the template and the daemon — with no mechanism
 keeping them equal, so it needs a validator to confirm the template still says
 what the data plane believes. Injection makes the question unrepresentable
 instead: there is one writer, and the template that could disagree does not exist
-(`../engineering.md`, sections 2 & 4). Transparency is served by `fluxd check --dump` printing the exact effective JSON on demand while `run/sing-box.<gen>.json` is unlinked as soon as a generation commits (§9.4, §28.1).
+(`../engineering.md`, sections 2 & 4). Transparency is served by `fluxd check --dump` printing the exact effective JSON on demand while runtime validation and child startup pass the effective JSON through an immutable sealed `memfd` (`-c /proc/self/fd/3`) without writing it to disk (§9.4, §28.1).
 
 Only these keys may appear in the injected JSON: `type`, `tag`, `listen`,
 `listen_port`. `sniff*`, `domain_strategy`, `udp_disable_domain_unmapping`
@@ -2510,12 +2561,12 @@ The injected inbounds carry neither (§9.1).
 
 ## 9.4 The engine candidate switch commits by registering its listeners
 
-1. Allocate a new `generation`, monotonic and never reused within the boot, and two random ports. Write `run/sing-box.<generation>.json` with `O_CREAT|O_EXCL|O_NOFOLLOW`, `fsync` it, mode `0600`, and run `sing-box check -c` against that exact immutable path **from the same working directory `run` uses**. A write or check failure deletes only the candidate file; **the running engine is not touched at all**.
+1. Allocate a new `generation`, monotonic and never reused within the boot, and two random ports. Assemble the effective JSON in memory, write it into an anonymous `memfd_create(MFD_CLOEXEC | MFD_ALLOW_SEALING)` descriptor sealed with `F_SEAL_WRITE | F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_SEAL`, duplicate that sealed descriptor to fd `3` in the child's `pre_exec`, and run `sing-box check -c /proc/self/fd/3` against those exact immutable bytes **from the same working directory `run` uses** — writing no candidate file to disk. A check failure drops only the candidate descriptor; **the running engine is not touched at all**.
 2. Keep the current generation's in-memory snapshot. **Nothing is taken out of the kernel**: the policy stays in force, with its rules, its capture routes and the anchor where they are (§8.7).
 3. Terminate the old child normally: `SIGTERM`, a short deadline, then `SIGKILL`, with pidfd confirming exit. **At most one sing-box runs at any instant.** Its sockets leave their slots as it closes them (§7.4), and the flows it was carrying end with it.
-4. Start the candidate child and wait for the four sockets of the two inbounds to pass the PID and inode cross-check.
-5. **Register the four listeners. That is the commit point of the switch.** From it, new flows enter the new generation. Then mark the candidate current in memory and **unlink the committed `run/sing-box.<generation>.json` immediately** (along with any prior generation file) best-effort — node credentials do not remain at rest in `run/`, and a failed delete is a control-plane error only that MUST NOT undo a registration that has already happened.
-6. If the candidate fails to start, or registering fails, stop it, re-materialize the old generation's file from its retained in-memory snapshot if absent, restart the old generation, and re-verify and register its four sockets (unlinking the re-materialized file once committed again). A failed recovery leaves no engine, the policy in force, and the error in `status`.
+4. Start the candidate child (`sing-box run -c /proc/self/fd/3` over a fresh sealed `memfd` carrying the same verified bytes) and wait for the four sockets of the two inbounds to pass `pidfd_getfd` and kernel socket-option verification (§9.5).
+5. **Register the four listeners. That is the commit point of the switch.** From it, new flows enter the new generation. Then mark the candidate current in memory and persist any pending accepted subscription bytes (§28.5) — node credentials never sit at rest in `run/`.
+6. If the candidate fails to start, or registering fails, stop it, restart the old generation from its retained in-memory snapshot over a fresh sealed `memfd`, and re-verify and register its four sockets. A failed recovery leaves no engine, the policy in force, and the error in `status`.
 
 Flux does not use sing-box's `SIGHUP`, whose success cannot be confirmed synchronously, and does not run two complete engines in parallel, which would contend over ports, cache, logs and the API.
 
@@ -2610,9 +2661,9 @@ selected apps** (§24.1), and it has three values of its own:
 
 | `traffic` | When |
 |---|---|
-| `proxied` | `Active` |
-| `held` | a policy is in force and the state is not `Active`: what it sends to the proxy has no way out until an engine generation is committed (§2.2) |
-| `direct` | no policy is in force — `Disabled`, paused, stopping, or no valid configuration — or `[network]` turned off every network the device is on |
+| `proxied` | `Active`, `uid_slots > 0`, and at least one uplink is admitted (`!uplinks.is_empty()` and not all `admitted: false`) |
+| `held` | a policy with `uid_slots > 0` is in force and either the state is not `Active` or `uplinks` is empty (no active uplink in either family, where `0` `RTN_LOCAL` routes exist and the `RTN_UNREACHABLE` floors answer): what it sends to the proxy has no way out (§2.2) |
+| `direct` | no policy is in force — `Disabled`, paused, stopping, or no valid configuration —, or `uid_slots == 0`, or `[network]` turned off every present uplink the device is on |
 
 `Active` says that selected apps *can* be captured, not that each family is:
 a family with no uplink has a floor and no capture route, one whose default
@@ -2636,8 +2687,8 @@ a field there must not leave a contradictory pseudo-definition here (`../enginee
 | `fluxd/bpf.rs` | Owns every `bpf(2)` call | Objects live exactly as long as the descriptors returned; nothing is pinned (§12) |
 | `fluxd/dataplane/` | Owns the anchor, the steering objects, the policy in force, pending withdrawals and the last-read network facts | One writer of kernel state (§8.7); a policy stays in force from `enforce` until kernel observation confirms `withdraw` removed all Flux-tagged objects; a failure or incomplete `self_addr` sync costs capture routes and never the floor; live TCP and connected UDP flows are reset when losing capture (§7.6) |
 | `fluxd/listeners.rs` | Inspects `/proc/<pid>/fd` via `pidfd_getfd(2)` and kernel socket options | Verifies exact `(domain, protocol, addr, port)`, `SO_ACCEPTCONN == 1` for TCP, and `IP_TRANSPARENT`/`IPV6_TRANSPARENT == 1` in production before atomic 4-slot `SOCKMAP` registration (§9.5) |
-| `fluxd/engine_process.rs`, `engine_fsm.rs` | Owns immutable candidate files, process primitives and a single algebraic `EngineState` FSM with ownership-moved pending subscription bytes | Check the exact file that will run, from the same working directory `run` uses; readiness inspects the candidate's own descriptors directly with bounded backoff; child exit is confirmed before a replacement starts; repeated cancellations never reset the `SIGTERM → SIGKILL` grace deadline (§9.4, §9.5) |
-| `fluxd/subscription.rs` | One immutable fetch batch/result and staging of validated remote responses | At most one blocking worker; it cannot mutate reactor state, cache files or a generation. Pending bytes move by ownership into `EngineSupervisor` when a candidate opens and are dropped automatically on failure or cancellation (§28.6) |
+| `fluxd/engine_process.rs`, `engine_fsm.rs` | Owns sealed `memfd` config delivery, process primitives and a single algebraic `EngineState` FSM with ownership-moved pending subscription bytes | Check the exact sealed bytes that will run (`-c /proc/self/fd/3`), from the same working directory `run` uses, writing no effective JSON file to disk; readiness inspects the candidate's own descriptors directly with bounded backoff; child exit is confirmed before a replacement starts; repeated cancellations never reset the `SIGTERM → SIGKILL` grace deadline (§9.4, §9.5) |
+| `fluxd/subscription.rs` | One immutable SSRF-guarded fetch batch/result (validating every redirect hop up to 5 hops) and staging of validated remote responses | At most one blocking worker; it cannot mutate reactor state, cache files or a generation. Pending bytes move by ownership into `EngineSupervisor` when a candidate opens and are dropped automatically on failure or cancellation (§28.6) |
 | `fluxd/reactor.rs`, `converge.rs`, `status_view.rs` | Single-threaded level-triggered reconciler over `DesiredMode`, pure convergence planning, and read-only status projection | Converges policy and engine toward `DesiredMode` (`Shutdown > Disabled > SsidPaused > Run`); the network is not a lifecycle mode (§10.4, §26) |
 | `fluxd/time.rs` | A timestamp supplied by the caller | Pure formatting shared by logs and diagnostics; neither consumer depends on the reactor to format dates |
 | `fluxd/netlink/route.rs` | Typed writes, tagged dumps and route queries | A delete names every selector; an interrupted dump drains to `NLMSG_DONE` before retrying; an incomplete one is an error, never "absent" (§8.9) |
@@ -2686,7 +2737,7 @@ One thread, one epoll. The sources:
 | pidfd | sing-box exiting |
 | signalfd | `SIGTERM` and `SIGINT` to stop, `SIGHUP` to reload |
 | control socket | CLI requests |
-| timerfd | configuration debounce, readiness backoff, the 1/2/4/8/30 s crash backoff, and the subscription refresh of §29.3 |
+| timerfd | configuration debounce (1500 ms trailing, capped at 3 s `DEBOUNCE_MAX_WAIT`), dedicated `withdraw_timer` retry (1500 ms, isolated from configuration edits), readiness backoff, the 1/2/4/8/30 s crash backoff, and the subscription refresh of §29.3 |
 | child stdout pipe | output of `sing-box check`, **non-blocking**, with a deadline |
 | eventfd | completion of a subscription fetch on its worker thread (§28.3); the reactor never blocks on the network |
 | generic netlink (`nl80211`, multicast group `mlme`) | Wi-Fi connect, roam and disconnect for the SSID dimension of §29. Each event is a trigger to re-read `NL80211_CMD_GET_INTERFACE` through the debounce, never a value acted on directly (§29.2). Opened only while `[ssid]` has entries |
@@ -2706,7 +2757,7 @@ Android produces event storms on a network change, and incrementally processing 
 1. **Subscribe before reading.** The event socket is `NETLINK_ROUTE | SOCK_RAW | SOCK_NONBLOCK | SOCK_CLOEXEC`, joined to its groups before the first dump is taken, then drained to `EAGAIN`. Reversing that order loses every change occurring between the snapshot and the first delivered event.
 2. **An event is a trigger, never a value.** No message is parsed for what changed. Any message, `ENOBUFS`, or `NLMSG_OVERRUN` means the same thing: read the facts again and reconcile (§8.7). There is no increment to splice and therefore none to get wrong; an overflow costs nothing extra, because the full re-read is the only path.
 3. **The data plane is not debounced.** Each wakeup empties the socket in one call, without reading the messages, and reconciles once, so a burst collapses by itself into as many reconciliations as there were wakeups. Waiting for a storm to settle would be time a selected app spends with no route on a network that is already up (§8.7).
-4. **The 1500 ms trailing debounce is for configuration**: bursts of file events from an editor or an atomic replacement, and Wi-Fi events for the `[ssid]` dimension. Every new distinct event re-arms the deadline. Subscription retry after a network returns (§29.4) also waits for it, because fetching is not urgent in the way capture is.
+4. **The 1500 ms trailing debounce is for configuration**: bursts of file events from an editor or an atomic replacement, and Wi-Fi events for the `[ssid]` dimension. Every new distinct event re-arms the deadline up to a 3 s `DEBOUNCE_MAX_WAIT` starvation ceiling so continuous `/data/system` or editor churn cannot defer convergence indefinitely; pending kernel teardown retries (`withdraw_pending`) use a separate `withdraw_timer` so config edits never delay withdrawal. Subscription retry after a network returns (§29.4) also waits for the debounce, because fetching is not urgent in the way capture is.
 5. **Writes echo.** The daemon's own writes come back as events, and are handled like any other: one more reconciliation that finds nothing to do. However many there were: **Measured** in a network namespace, 2026-10-02, the twenty thousand events of loading and dropping a 10 000-prefix list overflow the socket's queue and still cost one reconciliation. Emptying the queue in slices instead turns one burst into a reconciliation per slice.
 
 The 1500 ms figure and the practice of distrusting a batch after an overflow
@@ -2738,11 +2789,14 @@ one, never a third.
 the tables to swap to, and none is needed:
 
 ```
-1. SHRINK   the rules, to the UIDs both epochs select
+1. SHRINK   the rules, to the UIDs both epochs select (or, on full teardown,
+              delete 8990 → 8992..8995 → 8991 → 8996 so no goto target vanishes early)
 2. CHANGE   the tables, under those rules:
-              put throw routes, then local routes, then floors,
-              then delete stale floors, then stale local routes, then stale throw routes
-3. GROW     the rules, to the new selection
+              put routes longest-prefix first (at equal length: throw, then local, then floor),
+              then delete stale routes shortest-prefix first (at equal length: floor, then local, then throw)
+3. GROW     the rules, to the new selection (installing jump targets before jumps:
+              8996 nop → 8991 goto 8996 → 8992..8995 table rules → 8990 uidrange goto 8992,
+              then deleting any stale foreign/legacy proto-202 rules)
 ```
 
 Why this order and no other:
@@ -2804,6 +2858,7 @@ direct instead of held.
 | `fluxd status` | prints the response of §24.1, human-readable or `--json` |
 | `fluxd check [--dump]` | read-only validation of both configurations, package resolution, the engine `check`, and — as root — that this kernel accepts the steering objects, which are created and dropped without being attached; `--dump` writes diagnostics to stderr and prints the effective JSON to stdout without leaving a file on disk; changes no state |
 | `fluxd ui-url` | reads `config/template.json`'s `experimental.clash_api` and prints only the RFC 3986 percent-encoded controller UI URL to stdout (or exits non-zero when absent/invalid); talks to no daemon |
+| `fluxd open-ui` | resolves the same controller UI URL from `config/template.json` and launches Android's intent viewer via `/system/bin/am start --user current -a android.intent.action.VIEW -d <url>` while capturing and suppressing child output (checking for `Error:` without echoing the URL); talks to no daemon |
 | `fluxd enable` | deletes the `disable` file and requests activation. **A front end to the switch file** (C9), never a second source of truth |
 | `fluxd disable` | creates the `disable` file, takes Flux out of the kernel, stops the engine; the daemon keeps waiting for commands. With no daemon to ask, it removes what a killed one left in force (§8.8) |
 | `fluxd reload` | triggers the policy and engine candidate flows. While disabled there is nothing to reload, and it answers with the `check` report |
@@ -2825,17 +2880,17 @@ direct instead of held.
 | `/data/adb/modules/flux-rs/disable` | The only persistent switch (C9, §27.1.1). **Present** means disabled; **absent** means enabled; **any other metadata failure** is Unreadable. Contents are never read. It lives in the **module** directory, owned by the manager, and is watched via the module directory so a toggle takes effect during the current boot | Unreadable MUST NOT be treated as enabled. Capture does not start. `status` reports that the switch could not be observed |
 | `config/flux.toml` and its referenced list files | single English Flux configuration: app selection, destination policy, `[network]`, `[ssid]`, `[nodes]` (`subscriptions`, `list`, `refresh_interval`, `user_agent`, plus optional `[nodes.refine]` and `[nodes.groups]`), and `[log]` (`level`, §11.2, §11.2.4) | invalid at cold start means there is no policy to put in force: Direct, with the reason (§2.2.1); invalid on reload keeps the current policy |
 | `config/template.json` | the user-owned engine template (§28.1) | invalid or unfilled at cold start (before first arm) stays Direct under C17 (§23.1); invalid on reload (after arm) keeps the current generation |
-| `run/sing-box.<generation>.json` | transient generated artifact during `check`/start/rollback, unlinked immediately on commit (§9.4) | Not authoritative for anything. A daemon restart deletes any stale file precisely and rebuilds from the template |
+| sealed anonymous `memfd` (`-c /proc/self/fd/3`) | in-memory effective configuration passed to `sing-box check` and `sing-box run` during check, start, and rollback (§9.4) | Never written to disk. On cold start, any legacy `run/sing-box.<u64>.json` file left by an earlier build is swept |
 | `cache/sing-box.db`, `cache/sources/<source-id>.raw` | persistent machine-managed engine cache and accepted remote subscription responses | Not user-edited; supports offline candidate rebuilds |
 | `run/daemon.lock`, `run/supervisor.lock`, `run/control.sock` | single-instance enforcement and IPC | — |
 
 **No last-known-good persistent configuration is kept**, `enabled` is not duplicated into the TOML, and runtime state is never inferred from `module.prop` — that file is an output of the daemon, not an input to it (§27.1.3). The consequence is the one case §2.2.1 names: a `flux.toml` left invalid across a restart of the daemon has no earlier policy to fall back on, and nothing is in force until it is repaired. **Neither the daemon nor installation rewrites an existing user-owned file**: installation seeds defaults only when `flux.toml` or `template.json` is absent (§13.2.3).
 
-Persistent caches live under `cache/` (`cache/sing-box.db` and `cache/sources/<source-id>.raw`); logs (`run/fluxd.log`, `run/service.log`), diagnostic bundles, locks, `control.sock`, and transient candidate configs live under `run/`. Neither directory is cleared on boot or upgrade, and `backups/` is not pre-created. A live daemon's lock or socket MUST NOT be unlinked as cache cleanup. The engine retains the data root as its working directory so existing explicit relative template paths keep their meaning; its default cache path is completed to `cache/sing-box.db` as specified in §9.6.
+Persistent caches live under `cache/` (`cache/sing-box.db` and `cache/sources/<source-id>.raw`); logs (`run/fluxd.log`, `run/service.log`), diagnostic bundles, locks, and `control.sock` live under `run/`. Neither directory is cleared on boot or upgrade, and `backups/` is not pre-created. A live daemon's lock or socket MUST NOT be unlinked as cache cleanup. The engine retains the data root as its working directory so existing explicit relative template paths keep their meaning; its default cache path is completed to `cache/sing-box.db` as specified in §9.6.
 
-After a cold start confirms it has no surviving child of its own, the daemon enumerates and deletes only the regular, root-owned files in `run/` matching exactly the `sing-box.<u64>.json` form. Anything else in that directory is left alone, because a pattern loose enough to catch a stranger's file is loose enough to delete one.
+After a cold start confirms it has no surviving child of its own, the daemon enumerates and deletes only the regular, root-owned files in `run/` matching exactly the `sing-box.<u64>.json` form — sweeping leftovers from pre-`memfd` upgrades. Anything else in that directory is left alone, because a pattern loose enough to catch a stranger's file is loose enough to delete one.
 
-Permissions: the state root and its subdirectories are `root:root 0700`; user configuration and generated engine configs are `0600`; the control socket is `0600`.
+Permissions: the state root and its subdirectories are `root:root 0700`; user configuration files are `0600`; effective engine configurations exist only in sealed anonymous `memfd` descriptors; the control socket is `0600`.
 
 ## 11.2 The `flux.toml` schema
 
@@ -3068,13 +3123,13 @@ the kernel.
 
 ## 12.4 Program loading
 
-1. `BPF_PROG_LOAD` with `prog_type = BPF_PROG_TYPE_SK_LOOKUP`,
-   `expected_attach_type = BPF_SK_LOOKUP`, `license = "GPL"`,
-   `prog_name = "flux_steer"`, and **no log buffer**: a healthy load pays
-   nothing for one.
+1. `BPF_PROG_LOAD` with `steer::program(maps)` (107 `Insn` slots, `16 B` stack),
+   `prog_type = BPF_PROG_TYPE_SK_LOOKUP`, `expected_attach_type = BPF_SK_LOOKUP`,
+   `license = "GPL"`, `prog_name = "flux_steer"`, and **no log buffer**: a
+   healthy load pays nothing for one.
 2. Only if that is refused, load once more with `log_level = 1` and a 64 KiB
-   buffer. If the second attempt succeeds, use it. Otherwise report the errno
-   of the **first** attempt — `steer_load:<errno>` — with the last 4 KiB of the
+   buffer. If the second attempt succeeds, use it. Otherwise report the errno of
+   the **first** attempt — `steer_load:<errno>` — with the last 4 KiB of the
    verifier's log as the detail. The tail is where the rejected instruction is
    named (§7.5.1).
 
@@ -3276,18 +3331,22 @@ running system, which is the test (`../engineering.md`, section 9) for what belo
 
 `fluxd daemon` is two processes. The one `service.sh` starts is the
 **supervisor**; it acquires `run/supervisor.lock` for its entire lifetime
-(including crash-backoff sleeps) and re-executes its own binary —
-`/proc/self/exe`, so a module replaced on disk cannot change which image
-restarts — as the **reactor**, with `FLUX_SUPERVISOR=<pid>` in the environment
-as the only marker. The reactor is the daemon this document describes
-everywhere else: it takes `run/daemon.lock`, opens the control socket, owns
-every kernel object and runs the level-triggered reconciler of §26. The
-supervisor owns no Flux state and knows two things — exit codes and signals.
+(including crash-backoff sleeps), opens its own executable inode
+(`O_RDONLY | O_CLOEXEC`) at startup, and re-executes that pinned image via
+`execveat(AT_EMPTY_PATH)` (falling back to `/proc/self/exe` if blocked by OEM
+seccomp/SELinux) — so an in-place module replacement on disk cannot corrupt or
+prevent crash recovery — as the **reactor**, with `FLUX_SUPERVISOR=<pid>` in the
+environment as the only marker. The reactor is the daemon this document describes
+everywhere else: it sets `prctl(PR_SET_NAME, "fluxd")`, takes `run/daemon.lock`,
+opens the control socket, owns every kernel object and runs the level-triggered
+reconciler of §26. The supervisor owns no Flux state and knows two things — exit
+codes and signals.
 
 | Reactor outcome | Supervisor action |
 |---|---|
 | exit `0` — a requested stop (`fluxd stop`, `SIGTERM`, `SIGINT`) | exit `0`. The boot service ends, as it did before |
 | exit `3` — another instance already holds `run/daemon.lock` (§10.3) | exit `3`. Restarting would contend with the instance that is working |
+| exit `4` — `SHUTDOWN_INCOMPLETE_EXIT_CODE`: an explicit stop timed out while kernel teardown or child drain remained incomplete | exit `1` without restarting, releasing `supervisor.lock` so a requested stop never resurrects a ghost daemon |
 | any other exit code, or death by signal | wait out the backoff, then re-execute. Same schedule as the engine's: 1/2/4/8/30 s, reset once the reactor has lived 60 s (§25) |
 
 **While there is no reactor, its floor is what the selected apps meet** (§8.8).
@@ -3344,7 +3403,9 @@ In `ps`, both processes read `fluxd daemon`; the parent is the supervisor.
   hold at boot.
 - **`uninstall.sh`** removes `/data/adb/service.d/flux-rs.sh`, requests
   `fluxd stop` synchronously — which takes Flux's own objects out of the kernel
-  (§8.7) — and then deletes only `/data/adb/flux-rs`. It MUST NOT scan for, read
+  (§8.7) — and then deletes only `/data/adb/flux-rs` (proceeding even if `stop`
+  returns non-zero so credentials under `/data/adb/flux-rs` are never orphaned on
+  disk after the manager removes the module directory). It MUST NOT scan for, read
   or delete any older Flux path, and MUST NOT flush anything itself: what is
   Flux's is known to the daemon by its tag, not to a script by its looks (§8.3).
 
@@ -3404,7 +3465,7 @@ receives a new version. **No second version file is maintained** (`../engineerin
 4. Generate `module.prop`.
 5. Copy files by the allowlist, normalising line endings to LF and fixing modes.
 6. Build the deterministic ZIP (`flux-rs-v<version>-arm64.zip`, or revision-suffixed for development builds) with a fixed entry order, `SOURCE_DATE_EPOCH`, no extra attributes, and deterministic pure-Rust DEFLATE (`miniz_oxide` level 6, falling back to STORE whenever DEFLATE is not strictly smaller).
-7. Emit the ZIP and `SHA256SUMS` (plus deterministic `dist/update.json` during `cargo xtask release`, published by `release.yml` alongside `--prerelease` tagging for `-rc.` versions).
+7. Emit the ZIP and `SHA256SUMS` (plus deterministic `dist/update.json` during `cargo xtask release`, with `SHA256SUMS` covering both the module ZIP and `update.json`, published by `release.yml` alongside `--prerelease` tagging for `-rc.` versions).
 
 Build, artifact reads, staging and clean-build verification MUST agree on
 Cargo's resolved target directory, including `CARGO_TARGET_DIR` and Cargo
@@ -3454,14 +3515,14 @@ flow, not per packet:
 
 | Flow | Work performed, and when |
 |---|---|
-| Unselected UID — the overwhelming majority of traffic | at each route lookup: one UID-range comparison per Flux rule, until the list ends (§2.2.4). Per packet: nothing |
-| Selected, destination reserved or listed direct | the above, one matching rule, one lookup in table 20260 ending in `throw`. Per packet: nothing |
-| Selected, default network's class turned off | the same, ending in "no route in this table": direct. Per packet: nothing |
+| Unselected UID — the overwhelming majority of traffic | at each route lookup: at most `R` UID-range comparisons at priority `8990` plus one `goto 8996` skip jump at `8991` (§2.2.4). Per packet: nothing |
+| Selected, destination reserved or listed direct | one UID match at `8990`, protocol dispatch at `8994`/`8995`, one lookup in table 20260 ending in `throw` (or falling out to `10000+`). Per packet: nothing |
+| Selected, default network's class turned off | the same, finding table 20260 empty: direct. Per packet: nothing |
 | Selected, no uplink in the family, or no anchor | the same, ending at the floor: refused. There is no packet |
-| Selected, a name lookup | the first matching rule is the one for port 53, and the lookup is in table 20261; otherwise as a captured flow |
-| Selected, captured, TCP | one rule, one table lookup, at connect. One run of the steering program for the SYN (two where netd checks loopback access, §2.2.3(9)). Per packet afterwards: **the kernel's loopback path and nothing of Flux's** |
-| Selected, captured, UDP | one rule and one table lookup per route lookup of the socket; one run of the steering program per datagram, because a datagram to a listener is a lookup every time |
-| Any listener lookup on the device that is not Flux's | one run of the steering program ending after one hash lookup (§7) |
+| Selected, a name lookup | one UID match at `8990`, port-53 dispatch at `8992`/`8993`, and the lookup is in table 20261; otherwise as a captured flow |
+| Selected, captured, TCP | `8990` + `8994`, one table lookup, at connect. One run of the steering program for the SYN (two where netd checks loopback access, §2.2.3(9)). Per packet afterwards: **the kernel's loopback path and nothing of Flux's** |
+| Selected, captured, UDP | `8990` + `8995` and one table lookup per route lookup of the socket; one run of the steering program per datagram, because a datagram to a listener is a lookup every time |
+| Any listener lookup on the device that is not Flux's | one run of the 107-slot steering program ending after an inline loopback/link-local check or one hash lookup (§7) |
 
 **Measured** on SM-S9180 (5.15.211), 2026-10-01
 (`tools/phase0/results/2026-10-01-sm-s9180-route-admission.txt`):
@@ -3593,10 +3654,10 @@ to meet it rather than to argue it is minor.
     captured and an unselected app's is not, **on a
     network whose resolver is at a private address as well as on one whose
     resolvers are public** (§1.3.3 ④). Public-resolver capture, bypassed-CIDR
-    `dport 53` TCP/UDP capture, direct private-v4 `:53` steering, and the
+    `dport 53` TCP/UDP capture, direct private-v4 `:53` steering, private-v4-only
+    Wi-Fi without link-local-v6 RDNSS through Android's `dnsproxyd`, and the
     link-local-v6 (`fe80::`) §1.3.3 ④ boundary are **Measured** on SM-S9180
-    (5.15.211, 2026-12-16); a private-v4-only Wi-Fi without link-local-v6 RDNSS
-    remains to be observed through Android's system resolver.
+    (5.15.211, 2026-12-16; `../decisions.md`).
 13. `../guide/` adopts the boundaries of §1.3, §2.2 and §3 verbatim, **stating
     the four residual DNS boundaries of §1.3.3 explicitly** — Private DNS does
     not pass through Flux, `enforce_dns_uid` devices degrade, mDNS is direct, a
@@ -3662,13 +3723,19 @@ from real I/O state.
 | timerfd: readiness backoff | — | inspect candidate listeners via `pidfd_getfd` (§9.5) | same |
 | rtnetlink: anything | **not in this table** | **not in this table** | **not in this table** |
 
-Internally the table has six phases, because two of the three states need
-telling apart: `Inactive` is `Inactive`, `Activating` (an engine candidate is
-in flight) or `Paused` (`[ssid]`), and `Disabled` is preceded by `Stopping`
-while the engine is still leaving. A `reload` that arrives while a candidate
+Internally `Phase` has seven values, because `Inactive` and terminal teardown
+states need telling apart: `Inactive` is `Inactive`, `Activating` (an engine
+candidate is in flight), `Paused` (`[ssid]`), `Stopping` (while an engine child
+is leaving or `withdraw_pending` is clearing), or `Shutdown` (graceful `stop`
+complete, projecting to `DisplayKind::Stopped`), alongside `Disabled` and
+`Active`. If `EngineSupervisor::poll_active` detects that a committed engine
+exited asynchronously before its pidfd turn, the reactor records `engine_exited`,
+arms crash backoff, and reconverges immediately rather than stranding in
+`Inactive`/`held`. A `reload` that arrives while a candidate
 is in flight stays queued behind it; an `enable` that arrives while the engine
 is still leaving is honoured when it has left. A policy can be in force in
-`Inactive`, `Activating` and `Active`, and in no other phase.
+`Inactive`, `Activating`, `Active`, and `Stopping` (while `withdraw_pending`
+holds true), and in no other phase.
 
 **The network is not an event of this machine.** A link, an address, a route or
 a rule changing never changes the phase and is never planned: the data plane
@@ -3709,8 +3776,9 @@ about the network, so "what changed" is not a question anybody has to answer.
 ## 28.1 Who owns which file
 
 The engine config is **generated**, not owned. The user edits a template; Flux
-produces the file sing-box actually runs, and rebuilds it whenever an input
-changes.
+produces the effective JSON sing-box actually runs in memory, passes it through
+a sealed anonymous `memfd` (`-c /proc/self/fd/3`), and rebuilds it whenever an
+input changes.
 
 | Path | Owner | Notes |
 |---|---|---|
@@ -3718,11 +3786,11 @@ changes.
 | `config/template.json` | user | sing-box config template: DNS, route rules, selector skeleton |
 | `config/*.txt` | user | list files referenced by `@` (§11.2) |
 | `cache/sources/<source-id>.raw` | machine | one accepted raw response per remote source; no separate URL marker |
-| `run/sing-box.<gen>.json` | machine | transient during `check`/start/rollback; unlinked immediately on commit (§9.4) |
+| sealed anonymous `memfd` (`-c /proc/self/fd/3`) | machine | immutable in-memory effective JSON passed to `sing-box check` and `sing-box run` (§9.4); never written to disk |
 
 The running daemon MUST NOT write to any user-owned path. Installation seeds
 defaults only when absent (§13.2.3). Neither operation edits `template.json`
-in place or treats a generated engine file as an input on the next run.
+in place or persists a generated engine file to disk.
 
 `config/template.json` carries the same name and meaning as `Flux-original`'s
 `conf/template.json`, so a cross-reference between the two projects needs no
@@ -3731,8 +3799,10 @@ project deliberately does not reuse that name for a user-owned file: one name
 meaning opposite things across two closely related projects is worse than a
 slightly longer one.
 
-The 0.9.0 name `effective-sing-box.<gen>.json` becomes `sing-box.<gen>.json`.
-The file lives in `run/`, so "effective" carried no information.
+Earlier revisions wrote `run/sing-box.<gen>.json` (0.9.0 `effective-sing-box.<gen>.json`)
+during validation and startup; sealed `memfd` delivery retired on-disk effective
+files altogether, leaving only cold-start cleanup of any pre-upgrade leftovers
+(§11.1) and `fluxd check --dump` on stdout (§10.6).
 
 ### 28.1.1 Why the user does not own the engine config
 
@@ -3752,7 +3822,7 @@ nodes, and writes the runtime config. The user edits only the template.
 
 ```
 template.json + flux.toml (ordered node sources + optional policy) + available raw responses
-  → sing-box.<gen>.json
+  → effective engine JSON (sealed memfd, -c /proc/self/fd/3)
 ```
 
 Each configured source contributes to one node pool in configuration order;
@@ -3816,12 +3886,15 @@ comment-stripped field, or normalises a number fails it. This test is required
 ### 28.2.1 Subscription parameters
 
 Fetch parameters belong to `[nodes]` (`refresh_interval` and `user_agent`; schema
-and defaults in §11.2.4), with a fixed 10 s per-request timeout, 2 retries, and
-strictly direct transport (`uid 0` — no UID-impersonation proxy fallback). They
-apply to every remote entry in `subscriptions`. No remote source means no fetch,
-no subscription timer and no remote-response cache. This is the shipped default.
-`refresh_interval = 0` disables scheduled refresh, while explicit refresh and the
-existing route-recovery event retain their meanings (§29.4).
+and defaults in §11.2.4), with a fixed 10 s per-request timeout, 2 retries,
+manual HTTP redirect following capped at 5 hops (re-validating every `Location`
+target to block non-HTTP(S) schemes and literal loopback, link-local, or private
+addresses), and strictly direct transport (`uid 0` — no UID-impersonation proxy
+fallback). They apply to every remote entry in `subscriptions`. No remote source
+means no fetch, no subscription timer and no remote-response cache. This is the
+shipped default. `refresh_interval = 0` disables scheduled refresh, while
+explicit refresh and the existing route-recovery event retain their meanings
+(§29.4).
 
 One worker handles a finite batch of the configured remote sources. Each request
 uses the fixed timeout and retry budget within the 60 s / 8 MiB batch cap.
@@ -4006,41 +4079,44 @@ never by polling.
 button the root manager shows next to a module, and it lands on sing-box's own
 `clash_api` interface.
 
-C8 defers *a Flux-built WebUI*. A redirect shell is not that, and its cost is
-close to zero, so it ships while C8 stays deferred. Two improvements over the
-reference:
+C8 defers *a Flux-built WebUI*. A status card and external-browser launcher is
+not a proxy control plane, and its cost is close to zero, so it ships while C8
+stays deferred. Navigating the manager's own WebView via
+`window.location.replace("http://127.0.0.1:9090/ui/...")` fails or creates a
+root-bridge hazard on two independent counts:
 
-- the redirect URL carries the controller address and secret the user
-  configured, so neither has to be typed;
-- when no `clash_api` is configured (or the engine is not active), the page
-  renders the already-fetched `fluxd status --json` as a compact read-only
-  status summary (state, traffic, generation, uplinks, counters, warnings, and
-  last error — no write controls) instead of redirecting into a connection
-  failure, and points at the commented block in the template that enables
-  `clash_api` (§27.2.4).
+- official KernelSU and KernelSU-Next set `android:usesCleartextTraffic="false"`
+  on the WebUI activity, so navigating from `https://mui.kernelsu.org` to
+  `http://127.0.0.1:9090` fails immediately with `net::ERR_CLEARTEXT_NOT_PERMITTED`;
+- managers that permit the navigation without origin scoping (`bmax121/APatch#1697`)
+  keep the privileged `window.ksu.exec` root shell bridge injected into the
+  third-party `external_ui` scripts loaded from `http://127.0.0.1:9090/ui/`.
 
-**Where the page gets that information.** Not from a file Flux writes: §27.1.2
-allows Flux exactly two writes in the module directory, and §27.2.3 ships no
-controller, so there is no install-time secret to bake in. The page asks at the
-moment it is opened. Every manager that opens a `webroot` — KernelSU, APatch,
-and the standalone WebUI launchers used with Magisk, which itself has no module
-WebUI — exposes the same JavaScript bridge, `ksu.exec(command, options,
-callback)`, which runs a command in a root shell and returns `errno`, `stdout`
-and `stderr` (Verified: `kernelsu.org/guide/module-webui.html`; APatch's FAQ
-states its implementation is identical). The page runs `fluxd status --json` and,
-when the engine is active, invokes `fluxd ui-url` — which reads only
-`config/template.json`'s `experimental.clash_api` and outputs the RFC 3986
-percent-encoded controller URL — then either navigates to the controller or
-renders the read-only status summary explaining which precondition is missing:
-the bridge, a running daemon, a running engine, or a configured controller with
-`external_ui`. WebView JavaScript never reads the generated engine configuration
-or node secrets, and `clash_api.secret` never enters `status --json` or
-`bugreport`.
+`webroot/index.html` therefore **never navigates the WebView away from
+`https://mui.kernelsu.org`** and **never reads the controller URL or
+`clash_api.secret` into JavaScript**:
+
+- Every manager that opens a `webroot` — KernelSU, APatch, and standalone WebUI
+  launchers used with Magisk — exposes `ksu.exec(command, options, callback)`
+  (`kernelsu.org/guide/module-webui.html`). Opened from the manager's module
+  list, the page runs `fluxd status --json` and renders a compact read-only
+  status card (state, traffic, generation, engine, selection, nodes, network,
+  steered lookups, uplinks, warnings, and last error, with a `Refresh` button
+  and zero write controls).
+- In parallel it probes `fluxd ui-url >/dev/null 2>&1` (checking only exit code
+  `0`). When the engine is running and `experimental.clash_api` + `external_ui`
+  are configured in `config/template.json`, it shows an `Open Clash UI` button
+  that invokes `fluxd open-ui` — launching Android's external browser via
+  `/system/bin/am start -a android.intent.action.VIEW -d <url>` with nulled
+  stdio so the controller address and secret are passed straight to the browser
+  without being typed or entering WebView JS, `status --json`, or `bugreport`
+  (§27.2.4).
 
 `webroot/index.html` joins the packaging allowlist (§13.1). It is one file with
-no assets, and it stays one file: anything beyond the redirect is the WebUI C8
-defers. Flux still enables no control port by default (§27.2.3), so on a
-default install this page explains rather than redirects.
+no assets, and it stays one file: anything beyond the read-only card and
+external-browser handoff is the WebUI C8 defers. Flux still enables no control
+port by default (§27.2.3), so on a default install this page displays live
+status and points at the commented `clash_api` block in `template.json`.
 
 ---
 

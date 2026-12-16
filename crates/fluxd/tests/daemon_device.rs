@@ -47,7 +47,7 @@ mod tests {
     use std::process::{Child, Command, Stdio};
     use std::time::{Duration, Instant};
 
-    use flux_core::control_wire::{Response, State, Traffic};
+    use flux_core::control_wire::{EngineStatus, Response, State, Traffic};
     use flux_core::selector::{APP_ID_MAX, APP_ID_MIN, USER_ID_STRIDE};
 
     const DESTINATION: Ipv4Addr = Ipv4Addr::new(203, 0, 113, 77);
@@ -97,10 +97,25 @@ mod tests {
                 .expect("ip rule show");
             let rules = String::from_utf8_lossy(&output.stdout);
             assert!(
-                !rules.contains("lookup 20260") && !rules.contains("lookup 20261"),
-                "{when}: a rule still points at one of Flux's tables:\n{rules}"
+                !rules.contains("lookup 20260")
+                    && !rules.contains("lookup 20261")
+                    && !rules.contains("proto 202"),
+                "{when}: a Flux rule (table 20260/20261 or proto 202) remained:\n{rules}"
             );
         }
+    }
+
+    fn assert_no_disk_effective_configs(root: &Path) {
+        let leftovers: Vec<String> = fs::read_dir(root.join("run"))
+            .expect("read run dir")
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.starts_with("sing-box."))
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "memfd engine delivery must write zero sing-box.* files to run/: {leftovers:?}"
+        );
     }
 
     fn official_generation_scenario(
@@ -136,11 +151,19 @@ mod tests {
         );
         let mut daemon = DeviceDaemon::start(fluxd.to_path_buf(), root, engine.to_path_buf(), None);
         let active = wait_status(&daemon, Duration::from_secs(60), |status| {
-            status.state == State::Active && status.engine.sockets_verified == 4
+            status.state == State::Active
+                && matches!(
+                    status.engine,
+                    EngineStatus::Running {
+                        sockets_verified: 4,
+                        ..
+                    }
+                )
         });
         assert_eq!(active.traffic, Traffic::Proxied);
-        assert_eq!(active.policy.selected, 1);
+        assert_eq!(active.policy.selected(), 1);
         assert_eq!(active.policy.uid_ranges, 1);
+        assert_no_disk_effective_configs(&daemon.root);
 
         let mut old_client = connect_selected(uid, Duration::from_secs(8))
             .expect("connect captured pre-switch flow");
@@ -172,6 +195,7 @@ mod tests {
             status.state == State::Active && status.generation > before_reload
         });
         assert!(after_reload.generation > before_reload);
+        assert_no_disk_effective_configs(&daemon.root);
         old_server
             .set_read_timeout(Some(Duration::from_millis(500)))
             .expect("old responder timeout");
@@ -199,12 +223,19 @@ mod tests {
         round_trip(&mut new_client, &mut new_server, b"new-generation");
 
         let before_kill = daemon.status().expect("status before SIGKILL");
-        let engine_pid = before_kill.engine.pid.expect("promoted engine pid");
+        let EngineStatus::Running {
+            pid: engine_pid, ..
+        } = before_kill.engine
+        else {
+            panic!("expected promoted engine pid: {:?}", before_kill.engine);
+        };
         // SAFETY: exact pid returned by this daemon's status; the daemon owns
         // and reaps it through pidfd. No process-name matching is involved.
         assert_eq!(unsafe { libc::kill(engine_pid as i32, libc::SIGKILL) }, 0);
         let backoff = wait_status(&daemon, Duration::from_secs(2), |status| {
-            status.state == State::Inactive && !status.engine.running && status.backoff_seconds > 0
+            status.state == State::Inactive
+                && matches!(status.engine, EngineStatus::Stopped)
+                && status.backoff_seconds > 0
         });
         assert_eq!(backoff.backoff_seconds, 1);
 
@@ -453,8 +484,7 @@ mod tests {
                 last = Some((
                     status.state,
                     status.generation,
-                    status.engine.running,
-                    status.engine.sockets_verified,
+                    status.engine,
                     status.backoff_seconds,
                     status.last_error.clone(),
                 ));

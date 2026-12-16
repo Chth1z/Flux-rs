@@ -5,6 +5,20 @@ use std::mem::size_of;
 use std::mem::MaybeUninit;
 #[cfg(any(target_os = "linux", target_os = "android"))]
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+#[cfg(any(target_os = "linux", target_os = "android"))]
+use std::time::{Duration, Instant};
+
+/// Shared retry ceiling for interrupted netlink dumps (`NLM_F_DUMP_INTR`).
+pub(super) const DUMP_ATTEMPTS: usize = 16;
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+const SOL_NETLINK: libc::c_int = 270;
+#[cfg(any(target_os = "linux", target_os = "android"))]
+const NETLINK_CAP_ACK: libc::c_int = 10;
+#[cfg(any(target_os = "linux", target_os = "android"))]
+const NETLINK_GET_STRICT_CHK: libc::c_int = 12;
+#[cfg(any(target_os = "linux", target_os = "android"))]
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(3);
 
 pub(crate) const NLMSG_NOOP: u16 = 1;
 pub(crate) const NLMSG_ERROR: u16 = 2;
@@ -102,6 +116,7 @@ pub(crate) struct FibRuleHdr {
 #[derive(Debug, Clone)]
 pub(crate) struct RawMessage {
     pub kind: u16,
+    #[cfg(test)]
     pub flags: u16,
     pub seq: u32,
     pub pid: u32,
@@ -433,8 +448,6 @@ fn set_socket_rcvbuf(fd: RawFd, bytes: usize) -> io::Result<()> {
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
 fn set_strict_chk_fd(fd: RawFd) -> io::Result<()> {
-    const SOL_NETLINK: libc::c_int = 270;
-    const NETLINK_GET_STRICT_CHK: libc::c_int = 12;
     let on: libc::c_int = 1;
     // SAFETY: `on` is a live c_int of the stated size.
     let rc = unsafe {
@@ -453,6 +466,22 @@ fn set_strict_chk_fd(fd: RawFd) -> io::Result<()> {
 }
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
+fn set_cap_ack_fd(fd: RawFd) {
+    let on: libc::c_int = 1;
+    // SAFETY: `on` is a live c_int of the stated size. Best-effort so
+    // `NLMSG_ERROR` ACKs stay 36 bytes without echoing request payloads.
+    let _ = unsafe {
+        libc::setsockopt(
+            fd,
+            SOL_NETLINK,
+            NETLINK_CAP_ACK,
+            (&on as *const libc::c_int).cast(),
+            size_of::<libc::c_int>() as libc::socklen_t,
+        )
+    };
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
 fn open_configured_request_fd(
     protocol: libc::c_int,
     nonblocking: bool,
@@ -460,6 +489,7 @@ fn open_configured_request_fd(
     rcvbuf: Option<usize>,
 ) -> io::Result<(OwnedFd, u32)> {
     let (fd, port_id) = open_socket(protocol, 0, nonblocking)?;
+    set_cap_ack_fd(fd.as_raw_fd());
     if !nonblocking {
         let timeout = libc::timeval {
             tv_sec: 3,
@@ -535,10 +565,6 @@ impl RequestSocket {
         })
     }
 
-    pub fn as_raw_fd(&self) -> i32 {
-        self.fd.as_raw_fd()
-    }
-
     pub fn port_id(&self) -> u32 {
         self.port_id
     }
@@ -593,7 +619,14 @@ impl RequestSocket {
         }
         self.send(request)?;
         loop {
-            for message in self.recv(seq)? {
+            let messages = match self.recv(seq) {
+                Ok(messages) => messages,
+                Err(err) => {
+                    let _ = self.reopen();
+                    return Err(err);
+                }
+            };
+            for message in messages {
                 match message.kind {
                     NLMSG_ERROR => return parse_ack(&message.payload),
                     NLMSG_OVERRUN => {
@@ -618,6 +651,17 @@ impl RequestSocket {
         &mut self,
         slab: &[u8],
         entries: &[(usize, usize, u32)],
+    ) -> io::Result<Vec<io::Result<()>>> {
+        self.ack_batch_slab_with_deadline(slab, entries, None)
+    }
+
+    /// Like [`Self::ack_batch_slab`], bounding total send/recv waiting by
+    /// `deadline` when `Some`.
+    pub fn ack_batch_slab_with_deadline(
+        &mut self,
+        slab: &[u8],
+        entries: &[(usize, usize, u32)],
+        deadline: Option<Instant>,
     ) -> io::Result<Vec<io::Result<()>>> {
         if entries.is_empty() {
             return Ok(Vec::new());
@@ -665,7 +709,14 @@ impl RequestSocket {
 
         let mut sent = 0usize;
         let mut send_err: Option<io::Error> = None;
+        let mut send_wait_deadline: Option<Instant> = None;
         while sent < n {
+            if let Some(dl) = deadline {
+                if Instant::now() >= dl {
+                    send_err = Some(timed_out());
+                    break;
+                }
+            }
             // SAFETY: `send_msgs[sent..]` and their pointed-to iovecs/buffers
             // are live for the duration of `sendmmsg`.
             let rc = unsafe {
@@ -678,9 +729,22 @@ impl RequestSocket {
             };
             if rc > 0 {
                 sent += rc as usize;
+                send_wait_deadline = None;
             } else {
                 let err = io::Error::last_os_error();
                 if err.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                if nonblocking && err.kind() == io::ErrorKind::WouldBlock {
+                    let dl = match deadline {
+                        Some(d) => d,
+                        None => *send_wait_deadline
+                            .get_or_insert_with(|| Instant::now() + REQUEST_TIMEOUT),
+                    };
+                    if let Err(wait_err) = wait_fd_until(fd, libc::POLLOUT, dl) {
+                        send_err = Some(wait_err);
+                        break;
+                    }
                     continue;
                 }
                 send_err = Some(err);
@@ -721,12 +785,22 @@ impl RequestSocket {
 
         let mut results: Vec<Option<io::Result<()>>> = (0..sent).map(|_| None).collect();
         let mut remaining = sent;
+        let mut recv_wait_deadline: Option<Instant> = None;
         while remaining > 0 {
             if nonblocking {
-                if let Err(err) = wait_fd(fd, libc::POLLIN) {
+                let dl = match deadline {
+                    Some(d) => d,
+                    None => {
+                        *recv_wait_deadline.get_or_insert_with(|| Instant::now() + REQUEST_TIMEOUT)
+                    }
+                };
+                if let Err(err) = wait_fd_until(fd, libc::POLLIN, dl) {
                     let _ = self.reopen();
                     return Err(err);
                 }
+            } else if deadline.is_some_and(|dl| Instant::now() >= dl) {
+                let _ = self.reopen();
+                return Err(timed_out());
             }
             // SAFETY: `recv_msgs[..remaining]` and backing `recv_base..+needed`
             // are live, and `self.recv_buf` is not borrowed directly until this
@@ -742,12 +816,15 @@ impl RequestSocket {
             };
             if got < 0 {
                 let err = io::Error::last_os_error();
-                if err.kind() == io::ErrorKind::Interrupted {
+                if err.kind() == io::ErrorKind::Interrupted
+                    || (nonblocking && err.kind() == io::ErrorKind::WouldBlock)
+                {
                     continue;
                 }
                 let _ = self.reopen();
                 return Err(err);
             }
+            recv_wait_deadline = None;
             if got == 0 {
                 let _ = self.reopen();
                 return Err(io::Error::new(
@@ -756,6 +833,13 @@ impl RequestSocket {
                 ));
             }
             for (i, msg) in recv_msgs.iter().enumerate().take(got as usize) {
+                if msg.msg_hdr.msg_flags & libc::MSG_TRUNC != 0 {
+                    let _ = self.reopen();
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "netlink ack truncated",
+                    ));
+                }
                 let len = (msg.msg_len as usize).min(ACK_SLOT_BYTES);
                 let mut offset = 0usize;
                 let base = i * ACK_SLOT_BYTES;
@@ -822,7 +906,14 @@ impl RequestSocket {
         }
         self.send(&request)?;
         loop {
-            for message in self.recv(seq)? {
+            let messages = match self.recv(seq) {
+                Ok(messages) => messages,
+                Err(err) => {
+                    let _ = self.reopen();
+                    return Err(err);
+                }
+            };
+            for message in messages {
                 match message.kind {
                     NLMSG_ERROR => parse_ack(&message.payload)?,
                     NLMSG_OVERRUN => {
@@ -864,20 +955,31 @@ impl RequestSocket {
         self.dump_active = true;
         let mut interrupted = false;
         loop {
-            if self.nonblocking {
-                if let Err(err) = wait_fd(self.fd.as_raw_fd(), libc::POLLIN) {
-                    let _ = self.reopen();
-                    return Err(err);
+            let (read, truncated) = if self.nonblocking {
+                let deadline = Instant::now() + REQUEST_TIMEOUT;
+                loop {
+                    if let Err(err) = wait_fd_until(self.fd.as_raw_fd(), libc::POLLIN, deadline) {
+                        let _ = self.reopen();
+                        return Err(err);
+                    }
+                    match recv_datagram_into(self.fd.as_raw_fd(), &mut self.recv_buf) {
+                        Ok(pair) => break pair,
+                        Err(err) if err.kind() == io::ErrorKind::WouldBlock => continue,
+                        Err(err) => {
+                            let _ = self.reopen();
+                            return Err(err);
+                        }
+                    }
                 }
-            }
-            let (read, truncated) =
+            } else {
                 match recv_datagram_into(self.fd.as_raw_fd(), &mut self.recv_buf) {
                     Ok(pair) => pair,
                     Err(err) => {
                         let _ = self.reopen();
                         return Err(err);
                     }
-                };
+                }
+            };
             if truncated {
                 let _ = self.reopen();
                 return Err(dump_truncated());
@@ -989,13 +1091,21 @@ impl RequestSocket {
     }
 
     fn recv(&mut self, seq: u32) -> io::Result<Vec<RawMessage>> {
-        if self.nonblocking {
-            wait_fd(self.fd.as_raw_fd(), libc::POLLIN)?;
+        if !self.nonblocking {
+            return self.recv_matching(seq);
         }
-        self.recv_matching(seq)
+        let deadline = Instant::now() + REQUEST_TIMEOUT;
+        loop {
+            wait_fd_until(self.fd.as_raw_fd(), libc::POLLIN, deadline)?;
+            match self.recv_matching(seq) {
+                Err(err) if err.kind() == io::ErrorKind::WouldBlock => continue,
+                other => return other,
+            }
+        }
     }
 
-    /// One datagram, no `poll`. `WouldBlock` means return to epoll (§9.5).
+    /// One datagram, no `poll`. Used by `route.rs` mid-dump abort test.
+    #[cfg(test)]
     pub(crate) fn try_recv(&mut self, seq: u32) -> io::Result<Vec<RawMessage>> {
         self.recv_matching(seq)
     }
@@ -1324,23 +1434,34 @@ pub(crate) fn header_is_ignorable(
 }
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
-fn wait_fd(fd: RawFd, events: libc::c_short) -> io::Result<()> {
+fn timed_out() -> io::Error {
+    io::Error::new(io::ErrorKind::TimedOut, "netlink response timed out")
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn wait_fd_until(fd: RawFd, events: libc::c_short, deadline: Instant) -> io::Result<()> {
     let mut poll_fd = libc::pollfd {
         fd,
         events,
         revents: 0,
     };
     loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(timed_out());
+        }
+        let ms = remaining.as_millis().clamp(1, i32::MAX as u128) as libc::c_int;
+        poll_fd.revents = 0;
         // SAFETY: poll_fd points to one initialized pollfd for the call.
-        let rc = unsafe { libc::poll(&mut poll_fd, 1, 3_000) };
+        let rc = unsafe { libc::poll(&mut poll_fd, 1, ms) };
         if rc > 0 {
             return Ok(());
         }
         if rc == 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "netlink response timed out",
-            ));
+            if Instant::now() >= deadline {
+                return Err(timed_out());
+            }
+            continue;
         }
         let error = io::Error::last_os_error();
         if error.kind() != io::ErrorKind::Interrupted {
@@ -1411,6 +1532,7 @@ fn parse_datagram(bytes: &[u8]) -> io::Result<Vec<RawMessage>> {
         }
         out.push(RawMessage {
             kind: header.kind,
+            #[cfg(test)]
             flags: header.flags,
             seq: header.seq,
             pid: header.pid,
@@ -1461,6 +1583,7 @@ fn parse_done_status(payload: &[u8]) -> i32 {
 /// dumps on the same socket with `-EBUSY`. We instead record `interrupted`,
 /// discard tainted items, and keep draining until `NLMSG_DONE` finishes the
 /// kernel callback before surfacing `ErrorKind::Interrupted`.
+#[cfg(test)]
 #[derive(Debug, Default)]
 pub(crate) struct DumpAcc {
     pub items: Vec<RawMessage>,
@@ -1469,12 +1592,14 @@ pub(crate) struct DumpAcc {
 
 /// Incremental dump assembly. A datagram without `NLMSG_DONE` is not a
 /// successful empty dump: "not seen" is not "absent" (blueprint §8.9.8).
+#[cfg(test)]
 #[derive(Debug)]
 pub(crate) enum DumpFeed {
     NeedMore(DumpAcc),
     Complete(Vec<RawMessage>),
 }
 
+#[cfg(test)]
 pub(crate) fn feed_dump(
     mut acc: DumpAcc,
     messages: &[RawMessage],
@@ -1533,6 +1658,7 @@ fn validate_dump_completion(
     })
 }
 
+#[cfg(test)]
 fn finish_dump(
     items: Vec<RawMessage>,
     done: &RawMessage,

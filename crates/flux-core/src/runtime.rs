@@ -63,6 +63,8 @@ impl DesiredMode {
 pub enum Phase {
     /// The manager switch is off and no engine work or pending teardown remains.
     Disabled,
+    /// Graceful shutdown is complete and no engine work or pending teardown remains.
+    Shutdown,
     /// Disable, shutdown, or `[ssid]` pause is withdrawing policy or stopping
     /// the engine (or a cancellation stop has not yet reaped the old child).
     Stopping,
@@ -106,14 +108,21 @@ pub struct Observation {
 impl Phase {
     /// Compute the honest current phase directly from committed runtime facts.
     ///
-    /// Never reports `Disabled` or `Paused` while an engine child is still
+    /// Never reports `Disabled`, `Shutdown`, or `Paused` while an engine child is still
     /// leaving or a policy withdrawal is still pending (`withdraw_pending`),
-    /// and never drops out of `Stopping` while a cancellation stop is mid-exit
-    /// (even if re-enabled before the child exits).
+    /// and never drops out of `Stopping` while a cancellation stop or pending
+    /// withdrawal has not finished (even if re-enabled in the meantime).
     pub fn observe(o: Observation) -> Self {
         let mode = DesiredMode::of(o.shutdown, o.disable_present, o.ssid_paused);
         match mode {
-            DesiredMode::Shutdown | DesiredMode::Disabled => {
+            DesiredMode::Shutdown => {
+                if o.engine_present || o.convergence_busy || o.stopping || o.withdraw_pending {
+                    Phase::Stopping
+                } else {
+                    Phase::Shutdown
+                }
+            }
+            DesiredMode::Disabled => {
                 if o.engine_present || o.convergence_busy || o.stopping || o.withdraw_pending {
                     Phase::Stopping
                 } else {
@@ -128,7 +137,7 @@ impl Phase {
                 }
             }
             DesiredMode::Run => {
-                if o.stopping {
+                if o.stopping || o.withdraw_pending {
                     return Phase::Stopping;
                 }
                 if o.steering && o.engine_present && !o.awaiting_commit {
@@ -154,7 +163,9 @@ pub enum DisplayKind {
     Starting,
     /// `[ssid]` pause.
     Paused,
-    /// Disable complete.
+    /// Manager `disable` switch is off and teardown is complete.
+    Disabled,
+    /// Graceful shutdown complete (`stop` / termination signal).
     Stopped,
     /// Disable / stop / pause requested, engine or teardown still leaving.
     Stopping,
@@ -181,6 +192,11 @@ pub fn project(phase: Phase, error: Option<&str>) -> CommittedView {
         },
         Phase::Disabled => CommittedView {
             state: State::Disabled,
+            display: DisplayKind::Disabled,
+            engine_running: false,
+        },
+        Phase::Shutdown => CommittedView {
+            state: State::Inactive,
             display: DisplayKind::Stopped,
             engine_running: false,
         },
@@ -353,6 +369,40 @@ mod tests {
         assert_eq!(Phase::observe(base), Phase::Inactive);
         assert_eq!(
             Phase::observe(Observation {
+                shutdown: true,
+                ..base
+            }),
+            Phase::Shutdown
+        );
+        assert_eq!(
+            Phase::observe(Observation {
+                shutdown: true,
+                disable_present: true,
+                ..base
+            }),
+            Phase::Shutdown
+        );
+        assert_eq!(
+            Phase::observe(Observation {
+                shutdown: true,
+                withdraw_pending: true,
+                ..base
+            }),
+            Phase::Stopping,
+            "Shutdown must never claim Shutdown while kernel floors remain held"
+        );
+        assert_eq!(
+            Phase::observe(Observation {
+                withdraw_pending: true,
+                engine_present: true,
+                steering: true,
+                ..base
+            }),
+            Phase::Stopping,
+            "Run must report Stopping while a prior withdrawal is still pending"
+        );
+        assert_eq!(
+            Phase::observe(Observation {
                 disable_present: true,
                 ..base
             }),
@@ -462,7 +512,22 @@ mod tests {
                 engine_running: true,
             }
         );
-        assert_eq!(project(Phase::Disabled, None).state, State::Disabled);
+        assert_eq!(
+            project(Phase::Disabled, None),
+            CommittedView {
+                state: State::Disabled,
+                display: DisplayKind::Disabled,
+                engine_running: false,
+            }
+        );
+        assert_eq!(
+            project(Phase::Shutdown, None),
+            CommittedView {
+                state: State::Inactive,
+                display: DisplayKind::Stopped,
+                engine_running: false,
+            }
+        );
         assert_eq!(
             project(Phase::Stopping, None).display,
             DisplayKind::Stopping
@@ -708,8 +773,8 @@ mod tests {
                 let view = project(phase, (!policy_valid).then_some("config_invalid"));
                 let traffic = Traffic::of(view.state, in_force, 10, &uplink_on);
 
-                // Invariant 1: Disabled / Paused never reported while engine or teardown remains.
-                if matches!(phase, Phase::Disabled | Phase::Paused) {
+                // Invariant 1: Disabled / Shutdown / Paused never reported while engine or teardown remains.
+                if matches!(phase, Phase::Disabled | Phase::Shutdown | Phase::Paused) {
                     assert!(
                         !engine_present && !withdraw_pending && !stopping && !convergence_busy,
                         "trace={trace} step={step}: {phase:?} reported with active engine/teardown"

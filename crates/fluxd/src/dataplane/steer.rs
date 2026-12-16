@@ -67,12 +67,19 @@ impl Steer {
         let self6 = map(steer::SELF6)?;
         let listeners = map(steer::LISTENERS)?;
         let counters = map(steer::COUNTERS)?;
-        let program = steer::program(steer::Maps {
+        let maps = steer::Maps {
             self4: self4.as_raw_fd(),
             self6: self6.as_raw_fd(),
             listeners: listeners.as_raw_fd(),
             counters: counters.as_raw_fd(),
-        });
+        };
+        // Do not gate on `bpf_sk_lookup.ingress_ifindex == lo`: for
+        // `RTN_LOCAL dev flux0`, Linux reports `rt_iif == flux0` (not `lo`),
+        // and `flux0`'s ifindex changes whenever the anchor is recreated.
+        // Keeping the single 5.15+ program avoids version branching and
+        // anchor-reload coupling; unsolicited inbound misses cost one hash
+        // lookup after established sockets already bypassed `sk_lookup`.
+        let program = steer::program(maps);
         let program = bpf::load_sk_lookup(steer::PROGRAM_NAME, &program)
             .map_err(|error| DataplaneError::new("steer_load", error.to_string()))?;
         let cpus =
@@ -99,6 +106,24 @@ impl Steer {
 
     pub(super) fn known_len(&self) -> usize {
         self.known.len()
+    }
+
+    /// Whether either the IPv4 or IPv6 self-address map has reached
+    /// [`steer::SELF_CAPACITY`] (checked per family, not combined).
+    pub(super) fn is_family_at_capacity(&self) -> bool {
+        let cap = steer::SELF_CAPACITY as usize;
+        let mut v4 = 0usize;
+        let mut v6 = 0usize;
+        for address in &self.known {
+            match address {
+                IpAddr::V4(_) => v4 += 1,
+                IpAddr::V6(_) => v6 += 1,
+            }
+            if v4 >= cap || v6 >= cap {
+                return true;
+            }
+        }
+        false
     }
 
     #[cfg(test)]
@@ -132,6 +157,19 @@ impl Steer {
         stale_addresses(&self.known, addresses, protected)
     }
 
+    /// Removes a precomputed slice of stale addresses from `self4` / `self6`
+    /// without recomputing `stale_addresses`.
+    pub(super) fn prune_known(&mut self, stale: &[IpAddr]) -> io::Result<()> {
+        for &address in stale {
+            match address {
+                IpAddr::V4(v4) => self.self4.delete(&v4.octets())?,
+                IpAddr::V6(v6) => self.self6.delete(&v6.octets())?,
+            }
+            self.known.remove(&address);
+        }
+        Ok(())
+    }
+
     /// Removes addresses that are absent from both `addresses` and `protected`
     /// from `self4` / `self6`.
     ///
@@ -144,14 +182,8 @@ impl Steer {
         addresses: &[IpAddr],
         protected: &[IpAddr],
     ) -> io::Result<()> {
-        for address in stale_addresses(&self.known, addresses, protected) {
-            match address {
-                IpAddr::V4(v4) => self.self4.delete(&v4.octets())?,
-                IpAddr::V6(v6) => self.self6.delete(&v6.octets())?,
-            }
-            self.known.remove(&address);
-        }
-        Ok(())
+        let stale = stale_addresses(&self.known, addresses, protected);
+        self.prune_known(&stale)
     }
 
     /// Puts `socket` in `slot`, replacing what was there in one step.

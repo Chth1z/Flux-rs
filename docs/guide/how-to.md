@@ -27,7 +27,7 @@
 
 **提示：** 如果忘了先填节点就打开开关，冷启动引导门控会报错（`engine_config_unfilled`）并保持直连，不会把手机锁断网；但一旦填入节点并成功武装，此后每次重启和运行期间都会严格遵守「要么代理，要么断网」，不会悄悄回落直连。
 
-**你编辑模板，不编辑引擎实际跑的那份。** Flux 拿模板加上手工节点和可用订阅内容，在校验与启动期间临时写出 `run/sing-box.<代数>.json` 交给 sing-box，**一旦该代引擎就绪提交便立即从磁盘删除**（仅在回滚旧代时按内存快照重新生成），避免节点密钥常驻磁盘。运行中的 daemon 只读取 `config/`；持久化缓存在 `cache/`（`sing-box.db`、`sources/<sha256>.raw`），锁、控制 socket、日志（`run/fluxd.log`、`run/service.log`）与默认诊断包在 `run/`，两者均跨重启保留；不要删除运行中 daemon 的锁和 socket。
+**你编辑模板，不编辑引擎实际跑的那份。** Flux 拿模板加上手工节点和可用订阅内容在内存中组装完整配置，通过密封的匿名内存描述符（`memfd_create`，`-c /proc/self/fd/3`）直接交给 `sing-box check` 与 `sing-box run`，**全程不把含节点密钥的生成配置写入磁盘**。运行中的 daemon 只读取 `config/`；持久化缓存在 `cache/`（`sing-box.db`、`sources/<sha256>.raw`），锁、控制 socket、日志（`run/fluxd.log`、`run/service.log`）与默认诊断包在 `run/`，两者均跨重启保留；不要删除运行中 daemon 的锁和 socket。
 
 这样订阅更新才不需要你手工合并——填空和追加节点是 Flux 的活。
 
@@ -43,14 +43,13 @@
 
 ## 看它有没有在工作
 
-不用开终端：管理器里这个模块的描述采用统一英文状态语法 `<emoji> [<STATE>] <traffic> · <detail>`（第一槽固定显示 `proxied` / `held` / `direct`）：
+不用开终端：管理器里这个模块的描述采用跨 Magisk / KernelSU / APatch 一致渲染的单行 `" — "` 分隔符与统一英文状态语法 `<emoji> [<STATE>] <traffic> · <detail>`（第一槽固定显示 `proxied` / `held` / `direct`）：
 
 ```
-Seamlessly redirect your network Flux.
-🥰 [RUNNING] proxied · blacklist (0 excluded, 198 apps)
+Seamlessly redirect your network Flux. — 🥰 [RUNNING] proxied · blacklist (all apps)
 ```
 
-出问题时它会用可读原因说明情况，例如武装后引擎异常退出显示 `🤯 [ERROR] held · engine exited (apps offline)`，冷启动尚未填节点显示 `🥱 [IDLE] direct · no nodes configured`，`[ssid]` 或 `[network]` 暂停显示 `😴 [PAUSED] direct · Wi-Fi excluded`，停用时显示 `😴 [DISABLED] direct · module disabled`。结尾的 `(apps offline)` 只在选中的应用确实被留住（`traffic == held`）时出现；没有它，说明当前未接管任何应用。
+出问题时它会用可读原因说明情况，例如武装后引擎异常退出显示 `🤯 [ERROR] held · engine exited (apps offline)`，冷启动尚未填节点显示 `🥱 [IDLE] direct · no nodes configured`，飞行模式无上行显示 `🥱 [IDLE] held · no active uplink`，`[ssid]` 或 `[network]` 暂停显示 `😴 [PAUSED] direct · Wi-Fi excluded`（白名单未命中为 `Wi-Fi not in whitelist`），模块停用显示 `😴 [DISABLED] direct · module disabled`，守护进程显式停止显示 `😴 [STOPPED] direct · daemon stopped`。结尾的 `(apps offline)` 只在选中的应用确实被留住（`traffic == held`）时出现；没有它，说明当前未接管任何应用。
 
 `RUNNING` 表示本地接管已就绪，不证明节点或互联网可达。配置更新被拒绝时，正在运行的旧代可继续显示 `RUNNING` 并附上 ` · reload failed: <reason>`（或有告警时附上 ` · N warning(s)`）。
 
@@ -65,7 +64,7 @@ Seamlessly redirect your network Flux.
 三条路从轻到重，**任何一条都不需要电脑**：
 
 1. **在管理器里关掉这个模块。** 当场生效，不用重启：正在被代理的连接被重置（应用会立刻重连，走原路），Flux 的规则、路由和程序全部从内核里撤走，引擎停止。关掉之后内核里没有任何 Flux 的东西，所有应用直连。等价命令是 `fluxd disable`。
-2. **卸载模块。** 脚本先 `fluxd stop`——和上一条撤得一样干净——再删除状态根，然后按管理器要求重启。
+2. **卸载模块。** 脚本先同步执行 `fluxd stop`——和上一条撤得一样干净——仅在确认停妥清净后才删除状态根，然后按管理器要求重启。
 3. **管理器安全模式 / 关闭全部模块。** 这条**必定恢复**，是最终保证。你应该在装之前就知道它存在。
 
 第 1 条现在只需拨一下管理器里的开关——这是把开关合并进管理器那个文件之后最直接的收益：手机上没有终端也能立刻停用。
@@ -180,7 +179,7 @@ DNS、路由、TLS、出站和引擎日志直接使用 `template.json` 的原生
 
 模块 ID 为 `flux-rs`（显示名 `Flux-rs`，`module.prop` 内置 `updateJson`），命令位于 `/data/adb/modules/flux-rs/bin/fluxd`。许可证文件在安装时一并释放至模块目录；运行日志是 `run/fluxd.log`，监督进程事件日志是 `run/service.log`（启动时超过 64 KiB 自动截断，并经脱敏纳入 `fluxd bugreport`），默认引擎缓存是 `cache/sing-box.db`。模板里显式指定的非空缓存路径及其它相对路径保持原有含义。
 
-要用外部控制面板，就在模板里启用 `clash_api`（含 `external_ui`）。建议控制器监听回环且 secret 非空；Flux 会对不符合这两项的配置给出告警。管理器里的 WebUI 按钮通过 `fluxd ui-url` 解析控制器地址与 secret 并直接跳转（WebView 绝不读取含节点凭据的生成配置，secret 也绝不进入 `status --json` 或 `bugreport`）；未启用 `clash_api` 或 `external_ui` 时则直接渲染只读的实时运行状态摘要。
+要用外部控制面板，就在模板里启用 `clash_api`（含 `external_ui`）。建议控制器监听回环且 secret 非空；Flux 会对不符合这两项的配置给出告警。管理器里的 WebUI 按钮打开 `webroot/index.html`，页面始终驻留管理器原域渲染只读的实时运行状态卡片（含 `Refresh`），并在引擎运行且配置了 `clash_api` + `external_ui` 时显示 `Open Clash UI` 按钮，调用 `fluxd open-ui` 拉起系统外部浏览器打开面板（命令行也可用 `fluxd ui-url` 输出编码后的面板链接；特权 WebView 绝不跳转明文 `http://`，也不读取生成配置或 `clash_api.secret`，secret 同样绝不进入 `status --json` 或 `bugreport`）。
 
 开启后在校园网无法联网，或希望借鉴 Clash-Config 的 DNS、分流策略时，见 [`校园网排查与参考配置适配`](network-policy.md)。
 

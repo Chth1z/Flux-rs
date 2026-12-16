@@ -20,13 +20,12 @@
 //! is fully testable on any host. Running `sing-box check` is the daemon's job
 //! (blueprint §9.4); this module produces the JSON that check then validates.
 
-use serde_json::json;
-#[cfg(test)]
-use serde_json::Map;
 /// Re-exported because [`parse_jsonc`] returns it: without this a caller
 /// outside the crate cannot name the type it is handed.
 pub use serde_json::Value;
+use serde_json::{json, Map};
 
+use std::collections::{HashMap, HashSet};
 use std::net::{Ipv4Addr, Ipv6Addr};
 
 /// RFC 5737 TEST-NET-2 address the IPv4 tproxy inbound binds.
@@ -116,6 +115,8 @@ pub struct GeneratedConfig {
     /// Template regional groups that started empty and matched zero nodes.
     /// Callers surface each as a `region_empty:<tag>` warning.
     pub empty_groups: Vec<String>,
+    /// Number of outbound objects in [`Self::value`] with `tls.insecure == true`.
+    pub insecure_tls_nodes: usize,
 }
 
 /// Generates the engine-owned configuration from a user-owned template.
@@ -149,7 +150,7 @@ pub fn generate_from_template(
         .and_then(Value::as_array)
         .ok_or(EngineConfigError::OutboundsNotArray)?;
 
-    let node_tags = nodes
+    let node_tags: Vec<&str> = nodes
         .iter()
         .map(|node| {
             let object = node
@@ -160,36 +161,42 @@ pub fn generate_from_template(
                 .get("tag")
                 .and_then(Value::as_str)
                 .filter(|tag| !tag.is_empty())
-                .map(str::to_string)
                 .ok_or(EngineConfigError::NodeTagMissing)
         })
         .collect::<Result<Vec<_>, _>>()?;
 
-    if contains_exact_tag(template, EMPTY_GROUP_TAG)
-        || node_tags.iter().any(|tag| tag == EMPTY_GROUP_TAG)
-    {
+    if contains_exact_tag(template, EMPTY_GROUP_TAG) || node_tags.contains(&EMPTY_GROUP_TAG) {
         return Err(EngineConfigError::ReservedTag(EMPTY_GROUP_TAG.to_string()));
     }
 
-    let mut generated = template.clone();
-    let mut unfilled = Vec::new();
-    let mut empty_entries: Vec<(usize, String)> = Vec::new();
-    let direct_tags: Vec<String> = generated["outbounds"]
-        .as_array()
+    let mut by_group: HashMap<&str, Vec<usize>> = HashMap::new();
+    for (node_idx, node) in nodes.iter().enumerate() {
+        for group in &node.groups {
+            let indices = by_group.entry(group.as_str()).or_default();
+            if indices.last().copied() != Some(node_idx) {
+                indices.push(node_idx);
+            }
+        }
+    }
+
+    let direct_tags: HashSet<&str> = template_object
+        .get("outbounds")
+        .and_then(Value::as_array)
         .expect("template outbounds was checked")
         .iter()
         .filter_map(|outbound| {
             let object = outbound.as_object()?;
             if object.get("type").and_then(Value::as_str) == Some("direct") {
-                object
-                    .get("tag")
-                    .and_then(Value::as_str)
-                    .map(str::to_string)
+                object.get("tag").and_then(Value::as_str)
             } else {
                 None
             }
         })
         .collect();
+
+    let mut generated = template.clone();
+    let mut unfilled = Vec::new();
+    let mut empty_entries: Vec<(usize, String)> = Vec::new();
 
     {
         let outbounds = generated
@@ -217,13 +224,22 @@ pub fn generate_from_template(
                 unfilled.push(group_tag.to_string());
                 continue;
             }
-            let all_nodes = matches!(group_tag, "PROXY" | "GLOBAL" | "AUTO");
-            let filled: Vec<Value> = nodes
-                .iter()
-                .zip(node_tags.iter())
-                .filter(|(node, _)| all_nodes || node.groups.iter().any(|group| group == group_tag))
-                .map(|(_, node_tag)| Value::String(node_tag.clone()))
-                .collect();
+            let filled: Vec<Value> = if matches!(group_tag, "PROXY" | "GLOBAL" | "AUTO") {
+                node_tags
+                    .iter()
+                    .map(|&node_tag| Value::String(node_tag.to_string()))
+                    .collect()
+            } else {
+                by_group
+                    .get(group_tag)
+                    .map(|indices| {
+                        indices
+                            .iter()
+                            .map(|&node_idx| Value::String(node_tags[node_idx].to_string()))
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            };
             if filled.is_empty() {
                 empty_entries.push((idx, group_tag.to_string()));
             } else {
@@ -237,15 +253,18 @@ pub fn generate_from_template(
     }
 
     let empty_groups: Vec<String> = empty_entries.iter().map(|(_, tag)| tag.clone()).collect();
+    let mut primary_referenced = [false; 3];
 
     if !empty_entries.is_empty() {
-        let empty_indices: Vec<usize> = empty_entries.iter().map(|(idx, _)| *idx).collect();
+        let empty_index_set: HashSet<usize> = empty_entries.iter().map(|(idx, _)| *idx).collect();
+        let empty_tag_set: HashSet<&str> =
+            empty_entries.iter().map(|(_, tag)| tag.as_str()).collect();
 
         // Pass 2: prune empty regional tags from parent selector/urltest
         // outbounds whenever at least one non-direct member remains.
         if let Some(outbounds) = generated.get_mut("outbounds").and_then(Value::as_array_mut) {
             for (idx, group) in outbounds.iter_mut().enumerate() {
-                if empty_indices.contains(&idx) {
+                if empty_index_set.contains(&idx) {
                     continue;
                 }
                 let Some(object) = group.as_object_mut() else {
@@ -258,26 +277,30 @@ pub fn generate_from_template(
                 let Some(members) = object.get("outbounds").and_then(Value::as_array) else {
                     continue;
                 };
-                let remaining: Vec<Value> = members
-                    .iter()
-                    .filter(|member| {
-                        member
-                            .as_str()
-                            .is_none_or(|tag| !empty_groups.iter().any(|e| e == tag))
-                    })
-                    .cloned()
-                    .collect();
-                let keeps_proxy_member = remaining.iter().any(|member| {
-                    member
+                let mut removed_any = false;
+                let mut keeps_proxy_member = false;
+                for member in members {
+                    if member
                         .as_str()
-                        .is_none_or(|tag| !direct_tags.iter().any(|d| d == tag))
-                });
-                if remaining.len() < members.len() && keeps_proxy_member {
-                    object.insert("outbounds".to_string(), Value::Array(remaining));
+                        .is_some_and(|tag| empty_tag_set.contains(tag))
+                    {
+                        removed_any = true;
+                    } else if member.as_str().is_none_or(|tag| !direct_tags.contains(tag)) {
+                        keeps_proxy_member = true;
+                    }
+                }
+                if removed_any && keeps_proxy_member {
+                    if let Some(Value::Array(members)) = object.get_mut("outbounds") {
+                        members.retain(|member| {
+                            member
+                                .as_str()
+                                .is_none_or(|tag| !empty_tag_set.contains(tag))
+                        });
+                    }
                     if object
                         .get("default")
                         .and_then(Value::as_str)
-                        .is_some_and(|default| empty_groups.iter().any(|e| e == default))
+                        .is_some_and(|default| empty_tag_set.contains(default))
                     {
                         object.remove("default");
                     }
@@ -291,18 +314,37 @@ pub fn generate_from_template(
         // treats `outbounds[0]` as the implicit default outbound — dropping it
         // could slide `DIRECT` into slot 0 and fail-open C15), filling them with
         // an internal `block` outbound; drop unreferenced ones cleanly.
-        let explicit_final = generated
-            .pointer("/route/final")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty());
-        let mut retained = vec![false; empty_entries.len()];
-        for (pos, (idx, tag)) in empty_entries.iter().enumerate() {
-            retained[pos] = (explicit_final.is_none() && *idx == 0)
-                || is_outbound_referenced_elsewhere(&generated, nodes, &empty_indices, tag);
-        }
+        let retained: Vec<bool> = {
+            let explicit_final = generated
+                .pointer("/route/final")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty());
+            let mut route_or_dns_refs = HashSet::new();
+            collect_route_or_dns_refs(&generated, &mut route_or_dns_refs);
+            for (slot, primary) in ["PROXY", "GLOBAL", "AUTO"].into_iter().enumerate() {
+                primary_referenced[slot] = route_or_dns_refs.contains(primary);
+            }
+            let mut refs = route_or_dns_refs;
+            if let Some(items) = generated.get("outbounds").and_then(Value::as_array) {
+                for (idx, item) in items.iter().enumerate() {
+                    if !empty_index_set.contains(&idx) {
+                        collect_outbound_refs(item, &mut refs);
+                    }
+                }
+            }
+            for node in nodes {
+                collect_outbound_refs(&node.outbound, &mut refs);
+            }
+            empty_entries
+                .iter()
+                .map(|(idx, tag)| {
+                    (explicit_final.is_none() && *idx == 0) || refs.contains(tag.as_str())
+                })
+                .collect()
+        };
 
         let mut needs_block = false;
-        let mut drop_indices = Vec::new();
+        let mut drop_indices = HashSet::new();
         let outbounds = generated
             .get_mut("outbounds")
             .and_then(Value::as_array_mut)
@@ -317,7 +359,7 @@ pub fn generate_from_template(
                     needs_block = true;
                 }
             } else {
-                drop_indices.push(*idx);
+                drop_indices.insert(*idx);
             }
         }
         if !drop_indices.is_empty() {
@@ -349,6 +391,7 @@ pub fn generate_from_template(
     // `Active` while proxied traffic 100% blackholes into `block` would violate
     // fail-loud honesty.
     if !nodes.is_empty() && !empty_groups.is_empty() {
+        let outbound_by_tag = index_outbounds_by_tag(&generated);
         let effective_final = generated
             .pointer("/route/final")
             .and_then(Value::as_str)
@@ -362,36 +405,66 @@ pub fn generate_from_template(
                     .and_then(Value::as_str)
             });
         if let Some(final_tag) = effective_final {
-            if route_target_only_blocks(&generated, final_tag) {
+            if route_target_only_blocks(&outbound_by_tag, final_tag) {
                 return Err(EngineConfigError::UnfilledGroups(empty_groups));
             }
         }
-        for primary in ["PROXY", "GLOBAL", "AUTO"] {
-            if is_tag_referenced_in_route_or_dns(&generated, primary)
-                && route_target_only_blocks(&generated, primary)
-            {
+        for (slot, primary) in ["PROXY", "GLOBAL", "AUTO"].into_iter().enumerate() {
+            if primary_referenced[slot] && route_target_only_blocks(&outbound_by_tag, primary) {
                 return Err(EngineConfigError::UnfilledGroups(empty_groups));
             }
         }
     }
 
+    let insecure_tls_nodes = count_insecure_tls_outbounds(&generated);
     Ok(GeneratedConfig {
         value: generated,
         empty_groups,
+        insecure_tls_nodes,
     })
 }
 
-/// True when `target_tag` in `generated.outbounds` reaches [`EMPTY_GROUP_TAG`]
+/// Counts outbound objects whose `tls.insecure` is `true`.
+pub fn count_insecure_tls_outbounds(value: &Value) -> usize {
+    value
+        .get("outbounds")
+        .and_then(Value::as_array)
+        .map_or(0, |outbounds| {
+            outbounds
+                .iter()
+                .filter(|outbound| {
+                    outbound
+                        .get("tls")
+                        .and_then(|tls| tls.get("insecure"))
+                        .and_then(Value::as_bool)
+                        == Some(true)
+                })
+                .count()
+        })
+}
+
+fn index_outbounds_by_tag(generated: &Value) -> HashMap<&str, &Map<String, Value>> {
+    let mut by_tag = HashMap::new();
+    if let Some(outbounds) = generated.get("outbounds").and_then(Value::as_array) {
+        for obj in outbounds.iter().filter_map(Value::as_object) {
+            if let Some(tag) = obj.get("tag").and_then(Value::as_str) {
+                by_tag.entry(tag).or_insert(obj);
+            }
+        }
+    }
+    by_tag
+}
+
+/// True when `target_tag` in `outbound_by_tag` reaches [`EMPTY_GROUP_TAG`]
 /// and reaches zero real proxy outbounds (e.g. a custom template without `AUTO`
 /// whose regional groups all matched zero nodes).
-fn route_target_only_blocks(generated: &Value, target_tag: &str) -> bool {
-    let Some(outbounds) = generated.get("outbounds").and_then(Value::as_array) else {
-        return false;
-    };
-    let mut visited = std::collections::BTreeSet::new();
+fn route_target_only_blocks(
+    outbound_by_tag: &HashMap<&str, &Map<String, Value>>,
+    target_tag: &str,
+) -> bool {
+    let mut visited = HashSet::new();
     let mut stack = vec![target_tag];
     let mut reaches_empty_block = false;
-    let mut reaches_proxy = false;
 
     while let Some(tag) = stack.pop() {
         if !visited.insert(tag) {
@@ -401,11 +474,7 @@ fn route_target_only_blocks(generated: &Value, target_tag: &str) -> bool {
             reaches_empty_block = true;
             continue;
         }
-        let Some(object) = outbounds
-            .iter()
-            .filter_map(Value::as_object)
-            .find(|obj| obj.get("tag").and_then(Value::as_str) == Some(tag))
-        else {
+        let Some(object) = outbound_by_tag.get(tag) else {
             continue;
         };
         let kind = object
@@ -421,12 +490,10 @@ fn route_target_only_blocks(generated: &Value, target_tag: &str) -> bool {
                 }
             }
             "direct" | "block" | "dns" | "" => {}
-            _ => {
-                reaches_proxy = true;
-            }
+            _ => return false,
         }
     }
-    reaches_empty_block && !reaches_proxy
+    reaches_empty_block
 }
 
 fn contains_exact_tag(value: &Value, expected: &str) -> bool {
@@ -442,114 +509,83 @@ fn contains_exact_tag(value: &Value, expected: &str) -> bool {
     }
 }
 
-/// Checks whether `expected` is referenced as an outbound or detour target
-/// anywhere in `generated` (excluding `empty_indices` in `outbounds`) or in
-/// `nodes[*].outbound` detour fields — ignoring arbitrary string values like
-/// passwords, server names, or HTTP headers.
-fn is_outbound_referenced_elsewhere(
-    generated: &Value,
-    nodes: &[RefinedNode],
-    empty_indices: &[usize],
-    expected: &str,
-) -> bool {
-    let in_template_outbounds = generated
-        .get("outbounds")
-        .and_then(Value::as_array)
-        .is_some_and(|items| {
-            items.iter().enumerate().any(|(idx, item)| {
-                !empty_indices.contains(&idx) && outbound_object_references_tag(item, expected)
-            })
-        });
-    if in_template_outbounds {
-        return true;
-    }
-    if is_tag_referenced_in_route_or_dns(generated, expected) {
-        return true;
-    }
-    nodes
-        .iter()
-        .any(|node| outbound_object_references_tag(&node.outbound, expected))
-}
-
-fn outbound_object_references_tag(outbound: &Value, expected: &str) -> bool {
+fn collect_outbound_refs<'a>(outbound: &'a Value, out: &mut HashSet<&'a str>) {
     let Some(map) = outbound.as_object() else {
-        return false;
+        return;
     };
     let kind = map.get("type").and_then(Value::as_str).unwrap_or_default();
     if matches!(kind, "selector" | "urltest") {
-        if map
-            .get("outbounds")
-            .and_then(Value::as_array)
-            .is_some_and(|members| members.iter().any(|m| m.as_str() == Some(expected)))
-        {
-            return true;
+        if let Some(members) = map.get("outbounds").and_then(Value::as_array) {
+            out.extend(members.iter().filter_map(Value::as_str));
         }
-        if map.get("default").and_then(Value::as_str) == Some(expected) {
-            return true;
+        if let Some(default) = map.get("default").and_then(Value::as_str) {
+            out.insert(default);
         }
     }
-    contains_detour_reference(outbound, expected)
+    collect_detour_refs(outbound, out);
 }
 
-fn is_tag_referenced_in_route_or_dns(generated: &Value, expected: &str) -> bool {
+fn collect_route_or_dns_refs<'a>(generated: &'a Value, out: &mut HashSet<&'a str>) {
     let Some(top) = generated.as_object() else {
-        return false;
+        return;
     };
     for (key, value) in top {
         if key == "outbounds" {
             continue;
         }
-        if key == "route"
-            && value
-                .get("final")
-                .and_then(Value::as_str)
-                .is_some_and(|tag| tag == expected)
-        {
-            return true;
-        }
-        if contains_route_or_detour_reference(value, expected) {
-            return true;
-        }
-    }
-    false
-}
-
-fn contains_route_or_detour_reference(value: &Value, expected: &str) -> bool {
-    match value {
-        Value::Object(map) => map.iter().any(|(key, child)| {
-            if key == "outbound" || key == "detour" || key.ends_with("_detour") {
-                if child.as_str() == Some(expected) {
-                    return true;
-                }
-                if key == "outbound"
-                    && child
-                        .as_array()
-                        .is_some_and(|arr| arr.iter().any(|item| item.as_str() == Some(expected)))
-                {
-                    return true;
-                }
+        if key == "route" {
+            if let Some(tag) = value.get("final").and_then(Value::as_str) {
+                out.insert(tag);
             }
-            contains_route_or_detour_reference(child, expected)
-        }),
-        Value::Array(items) => items
-            .iter()
-            .any(|child| contains_route_or_detour_reference(child, expected)),
-        _ => false,
+        }
+        collect_route_or_detour_refs(value, out);
     }
 }
 
-fn contains_detour_reference(value: &Value, expected: &str) -> bool {
+fn collect_route_or_detour_refs<'a>(value: &'a Value, out: &mut HashSet<&'a str>) {
     match value {
-        Value::Object(map) => map.iter().any(|(key, child)| {
-            if (key == "detour" || key.ends_with("_detour")) && child.as_str() == Some(expected) {
-                return true;
+        Value::Object(map) => {
+            for (key, child) in map {
+                if key == "outbound" || key == "detour" || key.ends_with("_detour") {
+                    if let Some(tag) = child.as_str() {
+                        out.insert(tag);
+                    }
+                    if key == "outbound" {
+                        if let Some(arr) = child.as_array() {
+                            out.extend(arr.iter().filter_map(Value::as_str));
+                        }
+                    }
+                }
+                collect_route_or_detour_refs(child, out);
             }
-            contains_detour_reference(child, expected)
-        }),
-        Value::Array(items) => items
-            .iter()
-            .any(|child| contains_detour_reference(child, expected)),
-        _ => false,
+        }
+        Value::Array(items) => {
+            for child in items {
+                collect_route_or_detour_refs(child, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn collect_detour_refs<'a>(value: &'a Value, out: &mut HashSet<&'a str>) {
+    match value {
+        Value::Object(map) => {
+            for (key, child) in map {
+                if key == "detour" || key.ends_with("_detour") {
+                    if let Some(tag) = child.as_str() {
+                        out.insert(tag);
+                    }
+                }
+                collect_detour_refs(child, out);
+            }
+        }
+        Value::Array(items) => {
+            for child in items {
+                collect_detour_refs(child, out);
+            }
+        }
+        _ => {}
     }
 }
 
@@ -562,8 +598,8 @@ pub fn unreferenced_node_tags(generated: &Value) -> Vec<String> {
     let Some(outbounds) = generated.get("outbounds").and_then(Value::as_array) else {
         return Vec::new();
     };
-    let mut node_tags = Vec::new();
-    let mut selected = Vec::new();
+    let mut node_tags: Vec<&str> = Vec::new();
+    let mut selected: HashSet<&str> = HashSet::new();
     for outbound in outbounds {
         let Some(object) = outbound.as_object() else {
             continue;
@@ -573,26 +609,23 @@ pub fn unreferenced_node_tags(generated: &Value) -> Vec<String> {
             .and_then(Value::as_str)
             .unwrap_or_default();
         if matches!(kind, "selector" | "urltest") {
-            selected.extend(
-                object
-                    .get("outbounds")
-                    .and_then(Value::as_array)
-                    .into_iter()
-                    .flatten()
-                    .filter_map(Value::as_str)
-                    .map(str::to_string),
-            );
+            if let Some(members) = object.get("outbounds").and_then(Value::as_array) {
+                selected.extend(members.iter().filter_map(Value::as_str));
+            }
             continue;
         }
         if matches!(kind, "direct" | "block" | "dns" | "") {
             continue;
         }
         if let Some(tag) = object.get("tag").and_then(Value::as_str) {
-            node_tags.push(tag.to_string());
+            node_tags.push(tag);
         }
     }
-    node_tags.retain(|tag| !selected.iter().any(|member| member == tag));
     node_tags
+        .into_iter()
+        .filter(|tag| !selected.contains(tag))
+        .map(str::to_string)
+        .collect()
 }
 
 /// Injects Flux-owned inbounds into one generated engine configuration.
@@ -1684,6 +1717,56 @@ mod tests {
                 .iter()
                 .any(|o| o["tag"] == "US" && o["outbounds"] == json!([EMPTY_GROUP_TAG])),
             "array outbound reference in dns.rules must retain empty group `US`: {dns_outbounds:?}"
+        );
+    }
+
+    #[test]
+    fn counts_insecure_tls_outbounds_and_deduplicates_node_groups() {
+        let template = json!({
+            "outbounds": [
+                { "type": "selector", "tag": "PROXY", "outbounds": ["JP", "DIRECT"] },
+                { "type": "selector", "tag": "JP", "outbounds": [] },
+                { "type": "direct", "tag": "DIRECT" },
+                { "type": "trojan", "tag": "TPL-INSEC", "tls": { "enabled": true, "insecure": true } },
+                { "type": "trojan", "tag": "TPL-SEC", "tls": { "enabled": true, "insecure": false } },
+                { "type": "trojan", "tag": "TPL-STR", "tls": { "insecure": "true" } },
+                "not-an-object"
+            ],
+            "route": { "final": "PROXY" }
+        });
+        assert_eq!(count_insecure_tls_outbounds(&template), 1);
+        assert_eq!(count_insecure_tls_outbounds(&json!({})), 0);
+
+        let nodes = vec![
+            RefinedNode {
+                outbound: json!({
+                    "type": "vless",
+                    "tag": "JP-1",
+                    "tls": { "enabled": true, "insecure": true }
+                }),
+                groups: vec!["JP".to_string(), "JP".to_string()],
+            },
+            RefinedNode {
+                outbound: json!({
+                    "type": "vless",
+                    "tag": "ORPHAN",
+                    "tls": { "enabled": true }
+                }),
+                groups: vec![],
+            },
+        ];
+        let generated = generate_from_template(&template, &nodes).expect("generate");
+        assert_eq!(generated.insecure_tls_nodes, 2);
+        let jp = generated.value["outbounds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|o| o.get("tag").and_then(Value::as_str) == Some("JP"))
+            .unwrap();
+        assert_eq!(jp["outbounds"], json!(["JP-1"]));
+        assert_eq!(
+            unreferenced_node_tags(&generated.value),
+            vec!["TPL-INSEC", "TPL-SEC", "TPL-STR", "ORPHAN"]
         );
     }
 }

@@ -146,7 +146,7 @@ impl Timer {
                 tv_nsec: 0,
             },
             it_value: libc::timespec {
-                tv_sec: after.as_secs() as _,
+                tv_sec: after.as_secs().min(i64::MAX as u64) as _,
                 tv_nsec: (after
                     .subsec_nanos()
                     .max(if after.as_secs() == 0 { 1 } else { 0 }))
@@ -259,6 +259,26 @@ pub(crate) fn close_inherited_high_fds() {
     }
 }
 
+/// Async-signal-safe post-fork helper marking every file descriptor
+/// `>= first_fd` as `FD_CLOEXEC` via `close_range(2)` (`CLOSE_RANGE_CLOEXEC`).
+///
+/// Safe to invoke inside `pre_exec` or right before `execv`/`execveat`: keeps
+/// exec-error pipes and explicit descriptors `< first_fd` open across `exec`,
+/// while preventing leaked non-`CLOEXEC` descriptors from surviving.
+pub fn mark_fds_cloexec_from(first_fd: libc::c_int) {
+    let first = first_fd.max(0) as libc::c_ulong;
+    // SAFETY: raw `SYS_close_range` is async-signal-safe and mutates only
+    // `FD_CLOEXEC` flags on descriptors `>= first`.
+    unsafe {
+        libc::syscall(
+            libc::SYS_close_range,
+            first,
+            libc::c_uint::MAX as libc::c_ulong,
+            CLOSE_RANGE_CLOEXEC,
+        );
+    }
+}
+
 /// Async-signal-safe post-fork helper marking every file descriptor `>= 3`
 /// `FD_CLOEXEC` via `close_range(2)` (`CLOSE_RANGE_CLOEXEC`).
 ///
@@ -266,16 +286,7 @@ pub(crate) fn close_inherited_high_fds() {
 /// exec-error pipes and `exe_fd` open until `exec` succeeds, while guaranteeing
 /// the executed child inherits strictly stdio (`0`, `1`, `2`).
 pub(crate) unsafe fn mark_high_fds_cloexec() {
-    // SAFETY: raw `SYS_close_range` is async-signal-safe and mutates only
-    // `FD_CLOEXEC` flags on descriptors >= 3.
-    unsafe {
-        libc::syscall(
-            libc::SYS_close_range,
-            3 as libc::c_ulong,
-            libc::c_uint::MAX as libc::c_ulong,
-            CLOSE_RANGE_CLOEXEC,
-        );
-    }
+    mark_fds_cloexec_from(3);
 }
 
 #[cfg(test)]

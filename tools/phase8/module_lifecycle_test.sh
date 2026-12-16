@@ -163,8 +163,12 @@ install_module "$FRESH" "$FRESH_RUNTIME"
 [ ! -e "$FRESH_RUNTIME/run/cache" ] || fail 'fresh install created legacy run/cache/'
 [ ! -e "$FRESH_RUNTIME/backups" ] || fail 'fresh install unexpectedly pre-created backups/'
 [ -x "$SERVICE_D/flux-rs.sh" ] || fail 'fresh install did not install executable service.d/flux-rs.sh'
-grep -q 'MODDIR=/data/adb/modules/flux-rs' "$SERVICE_D/flux-rs.sh" || fail 'service.d launcher targets wrong module dir'
+grep -Fq 'MODDIR=${FLUX_MODULES_ROOT:-/data/adb/modules}/flux-rs' "$SERVICE_D/flux-rs.sh" || \
+	fail 'service.d launcher targets wrong module dir'
 grep -q 'exec sh "$MODDIR/service.sh"' "$SERVICE_D/flux-rs.sh" || fail 'service.d launcher does not exec service.sh'
+for leftover_tmp in "$SERVICE_D"/flux-rs.sh.tmp.*; do
+	[ ! -e "$leftover_tmp" ] || fail "atomic launcher left temporary file: $leftover_tmp"
+done
 cmp "$ROOT/module/flux.toml" "$FRESH_RUNTIME/config/flux.toml" || fail 'flux.toml bootstrap bytes changed'
 cmp "$ROOT/module/template.json" "$FRESH_RUNTIME/config/template.json" || fail 'template bootstrap bytes changed'
 
@@ -212,7 +216,23 @@ fi
 [ "$(cat "$INVALID/config/flux.toml")" = 'not valid TOML' ] || fail 'invalid input was replaced'
 [ ! -e "$INVALID/config/template.json" ] || fail 'failed preparation published template'
 
-# Uninstalling removes service.d launcher and runtime root.
+# Uninstalling removes service.d launcher and runtime root even if `fluxd stop`
+# returns non-zero (managers delete $MODDIR regardless of exit code, so
+# credentials in $RUNTIME_ROOT must never be orphaned on disk), as well as on
+# a normal `fluxd stop`.
+UNINST_FAIL_MOD="$WORK/uninst-fail-mod"
+UNINST_FAIL_RT="$WORK/uninst-fail-rt"
+install_module "$UNINST_FAIL_MOD" "$UNINST_FAIL_RT"
+[ -f "$SERVICE_D/flux-rs.sh" ] || fail 'launcher missing before failing-stop uninstall'
+cat >"$UNINST_FAIL_MOD/bin/fluxd" <<'EOF'
+#!/bin/sh
+exit 1
+EOF
+chmod 0755 "$UNINST_FAIL_MOD/bin/fluxd"
+env FLUX_RUNTIME_ROOT="$UNINST_FAIL_RT" FLUX_SERVICE_D="$SERVICE_D" sh "$UNINST_FAIL_MOD/uninstall.sh"
+[ ! -e "$SERVICE_D/flux-rs.sh" ] || fail 'failing-stop uninstall left service.d/flux-rs.sh behind'
+[ ! -e "$UNINST_FAIL_RT" ] || fail 'failing-stop uninstall orphaned runtime root credentials'
+
 UNINST_MOD="$WORK/uninst-mod"
 UNINST_RT="$WORK/uninst-rt"
 install_module "$UNINST_MOD" "$UNINST_RT"
@@ -231,9 +251,13 @@ printf '%s\n' "$body" | grep -q '/data/adb/modules' && fail 'uninstall scans mod
 [ ! -e "$ROOT/module/post-fs-data.sh" ] || fail 'post-fs-data.sh is forbidden'
 [ ! -e "$ROOT/module/boot-completed.sh" ] || fail 'boot-completed.sh is forbidden'
 WEBROOT="$ROOT/module/webroot"
-[ -d "$WEBROOT" ] || fail 'webroot redirect directory is missing'
-[ -f "$WEBROOT/index.html" ] || fail 'webroot/index.html redirect is missing'
+[ -d "$WEBROOT" ] || fail 'webroot directory is missing'
+[ -f "$WEBROOT/index.html" ] || fail 'webroot/index.html is missing'
 WEBROOT_ENTRY_COUNT=$(find "$WEBROOT" -mindepth 1 -maxdepth 1 -print | wc -l)
 [ "$WEBROOT_ENTRY_COUNT" -eq 1 ] || fail 'webroot must contain only index.html'
+grep -q 'open-ui' "$WEBROOT/index.html" || fail 'webroot/index.html does not invoke fluxd open-ui'
+if grep -q 'window.location.replace' "$WEBROOT/index.html"; then
+	fail 'webroot/index.html must not auto-redirect WebView to external UI URL'
+fi
 
 echo 'module lifecycle test: OK'

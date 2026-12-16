@@ -40,18 +40,21 @@ mod netlink;
 use std::collections::BTreeSet;
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, Read, Write};
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream, UdpSocket};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd, RawFd};
 use std::process::{self, Command};
 use std::time::{Duration, Instant};
 
 use flux_core::admission::{
-    Family, Observed, Outcome, Policy, Prefix, UidRange, Verdict, ANCHOR, ANSWER_METRIC,
-    FLOOR_METRIC, LOOKUP_RULE_PRIORITY, LOOKUP_TABLE, RULE_PRIORITY, TABLE,
+    Family, Observed, Outcome, Policy, Prefix, RuleAction, UidRange, Verdict, ANCHOR,
+    ANSWER_METRIC, DNS_PORT, END_RULE_PRIORITY, FLOOR_METRIC, LOOKUP_TABLE, LOOKUP_TCP_PRIORITY,
+    LOOKUP_UDP_PRIORITY, OWNER, SKIP_RULE_PRIORITY, TABLE, TCP, TRAFFIC_TCP_PRIORITY,
+    TRAFFIC_UDP_PRIORITY, UDP, UID_RULE_PRIORITY,
 };
-use flux_core::cidr::{Ipv4Cidr, Ipv6Cidr};
+use flux_core::cidr::Ipv4Cidr;
 use flux_core::config::ListMode;
 use flux_core::engine_config::{LISTEN_V4, LISTEN_V6};
+use flux_core::selector::AppSelectionSummary;
 
 use listeners::{find_verified_listeners, SocketExpectation};
 use netlink::Answer;
@@ -102,12 +105,14 @@ fn main() {
     isolated_probe_and_no_host_mutation(netns);
     if netns {
         cold_start_arm_failure_leaves_no_floor();
+        cold_start_read_network_failure_leaves_no_floor(&mut manager);
         nlm_f_dump_intr_drains_without_ebusy();
         non_transparent_decoy_listener_rejected();
         // Drain foreign `ip route` table-219 mutations emitted by
-        // `nlm_f_dump_intr_drains_without_ebusy()` while `manager` still has
-        // no policy, so cold-start `in_force_before_any_engine` starts with a
-        // quiet `EventSocket`.
+        // `nlm_f_dump_intr_drains_without_ebusy()` (and any rolled-back
+        // `flux0` `RTM_DELLINK`) while `manager` still has no policy, so
+        // cold-start `in_force_before_any_engine` starts with a quiet
+        // `EventSocket`.
         let _ = manager
             .on_network_event()
             .expect("drain pre-cold-start test mutations");
@@ -117,6 +122,8 @@ fn main() {
     let engine = Engine::spawn();
     capture_and_boundaries(&mut manager, &engine);
     if netns {
+        dual_stack_v4_mapped_capture(&mut manager);
+        post_arm_read_network_failure_and_recovery(&mut manager);
         connected_udp_reset_on_capture_withdrawal(&mut manager);
     }
     policy_edits(&mut manager);
@@ -129,8 +136,14 @@ fn main() {
     }
     let engine = the_engine_is_replaced(&mut manager, engine);
     withdrawal(&mut manager);
-    drop(manager);
+    if netns {
+        goto_dispatcher_and_foreign_rule_cleanup(&mut manager, &engine);
+    }
     drop(engine);
+    if netns {
+        sock_destroy_matrix(&mut manager);
+    }
+    drop(manager);
 
     a_killed_daemon_leaves_its_floor();
     assert_clean("after the suite");
@@ -142,6 +155,10 @@ fn main() {
 fn base_policy() -> Policy {
     Policy {
         uid_ranges: vec![UidRange::single(PROBE_UID)],
+        selection: AppSelectionSummary::Whitelist {
+            matched_apps: 1,
+            uid_slots: 1,
+        },
         cidr_mode: ListMode::Blacklist,
         cidrs_v4: vec![Ipv4Cidr::parse("203.0.113.128/25").unwrap()],
         cidrs_v6: Vec::new(),
@@ -192,6 +209,300 @@ fn cold_start_arm_failure_leaves_no_floor() {
     reap(pid);
     assert_eq!(out, "OK", "child did not complete Decision 1A assertion");
     assert_clean("after cold-start arm failure");
+}
+
+/// When `read_network()` fails during cold start (after `arm()` succeeded),
+/// `Manager::enforce` must roll straight back to `Disarmed` with zero Flux
+/// rules, zero routes (no C15 floor), and no anchor left behind.
+fn cold_start_read_network_failure_leaves_no_floor(manager: &mut dataplane::Manager) {
+    println!("# cold-start read_network() failure leaves no floor");
+    manager.inject_read_network_error(dataplane::DataplaneError {
+        code: "route_query:EIO".to_string(),
+        detail: "injected cold-start read_network failure".to_string(),
+    });
+    let err = manager
+        .enforce(&base_policy())
+        .expect_err("cold-start read_network failure must fail");
+    assert_eq!(err.code, "route_query:EIO", "unexpected error: {err}");
+    let status = manager.status();
+    assert!(
+        !status.in_force && !status.armed,
+        "cold-start read_network failure must stay Disarmed: {status:?}"
+    );
+    assert!(
+        !manager.withdraw_pending(),
+        "cold-start read_network failure must not leave withdraw_pending"
+    );
+    assert_clean("after cold-start read_network failure");
+}
+
+/// When `read_network()` fails while already armed, capture routes are withheld
+/// (`in_force && !armed && uplinks.is_empty()`), the C15 floor continues to
+/// block selected traffic, and the next clean `enforce()` restores `armed`.
+fn post_arm_read_network_failure_and_recovery(manager: &mut dataplane::Manager) {
+    println!("# post-arm read_network() failure holds fail-closed and recovers");
+    let before = manager.status();
+    assert!(before.in_force && before.armed, "{before:?}");
+    let v4_source = IpAddr::V4(
+        manager
+            .network_for_test()
+            .v4
+            .as_ref()
+            .expect("netns v4 uplink")
+            .source,
+    );
+
+    manager.inject_read_network_error(dataplane::DataplaneError {
+        code: "route_query:EIO".to_string(),
+        detail: "injected post-arm read_network failure".to_string(),
+    });
+    let err = manager
+        .enforce(&base_policy())
+        .expect_err("post-arm read_network failure must return Err");
+    assert_eq!(err.code, "route_query:EIO", "unexpected error: {err}");
+    let status = manager.status();
+    assert!(
+        status.in_force && !status.armed && status.uplinks.is_empty(),
+        "post-arm read_network failure must stay in_force, drop armed, and hide stale uplinks: {status:?}"
+    );
+    expect_blocked(PROBE_UID, DST_V4);
+    expect_blocked(PROBE_UID, DST_V6);
+    expect_direct(OTHER_UID, DST_V4);
+
+    manager
+        .enforce(&base_policy())
+        .expect("recover after read_network failure");
+    let recovered = manager.status();
+    assert!(
+        recovered.in_force && recovered.armed && !recovered.uplinks.is_empty(),
+        "recovery enforce must restore armed and uplinks: {recovered:?}"
+    );
+    expect_tcp_captured(PROBE_UID, DST_V4, v4_source);
+    assert!(
+        !manager
+            .on_network_event()
+            .expect("self-echo must be quiet after recovery"),
+        "recovery enforce leaked RTNL events into EventSocket"
+    );
+}
+
+/// Real dual-stack `AF_INET6` socket with `IPV6_V6ONLY = 0` connecting to an
+/// IPv4-mapped destination (`::ffff:203.0.113.10:443`) is steered to the IPv4
+/// transparent listener for selected UIDs and stays direct for unselected UIDs.
+fn dual_stack_v4_mapped_capture(manager: &mut dataplane::Manager) {
+    println!("# dual-stack IPv4-mapped ::ffff:203.0.113.10 capture");
+    let v4_source = manager
+        .network_for_test()
+        .v4
+        .as_ref()
+        .expect("netns v4 uplink")
+        .source;
+    let mapped_dst = SocketAddr::new(
+        IpAddr::V6(Ipv4Addr::new(203, 0, 113, 10).to_ipv6_mapped()),
+        443,
+    );
+
+    let report = as_uid(PROBE_UID, move || {
+        tcp_v4_mapped_probe(mapped_dst, Duration::from_secs(3))
+    });
+    let fields: Vec<&str> = report.split(' ').collect();
+    assert_eq!(
+        fields.len(),
+        3,
+        "dual-stack ::ffff:203.0.113.10:443 not captured ({report})"
+    );
+    let local: SocketAddr = fields[0].parse().expect("local v6-mapped address");
+    let peer: SocketAddr = fields[1].parse().expect("engine-seen peer address");
+    assert_eq!(local.ip(), IpAddr::V6(v4_source.to_ipv6_mapped()));
+    assert_eq!(peer, SocketAddr::new(IpAddr::V4(v4_source), local.port()));
+    assert_eq!(fields[2], "203.0.113.10:443");
+
+    let other = as_uid(OTHER_UID, move || {
+        tcp_v4_mapped_probe(mapped_dst, Duration::from_millis(500))
+    });
+    assert!(
+        other.starts_with("unreachable"),
+        "unselected UID dual-stack flow must not be captured: {other}"
+    );
+}
+
+/// Verifies `FR_ACT_GOTO` rule-count scaling (`2 * (R + 6)` for `R = 3`
+/// disjoint ranges), unselected UID bypass, and removal of a foreign
+/// `proto 202` rule carrying `FIB_RULE_INVERT` + `FRA_FWMARK` on `withdraw()`.
+fn goto_dispatcher_and_foreign_rule_cleanup(manager: &mut dataplane::Manager, engine: &Engine) {
+    println!("# FR_ACT_GOTO rule count (R=3) and foreign proto-202 rule cleanup");
+    let policy = Policy {
+        uid_ranges: vec![
+            UidRange::single(19_990),
+            UidRange::single(19_992),
+            UidRange {
+                first: 19_994,
+                last: 19_995,
+            },
+        ],
+        selection: AppSelectionSummary::Whitelist {
+            matched_apps: 3,
+            uid_slots: 4,
+        },
+        ..base_policy()
+    };
+    manager.enforce(&policy).expect("enforce R=3 policy");
+    register(manager, engine);
+    let status = manager.status();
+    assert_eq!(status.uid_ranges, 3, "{status:?}");
+    assert_eq!(status.selected, 4, "{status:?}");
+
+    let observed = manager.observed_for_test().expect("dump");
+    assert_eq!(
+        observed.rules.len(),
+        2 * (3 + 6),
+        "expected 2 * (R + 6) = 18 rules, got: {:?}",
+        observed.rules
+    );
+    assert_plan_settled(manager);
+
+    let source = IpAddr::V4(
+        manager
+            .network_for_test()
+            .v4
+            .as_ref()
+            .expect("netns v4 uplink")
+            .source,
+    );
+    expect_tcp_captured(19_990, DST_V4, source);
+    expect_tcp_captured(19_992, DST_V4, source);
+    expect_tcp_captured(19_994, DST_V4, source);
+    expect_direct(19_991, DST_V4);
+    expect_direct(19_993, DST_V4);
+
+    inject_foreign_proto_rule();
+    let mut rtnl = netlink::Rtnl::open().expect("open rtnl");
+    let dump = rtnl
+        .observed_with_foreign()
+        .expect("dump with foreign rule");
+    assert_eq!(
+        dump.foreign_rules.len(),
+        1,
+        "injected FIB_RULE_INVERT proto-202 rule must classify as foreign"
+    );
+    assert_eq!(dump.observed.rules.len(), 2 * (3 + 6));
+
+    manager
+        .withdraw()
+        .expect("withdraw must remove foreign proto-202 rule");
+    assert!(
+        !manager.withdraw_pending(),
+        "withdraw must not remain pending after foreign rule cleanup"
+    );
+    assert_clean("after foreign proto-202 rule withdraw");
+}
+
+/// Verifies `SOCK_DESTROY` matrix across withdrawal: selected-UID `TCP_LISTEN`
+/// and unconnected UDP sockets are spared, while a `TCP_SYN_SENT` socket to a
+/// non-responding captured destination is destroyed.
+fn sock_destroy_matrix(manager: &mut dataplane::Manager) {
+    println!("# SOCK_DESTROY matrix (spares LISTEN & unconnected UDP, destroys SYN_SENT)");
+    // Armed with no registered engine: `sk_lookup` returns `SK_DROP` on the
+    // captured SYN so a non-blocking `connect()` stays in `TCP_SYN_SENT`.
+    manager
+        .enforce(&base_policy())
+        .expect("enforce without engine for SYN_SENT");
+
+    let (mut ready_r, mut ready_w) = pipe();
+    let (mut go_r, mut go_w) = pipe();
+    let worker = spawn_as_uid(PROBE_UID, move || {
+        const TCP_SYN_SENT: u8 = 2;
+        const TCP_CLOSE: u8 = 7;
+
+        let listener = TcpListener::bind((Ipv4Addr::UNSPECIFIED, 0)).expect("bind tcp listen");
+        let listen_port = listener.local_addr().unwrap().port();
+        listener.set_nonblocking(true).expect("nonblocking listen");
+
+        let udp_unconn = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).expect("bind unconn udp");
+        let udp_sink = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind udp sink");
+        udp_sink
+            .set_read_timeout(Some(Duration::from_secs(1)))
+            .expect("sink timeout");
+        let sink_addr = udp_sink.local_addr().unwrap();
+
+        // SAFETY: plain socket(2); owned immediately by `OwnedFd`.
+        let raw = unsafe {
+            libc::socket(
+                libc::AF_INET,
+                libc::SOCK_STREAM | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
+                0,
+            )
+        };
+        assert!(raw >= 0, "socket: {}", io::Error::last_os_error());
+        // SAFETY: fresh descriptor owned by nothing else.
+        let syn_sock = unsafe { OwnedFd::from_raw_fd(raw) };
+        let dst: SocketAddr = "203.0.113.11:443".parse().unwrap();
+        let (storage, len) = to_sockaddr(dst);
+        // SAFETY: `storage` contains a valid `sockaddr_in` of `len` bytes.
+        let rc = unsafe {
+            libc::connect(
+                syn_sock.as_raw_fd(),
+                (&storage as *const libc::sockaddr_storage).cast(),
+                len,
+            )
+        };
+        assert_eq!(rc, -1, "non-blocking connect to held peer must not finish");
+        assert_eq!(
+            io::Error::last_os_error().raw_os_error(),
+            Some(libc::EINPROGRESS)
+        );
+        let state_before = tcp_socket_state(syn_sock.as_raw_fd());
+        assert_eq!(
+            state_before, TCP_SYN_SENT,
+            "expected TCP_SYN_SENT before withdraw, got {state_before}"
+        );
+
+        ready_w.write_all(b"1").expect("ready");
+        let mut go = [0u8; 1];
+        assert_eq!(go_r.read(&mut go).expect("wait go"), 1);
+
+        let syn_state_after = tcp_socket_state(syn_sock.as_raw_fd());
+        let syn_err = socket_so_error(syn_sock.as_raw_fd());
+        let syn_destroyed = syn_state_after == TCP_CLOSE || syn_err == libc::ECONNABORTED;
+
+        let listen_err = socket_so_error(listener.as_raw_fd());
+        let client = TcpStream::connect_timeout(
+            &SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), listen_port),
+            Duration::from_secs(1),
+        );
+        let listen_ok = listen_err == 0 && client.is_ok() && listener.accept().is_ok();
+
+        let udp_err = socket_so_error(udp_unconn.as_raw_fd());
+        let mut buf = [0u8; 8];
+        let udp_ok = udp_err == 0
+            && udp_unconn.send_to(b"ok", sink_addr).is_ok()
+            && udp_sink.recv(&mut buf).ok() == Some(2)
+            && &buf[..2] == b"ok";
+
+        format!(
+            "syn_destroyed={syn_destroyed} syn_state={syn_state_after} syn_err={syn_err} listen_ok={listen_ok} listen_err={listen_err} udp_ok={udp_ok} udp_err={udp_err}"
+        )
+    });
+
+    let mut b = [0u8; 1];
+    assert_eq!(ready_r.read(&mut b).expect("worker ready"), 1);
+    manager.withdraw().expect("withdraw in sock_destroy_matrix");
+    go_w.write_all(b"1").expect("go");
+    let report = worker.collect();
+    println!("  {report}");
+    assert!(
+        report.contains("syn_destroyed=true"),
+        "TCP_SYN_SENT to captured destination must be destroyed: {report}"
+    );
+    assert!(
+        report.contains("listen_ok=true"),
+        "selected-UID TCP_LISTEN socket must be spared: {report}"
+    );
+    assert!(
+        report.contains("udp_ok=true"),
+        "selected-UID unconnected UDP socket must be spared: {report}"
+    );
+    assert_clean("after sock_destroy_matrix");
 }
 
 fn register(manager: &mut dataplane::Manager, engine: &Engine) {
@@ -303,7 +614,7 @@ fn non_transparent_decoy_listener_rejected() {
     assert_eq!(ready_r.read(&mut byte).expect("decoy ready"), 1);
 
     // SAFETY: raw pidfd_open on our live child.
-    let raw_pidfd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0u32) };
+    let raw_pidfd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0usize) };
     assert!(raw_pidfd >= 0);
     // SAFETY: fresh owned pidfd.
     let pidfd = unsafe { OwnedFd::from_raw_fd(raw_pidfd as RawFd) };
@@ -493,16 +804,20 @@ fn capture_and_boundaries(manager: &mut dataplane::Manager, engine: &Engine) {
         "the suite needs an uplink in at least one family"
     );
 
-    // What the kernel holds is exactly the plan: one range, selected for
-    // each of its two questions, per transport and family.
+    // What the kernel holds is exactly the plan: `R + 6` rules per family
+    // (`2 * (1 + 6) = 14` for one UID range) with `UID_RULE_PRIORITY` matching
+    // `PROBE_UID` and `SKIP..=END` forming the shared `FR_ACT_GOTO` dispatcher.
     let observed = manager.observed_for_test().expect("dump");
-    assert_eq!(observed.rules.len(), 8, "{:?}", observed.rules);
-    assert!(observed
+    assert_eq!(observed.rules.len(), 14, "{:?}", observed.rules);
+    let uid_rules: Vec<_> = observed
         .rules
         .iter()
-        .all(|rule| rule
-            .uids
-            .is_some_and(|range| (range.first, range.last) == (PROBE_UID, PROBE_UID))));
+        .filter(|rule| rule.priority == UID_RULE_PRIORITY)
+        .collect();
+    assert_eq!(uid_rules.len(), 2, "{:?}", observed.rules);
+    assert!(uid_rules
+        .iter()
+        .all(|rule| rule.uids == Some(UidRange::single(PROBE_UID))));
     assert_plan_settled(manager);
     let mut locals: Vec<_> = observed
         .routes
@@ -629,14 +944,22 @@ fn policy_edits(manager: &mut dataplane::Manager) {
     // A second, adjacent UID joins: the range grows, nobody loses a rule.
     let mut policy = base_policy();
     policy.uid_ranges.push(UidRange::single(OTHER_UID));
+    policy.selection = AppSelectionSummary::Whitelist {
+        matched_apps: 2,
+        uid_slots: 2,
+    };
     manager.enforce(&policy).expect("grow selection");
     let observed = manager.observed_for_test().expect("dump");
-    assert_eq!(observed.rules.len(), 8, "one range: {:?}", observed.rules);
+    assert_eq!(observed.rules.len(), 14, "one range: {:?}", observed.rules);
     expect_tcp_captured(PROBE_UID, DST_V4, source);
     expect_tcp_captured(OTHER_UID, DST_V4, source);
 
     // The first leaves.
     policy.uid_ranges = vec![UidRange::single(OTHER_UID)];
+    policy.selection = AppSelectionSummary::Whitelist {
+        matched_apps: 1,
+        uid_slots: 1,
+    };
     manager.enforce(&policy).expect("shrink selection");
     expect_direct(PROBE_UID, DST_V4);
     expect_tcp_captured(OTHER_UID, DST_V4, source);
@@ -660,7 +983,8 @@ fn policy_edits(manager: &mut dataplane::Manager) {
 
 /// Multi-user range-subtraction blacklist (Decisions 2A & 4A): user 0 and
 /// Dual-Apps user 95 cover `[10000..=19999]` and `[9510000..=9519999]` minus
-/// excluded captive-portal UIDs in just 4 canonical ranges (32 total rules).
+/// excluded captive-portal UIDs in just 4 canonical ranges (`2 * (4 + 6) = 20`
+/// total rules under the `FR_ACT_GOTO` dispatcher).
 fn multi_user_range_subtraction(manager: &mut dataplane::Manager) {
     println!("# multi-user range-subtraction blacklist");
     let network = manager.network_for_test().clone();
@@ -680,13 +1004,17 @@ fn multi_user_range_subtraction(manager: &mut dataplane::Manager) {
 
     let mut policy = base_policy();
     policy.uid_ranges = ranges;
+    policy.selection = AppSelectionSummary::Blacklist {
+        excluded_apps: 2,
+        uid_slots: 19_998,
+    };
     manager.enforce(&policy).expect("enforce multi-user ranges");
 
     let status = manager.status();
     assert_eq!(status.uid_ranges, 4, "{status:?}");
     assert_eq!(status.selected, 19_998, "{status:?}");
     let observed = manager.observed_for_test().expect("dump");
-    assert_eq!(observed.rules.len(), 32, "{:?}", observed.rules);
+    assert_eq!(observed.rules.len(), 20, "{:?}", observed.rules);
 
     // Primary user 0: normal app captured, captive-portal UID direct.
     expect_tcp_captured(10_200, DST_V4, source);
@@ -1033,8 +1361,8 @@ fn network_changes(manager: &mut dataplane::Manager) {
     // A foreign flush — what netd does when it restarts — removes every rule
     // above priority 0. Nothing selects the flow until the next event, which
     // the flush itself is, puts them back.
-    ip(&["rule", "del", "pref", &RULE_PRIORITY.to_string()]);
-    ip(&["rule", "del", "pref", &RULE_PRIORITY.to_string()]);
+    ip(&["rule", "del", "pref", &UID_RULE_PRIORITY.to_string()]);
+    ip(&["rule", "del", "pref", &TRAFFIC_TCP_PRIORITY.to_string()]);
     expect_direct(PROBE_UID, DST_V4);
     assert!(manager.on_network_event().expect("sync"));
     expect_tcp_captured(PROBE_UID, DST_V4, IpAddr::V4(uplink.source));
@@ -1514,25 +1842,78 @@ fn assert_plan_settled(manager: &mut dataplane::Manager) {
     tables.sort();
     tables.dedup();
     assert_eq!(tables, [TABLE, LOOKUP_TABLE], "two tables");
-    assert!(observed.rules.iter().all(|rule| {
-        match rule.dport {
-            Some(ports) => {
-                (ports.first, ports.last) == (53, 53)
-                    && (rule.priority, rule.table) == (LOOKUP_RULE_PRIORITY, LOOKUP_TABLE)
+    assert!(
+        observed.rules.iter().all(|rule| match rule.priority {
+            UID_RULE_PRIORITY => {
+                rule.action == RuleAction::Goto(LOOKUP_TCP_PRIORITY)
+                    && rule.uids.is_some()
+                    && rule.transport.is_none()
+                    && rule.dport.is_none()
             }
-            None => (rule.priority, rule.table) == (RULE_PRIORITY, TABLE),
-        }
-    }));
+            SKIP_RULE_PRIORITY => {
+                rule.action == RuleAction::Goto(END_RULE_PRIORITY)
+                    && rule.uids.is_none()
+                    && rule.transport.is_none()
+                    && rule.dport.is_none()
+            }
+            LOOKUP_TCP_PRIORITY => {
+                rule.action == RuleAction::ToTable(LOOKUP_TABLE)
+                    && rule.table() == Some(LOOKUP_TABLE)
+                    && rule.uids.is_none()
+                    && rule.transport == Some(TCP)
+                    && rule
+                        .dport
+                        .is_some_and(|ports| (ports.first, ports.last) == (DNS_PORT, DNS_PORT))
+            }
+            LOOKUP_UDP_PRIORITY => {
+                rule.action == RuleAction::ToTable(LOOKUP_TABLE)
+                    && rule.table() == Some(LOOKUP_TABLE)
+                    && rule.uids.is_none()
+                    && rule.transport == Some(UDP)
+                    && rule
+                        .dport
+                        .is_some_and(|ports| (ports.first, ports.last) == (DNS_PORT, DNS_PORT))
+            }
+            TRAFFIC_TCP_PRIORITY => {
+                rule.action == RuleAction::ToTable(TABLE)
+                    && rule.table() == Some(TABLE)
+                    && rule.uids.is_none()
+                    && rule.transport == Some(TCP)
+                    && rule.dport.is_none()
+            }
+            TRAFFIC_UDP_PRIORITY => {
+                rule.action == RuleAction::ToTable(TABLE)
+                    && rule.table() == Some(TABLE)
+                    && rule.uids.is_none()
+                    && rule.transport == Some(UDP)
+                    && rule.dport.is_none()
+            }
+            END_RULE_PRIORITY => {
+                rule.action == RuleAction::Nop
+                    && rule.uids.is_none()
+                    && rule.transport.is_none()
+                    && rule.dport.is_none()
+            }
+            _ => false,
+        }),
+        "unexpected dispatcher rule: {:?}",
+        observed.rules
+    );
 }
 
 fn assert_clean(when: &str) {
-    let observed = netlink::Rtnl::open()
-        .and_then(|mut rtnl| rtnl.observed())
+    let dump = netlink::Rtnl::open()
+        .and_then(|mut rtnl| rtnl.observed_with_foreign())
         .expect("dump");
     assert_eq!(
-        observed,
+        dump.observed,
         Observed::default(),
         "{when}: tagged objects remain"
+    );
+    assert!(
+        dump.foreign_rules.is_empty(),
+        "{when}: {} foreign tagged rule(s) remain",
+        dump.foreign_rules.len()
     );
     assert_eq!(if_index(ANCHOR), 0, "{when}: the anchor exists");
 }
@@ -1638,6 +2019,169 @@ fn tcp_probe_to(dst: SocketAddr, timeout: Duration) -> String {
     }
 }
 
+/// Connects via an explicit dual-stack `AF_INET6` (`IPV6_V6ONLY = 0`) socket.
+fn tcp_v4_mapped_probe(dst: SocketAddr, timeout: Duration) -> String {
+    // SAFETY: plain socket(2); owned immediately by `OwnedFd`.
+    let raw = unsafe { libc::socket(libc::AF_INET6, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0) };
+    if raw < 0 {
+        return format!("unreachable socket {:?}", io::Error::last_os_error().kind());
+    }
+    // SAFETY: fresh descriptor owned by nothing else.
+    let fd = unsafe { OwnedFd::from_raw_fd(raw) };
+    let off: libc::c_int = 0;
+    // SAFETY: `off` is a valid `c_int` for `IPV6_V6ONLY`.
+    let rc = unsafe {
+        libc::setsockopt(
+            fd.as_raw_fd(),
+            libc::IPPROTO_IPV6,
+            libc::IPV6_V6ONLY,
+            (&off as *const libc::c_int).cast(),
+            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+        )
+    };
+    assert_eq!(rc, 0, "IPV6_V6ONLY=0: {}", io::Error::last_os_error());
+    let tv = libc::timeval {
+        tv_sec: timeout.as_secs() as libc::time_t,
+        tv_usec: timeout.subsec_micros() as libc::suseconds_t,
+    };
+    // SAFETY: `tv` is a valid `timeval` for `SO_SNDTIMEO`.
+    let rc = unsafe {
+        libc::setsockopt(
+            fd.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_SNDTIMEO,
+            (&tv as *const libc::timeval).cast(),
+            std::mem::size_of::<libc::timeval>() as libc::socklen_t,
+        )
+    };
+    assert_eq!(rc, 0, "SO_SNDTIMEO: {}", io::Error::last_os_error());
+    let (storage, len) = to_sockaddr(dst);
+    // SAFETY: `storage` holds a valid `sockaddr_in6` of `len` bytes.
+    let rc = unsafe {
+        libc::connect(
+            fd.as_raw_fd(),
+            (&storage as *const libc::sockaddr_storage).cast(),
+            len,
+        )
+    };
+    if rc < 0 {
+        return format!("unreachable {:?}", io::Error::last_os_error().kind());
+    }
+    // SAFETY: connected TCP socket; transferring ownership into `TcpStream`.
+    let stream = unsafe { TcpStream::from_raw_fd(fd.into_raw_fd()) };
+    stream.set_read_timeout(Some(timeout)).unwrap();
+    let local = stream.local_addr().unwrap();
+    let mut line = String::new();
+    match BufReader::new(&stream).read_line(&mut line) {
+        Ok(read) if read > 0 => format!("{local} {}", line.trim()),
+        other => format!("unreachable silent {other:?}"),
+    }
+}
+
+fn tcp_socket_state(fd: RawFd) -> u8 {
+    let mut info = [0u8; 256];
+    let mut len = info.len() as libc::socklen_t;
+    // SAFETY: `info` is writable for `len` bytes; `tcpi_state` is byte 0 of `struct tcp_info`.
+    let rc = unsafe {
+        libc::getsockopt(
+            fd,
+            libc::IPPROTO_TCP,
+            libc::TCP_INFO,
+            info.as_mut_ptr().cast(),
+            &mut len,
+        )
+    };
+    assert_eq!(rc, 0, "TCP_INFO: {}", io::Error::last_os_error());
+    assert!(len >= 1);
+    info[0]
+}
+
+fn socket_so_error(fd: RawFd) -> libc::c_int {
+    let mut err: libc::c_int = 0;
+    let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+    // SAFETY: `err` is writable for `len` bytes.
+    let rc = unsafe {
+        libc::getsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_ERROR,
+            (&mut err as *mut libc::c_int).cast(),
+            &mut len,
+        )
+    };
+    assert_eq!(rc, 0, "SO_ERROR: {}", io::Error::last_os_error());
+    err
+}
+
+/// Inserts an IPv4 `RTM_NEWRULE` carrying `FRA_PROTOCOL = OWNER` (202),
+/// `FIB_RULE_INVERT`, and `FRA_FWMARK = 0x202` into an empty table (217) at
+/// priority 8989 using raw netlink (no `iproute2` flag dependency).
+fn inject_foreign_proto_rule() {
+    const FRA_PRIORITY: u16 = 6;
+    const FRA_FWMARK: u16 = 10;
+    const FRA_TABLE: u16 = 15;
+    const FRA_PROTOCOL: u16 = 21;
+    const FR_ACT_TO_TBL: u8 = 1;
+    const FIB_RULE_INVERT: u32 = 0x0000_0002;
+    const NLMSG_ERROR: u16 = 2;
+    const RTM_NEWRULE: u16 = 32;
+    const NLM_F_REQUEST: u16 = 0x0001;
+    const NLM_F_ACK: u16 = 0x0004;
+    const NLM_F_EXCL: u16 = 0x0200;
+    const NLM_F_CREATE: u16 = 0x0400;
+
+    let mut msg = Vec::with_capacity(64);
+    // nlmsghdr (16 bytes); nlmsg_len patched below.
+    msg.extend_from_slice(&0u32.to_ne_bytes());
+    msg.extend_from_slice(&RTM_NEWRULE.to_ne_bytes());
+    let flags = NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE | NLM_F_EXCL;
+    msg.extend_from_slice(&flags.to_ne_bytes());
+    msg.extend_from_slice(&1u32.to_ne_bytes());
+    msg.extend_from_slice(&0u32.to_ne_bytes());
+    // fib_rule_hdr (12 bytes).
+    msg.extend_from_slice(&[libc::AF_INET as u8, 0, 0, 0, 0, 0, 0, FR_ACT_TO_TBL]);
+    msg.extend_from_slice(&FIB_RULE_INVERT.to_ne_bytes());
+    // u32 attributes (8 bytes each).
+    for (kind, value) in [
+        (FRA_PRIORITY, 8_989u32),
+        (FRA_FWMARK, 0x202u32),
+        (FRA_TABLE, 217u32),
+    ] {
+        msg.extend_from_slice(&8u16.to_ne_bytes());
+        msg.extend_from_slice(&kind.to_ne_bytes());
+        msg.extend_from_slice(&value.to_ne_bytes());
+    }
+    // u8 attribute padded to 4-byte boundary (8 bytes).
+    msg.extend_from_slice(&5u16.to_ne_bytes());
+    msg.extend_from_slice(&FRA_PROTOCOL.to_ne_bytes());
+    msg.extend_from_slice(&[OWNER, 0, 0, 0]);
+    let total_len = msg.len() as u32;
+    msg[..4].copy_from_slice(&total_len.to_ne_bytes());
+
+    // SAFETY: plain netlink socket(2); owned immediately by `OwnedFd`.
+    let raw = unsafe {
+        libc::socket(
+            libc::AF_NETLINK,
+            libc::SOCK_RAW | libc::SOCK_CLOEXEC,
+            libc::NETLINK_ROUTE,
+        )
+    };
+    assert!(raw >= 0, "netlink socket: {}", io::Error::last_os_error());
+    // SAFETY: fresh descriptor owned by nothing else.
+    let sock = unsafe { OwnedFd::from_raw_fd(raw) };
+    // SAFETY: `msg` is live for `msg.len()` bytes.
+    let sent = unsafe { libc::send(sock.as_raw_fd(), msg.as_ptr().cast(), msg.len(), 0) };
+    assert_eq!(sent as usize, msg.len(), "netlink send failed");
+    let mut ack = [0u8; 256];
+    // SAFETY: `ack` is writable for `ack.len()` bytes.
+    let recvd = unsafe { libc::recv(sock.as_raw_fd(), ack.as_mut_ptr().cast(), ack.len(), 0) };
+    assert!(recvd >= 20, "short netlink ack: {recvd}");
+    let nlmsg_type = u16::from_ne_bytes([ack[4], ack[5]]);
+    let err = i32::from_ne_bytes([ack[16], ack[17], ack[18], ack[19]]);
+    assert_eq!(nlmsg_type, NLMSG_ERROR);
+    assert_eq!(err, 0, "inject_foreign_proto_rule kernel error: {err}");
+}
+
 /// Sends `datagrams` on one socket and returns `"<own address>"` followed by
 /// each reply.
 fn udp_probe(dst: &str, datagrams: usize) -> String {
@@ -1735,7 +2279,7 @@ impl Engine {
         });
         drop(listeners);
         // SAFETY: raw pidfd_open(2) on this process's own child.
-        let pidfd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0u32) };
+        let pidfd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0usize) };
         assert!(pidfd >= 0, "pidfd_open: {}", io::Error::last_os_error());
         Self {
             pid,

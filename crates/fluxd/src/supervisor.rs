@@ -76,7 +76,9 @@ fn decide_reactor_outcome(
     match outcome {
         ReactorOutcome::Exited(0) => Decision::Exit(0),
         ReactorOutcome::Exited(LOCK_HELD_EXIT_CODE) => Decision::DoNotRestart(LOCK_HELD_EXIT_CODE),
-        ReactorOutcome::Exited(SHUTDOWN_INCOMPLETE_EXIT_CODE) => Decision::DoNotRestart(1),
+        ReactorOutcome::Exited(SHUTDOWN_INCOMPLETE_EXIT_CODE) => {
+            Decision::DoNotRestart(SHUTDOWN_INCOMPLETE_EXIT_CODE)
+        }
         ReactorOutcome::Exited(_) | ReactorOutcome::Signaled(_) => {
             let crash_count = if ran_for >= BACKOFF_RESET_AFTER {
                 0
@@ -616,25 +618,27 @@ fn log_outcome(outcome: ReactorOutcome, action: &str) {
 /// `>>` append redirect can never grow unboundedly across reboots. Strictly
 /// skips symlinks and foreign-owned files.
 fn cap_service_log(path: &std::path::Path) {
+    let _ = cap_service_log_at(path);
+}
+
+/// Opens `path` with `O_RDWR | O_NOFOLLOW | O_CLOEXEC` (no `O_TRUNC`), checks
+/// `fstat` ownership, regular-file type, and size on the open descriptor, and
+/// truncates via `ftruncate` only when all checks pass (no TOCTOU window).
+pub(crate) fn cap_service_log_at(path: &std::path::Path) -> io::Result<()> {
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
     const SERVICE_LOG_MAX_BYTES: u64 = 64 * 1024;
-    let Ok(meta) = std::fs::symlink_metadata(path) else {
-        return;
-    };
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(path)?;
+    let meta = file.metadata()?;
     // SAFETY: geteuid has no preconditions and cannot fail.
     let own_uid = unsafe { libc::geteuid() };
-    if meta.file_type().is_symlink()
-        || !meta.is_file()
-        || meta.uid() != own_uid
-        || meta.len() <= SERVICE_LOG_MAX_BYTES
-    {
-        return;
+    if !meta.is_file() || meta.uid() != own_uid || meta.len() <= SERVICE_LOG_MAX_BYTES {
+        return Ok(());
     }
-    let _ = std::fs::OpenOptions::new()
-        .write(true)
-        .truncate(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-        .open(path);
+    file.set_len(0)
 }
 
 /// Writes a best-effort single line without panicking when stderr is broken.
@@ -733,7 +737,7 @@ mod tests {
     }
 
     #[test]
-    fn shutdown_incomplete_exit_never_restarts_and_exits_one() {
+    fn shutdown_incomplete_exit_never_restarts_and_preserves_code() {
         assert_eq!(
             decide_reactor_outcome(
                 ReactorOutcome::Exited(SHUTDOWN_INCOMPLETE_EXIT_CODE),
@@ -741,9 +745,35 @@ mod tests {
                 Duration::from_secs(120),
                 0,
             ),
-            Decision::DoNotRestart(1),
-            "incomplete graceful shutdown must stop supervision with exit 1 instead of respawning"
+            Decision::DoNotRestart(SHUTDOWN_INCOMPLETE_EXIT_CODE),
+            "incomplete graceful shutdown must stop supervision with exit 4 instead of respawning"
         );
+    }
+
+    #[test]
+    fn cap_service_log_at_truncates_oversized_and_skips_small_or_symlink() {
+        let dir = std::env::temp_dir().join(format!("flux-sup-cap-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let small = dir.join("small.log");
+        std::fs::write(&small, vec![b'a'; 1024]).unwrap();
+        cap_service_log_at(&small).expect("small ok");
+        assert_eq!(std::fs::metadata(&small).unwrap().len(), 1024);
+
+        let big = dir.join("big.log");
+        std::fs::write(&big, vec![b'b'; 64 * 1024 + 1]).unwrap();
+        cap_service_log_at(&big).expect("big ok");
+        assert_eq!(std::fs::metadata(&big).unwrap().len(), 0);
+
+        let target = dir.join("target.log");
+        std::fs::write(&target, vec![b'c'; 64 * 1024 + 1]).unwrap();
+        let link = dir.join("link.log");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        assert!(cap_service_log_at(&link).is_err());
+        assert_eq!(std::fs::metadata(&target).unwrap().len(), 64 * 1024 + 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

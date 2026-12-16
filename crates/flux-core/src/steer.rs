@@ -192,11 +192,12 @@ const SK_DROP: i32 = 0;
 /// `SK_PASS`: carry on with the lookup, using the selected socket if any.
 const SK_PASS: i32 = 1;
 
-// Stack slots. The two address keys overlap; a flow has one family.
-const KEY4: i16 = -4;
+// Stack slots (16 bytes total, 16-byte aligned). Address keys and listener/
+// counter keys have disjoint lifetimes: `SLOT` is written only after address
+// checks finish, and `COUNTERS` reuses it directly on the `Steered` hot path.
+const KEY4: i16 = -16;
 const KEY6: i16 = -16;
-const SLOT: i16 = -20;
-const COUNTER: i16 = -24;
+const SLOT: i16 = -16;
 
 // Callee-saved registers, fixed for the whole program. R9 holds the result
 // of the selection until it has been tested, and the verdict from then on.
@@ -206,10 +207,9 @@ const SOCK: Reg = Reg::R8;
 const RESULT: Reg = Reg::R9;
 const VERDICT: Reg = Reg::R9;
 
-/// Assembles the program against `maps`.
+/// Assembles the program against `maps` (compatible with Linux 5.15+).
 pub fn program(maps: Maps) -> Vec<Insn> {
     let mut asm = Assembler::new();
-    let v4 = asm.label();
     let v6 = asm.label();
     let v6_lookup_dst = asm.label();
     let v4_sent_here = asm.label();
@@ -223,16 +223,13 @@ pub fn program(maps: Maps) -> Vec<Insn> {
 
     asm.mov(CTX, Reg::R1);
     asm.load32(Reg::R1, CTX, CTX_FAMILY);
-    asm.jeq32(Reg::R1, AF_INET, v4);
-    asm.jeq32(Reg::R1, AF_INET6, v6);
-    asm.ja(pass);
+    asm.jne32(Reg::R1, AF_INET, v6);
 
     // IPv4. An address word is network byte order, so its first octet is the
     // low byte of the register on the little-endian targets Flux supports.
     // 127/8 is tested by value before touching the stack or `self4`: only
     // 127.0.0.1 is an address the kernel reports, but all of 127/8 is this
     // device.
-    asm.bind(v4);
     asm.load32(Reg::R1, CTX, CTX_LOCAL_IP4);
     asm.mov(Reg::R2, Reg::R1);
     asm.and_imm(Reg::R2, 0xff);
@@ -257,6 +254,7 @@ pub fn program(maps: Maps) -> Vec<Insn> {
     // `u32::from_ne_bytes` so little-endian arm64/x86_64 word layouts are
     // explicit and self-documenting.
     asm.bind(v6);
+    asm.jne32(Reg::R1, AF_INET6, pass);
     asm.load32(Reg::R1, CTX, CTX_LOCAL_IP6);
     asm.mov(Reg::R2, Reg::R1);
     asm.and_imm(Reg::R2, u32::from_ne_bytes([0xff, 0xc0, 0, 0]) as i32);
@@ -302,26 +300,13 @@ pub fn program(maps: Maps) -> Vec<Insn> {
     asm.mov(Reg::R1, SOCK);
     asm.call(Helper::SkRelease);
     asm.jne32(RESULT, 0, error);
+    // `SLOT` already holds `SLOT_REG == Outcome::Steered.counter(slot)`.
     const { assert!(Outcome::Steered.counter(Slot::Tcp4) == 0) };
-    asm.mov(Reg::R1, SLOT_REG);
     asm.mov_imm(VERDICT, SK_PASS);
-    asm.ja(count);
 
-    asm.bind(miss);
-    asm.mov(Reg::R1, SLOT_REG);
-    asm.add_imm(Reg::R1, Outcome::Miss.counter(Slot::Tcp4) as i32);
-    asm.mov_imm(VERDICT, SK_DROP);
-    asm.ja(count);
-
-    asm.bind(error);
-    asm.mov(Reg::R1, SLOT_REG);
-    asm.add_imm(Reg::R1, Outcome::Error.counter(Slot::Tcp4) as i32);
-    asm.mov_imm(VERDICT, SK_DROP);
-
-    // counters[R1] += 1 on this CPU.
+    // counters[*(u32 *)(fp + SLOT)] += 1 on this CPU.
     asm.bind(count);
-    asm.store32(FP, COUNTER, Reg::R1);
-    lookup(&mut asm, maps.counters, COUNTER);
+    lookup(&mut asm, maps.counters, SLOT);
     asm.jnull(Reg::R0, verdict);
     asm.load64(Reg::R1, Reg::R0, 0);
     asm.add_imm(Reg::R1, 1);
@@ -331,6 +316,19 @@ pub fn program(maps: Maps) -> Vec<Insn> {
     asm.bind(verdict);
     asm.mov(Reg::R0, VERDICT);
     asm.exit();
+
+    // Cold paths live after `verdict` so `Steered` falls through without a jump.
+    asm.bind(miss);
+    asm.add_imm(SLOT_REG, Outcome::Miss.counter(Slot::Tcp4) as i32);
+    asm.store32(FP, SLOT, SLOT_REG);
+    asm.mov_imm(VERDICT, SK_DROP);
+    asm.ja(count);
+
+    asm.bind(error);
+    asm.add_imm(SLOT_REG, Outcome::Error.counter(Slot::Tcp4) as i32);
+    asm.store32(FP, SLOT, SLOT_REG);
+    asm.mov_imm(VERDICT, SK_DROP);
+    asm.ja(count);
 
     // Not Flux's.
     asm.bind(pass);
@@ -906,21 +904,36 @@ mod tests {
 
     #[test]
     fn every_jump_lands_on_an_instruction_boundary() {
-        let program = program(MAPS);
-        let mut second_half = vec![false; program.len()];
-        for (index, insn) in program.iter().enumerate() {
+        let prog = program(MAPS);
+        let mut second_half = vec![false; prog.len()];
+        for (index, insn) in prog.iter().enumerate() {
             if insn.code == 0x18 {
                 second_half[index + 1] = true;
             }
         }
-        for (index, insn) in program.iter().enumerate() {
+        for (index, insn) in prog.iter().enumerate() {
             let is_jump = matches!(insn.code & 0x07, 0x05 | 0x06)
                 && !matches!(insn.code, 0x85 | 0x95)
                 && !second_half[index];
             if is_jump {
                 let target = (index as i64 + 1 + i64::from(insn.off)) as usize;
-                assert!(target < program.len(), "jump at {index} leaves the program");
+                assert!(target < prog.len(), "jump at {index} leaves the program");
                 assert!(!second_half[target], "jump at {index} splits an LD_IMM64");
+            }
+        }
+    }
+
+    #[test]
+    fn instruction_count_and_stack_frame_stay_minimal() {
+        let prog = program(MAPS);
+        assert_eq!(prog.len(), 107);
+        for insn in &prog {
+            if insn.code == 0x63 && insn.dst == FP as u8 {
+                assert!(
+                    (-16..=-4).contains(&insn.off),
+                    "unexpected 32-bit stack store at fp{:+}",
+                    insn.off
+                );
             }
         }
     }

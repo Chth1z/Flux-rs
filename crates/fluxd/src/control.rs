@@ -33,7 +33,7 @@ pub const CONTROL_TIMEOUT: Duration = Duration::from_secs(2);
 /// mistake a live daemon for a missing one.
 pub const CONTROL_CONVERGE_TIMEOUT: Duration = Duration::from_secs(20);
 /// Bound a `subscribe` request while a fetch + engine switch runs.
-pub const CONTROL_SUBSCRIBE_TIMEOUT: Duration = Duration::from_secs(120);
+pub const CONTROL_SUBSCRIBE_TIMEOUT: Duration = crate::limits::CONTROL_SUBSCRIBE_TIMEOUT;
 /// Cap on simultaneous pending control clients.
 pub const MAX_CONTROL_CONNECTIONS: usize = 32;
 /// Cap on simultaneous parked `Converging`/`Subscribing` clients so long-lived
@@ -145,25 +145,38 @@ impl ControlServer {
         }
         // SAFETY: just returned by accept4, not owned elsewhere.
         let fd = unsafe { OwnedFd::from_raw_fd(fd) };
-        raise_socket_buf(&fd, libc::SO_SNDBUF, MAX_RESPONSE_BYTES);
+        raise_send_buf(&fd, MAX_RESPONSE_BYTES);
         Ok(Some(ControlConn { fd }))
+    }
+}
+
+/// Raises `SO_SNDBUF` to `bytes` via `SO_SNDBUFFORCE`, falling back to
+/// `SO_SNDBUF` on any error (e.g. `EPERM`, `EACCES`, or `ENOPROTOOPT`).
+fn raise_send_buf(fd: &OwnedFd, bytes: usize) {
+    if raise_socket_buf(fd, libc::SO_SNDBUFFORCE, bytes).is_err() {
+        let _ = raise_socket_buf(fd, libc::SO_SNDBUF, bytes);
     }
 }
 
 /// Best-effort raise of `SO_SNDBUF` / `SO_RCVBUF` so large `Response` frames
 /// (up to `MAX_RESPONSE_BYTES` = 256 KiB) do not fail with `EMSGSIZE` on
 /// kernels whose default `wmem_default` is 212 KiB.
-fn raise_socket_buf(fd: &OwnedFd, opt: libc::c_int, bytes: usize) {
+fn raise_socket_buf(fd: &OwnedFd, opt: libc::c_int, bytes: usize) -> io::Result<()> {
     let val = bytes as libc::c_int;
     // SAFETY: valid fd and initialized c_int option value.
-    unsafe {
+    let rc = unsafe {
         libc::setsockopt(
             fd.as_raw_fd(),
             libc::SOL_SOCKET,
             opt,
             std::ptr::addr_of!(val).cast(),
             std::mem::size_of::<libc::c_int>() as libc::socklen_t,
-        );
+        )
+    };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
     }
 }
 
@@ -209,9 +222,16 @@ impl ControlConn {
 
     /// Reads one request frame. Oversize or malformed frames are protocol
     /// violations answered by closing the connection (blueprint §23.2).
+    #[cfg(test)]
     pub fn recv_request(&self) -> io::Result<Request> {
         let mut buf = vec![0u8; MAX_REQUEST_BYTES + 1];
-        let n = recv_once(&self.fd, &mut buf)?;
+        self.recv_request_into(&mut buf)
+    }
+
+    /// Reads one request frame into a caller-owned scratch buffer (sized at
+    /// least `MAX_REQUEST_BYTES + 1` bytes to detect oversize frames).
+    pub fn recv_request_into(&self, buf: &mut [u8]) -> io::Result<Request> {
+        let n = recv_once(&self.fd, buf)?;
         if n == 0 {
             return Err(io::Error::new(
                 io::ErrorKind::UnexpectedEof,
@@ -325,6 +345,7 @@ pub(crate) struct ControlPool {
     server: ControlServer,
     timer: Timer,
     conns: BTreeMap<u64, PendingControl>,
+    read_buf: Vec<u8>,
     base_token: u64,
     next_token: u64,
 }
@@ -338,6 +359,7 @@ impl ControlPool {
             server,
             timer,
             conns: BTreeMap::new(),
+            read_buf: vec![0u8; MAX_REQUEST_BYTES + 1],
             base_token,
             next_token: base_token,
         })
@@ -464,21 +486,23 @@ impl ControlPool {
             return ControlEvent::None;
         };
         let event = match pending {
-            PendingControl::Reading { conn, deadline } => match conn.recv_request() {
-                Ok(request) => {
-                    // Keep the socket parked in `Reading` until `reply()` takes it.
-                    self.conns
-                        .insert(token, PendingControl::Reading { conn, deadline });
-                    ControlEvent::Request { token, request }
+            PendingControl::Reading { conn, deadline } => {
+                match conn.recv_request_into(&mut self.read_buf) {
+                    Ok(request) => {
+                        // Keep the socket parked in `Reading` until `reply()` takes it.
+                        self.conns
+                            .insert(token, PendingControl::Reading { conn, deadline });
+                        ControlEvent::Request { token, request }
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock && !hangup => {
+                        self.conns
+                            .insert(token, PendingControl::Reading { conn, deadline });
+                        ControlEvent::None
+                    }
+                    // Peer hung up, or sent a malformed/oversized request: close without a reply.
+                    Err(_) => ControlEvent::None,
                 }
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock && !hangup => {
-                    self.conns
-                        .insert(token, PendingControl::Reading { conn, deadline });
-                    ControlEvent::None
-                }
-                // Peer hung up, or sent a malformed/oversized request: close without a reply.
-                Err(_) => ControlEvent::None,
-            },
+            }
             PendingControl::Writing {
                 conn,
                 response,
@@ -715,6 +739,42 @@ impl ControlPool {
         self.rearm_timer();
     }
 
+    /// Sends a best-effort reply (such as `daemon_stopping`) to every parked
+    /// `Converging` and `Subscribing` peer on shutdown, removing and closing
+    /// them instead of dropping them silently. `Stopping` peers stay parked
+    /// for [`Self::complete_stopping`].
+    pub fn reply_all_waiters(&mut self, response: &Response) {
+        let tokens: Vec<u64> = self
+            .conns
+            .iter()
+            .filter_map(|(token, pending)| {
+                matches!(
+                    pending,
+                    PendingControl::Converging { .. } | PendingControl::Subscribing { .. }
+                )
+                .then_some(*token)
+            })
+            .collect();
+        if tokens.is_empty() {
+            return;
+        }
+        let encoded = control_wire::to_line(response).ok();
+        for token in tokens {
+            let Some(pending) = self.conns.remove(&token) else {
+                continue;
+            };
+            let (PendingControl::Converging { conn, .. }
+            | PendingControl::Subscribing { conn, .. }) = pending
+            else {
+                continue;
+            };
+            if let Some(line) = &encoded {
+                let _ = send_once(&conn.fd, line.as_bytes());
+            }
+        }
+        self.rearm_timer();
+    }
+
     /// Completes every parked `Stop` client once the engine has exited.
     pub fn complete_stopping<F>(&mut self, poller: &Poller, logger: &mut Logger, mut build: F)
     where
@@ -898,7 +958,7 @@ fn send_once(fd: &OwnedFd, bytes: &[u8]) -> io::Result<()> {
 /// Client side: one request, one response, bounded by `timeout` end to end.
 pub fn request(path: &Path, request: &Request, timeout: Duration) -> io::Result<Response> {
     let fd = seqpacket_socket(false)?;
-    raise_socket_buf(&fd, libc::SO_RCVBUF, MAX_RESPONSE_BYTES);
+    let _ = raise_socket_buf(&fd, libc::SO_RCVBUF, MAX_RESPONSE_BYTES);
     set_socket_timeouts(&fd, timeout)?;
     let (addr, len) = sockaddr_un(path)?;
     // SAFETY: addr is a valid sockaddr_un of the stated length.
@@ -1187,6 +1247,54 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    #[test]
+    fn reply_all_waiters_notifies_converging_and_subscribing_but_keeps_stopping() {
+        let path = tmp_socket("waiters");
+        let root = std::env::temp_dir().join(format!("flux-ctl-waiters-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let layout = crate::layout::Layout::at(root.clone());
+        layout.ensure().expect("layout");
+        let mut logger = Logger::open(&layout);
+        let poller = Poller::new().expect("poller");
+        let mut pool = ControlPool::bind(&path, 1024).expect("pool");
+        let (addr, len) = sockaddr_un(&path).expect("sockaddr");
+
+        let mut park = |payload: &[u8], outcome: DispatchOutcome| -> OwnedFd {
+            let cfd = seqpacket_socket(false).expect("client sock");
+            // SAFETY: valid sockaddr for connect.
+            let rc =
+                unsafe { libc::connect(cfd.as_raw_fd(), std::ptr::addr_of!(addr).cast(), len) };
+            assert_eq!(rc, 0);
+            send_once(&cfd, payload).expect("send");
+            let ready = pool.accept_ready(&poller, &mut logger);
+            assert_eq!(ready.len(), 1);
+            assert!(!pool.reply(ready[0].0, outcome, &poller, &mut logger));
+            cfd
+        };
+        let conv_fd = park(br#"{"op":"reload"}"#, DispatchOutcome::WaitConverge);
+        let sub_fd = park(br#"{"op":"subscribe"}"#, DispatchOutcome::WaitSubscribe);
+        let _stop_fd = park(br#"{"op":"stop"}"#, DispatchOutcome::WaitStop);
+
+        let mut stopping = sample_response();
+        stopping.ok = false;
+        stopping.last_error = Some("daemon_stopping".to_string());
+        pool.reply_all_waiters(&stopping);
+
+        assert!(!pool.has_converging_peers());
+        assert!(!pool.has_subscribing_peers());
+        assert!(pool.has_stopping_peers());
+        let mut buf = vec![0u8; MAX_RESPONSE_BYTES];
+        for fd in [&conv_fd, &sub_fd] {
+            let n = recv_once(fd, &mut buf).expect("waiter reply");
+            let got: Response = control_wire::from_line(std::str::from_utf8(&buf[..n]).unwrap())
+                .expect("decode waiter reply");
+            assert_eq!(got, stopping);
+        }
+
+        std::fs::remove_file(&path).unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     fn sample_response() -> Response {
         use flux_core::control_wire::{
             Counters, EngineStatus, PolicyCounts, RootManagerStatus, State,
@@ -1199,15 +1307,11 @@ mod tests {
             generation: 0,
             backoff_seconds: 0,
             root_manager: RootManagerStatus::default(),
-            engine: EngineStatus {
-                running: false,
-                pid: None,
-                sockets_verified: 0,
-                effective_config: None,
-            },
+            engine: EngineStatus::Stopped,
             policy: PolicyCounts::default(),
+            nodes: Default::default(),
             ssid: None,
-            capture: Default::default(),
+            network: Default::default(),
             uplinks: vec![],
             counters: Counters::default(),
             warnings: vec![],

@@ -64,12 +64,16 @@ impl UidRange {
         self.first <= uid && uid <= self.last
     }
 
-    /// Number of UIDs covered by this range.
+    /// Number of UIDs covered by this range, or `0` if inverted (`first > last`).
     pub const fn len(self) -> u64 {
-        (self.last as u64) - (self.first as u64) + 1
+        if self.first > self.last {
+            0
+        } else {
+            (self.last as u64) - (self.first as u64) + 1
+        }
     }
 
-    /// Always `false` for valid inclusive ranges (`first <= last`).
+    /// Whether the range is inverted (`first > last`) and covers zero UIDs.
     pub const fn is_empty(self) -> bool {
         self.first > self.last
     }
@@ -92,6 +96,25 @@ impl UidRange {
             }
         }
         merged
+    }
+
+    /// Sorts and merges valid ranges after excluding UID `0` (root), returning
+    /// a canonical disjoint, non-adjacent ascending list without allocating a set.
+    pub fn normalize_excluding_root(ranges: impl IntoIterator<Item = UidRange>) -> Vec<UidRange> {
+        Self::normalize(ranges.into_iter().filter_map(|range| {
+            (range.last >= 1 && range.first <= range.last).then_some(Self {
+                first: range.first.max(1),
+                last: range.last,
+            })
+        }))
+    }
+
+    /// Total number of UIDs covered by `ranges`, saturating at `u32::MAX`.
+    pub fn count_uids(ranges: &[Self]) -> u32 {
+        let total = ranges
+            .iter()
+            .fold(0u64, |acc, range| acc.saturating_add(range.len()));
+        u32::try_from(total).unwrap_or(u32::MAX)
     }
 
     /// Subtracts every UID in `excluded` from `base`, returning canonical
@@ -219,6 +242,61 @@ impl SelectionWarning {
     }
 }
 
+/// Human-meaningful summary of a resolved `[apps]` selection, separating
+/// distinct app counts from kernel UID-slot cardinality.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "mode", rename_all = "lowercase")]
+pub enum AppSelectionSummary {
+    /// Whitelist selection: only matched installed apps are proxied.
+    Whitelist {
+        /// Distinct resolved `app_id`s that contributed at least one UID.
+        matched_apps: u32,
+        /// Total kernel UID slots covered by the resolved ranges, saturating at `u32::MAX`.
+        uid_slots: u32,
+    },
+    /// Blacklist selection: all active-user app UIDs except excluded ones.
+    Blacklist {
+        /// Distinct resolved third-party `app_id`s excluded in at least one active user.
+        excluded_apps: u32,
+        /// Total kernel UID slots covered by the resolved ranges, saturating at `u32::MAX`.
+        uid_slots: u32,
+    },
+}
+
+impl Default for AppSelectionSummary {
+    fn default() -> Self {
+        Self::Blacklist {
+            excluded_apps: 0,
+            uid_slots: 0,
+        }
+    }
+}
+
+impl AppSelectionSummary {
+    /// List direction of this selection.
+    pub const fn mode(self) -> crate::config::ListMode {
+        match self {
+            Self::Whitelist { .. } => crate::config::ListMode::Whitelist,
+            Self::Blacklist { .. } => crate::config::ListMode::Blacklist,
+        }
+    }
+
+    /// Total kernel UID slots covered by the resolved ranges.
+    pub const fn uid_slots(self) -> u32 {
+        match self {
+            Self::Whitelist { uid_slots, .. } | Self::Blacklist { uid_slots, .. } => uid_slots,
+        }
+    }
+
+    /// Distinct matched (whitelist) or excluded (blacklist) app count.
+    pub const fn app_count(self) -> u32 {
+        match self {
+            Self::Whitelist { matched_apps, .. } => matched_apps,
+            Self::Blacklist { excluded_apps, .. } => excluded_apps,
+        }
+    }
+}
+
 /// The resolved kernel UID selection and diagnostics for one `[apps]` policy.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ResolvedApps {
@@ -229,14 +307,15 @@ pub struct ResolvedApps {
     pub users: Vec<u32>,
     /// Non-fatal warnings (missing packages, platform UIDs, shared UIDs).
     pub warnings: Vec<SelectionWarning>,
+    /// Distinct app count and total UID-slot cardinality for this resolution.
+    pub summary: AppSelectionSummary,
 }
 
 impl ResolvedApps {
     /// Total number of kernel UIDs covered across [`Self::ranges`], saturating
     /// at `u32::MAX`. Zero if and only if [`Self::ranges`] is empty.
     pub fn selected_uid_count(&self) -> u32 {
-        let total: u64 = self.ranges.iter().map(|range| range.len()).sum();
-        u32::try_from(total).unwrap_or(u32::MAX)
+        UidRange::count_uids(&self.ranges)
     }
 }
 
@@ -279,6 +358,11 @@ impl AppSelector {
         }
         let (scope, package) = match trimmed.split_once(':') {
             Some((user, package)) => {
+                if (user.len() > 1 && user.starts_with('0'))
+                    || !user.bytes().all(|byte| byte.is_ascii_digit())
+                {
+                    return Err(SelectorError::Malformed(text.to_string()));
+                }
                 let user_id: u32 = user
                     .parse()
                     .map_err(|_| SelectorError::Malformed(text.to_string()))?;
@@ -333,8 +417,6 @@ pub fn decompose_uid(uid: u32) -> (u32, u32) {
     (uid / USER_ID_STRIDE, uid % USER_ID_STRIDE)
 }
 
-/// Android `AID_INET` supplementary group ID (`INTERNET` permission in
-/// `/data/system/packages.list` column 6).
 /// A parsed view of `/data/system/packages.list` (blueprint §11.3).
 #[derive(Debug, Clone, Default)]
 pub struct PackageIndex {
@@ -387,14 +469,6 @@ impl PackageIndex {
             .get(&app_id)
             .map(|v| v.iter().map(String::as_str).collect())
             .unwrap_or_default()
-    }
-
-    /// Every installed third-party application id, sorted and de-duplicated.
-    pub fn application_ids(&self) -> impl Iterator<Item = u32> + '_ {
-        self.by_app_id
-            .keys()
-            .copied()
-            .filter(|app_id| (APP_ID_MIN..=APP_ID_MAX).contains(app_id))
     }
 
     /// Resolves a parsed selector against `active_users` (sorted, non-empty
@@ -524,7 +598,18 @@ mod tests {
 
     #[test]
     fn selector_parse_rejects_garbage() {
-        for bad in ["", "x:com.foo", "*:com.foo", "0:", "0:a:b"] {
+        for bad in [
+            "",
+            ":com.foo",
+            "x:com.foo",
+            "*:com.foo",
+            "00:com.foo",
+            "01:com.foo",
+            "010:com.foo",
+            "+0:com.foo",
+            "0:",
+            "0:a:b",
+        ] {
             assert!(
                 matches!(AppSelector::parse(bad), Err(SelectorError::Malformed(_))),
                 "{bad}"
@@ -589,6 +674,110 @@ mod tests {
                 first: 10,
                 last: 35
             }]
+        );
+    }
+
+    #[test]
+    fn uid_range_len_count_and_exclude_root_handle_edges() {
+        assert_eq!(UidRange { first: 5, last: 3 }.len(), 0);
+        assert_eq!(
+            UidRange {
+                first: u32::MAX,
+                last: 0
+            }
+            .len(),
+            0
+        );
+        assert_eq!(UidRange::single(10_000).len(), 1);
+        assert_eq!(
+            UidRange {
+                first: 0,
+                last: u32::MAX
+            }
+            .len(),
+            u64::from(u32::MAX) + 1
+        );
+
+        assert_eq!(
+            UidRange::normalize_excluding_root([
+                UidRange::single(0),
+                UidRange { first: 0, last: 5 },
+                UidRange { first: 9, last: 2 },
+                UidRange { first: 6, last: 10 },
+                UidRange {
+                    first: 20,
+                    last: 20
+                },
+            ]),
+            vec![UidRange { first: 1, last: 10 }, UidRange::single(20)]
+        );
+        assert!(UidRange::normalize_excluding_root([UidRange::single(0)]).is_empty());
+
+        assert_eq!(UidRange::count_uids(&[]), 0);
+        assert_eq!(UidRange::count_uids(&[UidRange { first: 8, last: 2 }]), 0);
+        assert_eq!(
+            UidRange::count_uids(&[
+                UidRange {
+                    first: 10,
+                    last: 19
+                },
+                UidRange::single(30),
+            ]),
+            11
+        );
+        assert_eq!(
+            UidRange::count_uids(&[UidRange {
+                first: 0,
+                last: u32::MAX
+            }]),
+            u32::MAX
+        );
+    }
+
+    #[test]
+    fn app_selection_summary_accessors_default_and_serde() {
+        let default = AppSelectionSummary::default();
+        assert_eq!(
+            default,
+            AppSelectionSummary::Blacklist {
+                excluded_apps: 0,
+                uid_slots: 0,
+            }
+        );
+        assert_eq!(default.mode(), crate::config::ListMode::Blacklist);
+        assert_eq!(default.app_count(), 0);
+        assert_eq!(default.uid_slots(), 0);
+        assert_eq!(ResolvedApps::default().summary, default);
+
+        let wl = AppSelectionSummary::Whitelist {
+            matched_apps: 17,
+            uid_slots: 34,
+        };
+        assert_eq!(wl.mode(), crate::config::ListMode::Whitelist);
+        assert_eq!(wl.app_count(), 17);
+        assert_eq!(wl.uid_slots(), 34);
+        let wl_json = serde_json::to_string(&wl).unwrap();
+        assert_eq!(
+            wl_json,
+            r#"{"mode":"whitelist","matched_apps":17,"uid_slots":34}"#
+        );
+        assert_eq!(
+            serde_json::from_str::<AppSelectionSummary>(&wl_json).unwrap(),
+            wl
+        );
+
+        let bl = AppSelectionSummary::Blacklist {
+            excluded_apps: 2,
+            uid_slots: 19_996,
+        };
+        let bl_json = serde_json::to_string(&bl).unwrap();
+        assert_eq!(
+            bl_json,
+            r#"{"mode":"blacklist","excluded_apps":2,"uid_slots":19996}"#
+        );
+        assert_eq!(
+            serde_json::from_str::<AppSelectionSummary>(&bl_json).unwrap(),
+            bl
         );
     }
 

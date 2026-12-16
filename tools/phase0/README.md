@@ -109,7 +109,7 @@ current — a probe whose findings cannot be traced to a claim is just noise.
 | Section | Checks |
 |---|---|
 | 1 | §4 — the kernel options the data plane needs, and the TUN clone device |
-| 2 | §3.1, §8.3 — the rule priorities below netd's are free; priority 9000 and table 20260 are unused or Flux's |
+| 2 | §3.1, §8.3 — the rule priorities below netd's are free; priorities 8990..8996 and tables 20260/20261 are unused or Flux's |
 | 3 | §3.1 — which fwmark bits Android uses (Flux uses none) |
 | 4 | §2.1 — netfilter rules on the loopback hop a captured flow takes |
 | 5 | §8.6 — what an uplink can be on this device, and what the kernel answers uid 0 |

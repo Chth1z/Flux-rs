@@ -73,10 +73,11 @@ $ fluxd status
 state:      Active
 traffic:    proxied
 generation: 7
-manager:    KernelSU 12118 (lkm)
+manager:    kernelsu 12118 (lkm)
 engine:     running (pid 4821, 4/4 sockets verified)
-policy:     apps blacklist (19998 selected, 4 ranges); cidr blacklist (12 v4, 6 v6); 4 self addresses
-capture:    wifi on, cellular on
+policy:     apps blacklist (all apps, 19998 UIDs), 2 ranges; cidr blacklist (3 v4, 1 v6); 4 self addresses
+nodes:      42 (1 subscription, 2 manual)
+network:    wifi on, cellular on
 uplink:     ipv4 wlan0 (wifi)
 uplink:     ipv6 wlan0 (wifi)
 steered:    tcp4 25, udp4 13, tcp6 4, udp6 0; miss 0, error 0

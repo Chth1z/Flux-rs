@@ -10,14 +10,14 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::os::fd::RawFd;
 
 use flux_core::admission::{
-    Family, Observed, Op, PortRange, Prefix, Route, Rule, UidRange, Verdict, OWNER,
+    Family, Observed, Op, PortRange, Prefix, Route, Rule, RuleAction, UidRange, Verdict, OWNER,
 };
 use flux_core::cidr::{Ipv4Cidr, Ipv6Cidr};
 
 use super::wire::{
     as_bytes, attr_cstr, attr_iter, attr_u32, read_struct, DrainResult, FibRuleHdr, IfAddrMsg,
-    IfInfoMsg, MessageBuilder, NonblockingSocket, RequestSocket, RtMsg, SlabMessage, NLM_F_ACK,
-    NLM_F_CREATE, NLM_F_EXCL, NLM_F_REPLACE, NLM_F_REQUEST,
+    IfInfoMsg, MessageBuilder, NonblockingSocket, RequestSocket, RtMsg, SlabMessage, DUMP_ATTEMPTS,
+    NLM_F_ACK, NLM_F_CREATE, NLM_F_EXCL, NLM_F_REPLACE, NLM_F_REQUEST,
 };
 
 const RTM_NEWLINK: u16 = 16;
@@ -47,12 +47,31 @@ const RTA_UID: u16 = 25;
 const RTA_IP_PROTO: u16 = 27;
 const RTA_DPORT: u16 = 29;
 
+const FRA_DST: u16 = 1;
+const FRA_SRC: u16 = 2;
+const FRA_IIFNAME: u16 = 3;
+const FRA_GOTO: u16 = 4;
 const FRA_PRIORITY: u16 = 6;
+const FRA_FWMARK: u16 = 10;
+const FRA_FLOW: u16 = 11;
+const FRA_TUN_ID: u16 = 12;
+const FRA_SUPPRESS_IFGROUP: u16 = 13;
+const FRA_SUPPRESS_PREFIXLEN: u16 = 14;
 const FRA_TABLE: u16 = 15;
+const FRA_FWMASK: u16 = 16;
+const FRA_OIFNAME: u16 = 17;
+const FRA_L3MDEV: u16 = 19;
 const FRA_UID_RANGE: u16 = 20;
 const FRA_PROTOCOL: u16 = 21;
 const FRA_IP_PROTO: u16 = 22;
+const FRA_SPORT_RANGE: u16 = 23;
 const FRA_DPORT_RANGE: u16 = 24;
+const FRA_DSCP: u16 = 25;
+const FRA_FLOWLABEL: u16 = 26;
+const FRA_FLOWLABEL_MASK: u16 = 27;
+const FRA_SPORT_MASK: u16 = 28;
+const FRA_DPORT_MASK: u16 = 29;
+const FRA_DSCP_MASK: u16 = 30;
 
 const RT_SCOPE_UNIVERSE: u8 = 0;
 const RT_SCOPE_HOST: u8 = 254;
@@ -62,6 +81,11 @@ const RTN_LOCAL: u8 = 2;
 const RTN_UNREACHABLE: u8 = 7;
 const RTN_THROW: u8 = 9;
 const FR_ACT_TO_TBL: u8 = 1;
+const FR_ACT_GOTO: u8 = 2;
+const FR_ACT_NOP: u8 = 3;
+const FIB_RULE_INVERT: u32 = 0x0000_0002;
+#[cfg(test)]
+const FIB_RULE_UNRESOLVED: u32 = 0x0000_0004;
 
 /// Everything that can change an answer this module gives: links, addresses,
 /// routes and rules of both families.
@@ -72,9 +96,6 @@ const EVENT_GROUPS: u32 = 1 // RTNLGRP_LINK
     | (1 << 8) // RTNLGRP_IPV6_IFADDR
     | (1 << 10) // RTNLGRP_IPV6_ROUTE
     | (1 << 18); // RTNLGRP_IPV6_RULE
-
-/// How many times a dump is read before an interruption is reported.
-const DUMP_ATTEMPTS: u32 = 16;
 
 /// One network device, as far as classifying an uplink needs it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -110,6 +131,21 @@ pub enum Answer {
     Refused(i32),
 }
 
+/// Complete kernel dump of Flux-owned rules and routes, preserving raw
+/// payloads of [`OWNER`]-tagged rules carrying unsupported selectors or actions
+/// so callers can delete them verbatim without wedging `withdraw_pending`.
+#[derive(Debug, Default)]
+pub struct ObservedDump {
+    pub observed: Observed,
+    pub foreign_rules: Vec<Vec<u8>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ParsedRule {
+    Known(Rule),
+    Foreign(Vec<u8>),
+}
+
 /// Receive buffer for the rtnetlink multicast event socket (1 MiB requested;
 /// Linux doubles it to 2 MiB up to `rmem_max`).
 const EVENT_RCVBUF: usize = 1024 * 1024;
@@ -138,8 +174,9 @@ impl EventSocket {
 
     /// Drains pending notifications right after creating or re-upping the
     /// `flux0` anchor, ignoring both self-echoes (`ignore_pid`) and kernel
-    /// `RTM_NEWLINK` notifications for `anchor_ifindex` only. Any foreign link,
-    /// `RTM_DELLINK`, route/rule/addr event, or overrun still reports changed.
+    /// `RTM_NEWLINK` or IPv6 `addrconf_add_mroute` (`ff00::/8 table local proto
+    /// kernel multicast`) notifications for `anchor_ifindex` only. Any foreign
+    /// link, `RTM_DELLINK`, route/rule/addr event, or overrun still reports changed.
     pub fn drain_ignoring_anchor(
         &self,
         ignore_pid: Option<u32>,
@@ -178,16 +215,13 @@ impl Rtnl {
         self.socket.port_id()
     }
 
-    /// Every rule and route carrying the owner tag, both families.
-    ///
-    /// Streams directly from the socket's receive buffer without intermediate
-    /// per-message payload or attribute `Vec` allocations. A dump the kernel
-    /// reports as interrupted or incomplete is retried (truncating only that
-    /// partial family slice) or returned as an error: "not seen" must never be
-    /// read as "absent".
-    pub fn observed(&mut self) -> io::Result<Observed> {
-        let mut observed = Observed::default();
+    /// Every rule and route carrying the owner tag, both families, alongside
+    /// raw payloads of tagged rules with unsupported selectors/actions.
+    pub fn observed_with_foreign(&mut self) -> io::Result<ObservedDump> {
+        let mut dump = ObservedDump::default();
+        let mut parsed_rules = Vec::new();
         for family in Family::ALL {
+            parsed_rules.clear();
             let header = FibRuleHdr {
                 family: af(family),
                 ..FibRuleHdr::default()
@@ -195,7 +229,7 @@ impl Rtnl {
             self.dump_into(
                 RTM_GETRULE,
                 as_bytes(&header),
-                &mut observed.rules,
+                &mut parsed_rules,
                 |kind, payload, rules| {
                     if kind == RTM_NEWRULE {
                         if let Some(rule) = parse_rule(payload)? {
@@ -205,6 +239,12 @@ impl Rtnl {
                     Ok(())
                 },
             )?;
+            for rule in parsed_rules.drain(..) {
+                match rule {
+                    ParsedRule::Known(rule) => dump.observed.rules.push(rule),
+                    ParsedRule::Foreign(raw) => dump.foreign_rules.push(raw),
+                }
+            }
             let header = RtMsg {
                 family: af(family),
                 protocol: OWNER,
@@ -213,7 +253,7 @@ impl Rtnl {
             self.dump_into(
                 RTM_GETROUTE,
                 as_bytes(&header),
-                &mut observed.routes,
+                &mut dump.observed.routes,
                 |kind, payload, routes| {
                     if kind == RTM_NEWROUTE {
                         if let Some(route) = parse_route(payload)? {
@@ -224,7 +264,40 @@ impl Rtnl {
                 },
             )?;
         }
-        Ok(observed)
+        Ok(dump)
+    }
+
+    /// Every rule and route carrying the owner tag, both families.
+    #[cfg(test)]
+    pub fn observed(&mut self) -> io::Result<Observed> {
+        self.observed_with_foreign().map(|dump| dump.observed)
+    }
+
+    /// Deletes a raw `RTM_NEWRULE` payload (from [`ObservedDump::foreign_rules`]),
+    /// retaining only `FIB_RULE_INVERT` in `FibRuleHdr.flags` (stripping
+    /// transient kernel status flags `FIB_RULE_UNRESOLVED = 0x4`,
+    /// `FIB_RULE_IIF_DETACHED = 0x8`, and `FIB_RULE_OIF_DETACHED = 0x10`).
+    /// `ENOENT`/`ESRCH` is treated as `Ok(())`.
+    pub fn delete_raw_rule(&mut self, payload: &[u8]) -> io::Result<()> {
+        let mut body = payload.to_vec();
+        let hdr_len = std::mem::size_of::<FibRuleHdr>();
+        if body.len() >= hdr_len {
+            let mut header: FibRuleHdr = read_struct(&body)?;
+            header.flags = sanitize_raw_rule_flags(header.flags);
+            body[..hdr_len].copy_from_slice(as_bytes(&header));
+        }
+        self.batch_slab.clear();
+        let seq = self.socket.next_seq();
+        let (offset, len) = SlabMessage::begin(
+            &mut self.batch_slab,
+            RTM_DELRULE,
+            NLM_F_REQUEST | NLM_F_ACK,
+            seq,
+            &body,
+        )
+        .finish();
+        let result = self.socket.ack(&self.batch_slab[offset..offset + len], seq);
+        gone_is_done(result)
     }
 
     /// Performs one admission write.
@@ -325,9 +398,9 @@ impl Rtnl {
         uid: u32,
         flow: Option<(u8, u16)>,
     ) -> io::Result<super::wire::RawMessage> {
-        let (family, dst_len, dst): (u8, u8, Vec<u8>) = match destination {
-            IpAddr::V4(addr) => (libc::AF_INET as u8, 32, addr.octets().to_vec()),
-            IpAddr::V6(addr) => (libc::AF_INET6 as u8, 128, addr.octets().to_vec()),
+        let (family, dst_len) = match destination {
+            IpAddr::V4(_) => (libc::AF_INET as u8, 32),
+            IpAddr::V6(_) => (libc::AF_INET6 as u8, 128),
         };
         let header = RtMsg {
             family,
@@ -336,7 +409,10 @@ impl Rtnl {
         };
         let seq = self.socket.next_seq();
         let mut request = MessageBuilder::new(RTM_GETROUTE, NLM_F_REQUEST, seq, as_bytes(&header));
-        request.attr(RTA_DST, &dst);
+        match destination {
+            IpAddr::V4(addr) => request.attr(RTA_DST, &addr.octets()),
+            IpAddr::V6(addr) => request.attr(RTA_DST, &addr.octets()),
+        }
         request.attr_u32(RTA_UID, uid);
         if let Some((transport, port)) = flow {
             request.attr(RTA_IP_PROTO, &[transport]);
@@ -646,14 +722,24 @@ fn rule_message_into(
     seq: u32,
     rule: &Rule,
 ) -> (usize, usize) {
+    let action = match rule.action {
+        RuleAction::ToTable(_) => FR_ACT_TO_TBL,
+        RuleAction::Goto(_) => FR_ACT_GOTO,
+        RuleAction::Nop => FR_ACT_NOP,
+        RuleAction::Other(other) => other,
+    };
     let header = FibRuleHdr {
         family: af(rule.family),
-        action: FR_ACT_TO_TBL,
+        action,
         ..FibRuleHdr::default()
     };
     let mut request = SlabMessage::begin(slab, kind, flags, seq, as_bytes(&header));
     request.attr_u32(FRA_PRIORITY, rule.priority);
-    request.attr_u32(FRA_TABLE, rule.table);
+    match rule.action {
+        RuleAction::ToTable(table) => request.attr_u32(FRA_TABLE, table),
+        RuleAction::Goto(target) => request.attr_u32(FRA_GOTO, target),
+        RuleAction::Nop | RuleAction::Other(_) => {}
+    }
     request.attr(FRA_PROTOCOL, &[OWNER]);
     if let Some(range) = rule.uids {
         let mut bytes = [0u8; 8];
@@ -689,43 +775,94 @@ fn rule_message(kind: u16, flags: u16, seq: u32, rule: &Rule) -> (Vec<u8>, u32) 
 }
 
 /// One dumped rule, if it carries the owner tag.
-fn parse_rule(payload: &[u8]) -> io::Result<Option<Rule>> {
+fn parse_rule(payload: &[u8]) -> io::Result<Option<ParsedRule>> {
     let header: FibRuleHdr = read_struct(payload)?;
     let Some(family) = family_of(header.family) else {
         return Ok(None);
     };
     let mut owner = None;
-    let mut rule = Rule {
-        family,
-        priority: 0,
-        table: u32::from(header.table),
-        uids: None,
-        transport: None,
-        dport: None,
-    };
+    let mut priority = 0u32;
+    let mut table = u32::from(header.table);
+    let mut goto = None;
+    let mut uids = None;
+    let mut transport = None;
+    let mut dport = None;
+    // Ignore `FIB_RULE_UNRESOLVED` (transient kernel marker when a goto target
+    // is absent); flag `FIB_RULE_INVERT` and any non-zero prefix/TOS selector.
+    let mut foreign = (header.flags & FIB_RULE_INVERT != 0)
+        || header.src_len != 0
+        || header.dst_len != 0
+        || header.tos != 0;
     for attr in attr_iter(&payload[std::mem::size_of::<FibRuleHdr>()..]) {
         let attr = attr?;
         match attr.kind {
-            FRA_PRIORITY => rule.priority = attr_u32(attr)?,
-            FRA_TABLE => rule.table = attr_u32(attr)?,
+            FRA_PRIORITY => priority = attr_u32(attr)?,
+            FRA_TABLE => table = attr_u32(attr)?,
+            FRA_GOTO => goto = Some(attr_u32(attr)?),
             FRA_PROTOCOL => owner = attr.payload.first().copied(),
-            FRA_IP_PROTO => rule.transport = attr.payload.first().copied(),
+            FRA_IP_PROTO => transport = attr.payload.first().copied(),
             FRA_UID_RANGE if attr.payload.len() == 8 => {
-                rule.uids = Some(UidRange {
+                uids = Some(UidRange {
                     first: u32::from_ne_bytes(attr.payload[..4].try_into().expect("length")),
                     last: u32::from_ne_bytes(attr.payload[4..].try_into().expect("length")),
                 });
             }
             FRA_DPORT_RANGE if attr.payload.len() == 4 => {
-                rule.dport = Some(PortRange {
+                dport = Some(PortRange {
                     first: u16::from_ne_bytes(attr.payload[..2].try_into().expect("length")),
                     last: u16::from_ne_bytes(attr.payload[2..].try_into().expect("length")),
                 });
             }
+            FRA_SUPPRESS_PREFIXLEN => {
+                if attr_u32(attr)? != u32::MAX {
+                    foreign = true;
+                }
+            }
+            // Linux 6.12+ emits `FRA_DPORT_MASK = 0xffff` (exact-match mask) on
+            // every rule carrying `FRA_DPORT_RANGE`. Only a non-trivial mask is
+            // a foreign selector.
+            FRA_DPORT_MASK => {
+                if attr.payload != u16::MAX.to_ne_bytes() {
+                    foreign = true;
+                }
+            }
+            FRA_DST | FRA_SRC | FRA_IIFNAME | FRA_FWMARK | FRA_FLOW | FRA_TUN_ID
+            | FRA_SUPPRESS_IFGROUP | FRA_FWMASK | FRA_OIFNAME | FRA_L3MDEV | FRA_SPORT_RANGE
+            | FRA_DSCP | FRA_FLOWLABEL | FRA_FLOWLABEL_MASK | FRA_SPORT_MASK | FRA_DSCP_MASK
+            | FRA_UID_RANGE | FRA_DPORT_RANGE => foreign = true,
             _ => {}
         }
     }
-    Ok((owner == Some(OWNER)).then_some(rule))
+    if owner != Some(OWNER) {
+        return Ok(None);
+    }
+    let action = match header.action {
+        FR_ACT_TO_TBL => RuleAction::ToTable(table),
+        FR_ACT_GOTO => match goto {
+            Some(target) => RuleAction::Goto(target),
+            None => {
+                foreign = true;
+                RuleAction::Other(FR_ACT_GOTO)
+            }
+        },
+        FR_ACT_NOP => RuleAction::Nop,
+        other => {
+            foreign = true;
+            RuleAction::Other(other)
+        }
+    };
+    if foreign {
+        Ok(Some(ParsedRule::Foreign(payload.to_vec())))
+    } else {
+        Ok(Some(ParsedRule::Known(Rule {
+            family,
+            priority,
+            action,
+            uids,
+            transport,
+            dport,
+        })))
+    }
 }
 
 /// One dumped route, if it carries the owner tag (zero heap allocations).
@@ -826,12 +963,16 @@ fn parse_link(payload: &[u8]) -> io::Result<Link> {
     })
 }
 
+fn sanitize_raw_rule_flags(flags: u32) -> u32 {
+    flags & FIB_RULE_INVERT
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use flux_core::admission::{
-        ANSWER_METRIC, DNS_PORT, FLOOR_METRIC, LOOKUP_RULE_PRIORITY, LOOKUP_TABLE, RULE_PRIORITY,
-        TABLE, TCP, UDP,
+        ANSWER_METRIC, DNS_PORT, END_RULE_PRIORITY, FLOOR_METRIC, LOOKUP_TABLE,
+        LOOKUP_TCP_PRIORITY, TABLE, TCP, TRAFFIC_TCP_PRIORITY, UDP, UID_RULE_PRIORITY,
     };
     use std::mem::size_of;
 
@@ -844,8 +985,8 @@ mod tests {
     fn rule() -> Rule {
         Rule {
             family: Family::V6,
-            priority: RULE_PRIORITY,
-            table: TABLE,
+            priority: TRAFFIC_TCP_PRIORITY,
+            action: RuleAction::ToTable(TABLE),
             uids: Some(UidRange {
                 first: 10_100,
                 last: 10_104,
@@ -858,15 +999,18 @@ mod tests {
     #[test]
     fn a_lookup_rule_round_trips_with_its_port() {
         let lookup = Rule {
-            priority: LOOKUP_RULE_PRIORITY,
-            table: LOOKUP_TABLE,
+            priority: LOOKUP_TCP_PRIORITY,
+            action: RuleAction::ToTable(LOOKUP_TABLE),
             transport: Some(UDP),
             dport: Some(PortRange::only(DNS_PORT)),
             ..rule()
         };
         let (message, _) = rule_message(RTM_NEWRULE, NLM_F_REQUEST, 9, &lookup);
         let payload = &message[size_of::<NlMsgHdr>()..];
-        assert_eq!(parse_rule(payload).unwrap(), Some(lookup));
+        assert_eq!(
+            parse_rule(payload).unwrap(),
+            Some(ParsedRule::Known(lookup))
+        );
         // The range is two host-order ports, the way the kernel reads them.
         let sent = attrs(body::<FibRuleHdr>(&message)).unwrap();
         let ports = sent
@@ -895,7 +1039,115 @@ mod tests {
         assert_eq!(header.action, FR_ACT_TO_TBL);
         // The table goes in FRA_TABLE: the header field is a single byte.
         assert_eq!(header.table, 0);
-        assert_eq!(parse_rule(payload).unwrap(), Some(rule()));
+        assert_eq!(
+            parse_rule(payload).unwrap(),
+            Some(ParsedRule::Known(rule()))
+        );
+    }
+
+    #[test]
+    fn goto_and_nop_rules_round_trip_and_unknown_selectors_are_foreign() {
+        let goto = Rule {
+            family: Family::V4,
+            priority: UID_RULE_PRIORITY,
+            action: RuleAction::Goto(LOOKUP_TCP_PRIORITY),
+            uids: Some(UidRange::single(10_200)),
+            transport: None,
+            dport: None,
+        };
+        let (msg, _) = rule_message(RTM_NEWRULE, NLM_F_REQUEST, 3, &goto);
+        let sent = attrs(body::<FibRuleHdr>(&msg)).unwrap();
+        assert!(sent.iter().all(|a| a.kind != FRA_TABLE));
+        let target_attr = sent.iter().find(|a| a.kind == FRA_GOTO).expect("FRA_GOTO");
+        assert_eq!(attr_u32(*target_attr).unwrap(), LOOKUP_TCP_PRIORITY);
+        let mut payload = msg[size_of::<NlMsgHdr>()..].to_vec();
+        assert_eq!(parse_rule(&payload).unwrap(), Some(ParsedRule::Known(goto)));
+        // `FIB_RULE_UNRESOLVED` (0x4) and detached status bits (0x8 | 0x10) are
+        // ignored when classifying a rule as `Known` and stripped on raw delete.
+        assert_eq!(FIB_RULE_UNRESOLVED, 0x0000_0004);
+        assert_eq!(
+            sanitize_raw_rule_flags(
+                FIB_RULE_INVERT | FIB_RULE_UNRESOLVED | 0x0000_0008 | 0x0000_0010
+            ),
+            FIB_RULE_INVERT
+        );
+        let mut hdr: FibRuleHdr = read_struct(&payload).unwrap();
+        hdr.flags |= FIB_RULE_UNRESOLVED | 0x0000_0008 | 0x0000_0010;
+        payload[..size_of::<FibRuleHdr>()].copy_from_slice(as_bytes(&hdr));
+        assert_eq!(parse_rule(&payload).unwrap(), Some(ParsedRule::Known(goto)));
+
+        let nop = Rule {
+            family: Family::V6,
+            priority: END_RULE_PRIORITY,
+            action: RuleAction::Nop,
+            uids: None,
+            transport: None,
+            dport: None,
+        };
+        let (nop_msg, _) = rule_message(RTM_NEWRULE, NLM_F_REQUEST, 4, &nop);
+        assert!(attrs(body::<FibRuleHdr>(&nop_msg))
+            .unwrap()
+            .iter()
+            .all(|a| a.kind != FRA_TABLE && a.kind != FRA_GOTO));
+        assert_eq!(
+            parse_rule(&nop_msg[size_of::<NlMsgHdr>()..]).unwrap(),
+            Some(ParsedRule::Known(nop))
+        );
+
+        // `FIB_RULE_INVERT` -> Foreign.
+        let inv_hdr = FibRuleHdr {
+            family: libc::AF_INET as u8,
+            action: FR_ACT_TO_TBL,
+            flags: FIB_RULE_INVERT,
+            ..FibRuleHdr::default()
+        };
+        let mut req = MessageBuilder::new(RTM_NEWRULE, 0, 1, as_bytes(&inv_hdr));
+        req.attr(FRA_PROTOCOL, &[OWNER]);
+        req.attr_u32(FRA_TABLE, TABLE);
+        let inv_bytes = req.finish();
+        assert_eq!(
+            parse_rule(&inv_bytes[size_of::<NlMsgHdr>()..]).unwrap(),
+            Some(ParsedRule::Foreign(
+                inv_bytes[size_of::<NlMsgHdr>()..].to_vec()
+            ))
+        );
+
+        // `FRA_FWMARK` -> Foreign.
+        let hdr = FibRuleHdr {
+            family: libc::AF_INET as u8,
+            action: FR_ACT_TO_TBL,
+            ..FibRuleHdr::default()
+        };
+        let mut req = MessageBuilder::new(RTM_NEWRULE, 0, 1, as_bytes(&hdr));
+        req.attr(FRA_PROTOCOL, &[OWNER]);
+        req.attr_u32(FRA_FWMARK, 0x100);
+        let mark_bytes = req.finish();
+        assert_eq!(
+            parse_rule(&mark_bytes[size_of::<NlMsgHdr>()..]).unwrap(),
+            Some(ParsedRule::Foreign(
+                mark_bytes[size_of::<NlMsgHdr>()..].to_vec()
+            ))
+        );
+
+        // `FRA_SUPPRESS_PREFIXLEN == u32::MAX` is benign (`Known`); any other value is `Foreign`.
+        let mut req = MessageBuilder::new(RTM_NEWRULE, 0, 1, as_bytes(&hdr));
+        req.attr(FRA_PROTOCOL, &[OWNER]);
+        req.attr_u32(FRA_TABLE, TABLE);
+        req.attr_u32(FRA_SUPPRESS_PREFIXLEN, u32::MAX);
+        let benign = req.finish();
+        assert!(matches!(
+            parse_rule(&benign[size_of::<NlMsgHdr>()..]).unwrap(),
+            Some(ParsedRule::Known(_))
+        ));
+        let mut req = MessageBuilder::new(RTM_NEWRULE, 0, 1, as_bytes(&hdr));
+        req.attr(FRA_PROTOCOL, &[OWNER]);
+        req.attr_u32(FRA_TABLE, TABLE);
+        req.attr_u32(FRA_SUPPRESS_PREFIXLEN, 0);
+        let sup = req.finish();
+        assert!(matches!(
+            parse_rule(&sup[size_of::<NlMsgHdr>()..]).unwrap(),
+            Some(ParsedRule::Foreign(_))
+        ));
     }
 
     #[test]
@@ -906,7 +1158,7 @@ mod tests {
             ..FibRuleHdr::default()
         };
         let mut request = MessageBuilder::new(RTM_NEWRULE, 0, 1, as_bytes(&header));
-        request.attr_u32(FRA_PRIORITY, RULE_PRIORITY);
+        request.attr_u32(FRA_PRIORITY, TRAFFIC_TCP_PRIORITY);
         request.attr_u32(FRA_TABLE, TABLE);
         let untagged = request.finish();
         assert_eq!(
@@ -915,7 +1167,7 @@ mod tests {
         );
 
         let mut request = MessageBuilder::new(RTM_NEWRULE, 0, 1, as_bytes(&header));
-        request.attr_u32(FRA_PRIORITY, RULE_PRIORITY);
+        request.attr_u32(FRA_PRIORITY, TRAFFIC_TCP_PRIORITY);
         request.attr(FRA_PROTOCOL, &[OWNER + 1]);
         let foreign = request.finish();
         assert_eq!(parse_rule(&foreign[size_of::<NlMsgHdr>()..]).unwrap(), None);
@@ -937,14 +1189,14 @@ mod tests {
         let message = request.finish();
         assert_eq!(
             parse_rule(&message[size_of::<NlMsgHdr>()..]).unwrap(),
-            Some(Rule {
+            Some(ParsedRule::Known(Rule {
                 family: Family::V4,
                 priority: 100,
-                table: 99,
+                action: RuleAction::ToTable(99),
                 uids: None,
                 transport: None,
                 dport: None,
-            })
+            }))
         );
     }
 

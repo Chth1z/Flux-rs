@@ -25,8 +25,9 @@ ICMP, and for a destination you listed as direct — the shipped list is the
 private address ranges — the rules do not match or the table says "carry on",
 and Android answers as if Flux were not installed.
 
-Nothing of Flux's runs on a packet. An unselected app pays a UID comparison per
-rule when its route is looked up, and nothing per packet.
+Nothing of Flux's runs on a packet. An unselected app pays one UID comparison
+per selected UID range plus a single `goto` skip jump when its route is looked
+up, and nothing per packet.
 
 **Flux obeys the configuration: a selected app is proxied, or it is offline.**
 While the switch is on, what your configuration sends to the proxy never goes
@@ -169,7 +170,7 @@ captured traffic is routed.
 
 ## Install and first use
 
-Verify the release's `flux-rs-v<version>-arm64.zip` against the adjacent `SHA256SUMS`, then install
+Verify the release's `flux-rs-v<version>-arm64.zip` (and `update.json`, if used) against the adjacent `SHA256SUMS`, then install
 it from the Magisk, KernelSU, or APatch manager app. Installation checks `arm64`
 before unpacking `bin/sing-box`, extracts license materials into
 `/data/adb/modules/flux-rs`, and installs a thin `0755` boot launcher at
@@ -184,8 +185,9 @@ The switch is your root manager's own module toggle (`/data/adb/modules/flux-rs/
 immediately instead of at the next boot, and there is no separate switch file,
 no `action.sh` and no second place to look. `fluxd enable` / `fluxd disable`
 write the same file. The manager's module description doubles as a live English
-status readout (`<emoji> [<STATE>] <traffic> · <detail>`), for example
-`🥰 [RUNNING] proxied · blacklist (0 excluded, 198 apps)`.
+status readout (`<emoji> [<STATE>] <traffic> · <detail>`), appended after `" — "`
+on a single line so every root manager renders it cleanly — for example
+`Seamlessly redirect your network Flux. — 🥰 [RUNNING] proxied · blacklist (all apps)`.
 This reports local capture readiness, not Internet connectivity.
 
 Configuration lives in cleanly **two user files**:
@@ -207,10 +209,11 @@ Configuration lives in cleanly **two user files**:
   the skeleton of the selector groups.
 
 **You edit the template; Flux generates what the engine runs.** From the
-template plus manual and available subscription nodes it writes a transient
-`run/sing-box.<generation>.json` only during `sing-box check` and startup (and
-re-materializes it if rollback is needed), **unlinking the file immediately once
-the generation commits**. Generation preserves the template menus and native
+template plus manual and available subscription nodes it assembles the effective
+JSON in memory and passes it to `sing-box check` and `sing-box run` via an
+immutable sealed anonymous memory descriptor (`memfd_create`, `-c /proc/self/fd/3`),
+**so generated configurations carrying node credentials are never written to disk**.
+Generation preserves the template menus and native
 policy. Runtime completion injects the two TProxy inbounds and supplies an
 implicit enabled engine-cache path under `cache/sing-box.db`; explicit paths
 retain their meaning. Comments and formatting stay in the source template. A
@@ -294,12 +297,14 @@ Logs (`run/fluxd.log`, `run/service.log`) and default diagnostic bundles live
 under `run/`. License files are extracted into the module directory at install
 time.
 
-The manager's WebUI entry opens `webroot/index.html`, which resolves the
-controller redirect URL via `fluxd ui-url` for the `clash_api` block configured
-in `template.json` — so WebView JavaScript never reads the full generated engine
-config or node secrets, and `clash_api.secret` stays out of `status --json` and
-`bugreport`. When no controller or `external_ui` is configured, it renders the
-read-only status summary. The module toggle remains the only switch.
+The manager's WebUI entry opens `webroot/index.html`, which stays on the
+manager's own origin to render a read-only live status card (`fluxd status --json`)
+and, when an active `clash_api` + `external_ui` is configured in `template.json`,
+exposes an `Open Clash UI` button that launches the external browser via
+`fluxd open-ui` (`fluxd ui-url` also prints the encoded URL on the command line)
+— never navigating the privileged manager WebView to cleartext `http://` or
+reading node secrets or `clash_api.secret` into WebView JavaScript, `status --json`,
+or `bugreport`. The module toggle remains the only switch.
 
 `fluxd bugreport` creates a redacted diagnostic ZIP (including redacted tails of
 `run/fluxd.log` and `run/service.log`). Raw config files are never included and
@@ -332,7 +337,8 @@ expected to match.
 Only a signed annotated `v*` tag whose suffix exactly matches
 `[workspace.package] version` can run the release workflow (`-rc.` tags are
 published as `--prerelease`). The release publishes `update.json` (matching
-`module.prop`'s `updateJson`) alongside the module ZIP, `SHA256SUMS`, and the
+`module.prop`'s `updateJson`) alongside the module ZIP, `SHA256SUMS` (covering
+both the module ZIP and `update.json`), and the
 sing-box source archive for the same resolved upstream revision.
 
 ## Documentation and license

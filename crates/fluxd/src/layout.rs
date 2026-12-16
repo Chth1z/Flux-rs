@@ -17,11 +17,15 @@ use std::os::fd::AsRawFd;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
-/// Reads at most `cap` bytes; the caller's parser enforces its own limit, this
-/// only prevents an accidentally huge file from being slurped whole.
+/// Reads at most `cap` bytes without following symlinks; the caller's parser
+/// enforces its own limit, this only prevents an accidentally huge file from
+/// being slurped whole.
 pub(crate) fn read_capped(path: &Path, cap: usize) -> io::Result<Vec<u8>> {
     use std::io::Read;
-    let file = std::fs::File::open(path)?;
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(path)?;
     let mut buf = Vec::new();
     file.take(cap as u64).read_to_end(&mut buf)?;
     Ok(buf)
@@ -289,7 +293,8 @@ impl Layout {
         self.run_dir().join("service.log")
     }
 
-    /// The immutable per-generation engine config (blueprint §11.1).
+    /// The legacy per-generation engine config path (blueprint §11.1).
+    #[allow(dead_code)]
     pub fn effective_path(&self, generation: u64) -> PathBuf {
         self.run_dir().join(format!("sing-box.{generation}.json"))
     }
@@ -1044,6 +1049,22 @@ mod tests {
         assert!(!is_fluxd_exe(Path::new(
             "/data/adb/modules/flux-rs/bin/sing-box"
         )));
+    }
+
+    #[test]
+    fn read_capped_caps_length_and_refuses_symlinks() {
+        let layout = tmp_layout("read-capped");
+        layout.ensure().expect("create");
+        let file = layout.run_dir().join("data.bin");
+        fs::write(&file, b"0123456789").unwrap();
+        assert_eq!(read_capped(&file, 4).unwrap(), b"0123");
+        assert_eq!(read_capped(&file, 32).unwrap(), b"0123456789");
+
+        let link = layout.run_dir().join("link.bin");
+        std::os::unix::fs::symlink(&file, &link).unwrap();
+        let err = read_capped(&link, 32).expect_err("symlink must be rejected");
+        assert_eq!(err.raw_os_error(), Some(libc::ELOOP));
+        fs::remove_dir_all(layout.root()).unwrap();
     }
 
     #[test]

@@ -10,10 +10,13 @@
 use std::fs;
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::time::{Duration, Instant};
 
 use flux_core::admission::{
-    Family, Op, PortRange, Prefix, Route, Rule, UidRange, Verdict, ANSWER_METRIC, DNS_PORT,
-    FLOOR_METRIC, LOOKUP_RULE_PRIORITY, LOOKUP_TABLE, TABLE, UDP,
+    Family, Op, PortRange, Prefix, Route, Rule, RuleAction, UidRange, Verdict, ANSWER_METRIC,
+    DNS_PORT, END_RULE_PRIORITY, FLOOR_METRIC, LOOKUP_TABLE, LOOKUP_TCP_PRIORITY,
+    LOOKUP_UDP_PRIORITY, SKIP_RULE_PRIORITY, TABLE, TCP, TRAFFIC_TCP_PRIORITY,
+    TRAFFIC_UDP_PRIORITY, UDP, UID_RULE_PRIORITY,
 };
 
 use crate::listeners::SYS_PIDFD_GETFD;
@@ -45,67 +48,13 @@ pub(super) fn probe_in_isolated_netns() -> Result<ProbeReport, DataplaneError> {
                     .map_err(|error| DataplaneError::io("anchor_unavailable", error))?;
                 let mut rtnl =
                     Rtnl::open().map_err(|error| DataplaneError::io("rtnetlink", error))?;
-                let floor = Route {
-                    table: TABLE,
-                    dst: Prefix::default_of(Family::V4),
-                    metric: FLOOR_METRIC,
-                    verdict: Verdict::Unreachable,
-                };
-                let capture = Route {
-                    table: TABLE,
-                    dst: Prefix::default_of(Family::V4),
-                    metric: ANSWER_METRIC,
-                    verdict: Verdict::Local {
-                        dev: anchor.ifindex,
-                        source: None,
-                    },
-                };
-                let rule = Rule {
-                    family: Family::V4,
-                    priority: LOOKUP_RULE_PRIORITY,
-                    table: LOOKUP_TABLE,
-                    uids: Some(UidRange::single(19_990)),
-                    transport: Some(UDP),
-                    dport: Some(PortRange::only(DNS_PORT)),
-                };
-                for op in [
-                    Op::PutRoute(floor),
-                    Op::PutRoute(capture),
-                    Op::AddRule(rule),
-                ] {
+                for op in dispatcher_probe_ops(Family::V4, anchor.ifindex) {
                     rtnl.apply(op)
                         .map_err(|error| DataplaneError::io(op_name(&op), error))?;
                 }
                 // Best-effort dual-stack IPv6 FIB + fib6_rules probe; ignore
                 // EAFNOSUPPORT on kernels built without IPv6.
-                let floor_v6 = Route {
-                    table: TABLE,
-                    dst: Prefix::default_of(Family::V6),
-                    metric: FLOOR_METRIC,
-                    verdict: Verdict::Unreachable,
-                };
-                let capture_v6 = Route {
-                    table: TABLE,
-                    dst: Prefix::default_of(Family::V6),
-                    metric: ANSWER_METRIC,
-                    verdict: Verdict::Local {
-                        dev: anchor.ifindex,
-                        source: None,
-                    },
-                };
-                let rule_v6 = Rule {
-                    family: Family::V6,
-                    priority: LOOKUP_RULE_PRIORITY,
-                    table: LOOKUP_TABLE,
-                    uids: Some(UidRange::single(19_990)),
-                    transport: Some(UDP),
-                    dport: Some(PortRange::only(DNS_PORT)),
-                };
-                for op in [
-                    Op::PutRoute(floor_v6),
-                    Op::PutRoute(capture_v6),
-                    Op::AddRule(rule_v6),
-                ] {
+                for op in dispatcher_probe_ops(Family::V6, anchor.ifindex) {
                     match rtnl.apply(op) {
                         Ok(()) => {}
                         Err(error) if error.raw_os_error() == Some(libc::EAFNOSUPPORT) => {
@@ -228,9 +177,12 @@ pub(super) fn probe_pidfd_getfd_cross_process() -> Result<(), DataplaneError> {
     let hr = hold_read.as_raw_fd();
     let hw = hold_write.as_raw_fd();
 
+    // SAFETY: `getpid` has no preconditions.
+    let parent_pid = unsafe { libc::getpid() };
+
     // SAFETY: the child branch performs only async-signal-safe syscalls
-    // (`close`, `socket`, `write`, `read`, `_exit`) and never returns into
-    // Rust destructors or the allocator.
+    // (`prctl`, `getppid`, `close`, `socket`, `write`, `read`, `_exit`) and
+    // never returns into Rust destructors or the allocator.
     let pid = unsafe { libc::fork() };
     if pid < 0 {
         return Err(DataplaneError::io(
@@ -240,8 +192,18 @@ pub(super) fn probe_pidfd_getfd_cross_process() -> Result<(), DataplaneError> {
     }
     if pid == 0 {
         // SAFETY: inside the freshly forked child; every call below is an
-        // async-signal-safe raw syscall ending in `_exit(0)`.
+        // async-signal-safe raw syscall ending in `_exit`.
         unsafe {
+            libc::prctl(
+                libc::PR_SET_PDEATHSIG,
+                libc::SIGKILL as libc::c_ulong,
+                0,
+                0,
+                0,
+            );
+            if libc::getppid() != parent_pid {
+                libc::_exit(1);
+            }
             libc::close(rr);
             libc::close(hw);
             let sock = libc::socket(libc::AF_INET, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0);
@@ -286,9 +248,12 @@ pub(super) fn probe_pidfd_getfd_cross_process() -> Result<(), DataplaneError> {
     drop(hold_read);
     let mut reaper = ChildReaper { pid, reaped: false };
 
+    let deadline = Instant::now() + Duration::from_millis(3_000);
     let mut buf = [0u8; 4];
     let mut read_len = 0usize;
     while read_len < buf.len() {
+        wait_readable_until(ready_read.as_raw_fd(), deadline)
+            .map_err(|error| DataplaneError::io("pidfd_probe_read", error))?;
         // SAFETY: valid fd and writable slice.
         let n = unsafe {
             libc::read(
@@ -324,7 +289,7 @@ pub(super) fn probe_pidfd_getfd_cross_process() -> Result<(), DataplaneError> {
     }
 
     // SAFETY: `pid` is a live child held open by `hold_write`.
-    let raw_pidfd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0u32) };
+    let raw_pidfd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0usize) };
     if raw_pidfd < 0 {
         return Err(DataplaneError::io("pidfd_open", io::Error::last_os_error()));
     }
@@ -333,7 +298,7 @@ pub(super) fn probe_pidfd_getfd_cross_process() -> Result<(), DataplaneError> {
 
     // SAFETY: `pidfd` refers to a distinct child process; exercises
     // `security_ptrace_access_check()` / SELinux / OEM LSM.
-    let raw_dup = unsafe { libc::syscall(SYS_PIDFD_GETFD, pidfd.as_raw_fd(), child_fd, 0u32) };
+    let raw_dup = unsafe { libc::syscall(SYS_PIDFD_GETFD, pidfd.as_raw_fd(), child_fd, 0usize) };
     if raw_dup < 0 {
         return Err(DataplaneError::io(
             "pidfd_getfd",
@@ -355,6 +320,124 @@ pub(super) fn probe_pidfd_getfd_cross_process() -> Result<(), DataplaneError> {
     drop(hold_write);
     reaper.wait();
     Ok(())
+}
+
+fn dispatcher_probe_ops(family: Family, anchor_ifindex: u32) -> [Op; 9] {
+    let floor = Route {
+        table: TABLE,
+        dst: Prefix::default_of(family),
+        metric: FLOOR_METRIC,
+        verdict: Verdict::Unreachable,
+    };
+    let capture = Route {
+        table: TABLE,
+        dst: Prefix::default_of(family),
+        metric: ANSWER_METRIC,
+        verdict: Verdict::Local {
+            dev: anchor_ifindex,
+            source: None,
+        },
+    };
+    let nop = Rule {
+        family,
+        priority: END_RULE_PRIORITY,
+        action: RuleAction::Nop,
+        uids: None,
+        transport: None,
+        dport: None,
+    };
+    let skip = Rule {
+        family,
+        priority: SKIP_RULE_PRIORITY,
+        action: RuleAction::Goto(END_RULE_PRIORITY),
+        uids: None,
+        transport: None,
+        dport: None,
+    };
+    let lookup_tcp = Rule {
+        family,
+        priority: LOOKUP_TCP_PRIORITY,
+        action: RuleAction::ToTable(LOOKUP_TABLE),
+        uids: None,
+        transport: Some(TCP),
+        dport: Some(PortRange::only(DNS_PORT)),
+    };
+    let lookup_udp = Rule {
+        family,
+        priority: LOOKUP_UDP_PRIORITY,
+        action: RuleAction::ToTable(LOOKUP_TABLE),
+        uids: None,
+        transport: Some(UDP),
+        dport: Some(PortRange::only(DNS_PORT)),
+    };
+    let traffic_tcp = Rule {
+        family,
+        priority: TRAFFIC_TCP_PRIORITY,
+        action: RuleAction::ToTable(TABLE),
+        uids: None,
+        transport: Some(TCP),
+        dport: None,
+    };
+    let traffic_udp = Rule {
+        family,
+        priority: TRAFFIC_UDP_PRIORITY,
+        action: RuleAction::ToTable(TABLE),
+        uids: None,
+        transport: Some(UDP),
+        dport: None,
+    };
+    let uid_goto = Rule {
+        family,
+        priority: UID_RULE_PRIORITY,
+        action: RuleAction::Goto(LOOKUP_TCP_PRIORITY),
+        uids: Some(UidRange::single(19_990)),
+        transport: None,
+        dport: None,
+    };
+    [
+        Op::PutRoute(floor),
+        Op::PutRoute(capture),
+        Op::AddRule(nop),
+        Op::AddRule(skip),
+        Op::AddRule(lookup_tcp),
+        Op::AddRule(lookup_udp),
+        Op::AddRule(traffic_tcp),
+        Op::AddRule(traffic_udp),
+        Op::AddRule(uid_goto),
+    ]
+}
+
+fn wait_readable_until(fd: libc::c_int, deadline: Instant) -> io::Result<()> {
+    let mut pfd = libc::pollfd {
+        fd,
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "timed out waiting for pidfd probe child",
+            ));
+        }
+        let timeout_ms = remaining.as_millis().clamp(1, i32::MAX as u128) as libc::c_int;
+        // SAFETY: `pfd` points to one valid `pollfd` for the duration of `poll`.
+        let rc = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
+        if rc > 0 {
+            return Ok(());
+        }
+        if rc == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "timed out waiting for pidfd probe child",
+            ));
+        }
+        let err = io::Error::last_os_error();
+        if err.kind() != io::ErrorKind::Interrupted {
+            return Err(err);
+        }
+    }
 }
 
 fn socket_inode(socket: &OwnedFd) -> io::Result<u64> {
