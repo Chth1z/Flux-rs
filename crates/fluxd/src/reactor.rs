@@ -1030,7 +1030,12 @@ impl Reactor {
 
     fn enforce_policy(&mut self, desired: &crate::dataplane::Policy) -> bool {
         self.disable_swept = false;
-        match self.dataplane.enforce(desired) {
+        let result = self.dataplane.enforce(desired);
+        if self.dataplane.take_pending_foreign_event() {
+            self.route_changed = true;
+            self.debounce_timer.arm(DEBOUNCE);
+        }
+        match result {
             Ok(()) => {
                 self.ever_armed = true;
                 self.policy_retry_available = true;

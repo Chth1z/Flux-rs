@@ -110,6 +110,12 @@ pub enum Answer {
     Refused(i32),
 }
 
+/// Receive buffer for the rtnetlink multicast event socket (1 MiB requested;
+/// Linux doubles it to 2 MiB up to `rmem_max`).
+const EVENT_RCVBUF: usize = 1024 * 1024;
+/// Receive buffer for the request socket so 64-op ACK batches never overflow.
+const REQUEST_RCVBUF: usize = 256 * 1024;
+
 /// Subscription to everything that can invalidate a fact read here.
 pub struct EventSocket {
     socket: NonblockingSocket,
@@ -117,15 +123,17 @@ pub struct EventSocket {
 
 impl EventSocket {
     pub fn open() -> io::Result<Self> {
-        NonblockingSocket::open(EVENT_GROUPS).map(|socket| Self { socket })
+        NonblockingSocket::open(EVENT_GROUPS, EVENT_RCVBUF).map(|socket| Self { socket })
     }
 
     pub fn as_raw_fd(&self) -> RawFd {
         self.socket.as_raw_fd()
     }
 
-    pub fn drain(&self) -> io::Result<DrainResult> {
-        self.socket.drain()
+    /// Drains pending notifications, ignoring self-echoes carrying
+    /// `ignore_pid` (the daemon's own `Rtnl` port id).
+    pub fn drain_ignoring(&self, ignore_pid: Option<u32>) -> io::Result<DrainResult> {
+        self.socket.drain_ignoring(ignore_pid)
     }
 }
 
@@ -136,12 +144,19 @@ pub struct Rtnl {
 
 impl Rtnl {
     pub fn open() -> io::Result<Self> {
-        let socket = RequestSocket::open()?;
+        let mut socket = RequestSocket::open()?;
         // Strict checking makes the kernel apply the protocol filter of a
         // route dump itself, and refuse a request it would otherwise
         // half-understand.
         socket.set_strict_checking()?;
+        socket.set_rcvbuf(REQUEST_RCVBUF);
         Ok(Self { socket })
+    }
+
+    /// Netlink port id bound to this request socket, used by [`EventSocket`]
+    /// to filter out the daemon's own RTNL echoes.
+    pub fn port_id(&self) -> u32 {
+        self.socket.port_id()
     }
 
     /// Every rule and route carrying the owner tag, both families.
@@ -186,48 +201,46 @@ impl Rtnl {
     /// capture routes by itself when their anchor disappears, and that is
     /// the state the delete asked for.
     pub fn apply(&mut self, op: Op) -> io::Result<()> {
+        let request = self.encode_op(op);
+        normalize_op_ack(op, self.ack(request))
+    }
+
+    /// Pipelines a homogeneous batch of admission writes (recommended `<= 64`
+    /// ops per call) and returns each op's normalized result in input order.
+    pub fn apply_batch(&mut self, ops: &[Op]) -> io::Result<Vec<io::Result<()>>> {
+        if ops.is_empty() {
+            return Ok(Vec::new());
+        }
+        let requests: Vec<(Vec<u8>, u32)> = ops.iter().map(|&op| self.encode_op(op)).collect();
+        let raw = self.socket.ack_batch(&requests)?;
+        Ok(ops
+            .iter()
+            .copied()
+            .zip(raw)
+            .map(|(op, res)| normalize_op_ack(op, res))
+            .collect())
+    }
+
+    fn encode_op(&mut self, op: Op) -> (Vec<u8>, u32) {
+        let seq = self.socket.next_seq();
         match op {
-            Op::PutRoute(route) => {
-                let request = route_message(
-                    RTM_NEWROUTE,
-                    NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE | NLM_F_REPLACE,
-                    self.socket.next_seq(),
-                    &route,
-                    false,
-                );
-                self.ack(request)
-            }
+            Op::PutRoute(route) => route_message(
+                RTM_NEWROUTE,
+                NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE | NLM_F_REPLACE,
+                seq,
+                &route,
+                false,
+            ),
             Op::DelRoute(route) => {
-                let request = route_message(
-                    RTM_DELROUTE,
-                    NLM_F_REQUEST | NLM_F_ACK,
-                    self.socket.next_seq(),
-                    &route,
-                    true,
-                );
-                gone_is_done(self.ack(request))
+                route_message(RTM_DELROUTE, NLM_F_REQUEST | NLM_F_ACK, seq, &route, true)
             }
-            Op::AddRule(rule) => {
-                let request = rule_message(
-                    RTM_NEWRULE,
-                    NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE | NLM_F_EXCL,
-                    self.socket.next_seq(),
-                    &rule,
-                );
-                match self.ack(request) {
-                    Err(error) if error.raw_os_error() == Some(libc::EEXIST) => Ok(()),
-                    result => result,
-                }
-            }
-            Op::DelRule(rule) => {
-                let request = rule_message(
-                    RTM_DELRULE,
-                    NLM_F_REQUEST | NLM_F_ACK,
-                    self.socket.next_seq(),
-                    &rule,
-                );
-                gone_is_done(self.ack(request))
-            }
+            Op::AddRule(rule) => rule_message(
+                RTM_NEWRULE,
+                NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE | NLM_F_EXCL,
+                seq,
+                &rule,
+            ),
+            Op::DelRule(rule) => rule_message(RTM_DELRULE, NLM_F_REQUEST | NLM_F_ACK, seq, &rule),
         }
     }
 
@@ -400,6 +413,45 @@ impl Rtnl {
 
     fn ack(&mut self, request: (Vec<u8>, u32)) -> io::Result<()> {
         self.socket.ack(request.0, request.1)
+    }
+
+    /// Test seam: starts a multi-page `RTM_GETROUTE` dump, abandons it after
+    /// one datagram so `nlk->cb_running` stays active in the kernel, and leaves
+    /// `dump_active = true` WITHOUT reopening so the next `observed()` genuinely
+    /// exercises `RequestSocket::dump()`'s automatic reopen guard.
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub fn abort_dump_mid_stream_for_test(&mut self) -> io::Result<()> {
+        let header = RtMsg {
+            family: af(Family::V4),
+            ..RtMsg::default()
+        };
+        let seq = self.socket.next_seq();
+        let request = MessageBuilder::new(
+            RTM_GETROUTE,
+            NLM_F_REQUEST | super::wire::NLM_F_DUMP,
+            seq,
+            as_bytes(&header),
+        )
+        .finish();
+        self.socket.send(&request)?;
+        // Read just one datagram without draining NLMSG_DONE, then mark
+        // `dump_active` without reopening so the next `observed()` hits
+        // `RequestSocket::dump()`'s auto-reopen guard instead of `-EBUSY`.
+        let _ = self.socket.try_recv(seq)?;
+        self.socket.mark_dump_active_for_test();
+        Ok(())
+    }
+}
+
+fn normalize_op_ack(op: Op, result: io::Result<()>) -> io::Result<()> {
+    match op {
+        Op::PutRoute(_) => result,
+        Op::DelRoute(_) | Op::DelRule(_) => gone_is_done(result),
+        Op::AddRule(_) => match result {
+            Err(error) if error.raw_os_error() == Some(libc::EEXIST) => Ok(()),
+            other => other,
+        },
     }
 }
 

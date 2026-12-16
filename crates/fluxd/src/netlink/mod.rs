@@ -15,7 +15,7 @@ mod wire;
 pub mod sock_diag;
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
-pub use genl::{GenlSocket, Nl80211Family, NL80211_IFTYPE_STATION};
+pub use genl::{GenlEvents, GenlRequest, Nl80211Family, NL80211_IFTYPE_STATION};
 #[cfg(all(test, any(target_os = "linux", target_os = "android")))]
 #[allow(unused_imports)]
 pub use route::Answer;

@@ -49,7 +49,7 @@
 //! the objects that should exist, and [`transition`] orders the writes that
 //! get there from what does exist.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
@@ -369,6 +369,358 @@ impl Observed {
     pub fn admits(&self, uid: u32, transport: u8, port: u16, destination: IpAddr) -> bool {
         self.outcome(uid, transport, port, destination) == Outcome::Captured
     }
+
+    /// Builds an indexed view for repeated flow queries (such as `sock_diag`
+    /// sweeps over hundreds of live sockets against tens of thousands of
+    /// routes).
+    ///
+    /// Produces the exact same answer as [`Self::outcome`] for every input,
+    /// with zero per-query heap allocations and `O(log R + W)` lookup where
+    /// `W <= 33` (IPv4) or `W <= 129` (IPv6).
+    pub fn index(&self) -> LookupIndex {
+        LookupIndex::build(self)
+    }
+}
+
+/// Counts the distinct UIDs covered by the union of `rule.uids` ranges across
+/// `rules`, saturating at `u32::MAX`. Rules without a UID range do not add a
+/// finite count.
+pub fn union_uid_count(rules: &[Rule]) -> u32 {
+    let mut ranges: Vec<UidRange> = rules
+        .iter()
+        .filter_map(|rule| rule.uids)
+        .filter(|range| range.first <= range.last)
+        .collect();
+    ranges.sort();
+    let mut total: u64 = 0;
+    let mut current: Option<UidRange> = None;
+    for range in ranges {
+        match current.as_mut() {
+            Some(active) if range.first <= active.last.saturating_add(1) => {
+                active.last = active.last.max(range.last);
+            }
+            Some(active) => {
+                total = total.saturating_add(active.len());
+                *active = range;
+            }
+            None => current = Some(range),
+        }
+    }
+    if let Some(active) = current {
+        total = total.saturating_add(active.len());
+    }
+    u32::try_from(total).unwrap_or(u32::MAX)
+}
+
+type PrefixBucket<K> = Option<HashMap<K, (u32, Verdict)>>;
+
+#[derive(Debug)]
+struct V4Table {
+    present_lens: u64,
+    buckets: [PrefixBucket<u32>; 33],
+}
+
+impl Default for V4Table {
+    fn default() -> Self {
+        Self {
+            present_lens: 0,
+            buckets: std::array::from_fn(|_| None),
+        }
+    }
+}
+
+impl V4Table {
+    fn insert(&mut self, cidr: Ipv4Cidr, metric: u32, verdict: Verdict) {
+        let plen = usize::from(cidr.prefix_len());
+        self.present_lens |= 1u64 << plen;
+        let bucket = self.buckets[plen].get_or_insert_with(HashMap::new);
+        let key = u32::from(cidr.addr());
+        // `<=` matches `Iterator::max_by_key`'s last-wins tie-break on equal
+        // `(prefix_len, Reverse(metric))`.
+        match bucket.get_mut(&key) {
+            Some((best_metric, best_verdict)) if metric <= *best_metric => {
+                *best_metric = metric;
+                *best_verdict = verdict;
+            }
+            Some(_) => {}
+            None => {
+                bucket.insert(key, (metric, verdict));
+            }
+        }
+    }
+
+    fn lookup(&self, addr: Ipv4Addr) -> Option<Verdict> {
+        let bits = u32::from(addr);
+        let mut mask = self.present_lens;
+        while mask != 0 {
+            let plen = 63 - mask.leading_zeros();
+            mask &= !(1u64 << plen);
+            let net = bits & mask32(plen as u8);
+            if let Some(bucket) = &self.buckets[plen as usize] {
+                if let Some(&(_, verdict)) = bucket.get(&net) {
+                    return Some(verdict);
+                }
+            }
+        }
+        None
+    }
+}
+
+#[derive(Debug)]
+struct V6Table {
+    has_128: bool,
+    present_hi: u64,
+    present_lo: u64,
+    buckets: Box<[PrefixBucket<u128>; 129]>,
+}
+
+impl Default for V6Table {
+    fn default() -> Self {
+        Self {
+            has_128: false,
+            present_hi: 0,
+            present_lo: 0,
+            buckets: vec![None; 129]
+                .into_boxed_slice()
+                .try_into()
+                .expect("129 buckets"),
+        }
+    }
+}
+
+impl V6Table {
+    fn insert(&mut self, cidr: Ipv6Cidr, metric: u32, verdict: Verdict) {
+        let plen = usize::from(cidr.prefix_len());
+        if plen == 128 {
+            self.has_128 = true;
+        } else if plen >= 64 {
+            self.present_hi |= 1u64 << (plen - 64);
+        } else {
+            self.present_lo |= 1u64 << plen;
+        }
+        let bucket = self.buckets[plen].get_or_insert_with(HashMap::new);
+        let key = u128::from(cidr.addr());
+        match bucket.get_mut(&key) {
+            Some((best_metric, best_verdict)) if metric <= *best_metric => {
+                *best_metric = metric;
+                *best_verdict = verdict;
+            }
+            Some(_) => {}
+            None => {
+                bucket.insert(key, (metric, verdict));
+            }
+        }
+    }
+
+    fn lookup(&self, addr: Ipv6Addr) -> Option<Verdict> {
+        let bits = u128::from(addr);
+        if self.has_128 {
+            if let Some(bucket) = &self.buckets[128] {
+                if let Some(&(_, verdict)) = bucket.get(&bits) {
+                    return Some(verdict);
+                }
+            }
+        }
+        let mut hi = self.present_hi;
+        while hi != 0 {
+            let bit = 63 - hi.leading_zeros();
+            hi &= !(1u64 << bit);
+            let plen = 64 + bit;
+            let net = bits & mask128(plen as u8);
+            if let Some(bucket) = &self.buckets[plen as usize] {
+                if let Some(&(_, verdict)) = bucket.get(&net) {
+                    return Some(verdict);
+                }
+            }
+        }
+        let mut lo = self.present_lo;
+        while lo != 0 {
+            let plen = 63 - lo.leading_zeros();
+            lo &= !(1u64 << plen);
+            let net = bits & mask128(plen as u8);
+            if let Some(bucket) = &self.buckets[plen as usize] {
+                if let Some(&(_, verdict)) = bucket.get(&net) {
+                    return Some(verdict);
+                }
+            }
+        }
+        None
+    }
+}
+
+fn mask32(prefix_len: u8) -> u32 {
+    match prefix_len {
+        0 => 0,
+        n if n >= 32 => u32::MAX,
+        n => u32::MAX << (32 - n),
+    }
+}
+
+fn mask128(prefix_len: u8) -> u128 {
+    match prefix_len {
+        0 => 0,
+        n if n >= 128 => u128::MAX,
+        n => u128::MAX << (128 - n),
+    }
+}
+
+fn merge_uid_ranges(rules: &[Rule]) -> (bool, Vec<UidRange>) {
+    let mut any = false;
+    let mut ranges = Vec::new();
+    for rule in rules {
+        match rule.uids {
+            Some(range) if range.first <= range.last => ranges.push(range),
+            Some(_) => {}
+            None => any = true,
+        }
+    }
+    if any {
+        return (true, Vec::new());
+    }
+    ranges.sort();
+    let mut merged: Vec<UidRange> = Vec::new();
+    for range in ranges {
+        match merged.last_mut() {
+            Some(last) if range.first <= last.last.saturating_add(1) => {
+                last.last = last.last.max(range.last);
+            }
+            _ => merged.push(range),
+        }
+    }
+    (false, merged)
+}
+
+fn uid_in_sorted_ranges(ranges: &[UidRange], uid: u32) -> bool {
+    let idx = ranges.partition_point(|range| range.last < uid);
+    ranges
+        .get(idx)
+        .is_some_and(|range| range.first <= uid && uid <= range.last)
+}
+
+/// Pre-indexed [`Observed`] snapshot for fast, allocation-free flow queries:
+/// `O(log U)` fast reject for unselected UIDs (binary search over merged UID
+/// ranges) and `O(R + W)` for selected UIDs (rule scan + bitmask-guided LPM
+/// with `W <= 33` for IPv4 and `W <= 129` for IPv6).
+#[derive(Debug, Default)]
+pub struct LookupIndex {
+    rules_v4: Vec<Rule>,
+    rules_v6: Vec<Rule>,
+    any_uid_v4: bool,
+    any_uid_v6: bool,
+    uids_v4: Vec<UidRange>,
+    uids_v6: Vec<UidRange>,
+    tables_v4: BTreeMap<u32, V4Table>,
+    tables_v6: BTreeMap<u32, V6Table>,
+}
+
+impl LookupIndex {
+    fn build(observed: &Observed) -> Self {
+        let mut rules_v4 = Vec::new();
+        let mut rules_v6 = Vec::new();
+        for &rule in &observed.rules {
+            match rule.family {
+                Family::V4 => rules_v4.push(rule),
+                Family::V6 => rules_v6.push(rule),
+            }
+        }
+        rules_v4.sort_by_key(|rule| rule.priority);
+        rules_v6.sort_by_key(|rule| rule.priority);
+        let (any_uid_v4, uids_v4) = merge_uid_ranges(&rules_v4);
+        let (any_uid_v6, uids_v6) = merge_uid_ranges(&rules_v6);
+
+        let mut tables_v4: BTreeMap<u32, V4Table> = BTreeMap::new();
+        let mut tables_v6: BTreeMap<u32, V6Table> = BTreeMap::new();
+        for route in &observed.routes {
+            match route.dst {
+                Prefix::V4(cidr) => {
+                    tables_v4.entry(route.table).or_default().insert(
+                        cidr,
+                        route.metric,
+                        route.verdict,
+                    );
+                }
+                Prefix::V6(cidr) => {
+                    tables_v6.entry(route.table).or_default().insert(
+                        cidr,
+                        route.metric,
+                        route.verdict,
+                    );
+                }
+            }
+        }
+
+        Self {
+            rules_v4,
+            rules_v6,
+            any_uid_v4,
+            any_uid_v6,
+            uids_v4,
+            uids_v6,
+            tables_v4,
+            tables_v6,
+        }
+    }
+
+    /// Equivalent to [`Observed::outcome`], without per-call heap allocations
+    /// or full-table linear scans.
+    pub fn outcome(&self, uid: u32, transport: u8, port: u16, destination: IpAddr) -> Outcome {
+        match destination {
+            IpAddr::V4(addr) => {
+                if !self.any_uid_v4 && !uid_in_sorted_ranges(&self.uids_v4, uid) {
+                    return Outcome::Direct;
+                }
+                for rule in &self.rules_v4 {
+                    if !rule_matches(rule, uid, transport, port) {
+                        continue;
+                    }
+                    let answer = self
+                        .tables_v4
+                        .get(&rule.table)
+                        .and_then(|table| table.lookup(addr));
+                    match answer {
+                        Some(Verdict::Local { .. }) => return Outcome::Captured,
+                        Some(Verdict::Unreachable | Verdict::Other(_)) => return Outcome::Blocked,
+                        Some(Verdict::Throw) | None => {}
+                    }
+                }
+                Outcome::Direct
+            }
+            IpAddr::V6(addr) => {
+                if !self.any_uid_v6 && !uid_in_sorted_ranges(&self.uids_v6, uid) {
+                    return Outcome::Direct;
+                }
+                for rule in &self.rules_v6 {
+                    if !rule_matches(rule, uid, transport, port) {
+                        continue;
+                    }
+                    let answer = self
+                        .tables_v6
+                        .get(&rule.table)
+                        .and_then(|table| table.lookup(addr));
+                    match answer {
+                        Some(Verdict::Local { .. }) => return Outcome::Captured,
+                        Some(Verdict::Unreachable | Verdict::Other(_)) => return Outcome::Blocked,
+                        Some(Verdict::Throw) | None => {}
+                    }
+                }
+                Outcome::Direct
+            }
+        }
+    }
+
+    /// Whether such a flow is delivered on this device.
+    pub fn admits(&self, uid: u32, transport: u8, port: u16, destination: IpAddr) -> bool {
+        self.outcome(uid, transport, port, destination) == Outcome::Captured
+    }
+}
+
+fn rule_matches(rule: &Rule, uid: u32, transport: u8, port: u16) -> bool {
+    rule.uids
+        .is_none_or(|range| range.first <= uid && uid <= range.last)
+        && rule.transport.is_none_or(|selected| selected == transport)
+        && rule
+            .dport
+            .is_none_or(|range| range.first <= port && port <= range.last)
 }
 
 /// The user's policy, resolved to what the kernel can match.
@@ -1958,5 +2310,212 @@ mod tests {
                 "dns uid {uid}"
             );
         }
+    }
+
+    #[test]
+    fn union_uid_count_merges_overlapping_and_disjoint_ranges() {
+        let make = |family, priority, first, last| Rule {
+            family,
+            priority,
+            table: TABLE,
+            uids: Some(UidRange { first, last }),
+            transport: Some(TCP),
+            dport: None,
+        };
+        // Disjoint ranges + duplicated across families/priorities + overlapping.
+        let rules = vec![
+            make(Family::V4, RULE_PRIORITY, 10_000, 10_009),
+            make(Family::V6, RULE_PRIORITY, 10_000, 10_009),
+            make(Family::V4, LOOKUP_RULE_PRIORITY, 10_005, 10_014),
+            make(Family::V4, RULE_PRIORITY, 10_100, 10_109),
+            make(Family::V6, RULE_PRIORITY, 20_000, 20_000),
+        ];
+        // [10000..=10014] (15) + [10100..=10109] (10) + [20000..=20000] (1) = 26.
+        assert_eq!(union_uid_count(&rules), 26);
+        assert_eq!(union_uid_count(&[]), 0);
+    }
+
+    #[test]
+    fn lookup_index_matches_observed_across_500_randomized_transitions() {
+        let mut rng = Rng(0x5150_a57a_u64);
+        let mut test_flows = flows();
+        // Add unselected UID + dual-stack IPv6 probes (/0, /48, /64, /128, reserved).
+        let v6_probes: [Ipv6Addr; 6] = [
+            "2001:db8:aaaa::1".parse().unwrap(),
+            "2001:db8:aaaa:1::1".parse().unwrap(),
+            "2001:db8:bbbb::1".parse().unwrap(),
+            "2001:db8:ffff::9".parse().unwrap(),
+            "fe80::1".parse().unwrap(),
+            "::1".parse().unwrap(),
+        ];
+        for uid in [0u32, 10_000, 10_003, 10_099] {
+            for transport in [TCP, UDP] {
+                for port in [DNS_PORT, HTTPS] {
+                    for dst in v6_probes {
+                        test_flows.push((uid, transport, port, IpAddr::V6(dst)));
+                    }
+                    test_flows.push((uid, transport, port, IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8))));
+                }
+            }
+        }
+        let v6_pool = [
+            v6("2001:db8:aaaa::/48"),
+            v6("2001:db8:aaaa:1::/64"),
+            v6("2001:db8:bbbb::/48"),
+            v6("2001:db8:ffff::9/128"),
+        ];
+        let make_dual_state = |rng: &mut Rng| {
+            let (mut p, mut n, a) = random_state(rng);
+            for cidr in v6_pool {
+                if rng.below(3) == 0 {
+                    p.cidrs_v6.push(cidr);
+                }
+            }
+            if rng.below(2) == 0 {
+                n.v6 = Some(uplink6(EgressClass::Wifi));
+            }
+            (p, n, a)
+        };
+
+        let mut compared = 0usize;
+        let first_state = make_dual_state(&mut rng);
+        let mut kernel = plan(&first_state.0, &first_state.1, first_state.2).observed();
+
+        for trial in 0..500 {
+            let next_state = make_dual_state(&mut rng);
+            let desired = plan(&next_state.0, &next_state.1, next_state.2);
+            let before_idx = kernel.index();
+            let after_obs = desired.observed();
+            let after_idx = after_obs.index();
+
+            for &(uid, transport, port, dst) in &test_flows {
+                assert_eq!(
+                    before_idx.outcome(uid, transport, port, dst),
+                    kernel.outcome(uid, transport, port, dst),
+                    "trial {trial} before mismatch on ({uid}, {transport}, {port}, {dst})"
+                );
+                assert_eq!(
+                    after_idx.outcome(uid, transport, port, dst),
+                    after_obs.outcome(uid, transport, port, dst),
+                    "trial {trial} after mismatch on ({uid}, {transport}, {port}, {dst})"
+                );
+                compared += 2;
+            }
+
+            let was: Vec<Outcome> = test_flows
+                .iter()
+                .map(|&(u, t, p, d)| before_idx.outcome(u, t, p, d))
+                .collect();
+            let will: Vec<Outcome> = test_flows
+                .iter()
+                .map(|&(u, t, p, d)| after_idx.outcome(u, t, p, d))
+                .collect();
+
+            for op in transition(&kernel, &desired) {
+                apply(&mut kernel, op);
+                let step_idx = kernel.index();
+                for (i, &(uid, transport, port, dst)) in test_flows.iter().enumerate() {
+                    let now = step_idx.outcome(uid, transport, port, dst);
+                    assert_eq!(
+                        now,
+                        kernel.outcome(uid, transport, port, dst),
+                        "trial {trial} step index mismatch after {op:?}"
+                    );
+                    assert!(
+                        now == was[i] || now == will[i],
+                        "trial {trial} third outcome {now:?} (was {:?}, will {:?}) after {op:?}",
+                        was[i],
+                        will[i]
+                    );
+                    compared += 1;
+                }
+            }
+            let final_idx = kernel.index();
+            for (i, &(uid, transport, port, dst)) in test_flows.iter().enumerate() {
+                assert_eq!(
+                    final_idx.outcome(uid, transport, port, dst),
+                    will[i],
+                    "trial {trial} incremental vs cold mismatch"
+                );
+            }
+        }
+        assert!(compared > 100_000, "{compared}");
+
+        // Duplicate (table, dst, metric) last-wins tie-break & Verdict::Other parity.
+        let mut weird = Observed::default();
+        weird.rules.push(Rule {
+            family: Family::V4,
+            priority: RULE_PRIORITY,
+            table: TABLE,
+            uids: None, // wildcard UID
+            transport: None,
+            dport: None,
+        });
+        let p = Prefix::V4(v4("10.0.0.0/8"));
+        weird.routes.push(Route {
+            table: TABLE,
+            dst: p,
+            metric: 1,
+            verdict: Verdict::Throw,
+        });
+        weird.routes.push(Route {
+            table: TABLE,
+            dst: p,
+            metric: 1,
+            verdict: Verdict::Other(99),
+        });
+        let idx = weird.index();
+        let ip: IpAddr = "10.1.2.3".parse().unwrap();
+        assert_eq!(
+            idx.outcome(42_000, TCP, 443, ip),
+            weird.outcome(42_000, TCP, 443, ip)
+        );
+        assert_eq!(idx.outcome(42_000, TCP, 443, ip), Outcome::Blocked);
+
+        // Inverted UID ranges (`first > last`) match nothing and must never break
+        // `partition_point` monotonicity in `LookupIndex` or inflate `union_uid_count`.
+        let mut inverted = Observed::default();
+        inverted.rules.push(Rule {
+            family: Family::V4,
+            priority: RULE_PRIORITY,
+            table: TABLE,
+            uids: Some(UidRange {
+                first: 20_000,
+                last: 10_000,
+            }),
+            transport: Some(TCP),
+            dport: None,
+        });
+        inverted.rules.push(Rule {
+            family: Family::V4,
+            priority: RULE_PRIORITY,
+            table: TABLE,
+            uids: Some(UidRange {
+                first: 10_500,
+                last: 10_510,
+            }),
+            transport: Some(TCP),
+            dport: None,
+        });
+        inverted.routes.push(Route {
+            table: TABLE,
+            dst: Prefix::default_of(Family::V4),
+            metric: ANSWER_METRIC,
+            verdict: Verdict::Local {
+                dev: 7,
+                source: None,
+            },
+        });
+        assert_eq!(union_uid_count(&inverted.rules), 11);
+        let inv_idx = inverted.index();
+        for uid in [10_000, 10_505, 15_000, 20_000] {
+            assert_eq!(
+                inv_idx.outcome(uid, TCP, 443, ip),
+                inverted.outcome(uid, TCP, 443, ip),
+                "inverted range mismatch for uid {uid}"
+            );
+        }
+        assert_eq!(inv_idx.outcome(10_505, TCP, 443, ip), Outcome::Captured);
+        assert_eq!(inv_idx.outcome(15_000, TCP, 443, ip), Outcome::Direct);
     }
 }

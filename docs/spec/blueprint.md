@@ -742,13 +742,23 @@ a branch in code Flux runs. They are of two kinds.
   direct by the user's list. Private address space is the user's list's to
   say (§11.2.3), and a name lookup ignores that list (§8.3);
 - the default network of that family is of a class `[capture]` turned off;
-- the socket is bound to a device (`SO_BINDTODEVICE`). A lookup that names an
-  output interface only accepts routes through it (`net/ipv4/fib_trie.c:1412-1415`),
-  and a capture route goes through the anchor (**Measured** 2026-10-01 and
-  netns 6.18, 2026-12-15). Since Linux 5.7 (commit `c427bfec18f2`), unprivileged
-  processes may call `SO_BINDTODEVICE` on interfaces in their namespace, so an
-  app explicitly binding its socket to the physical uplink bypasses Flux's
-  `local dev flux0` route (published boundary, §2.2.3).
+- the socket names an explicit output device via `SO_BINDTODEVICE` or per-packet
+  ancillary `IP_PKTINFO` (`ipi_ifindex`) / `IPV6_PKTINFO` (`ipi6_ifindex`). A
+  lookup that sets `oif != 0` bypasses **both** armed `RTN_LOCAL dev flux0`
+  capture routes **and** the C15 `RTN_UNREACHABLE` floor (**Measured**
+  2026-10-01 and Linux 6.18 `veth` wire capture, 2026-12-16): on IPv6
+  (`ip6_pol_route`), both `RTN_LOCAL` (`oif = flux0`) and `RTN_UNREACHABLE`
+  (`nh_dev = lo`) fail `RT6_LOOKUP_F_IFACE` and fall through (`-EAGAIN`) to
+  Android's per-interface uplink table; on IPv4 (`ip_route_output_key_hash_rcu`),
+  a non-zero `flowi4_oif` overrides FIB lookup errors (including `unreachable`,
+  `prohibit`, and `blackhole` routes and rules) with an on-link route out the
+  named device (escaping directly on `NOARP` cellular interfaces such as
+  `rmnet_data*` / `ccmni*` / `v4-*` and emitting ARP on Ethernet/Wi-Fi). Since
+  Linux 5.7 (commit `c427bfec18f2`), unprivileged processes may call
+  `SO_BINDTODEVICE` on interfaces in their namespace, and `IP_PKTINFO` /
+  `IPV6_PKTINFO` are always unprivileged. Pure route-admission without cgroup
+  or netfilter hooks cannot intercept explicit `oif`-bound sockets (published
+  structural boundary, §2.2.3).
 
 **Because no policy is in force**, in which case Flux has nothing in the
 kernel at all:
@@ -928,13 +938,17 @@ When there is to be no other daemon, the user says so: `fluxd stop` and
     while there is no engine, even if the engine's own rule for it is
     "direct". For a user who takes private space off the direct list, that
     includes the local network.
-12. **Unprivileged `SO_BINDTODEVICE` and `RTM_NEWADDR` arrival race.** Since
-    Linux 5.7 (`c427bfec18f2`), a non-root socket calling `SO_BINDTODEVICE` on
-    the uplink interface bypasses Flux's `local dev flux0` route (**Measured**
-    netns 6.18, 2026-12-15); Flux does not block that syscall. Likewise, in the
-    brief window between the kernel assigning a new IP (`RTM_NEWADDR`) and
-    `fluxd` inserting it into `flux_self4`/`flux_self6` (§1.6.4), a flow from
-    that brand-new address is temporarily unrecognised by `sk_lookup`.
+12. **Unprivileged `SO_BINDTODEVICE`, `IP_PKTINFO` / `IPV6_PKTINFO`, and
+    `RTM_NEWADDR` arrival race.** Since Linux 5.7 (`c427bfec18f2`), a non-root
+    socket calling `SO_BINDTODEVICE` on the uplink interface — or setting
+    per-packet ancillary `IP_PKTINFO` (`ipi_ifindex`) / `IPV6_PKTINFO`
+    (`ipi6_ifindex`) — bypasses **both** Flux's `local dev flux0` capture
+    routes **and** the C15 `RTN_UNREACHABLE` floor (**Measured** 2026-10-01 and
+    Linux 6.18 `veth` wire capture, 2026-12-16; see §2.2.1); Flux does not
+    block those syscalls. Likewise, in the brief window between the kernel
+    assigning a new IP (`RTM_NEWADDR`) and `fluxd` inserting it into
+    `flux_self4`/`flux_self6` (§1.6.4), a flow from that brand-new address is
+    temporarily unrecognised by `sk_lookup`.
 
 ### 2.2.4 What unselected traffic actually costs
 

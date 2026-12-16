@@ -24,12 +24,9 @@ pub(crate) const NLM_F_CREATE: u16 = 0x0400;
 const NLA_F_NESTED: u16 = 1 << 15;
 const NLA_TYPE_MASK: u16 = !(NLA_F_NESTED | (1 << 14));
 #[cfg(any(target_os = "linux", target_os = "android"))]
-const INITIAL_RECV_BUF: usize = 32 * 1024;
+const INITIAL_RECV_BUF: usize = 64 * 1024;
 #[cfg(any(target_os = "linux", target_os = "android"))]
 const MAX_DATAGRAM: usize = 1024 * 1024;
-/// Level-triggered drain budget. Exhaustion is treated as overrun so the
-/// reactor returns to epoll with a resync dirty bit (rc.3 R08).
-const DRAIN_MESSAGE_BUDGET: usize = 64;
 /// Bound on one drain of an event socket, in datagrams. The receive buffer
 /// holds far fewer; the bound only guarantees a return to epoll.
 #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -342,12 +339,97 @@ fn open_socket(
 }
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
+fn set_socket_rcvbuf(fd: RawFd, bytes: usize) -> io::Result<()> {
+    let val = libc::c_int::try_from(bytes).unwrap_or(libc::c_int::MAX);
+    // SAFETY: `val` is a live c_int of the stated size.
+    let rc = unsafe {
+        libc::setsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_RCVBUF,
+            (&val as *const libc::c_int).cast(),
+            size_of::<libc::c_int>() as libc::socklen_t,
+        )
+    };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn set_strict_chk_fd(fd: RawFd) -> io::Result<()> {
+    const SOL_NETLINK: libc::c_int = 270;
+    const NETLINK_GET_STRICT_CHK: libc::c_int = 12;
+    let on: libc::c_int = 1;
+    // SAFETY: `on` is a live c_int of the stated size.
+    let rc = unsafe {
+        libc::setsockopt(
+            fd,
+            SOL_NETLINK,
+            NETLINK_GET_STRICT_CHK,
+            (&on as *const libc::c_int).cast(),
+            size_of::<libc::c_int>() as libc::socklen_t,
+        )
+    };
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn open_configured_request_fd(
+    protocol: libc::c_int,
+    nonblocking: bool,
+    strict_chk: bool,
+    rcvbuf: Option<usize>,
+) -> io::Result<(OwnedFd, u32)> {
+    let (fd, port_id) = open_socket(protocol, 0, nonblocking)?;
+    if !nonblocking {
+        let timeout = libc::timeval {
+            tv_sec: 3,
+            tv_usec: 0,
+        };
+        for option in [libc::SO_RCVTIMEO, libc::SO_SNDTIMEO] {
+            // SAFETY: timeout points to a timeval of the stated size.
+            let rc = unsafe {
+                libc::setsockopt(
+                    fd.as_raw_fd(),
+                    libc::SOL_SOCKET,
+                    option,
+                    (&timeout as *const libc::timeval).cast(),
+                    size_of::<libc::timeval>() as libc::socklen_t,
+                )
+            };
+            if rc != 0 {
+                return Err(io::Error::last_os_error());
+            }
+        }
+    }
+    if strict_chk {
+        set_strict_chk_fd(fd.as_raw_fd())?;
+    }
+    if let Some(bytes) = rcvbuf {
+        let _ = set_socket_rcvbuf(fd.as_raw_fd(), bytes);
+    }
+    Ok((fd, port_id))
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
 pub(crate) struct RequestSocket {
     fd: OwnedFd,
+    protocol: libc::c_int,
     port_id: u32,
     seq: u32,
     nonblocking: bool,
-    pending: Vec<RawMessage>,
+    strict_chk: bool,
+    rcvbuf: Option<usize>,
+    /// True once a dump request was sent and `NLMSG_DONE` / `NLMSG_ERROR` has
+    /// not yet been observed. Reopening clears any unfinished kernel
+    /// `nlk->cb_running` callback so the next dump can never wedge on `-EBUSY`.
+    dump_active: bool,
     recv_buf: Vec<u8>,
 }
 
@@ -357,39 +439,25 @@ impl RequestSocket {
         Self::open_protocol(libc::NETLINK_ROUTE, false)
     }
 
+    pub fn open_protocol_blocking(protocol: libc::c_int) -> io::Result<Self> {
+        Self::open_protocol(protocol, false)
+    }
+
     pub fn open_nonblocking(protocol: libc::c_int) -> io::Result<Self> {
         Self::open_protocol(protocol, true)
     }
 
     fn open_protocol(protocol: libc::c_int, nonblocking: bool) -> io::Result<Self> {
-        let (fd, port_id) = open_socket(protocol, 0, nonblocking)?;
-        if !nonblocking {
-            let timeout = libc::timeval {
-                tv_sec: 3,
-                tv_usec: 0,
-            };
-            for option in [libc::SO_RCVTIMEO, libc::SO_SNDTIMEO] {
-                // SAFETY: timeout points to a timeval of the stated size.
-                let rc = unsafe {
-                    libc::setsockopt(
-                        fd.as_raw_fd(),
-                        libc::SOL_SOCKET,
-                        option,
-                        (&timeout as *const libc::timeval).cast(),
-                        size_of::<libc::timeval>() as libc::socklen_t,
-                    )
-                };
-                if rc != 0 {
-                    return Err(io::Error::last_os_error());
-                }
-            }
-        }
+        let (fd, port_id) = open_configured_request_fd(protocol, nonblocking, false, None)?;
         Ok(Self {
             fd,
+            protocol,
             port_id,
             seq: 0,
             nonblocking,
-            pending: Vec::new(),
+            strict_chk: false,
+            rcvbuf: None,
+            dump_active: false,
             recv_buf: vec![0u8; INITIAL_RECV_BUF],
         })
     }
@@ -398,27 +466,47 @@ impl RequestSocket {
         self.fd.as_raw_fd()
     }
 
+    pub fn port_id(&self) -> u32 {
+        self.port_id
+    }
+
+    /// Test seam: marks `dump_active` without reopening so the next `dump()`
+    /// exercises the automatic `reopen()` guard after an abandoned kernel dump.
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub(crate) fn mark_dump_active_for_test(&mut self) {
+        self.dump_active = true;
+    }
+
+    /// Replaces the underlying socket with a clean descriptor carrying the same
+    /// protocol and options, discarding any stale kernel dump callback state.
+    pub fn reopen(&mut self) -> io::Result<()> {
+        let (fd, port_id) = open_configured_request_fd(
+            self.protocol,
+            self.nonblocking,
+            self.strict_chk,
+            self.rcvbuf,
+        )?;
+        self.fd = fd;
+        self.port_id = port_id;
+        self.dump_active = false;
+        Ok(())
+    }
+
     /// `NETLINK_GET_STRICT_CHK`: the kernel validates dump requests in full
     /// and applies the filters their headers name, instead of ignoring what
     /// it does not understand.
-    pub fn set_strict_checking(&self) -> io::Result<()> {
-        const SOL_NETLINK: libc::c_int = 270;
-        const NETLINK_GET_STRICT_CHK: libc::c_int = 12;
-        let on: libc::c_int = 1;
-        // SAFETY: `on` is a live c_int of the stated size.
-        let rc = unsafe {
-            libc::setsockopt(
-                self.fd.as_raw_fd(),
-                SOL_NETLINK,
-                NETLINK_GET_STRICT_CHK,
-                (&on as *const libc::c_int).cast(),
-                size_of::<libc::c_int>() as libc::socklen_t,
-            )
-        };
-        if rc != 0 {
-            return Err(io::Error::last_os_error());
-        }
+    pub fn set_strict_checking(&mut self) -> io::Result<()> {
+        set_strict_chk_fd(self.fd.as_raw_fd())?;
+        self.strict_chk = true;
         Ok(())
+    }
+
+    /// Raises `SO_RCVBUF` on the request socket (best-effort if capped by
+    /// `net.core.rmem_max`).
+    pub fn set_rcvbuf(&mut self, bytes: usize) {
+        let _ = set_socket_rcvbuf(self.fd.as_raw_fd(), bytes);
+        self.rcvbuf = Some(bytes);
     }
 
     pub fn next_seq(&mut self) -> u32 {
@@ -427,12 +515,18 @@ impl RequestSocket {
     }
 
     pub fn ack(&mut self, request: Vec<u8>, seq: u32) -> io::Result<()> {
+        if self.dump_active {
+            self.reopen()?;
+        }
         self.send(&request)?;
         loop {
             for message in self.recv(seq)? {
                 match message.kind {
                     NLMSG_ERROR => return parse_ack(&message.payload),
-                    NLMSG_OVERRUN => return Err(overrun()),
+                    NLMSG_OVERRUN => {
+                        let _ = self.reopen();
+                        return Err(overrun());
+                    }
                     NLMSG_NOOP => {}
                     _ => {}
                 }
@@ -440,13 +534,212 @@ impl RequestSocket {
         }
     }
 
+    /// Sends a bounded batch of `NLM_F_ACK` requests via `sendmmsg` and drains
+    /// all of their acknowledgements via `recvmmsg` (zero per-ACK heap
+    /// allocation), returning each request's result in input order.
+    ///
+    /// On transport error mid-drain the socket is reopened so stray ACKs can
+    /// never desynchronize later calls.
+    pub fn ack_batch(&mut self, requests: &[(Vec<u8>, u32)]) -> io::Result<Vec<io::Result<()>>> {
+        if requests.is_empty() {
+            return Ok(Vec::new());
+        }
+        if self.dump_active {
+            self.reopen()?;
+        }
+        let n = requests.len();
+        let mut kernel = netlink_address(0, 0);
+        // Derive raw pointer once so later `send_msgs` entries never re-borrow
+        // `kernel` and invalidate earlier pointers.
+        let kernel_ptr: *mut libc::c_void = std::ptr::addr_of_mut!(kernel).cast();
+        let mut send_iovs: Vec<libc::iovec> = requests
+            .iter()
+            .map(|(req, _)| libc::iovec {
+                iov_base: req.as_ptr() as *mut libc::c_void,
+                iov_len: req.len(),
+            })
+            .collect();
+        let mut send_msgs: Vec<libc::mmsghdr> = send_iovs
+            .iter_mut()
+            .map(|iov| {
+                // SAFETY: all-zero `mmsghdr` is valid before populating `msg_hdr`.
+                let mut m: libc::mmsghdr = unsafe { std::mem::zeroed() };
+                m.msg_hdr.msg_name = kernel_ptr;
+                m.msg_hdr.msg_namelen = size_of::<libc::sockaddr_nl>() as libc::socklen_t;
+                m.msg_hdr.msg_iov = iov;
+                m.msg_hdr.msg_iovlen = 1;
+                m
+            })
+            .collect();
+
+        let fd = self.fd.as_raw_fd();
+        let nonblocking = self.nonblocking;
+
+        let mut sent = 0usize;
+        let mut send_err: Option<io::Error> = None;
+        while sent < n {
+            // SAFETY: `send_msgs[sent..]` and their pointed-to iovecs/buffers
+            // are live for the duration of `sendmmsg`.
+            let rc = unsafe {
+                libc::sendmmsg(
+                    fd,
+                    send_msgs[sent..].as_mut_ptr(),
+                    (n - sent) as libc::c_uint,
+                    0,
+                )
+            };
+            if rc > 0 {
+                sent += rc as usize;
+            } else {
+                let err = io::Error::last_os_error();
+                if err.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                send_err = Some(err);
+                break;
+            }
+        }
+
+        // Each NLMSG_ERROR ACK is 36 bytes on success and <= 256 bytes on
+        // error (header + echoed request header); carve fixed slices out of
+        // `self.recv_buf` (already >= 64 KiB) for zero heap allocations.
+        // Derive a single base pointer `recv_base` and read every slot through
+        // it so no later `&self.recv_buf[..]` borrow invalidates `recv_iovs`
+        // across `recvmmsg` loop iterations.
+        const ACK_SLOT_BYTES: usize = 512;
+        let needed = sent.saturating_mul(ACK_SLOT_BYTES);
+        if self.recv_buf.len() < needed {
+            self.recv_buf.resize(needed, 0);
+        }
+        let recv_base = self.recv_buf.as_mut_ptr();
+        let mut recv_iovs: Vec<libc::iovec> = (0..sent)
+            .map(|i| libc::iovec {
+                // SAFETY: `i * ACK_SLOT_BYTES < needed <= self.recv_buf.len()`.
+                iov_base: unsafe { recv_base.add(i * ACK_SLOT_BYTES) }.cast(),
+                iov_len: ACK_SLOT_BYTES,
+            })
+            .collect();
+        let mut recv_msgs: Vec<libc::mmsghdr> = recv_iovs
+            .iter_mut()
+            .map(|iov| {
+                // SAFETY: all-zero `mmsghdr` is valid before setting `msg_iov`.
+                let mut m: libc::mmsghdr = unsafe { std::mem::zeroed() };
+                m.msg_hdr.msg_iov = iov;
+                m.msg_hdr.msg_iovlen = 1;
+                m
+            })
+            .collect();
+
+        let mut results: Vec<Option<io::Result<()>>> = (0..sent).map(|_| None).collect();
+        let mut remaining = sent;
+        while remaining > 0 {
+            if nonblocking {
+                if let Err(err) = wait_fd(fd, libc::POLLIN) {
+                    let _ = self.reopen();
+                    return Err(err);
+                }
+            }
+            // SAFETY: `recv_msgs[..remaining]` and backing `recv_base..+needed`
+            // are live, and `self.recv_buf` is not borrowed directly until this
+            // loop completes.
+            let got = unsafe {
+                libc::recvmmsg(
+                    fd,
+                    recv_msgs.as_mut_ptr(),
+                    remaining as libc::c_uint,
+                    libc::MSG_WAITFORONE,
+                    std::ptr::null_mut(),
+                )
+            };
+            if got < 0 {
+                let err = io::Error::last_os_error();
+                if err.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                let _ = self.reopen();
+                return Err(err);
+            }
+            if got == 0 {
+                let _ = self.reopen();
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "netlink recvmmsg returned zero messages",
+                ));
+            }
+            for (i, msg) in recv_msgs.iter().enumerate().take(got as usize) {
+                let len = (msg.msg_len as usize).min(ACK_SLOT_BYTES);
+                let mut offset = 0usize;
+                let base = i * ACK_SLOT_BYTES;
+                // SAFETY: `base + len <= needed <= self.recv_buf.len()`,
+                // derived from the same `recv_base` pointer handed to
+                // `recvmmsg`, with no aliasing mutable borrow active.
+                let slot = unsafe { std::slice::from_raw_parts(recv_base.add(base), len) };
+                while offset + size_of::<NlMsgHdr>() <= slot.len() {
+                    let header: NlMsgHdr = match read_struct(&slot[offset..]) {
+                        Ok(h) => h,
+                        Err(err) => {
+                            let _ = self.reopen();
+                            return Err(err);
+                        }
+                    };
+                    let msg_len = header.len as usize;
+                    if msg_len < size_of::<NlMsgHdr>() {
+                        let _ = self.reopen();
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "invalid netlink ack length",
+                        ));
+                    }
+                    let payload_end = (offset + msg_len).min(slot.len());
+                    let payload = &slot[offset + size_of::<NlMsgHdr>()..payload_end];
+                    match header.kind {
+                        NLMSG_ERROR => {
+                            if let Some(pos) = requests[..sent]
+                                .iter()
+                                .position(|(_, seq)| *seq == header.seq)
+                            {
+                                if results[pos].is_none() {
+                                    results[pos] = Some(parse_ack(payload));
+                                    remaining -= 1;
+                                }
+                            }
+                        }
+                        NLMSG_OVERRUN => {
+                            let _ = self.reopen();
+                            return Err(overrun());
+                        }
+                        _ => {}
+                    }
+                    let advance = align4(msg_len);
+                    if offset + advance >= slot.len() {
+                        break;
+                    }
+                    offset += advance;
+                }
+            }
+        }
+        if let Some(err) = send_err {
+            return Err(err);
+        }
+        Ok(results
+            .into_iter()
+            .map(|slot| slot.expect("every sent request received an ack"))
+            .collect())
+    }
+
     pub fn request(&mut self, request: Vec<u8>, seq: u32) -> io::Result<RawMessage> {
+        if self.dump_active {
+            self.reopen()?;
+        }
         self.send(&request)?;
         loop {
             for message in self.recv(seq)? {
                 match message.kind {
                     NLMSG_ERROR => parse_ack(&message.payload)?,
-                    NLMSG_OVERRUN => return Err(overrun()),
+                    NLMSG_OVERRUN => {
+                        let _ = self.reopen();
+                        return Err(overrun());
+                    }
                     NLMSG_NOOP => {}
                     NLMSG_DONE => {
                         return Err(io::Error::new(
@@ -461,13 +754,37 @@ impl RequestSocket {
     }
 
     pub fn dump(&mut self, request: Vec<u8>, seq: u32) -> io::Result<Vec<RawMessage>> {
+        if self.dump_active {
+            self.reopen()?;
+        }
         self.send(&request)?;
+        self.dump_active = true;
         let mut acc = DumpAcc::default();
         loop {
-            let messages = self.recv(seq)?;
-            match feed_dump(acc, &messages, false)? {
-                DumpFeed::NeedMore(next) => acc = next,
-                DumpFeed::Complete(done) => return Ok(done),
+            let messages = match self.recv(seq) {
+                Ok(messages) => messages,
+                Err(err) => {
+                    let _ = self.reopen();
+                    return Err(err);
+                }
+            };
+            let saw_terminal = messages
+                .iter()
+                .any(|m| m.kind == NLMSG_DONE || m.kind == NLMSG_ERROR);
+            match feed_dump(acc, &messages, false) {
+                Ok(DumpFeed::NeedMore(next)) => acc = next,
+                Ok(DumpFeed::Complete(done)) => {
+                    self.dump_active = false;
+                    return Ok(done);
+                }
+                Err(err) => {
+                    if saw_terminal {
+                        self.dump_active = false;
+                    } else {
+                        let _ = self.reopen();
+                    }
+                    return Err(err);
+                }
             }
         }
     }
@@ -506,25 +823,7 @@ impl RequestSocket {
 
     /// One datagram, no `poll`. `WouldBlock` means return to epoll (§9.5).
     pub(crate) fn try_recv(&mut self, seq: u32) -> io::Result<Vec<RawMessage>> {
-        let pending = self.take_pending(seq);
-        if !pending.is_empty() {
-            return Ok(pending);
-        }
         self.recv_matching(seq)
-    }
-
-    fn take_pending(&mut self, seq: u32) -> Vec<RawMessage> {
-        let mut matching = Vec::new();
-        let mut leftover = Vec::new();
-        for message in std::mem::take(&mut self.pending) {
-            if message.seq == seq {
-                matching.push(message);
-            } else {
-                leftover.push(message);
-            }
-        }
-        self.pending = leftover;
-        matching
     }
 
     fn recv_matching(&mut self, seq: u32) -> io::Result<Vec<RawMessage>> {
@@ -535,9 +834,6 @@ impl RequestSocket {
         let mut matching = Vec::new();
         for message in parse_datagram(&self.recv_buf[..read])? {
             if message.seq != seq {
-                if self.nonblocking {
-                    self.pending.push(message);
-                }
                 continue;
             }
             if message.pid != 0 && message.pid != self.port_id {
@@ -550,60 +846,119 @@ impl RequestSocket {
         }
         Ok(matching)
     }
-
-    pub fn drain_messages(&mut self) -> io::Result<(Vec<RawMessage>, bool)> {
-        debug_assert!(self.nonblocking);
-        let mut pending = std::mem::take(&mut self.pending);
-        let (mut received, resync) = drain_messages(self.fd.as_raw_fd(), &mut self.recv_buf)?;
-        pending.append(&mut received);
-        Ok((pending, resync))
-    }
 }
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
 pub(crate) struct NonblockingSocket {
     fd: OwnedFd,
+    recv_buf: Vec<u8>,
 }
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
 impl NonblockingSocket {
-    pub fn open(groups: u32) -> io::Result<Self> {
-        let (fd, _) = open_socket(libc::NETLINK_ROUTE, groups, true)?;
-        Ok(Self { fd })
+    pub fn open(groups: u32, rcvbuf: usize) -> io::Result<Self> {
+        Self::open_protocol(libc::NETLINK_ROUTE, groups, rcvbuf)
+    }
+
+    pub fn open_protocol(protocol: libc::c_int, groups: u32, rcvbuf: usize) -> io::Result<Self> {
+        let (fd, _) = open_socket(protocol, groups, true)?;
+        let _ = set_socket_rcvbuf(fd.as_raw_fd(), rcvbuf);
+        Ok(Self {
+            fd,
+            recv_buf: Vec::new(),
+        })
     }
 
     pub fn as_raw_fd(&self) -> i32 {
         self.fd.as_raw_fd()
     }
 
-    /// Empties the queue and says whether anything was in it.
+    pub fn join_group(&self, group: u32) -> io::Result<()> {
+        let group = libc::c_int::try_from(group).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "netlink multicast group id exceeds c_int",
+            )
+        })?;
+        // SAFETY: `group` points to one initialized c_int of the stated size.
+        let rc = unsafe {
+            libc::setsockopt(
+                self.fd.as_raw_fd(),
+                libc::SOL_NETLINK,
+                libc::NETLINK_ADD_MEMBERSHIP,
+                (&group as *const libc::c_int).cast(),
+                size_of::<libc::c_int>() as libc::socklen_t,
+            )
+        };
+        if rc == 0 {
+            Ok(())
+        } else {
+            Err(io::Error::last_os_error())
+        }
+    }
+
+    /// Empties the queue using batched 16-byte `recvmmsg(MSG_TRUNC)` header
+    /// reads and reports whether any non-echo notification arrived.
     ///
-    /// The events are not read. A subscriber to these groups answers every
-    /// one of them the same way, by asking the kernel for the facts again,
-    /// so all that matters is that something arrived. The queue is emptied
-    /// in one call, so a burst — a handover, or the echo of this daemon's
-    /// own writes — costs one reconciliation rather than one per slice of
-    /// it. `ENOBUFS` is the kernel saying it dropped events: one more reason
-    /// to ask again, and the rest of the queue is still emptied.
-    pub fn drain(&self) -> io::Result<DrainResult> {
+    /// Notifications whose sole `NlMsgHdr` covers the full datagram and carries
+    /// `nlmsg_pid == ignore_pid` (non-zero) are the echo of this daemon's own
+    /// `Rtnl` writes and do not trigger a redundant reconciliation. Kernel events
+    /// (`nlmsg_pid == 0`), foreign writers, multi-message datagrams, and
+    /// `ENOBUFS` all trigger change/resync, and the queue is always drained to
+    /// `EAGAIN` before returning.
+    pub fn drain_ignoring(&self, ignore_pid: Option<u32>) -> io::Result<DrainResult> {
+        const DRAIN_BATCH: usize = 64;
         let mut result = DrainResult::Quiet;
-        let mut scratch = [0u8; 16];
-        for _ in 0..EVENT_DRAIN_LIMIT {
-            // SAFETY: `scratch` is a writable buffer of the stated length. A
-            // datagram longer than it is cut short, which is intended.
-            let read = unsafe {
-                libc::recv(
+        let mut hdrs = [[0u8; size_of::<NlMsgHdr>()]; DRAIN_BATCH];
+        let hdrs_ptr = hdrs.as_mut_ptr();
+        let mut iovs: [libc::iovec; DRAIN_BATCH] = std::array::from_fn(|i| libc::iovec {
+            // SAFETY: `i < DRAIN_BATCH`; derived once from `hdrs_ptr` so later
+            // iterations never re-borrow `hdrs` and invalidate earlier pointers.
+            iov_base: unsafe { hdrs_ptr.add(i) }.cast(),
+            iov_len: size_of::<NlMsgHdr>(),
+        });
+        let iovs_ptr = iovs.as_mut_ptr();
+        let mut msgs: [libc::mmsghdr; DRAIN_BATCH] = std::array::from_fn(|i| {
+            // SAFETY: all-zero `mmsghdr` is valid before setting `msg_iov`.
+            let mut m: libc::mmsghdr = unsafe { std::mem::zeroed() };
+            // SAFETY: `i < DRAIN_BATCH`, derived once from `iovs_ptr` so later
+            // iterations never re-borrow `iovs` and invalidate earlier pointers.
+            m.msg_hdr.msg_iov = unsafe { iovs_ptr.add(i) };
+            m.msg_hdr.msg_iovlen = 1;
+            m
+        });
+        let mut drained = 0usize;
+        while drained < EVENT_DRAIN_LIMIT {
+            // SAFETY: `msgs`, `iovs`, and `hdrs` are stack-resident and live.
+            // `MSG_TRUNC` reports the full datagram length in `msg_len` while
+            // copying only the 16-byte `NlMsgHdr`.
+            let got = unsafe {
+                libc::recvmmsg(
                     self.fd.as_raw_fd(),
-                    scratch.as_mut_ptr().cast(),
-                    scratch.len(),
-                    0,
+                    msgs.as_mut_ptr(),
+                    DRAIN_BATCH as libc::c_uint,
+                    libc::MSG_TRUNC | libc::MSG_DONTWAIT,
+                    std::ptr::null_mut(),
                 )
             };
-            if read >= 0 {
-                if result == DrainResult::Quiet {
-                    result = DrainResult::Changed;
+            if got > 0 {
+                let count = got as usize;
+                drained += count;
+                if result != DrainResult::Resync {
+                    for (i, msg) in msgs.iter().enumerate().take(count) {
+                        let full_len = msg.msg_len as usize;
+                        // SAFETY: `i < count <= DRAIN_BATCH`; read through the
+                        // same `hdrs_ptr` provenance handed to `recvmmsg`.
+                        let hdr = unsafe { &*hdrs_ptr.add(i) };
+                        if !header_is_single_self_echo(hdr, full_len, ignore_pid) {
+                            result = DrainResult::Changed;
+                        }
+                    }
                 }
                 continue;
+            }
+            if got == 0 {
+                return Ok(result);
             }
             let error = io::Error::last_os_error();
             match error.raw_os_error() {
@@ -616,35 +971,102 @@ impl NonblockingSocket {
         // Still not empty: the socket stays readable and epoll comes back.
         Ok(DrainResult::Resync)
     }
+
+    /// Empties a multicast event queue completely (past `ENOBUFS` and past any
+    /// overrun) and passes decoded messages to `on_message` until `Resync`.
+    ///
+    /// Guarantees the kernel receive queue is drained to `EAGAIN` (up to
+    /// [`EVENT_DRAIN_LIMIT`]) so level-triggered epoll never spins on unread
+    /// multicast packets.
+    pub fn drain_messages_with(
+        &mut self,
+        mut on_message: impl FnMut(&RawMessage) -> io::Result<DrainResult>,
+    ) -> io::Result<DrainResult> {
+        if self.recv_buf.is_empty() {
+            self.recv_buf.resize(8192, 0);
+        }
+        let mut result = DrainResult::Quiet;
+        let mut discard = [0u8; 16];
+        for _ in 0..EVENT_DRAIN_LIMIT {
+            if result == DrainResult::Resync {
+                // SAFETY: `discard` is writable for its stated length; cutting
+                // datagrams short is intended once resync is already triggered.
+                let read = unsafe {
+                    libc::recv(
+                        self.fd.as_raw_fd(),
+                        discard.as_mut_ptr().cast(),
+                        discard.len(),
+                        0,
+                    )
+                };
+                if read >= 0 {
+                    continue;
+                }
+                let error = io::Error::last_os_error();
+                match error.raw_os_error() {
+                    Some(libc::EAGAIN) => return Ok(DrainResult::Resync),
+                    Some(libc::ENOBUFS | libc::EINTR) => continue,
+                    _ => return Err(error),
+                }
+            }
+            match recv_datagram_into(self.fd.as_raw_fd(), &mut self.recv_buf) {
+                Ok((read, truncated)) => {
+                    if truncated {
+                        result = DrainResult::Resync;
+                        continue;
+                    }
+                    for message in parse_datagram(&self.recv_buf[..read])? {
+                        if message.kind == NLMSG_OVERRUN {
+                            result = DrainResult::Resync;
+                            break;
+                        }
+                        match on_message(&message)? {
+                            DrainResult::Resync => {
+                                result = DrainResult::Resync;
+                                break;
+                            }
+                            DrainResult::Changed => {
+                                if result == DrainResult::Quiet {
+                                    result = DrainResult::Changed;
+                                }
+                            }
+                            DrainResult::Quiet => {}
+                        }
+                    }
+                }
+                Err(error) => match error.raw_os_error() {
+                    Some(libc::EAGAIN) => return Ok(result),
+                    Some(libc::ENOBUFS) => result = DrainResult::Resync,
+                    _ => return Err(error),
+                },
+            }
+        }
+        Ok(DrainResult::Resync)
+    }
 }
 
-#[cfg(any(target_os = "linux", target_os = "android"))]
-fn drain_messages(fd: RawFd, buf: &mut Vec<u8>) -> io::Result<(Vec<RawMessage>, bool)> {
-    let mut messages = Vec::new();
-    loop {
-        let (read, truncated) = match recv_datagram_into(fd, buf) {
-            Ok(pair) => pair,
-            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                return Ok((messages, false));
-            }
-            Err(error) if error.raw_os_error() == Some(libc::ENOBUFS) => {
-                return Ok((Vec::new(), true));
-            }
-            Err(error) => return Err(error),
-        };
-        if truncated {
-            return Ok((Vec::new(), true));
-        }
-        for message in parse_datagram(&buf[..read])? {
-            if message.kind == NLMSG_OVERRUN {
-                return Ok((Vec::new(), true));
-            }
-            messages.push(message);
-            if messages.len() >= DRAIN_MESSAGE_BUDGET {
-                return Ok((Vec::new(), true));
-            }
-        }
+/// Whether a 16-byte `NlMsgHdr` copied with `MSG_TRUNC` proves the datagram
+/// holds exactly one message echoed from `ignore_pid` (non-zero). Kernel events
+/// (`pid == 0`), foreign senders, and multi-message datagrams return `false`.
+pub(crate) fn header_is_single_self_echo(
+    hdr_bytes: &[u8; size_of::<NlMsgHdr>()],
+    full_len: usize,
+    ignore_pid: Option<u32>,
+) -> bool {
+    let Some(own_pid) = ignore_pid.filter(|&pid| pid != 0) else {
+        return false;
+    };
+    if full_len < size_of::<NlMsgHdr>() {
+        return false;
     }
+    let Ok(header) = read_struct::<NlMsgHdr>(hdr_bytes) else {
+        return false;
+    };
+    let msg_len = header.len as usize;
+    if msg_len < size_of::<NlMsgHdr>() {
+        return false;
+    }
+    header.pid == own_pid && (msg_len == full_len || align4(msg_len) == full_len)
 }
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -673,41 +1095,19 @@ fn wait_fd(fd: RawFd, events: libc::c_short) -> io::Result<()> {
     }
 }
 
-/// One datagram via `MSG_PEEK | MSG_TRUNC` sizing + `recvmsg` so `buf` is
-/// reused across calls without allocating 1 MiB per datagram, while still
-/// growing up to [`MAX_DATAGRAM`] and consuming oversized datagrams cleanly
-/// (blueprint §8.9.8).
+/// Reads one datagram directly into `buf` (64 KiB initial size, avoiding an
+/// extra `MSG_PEEK | MSG_TRUNC` syscall on every ACK and normal dump page).
+/// If a datagram ever overflows `buf` (`MSG_TRUNC`), grows `buf` up to
+/// [`MAX_DATAGRAM`] for subsequent reads and reports `truncated = true`
+/// fail-closed (blueprint §8.9.8).
 #[cfg(any(target_os = "linux", target_os = "android"))]
 fn recv_datagram_into(fd: RawFd, buf: &mut Vec<u8>) -> io::Result<(usize, bool)> {
-    let peek = loop {
-        // SAFETY: zero-length buffer with MSG_PEEK | MSG_TRUNC asks the kernel
-        // for the full size of the next netlink datagram without copying or
-        // consuming it.
-        let n = unsafe {
-            libc::recv(
-                fd,
-                std::ptr::null_mut(),
-                0,
-                libc::MSG_PEEK | libc::MSG_TRUNC,
-            )
-        };
-        if n >= 0 {
-            break n as usize;
-        }
-        let error = io::Error::last_os_error();
-        if error.kind() != io::ErrorKind::Interrupted {
-            return Err(error);
-        }
-    };
-    let needed = peek.min(MAX_DATAGRAM);
-    if needed > buf.len() {
-        let grown = needed
-            .checked_next_power_of_two()
-            .unwrap_or(MAX_DATAGRAM)
-            .min(MAX_DATAGRAM);
+    let (read, truncated) = recv_datagram(fd, buf)?;
+    if truncated && buf.len() < MAX_DATAGRAM {
+        let grown = buf.len().saturating_mul(2).min(MAX_DATAGRAM);
         buf.resize(grown, 0);
     }
-    recv_datagram(fd, buf)
+    Ok((read, truncated))
 }
 
 /// One datagram via `recvmsg` so `MSG_TRUNC` is visible (blueprint §8.9.8).
@@ -1066,5 +1466,32 @@ mod tests {
         let err = feed_dump(acc, &[done_message(0, 0)], false).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::Interrupted);
         assert!(err.to_string().contains("interrupted=true"));
+    }
+
+    #[test]
+    fn self_echo_filter_ignores_only_own_nonzero_port_id() {
+        let make_hdr = |pid: u32, len: u32| -> [u8; size_of::<NlMsgHdr>()] {
+            let hdr = NlMsgHdr {
+                len,
+                kind: 24,
+                flags: 0,
+                seq: 1,
+                pid,
+            };
+            as_bytes(&hdr).try_into().expect("header size")
+        };
+        let own = make_hdr(4242, 52);
+        let kernel = make_hdr(0, 52);
+        let foreign = make_hdr(9999, 52);
+
+        assert!(header_is_single_self_echo(&own, 52, Some(4242)));
+        assert!(!header_is_single_self_echo(&own, 52, Some(1111)));
+        assert!(!header_is_single_self_echo(&own, 52, None));
+        // Kernel-originated events (`pid == 0`) are never ignored.
+        assert!(!header_is_single_self_echo(&kernel, 52, Some(0)));
+        assert!(!header_is_single_self_echo(&kernel, 52, Some(4242)));
+        assert!(!header_is_single_self_echo(&foreign, 52, Some(4242)));
+        // Multi-message datagram (full_len > align4(msg_len)) is conservatively foreign.
+        assert!(!header_is_single_self_echo(&own, 104, Some(4242)));
     }
 }

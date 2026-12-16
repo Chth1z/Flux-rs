@@ -30,7 +30,7 @@
 
 #[path = "../src/bpf.rs"]
 mod bpf;
-#[path = "../src/dataplane.rs"]
+#[path = "../src/dataplane/mod.rs"]
 mod dataplane;
 #[path = "../src/listeners.rs"]
 mod listeners;
@@ -243,6 +243,24 @@ fn nlm_f_dump_intr_drains_without_ebusy() {
         rtnl.addresses()
             .unwrap_or_else(|e| panic!("addresses() round {round} failed: {e}"));
     }
+    // W1.4 regression: abandoning a multi-page dump mid-stream leaves
+    // `dump_active = true` without reopening; the very next `observed()` must
+    // auto-reopen (obtaining a fresh port id) instead of returning `-EBUSY`.
+    let before_pid = rtnl.port_id();
+    rtnl.abort_dump_mid_stream_for_test()
+        .expect("abort dump mid-stream");
+    assert_eq!(
+        rtnl.port_id(),
+        before_pid,
+        "abort seam must leave reopen to the next dump()"
+    );
+    rtnl.observed()
+        .expect("observed() after mid-stream dump abort must recover cleanly");
+    assert_ne!(
+        rtnl.port_id(),
+        before_pid,
+        "observed() must have auto-reopened the aborted dump socket"
+    );
 
     stop.store(true, Ordering::Relaxed);
     mutator.join().expect("mutator thread");
@@ -681,6 +699,13 @@ fn a_large_destination_list(manager: &mut dataplane::Manager) {
     };
     let source = IpAddr::V4(uplink.source);
 
+    // Drain any kernel-originated setup notifications (such as `RTM_NEWLINK`
+    // from opening `flux0`) left unread by earlier test phases so this test
+    // measures only the RTNL writes performed below.
+    let _ = manager
+        .on_network_event()
+        .expect("drain prior setup events");
+
     // The listed half of the documentation /24 the suite probes, then /24s
     // of the shared address space, which the suite sends nothing to.
     let mut policy = base_policy();
@@ -735,13 +760,55 @@ fn a_large_destination_list(manager: &mut dataplane::Manager) {
     expect_direct(PROBE_UID, DST_V4_BYPASSED);
     assert_plan_settled(manager);
 
-    // Twenty thousand writes echo back as events, more than the socket can
-    // queue. That is one reconciliation, not one per slice of the queue.
-    let _ = manager.on_network_event().expect("drain the echo");
+    // Twenty thousand writes echo back as events carrying this daemon's own
+    // RTNL port id; self-echo filtering plus mid-burst draining keeps the event
+    // socket quiet without triggering a redundant second full reconciliation.
     assert!(
-        !manager.on_network_event().expect("quiet"),
-        "the echo of the daemon's own writes was not drained in one call"
+        !manager.on_network_event().expect("self-echo must be quiet"),
+        "the echo of the daemon's own writes triggered a redundant reconciliation"
     );
+
+    // P1 #2 regression: if a foreign RTNL notification is queued before/during
+    // a large (> ECHO_DRAIN_STRIDE) write burst, mid-burst self-echo draining
+    // must NOT swallow it — `on_network_event()` must still report `true`.
+    ip(&[
+        "route",
+        "add",
+        "198.51.100.7/32",
+        "dev",
+        "lo",
+        "table",
+        "218",
+    ]);
+    let mut burst = base_policy();
+    burst.cidrs_v4.extend((0..320u16).map(|index| {
+        let [high, low] = index.to_be_bytes();
+        Ipv4Cidr::from_octets([100, 80 + high, low, 0], 24).unwrap()
+    }));
+    manager
+        .enforce(&burst)
+        .expect("enforce burst over foreign event");
+    assert!(
+        manager
+            .on_network_event()
+            .expect("foreign RTNL event drained mid-burst must not be swallowed"),
+        "mid-burst self-echo drain swallowed a foreign RTNL notification"
+    );
+    ip(&[
+        "route",
+        "del",
+        "198.51.100.7/32",
+        "dev",
+        "lo",
+        "table",
+        "218",
+    ]);
+    manager
+        .enforce(&base_policy())
+        .expect("restore base policy after burst");
+    let _ = manager
+        .on_network_event()
+        .expect("drain foreign table 218 cleanup");
 }
 
 /// Namespace only: this rearranges the uplink and deletes Flux's own objects
@@ -807,11 +874,64 @@ fn network_changes(manager: &mut dataplane::Manager) {
     expect_local_service_reachable(IpAddr::V4(uplink.source));
     expect_tcp_captured(PROBE_UID, DST_V4, IpAddr::V4(uplink.source));
 
-    // 3-step self_addr swap (add new -> reconcile -> prune old): switch uplink
-    // address from 100.64.7.3/24 to a distinct primary subnet 100.64.8.4/24
-    // (avoiding secondary-address deletion when promote_secondaries=0) and
-    // verify the old address is pruned while the new address stays reachable
-    // and becomes the capture src.
+    // 3-step self_addr swap (add new -> reconcile -> destroy vanished-src UDP -> prune old):
+    // open BOTH a selected PROBE_UID connected UDP socket AND an unselected
+    // OTHER_UID connected UDP socket bound to 100.64.7.3. Removing 100.64.7.3
+    // must destroy PROBE_UID's socket before 100.64.7.3 leaves self4 while
+    // leaving OTHER_UID's socket completely untouched (W1.2 + P1 #4).
+    let (mut udp_ready_r, mut udp_ready_w) = pipe();
+    let (mut udp_go_r, mut udp_go_w) = pipe();
+    let udp_holder = spawn_as_uid(PROBE_UID, move || {
+        let sock = UdpSocket::bind("0.0.0.0:0").expect("bind udp");
+        sock.connect(DST_V4).expect("connect udp");
+        sock.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        assert_eq!(
+            sock.local_addr().unwrap().ip(),
+            IpAddr::V4(Ipv4Addr::new(100, 64, 7, 3))
+        );
+        sock.send(b"ping").expect("send initial udp");
+        let mut buf = [0u8; 256];
+        let _ = sock.recv(&mut buf).expect("recv initial udp reply");
+        udp_ready_w.write_all(b"1").expect("udp ready");
+        let mut go = [0u8; 1];
+        let _ = udp_go_r.read(&mut go);
+        match sock.send(b"after-swap") {
+            Ok(_) => "still_alive".to_string(),
+            Err(err) => format!("destroyed:{:?}", err.raw_os_error()),
+        }
+    });
+    let (mut other_udp_ready_r, mut other_udp_ready_w) = pipe();
+    let (mut other_udp_go_r, mut other_udp_go_w) = pipe();
+    let unselected_udp_holder = spawn_as_uid(OTHER_UID, move || {
+        let sock = UdpSocket::bind("100.64.7.3:0").expect("bind unselected udp");
+        let dst: SocketAddr = DST_V4.parse().unwrap();
+        sock.connect(dst).expect("connect unselected udp");
+        assert_eq!(
+            sock.local_addr().unwrap().ip(),
+            IpAddr::V4(Ipv4Addr::new(100, 64, 7, 3))
+        );
+        other_udp_ready_w
+            .write_all(b"1")
+            .expect("unselected udp ready");
+        let mut go = [0u8; 1];
+        let _ = other_udp_go_r.read(&mut go);
+        let err = sock.take_error().expect("SO_ERROR");
+        let peer = sock.peer_addr();
+        if err.is_none() && peer.as_ref().ok() == Some(&dst) {
+            "untouched".to_string()
+        } else {
+            format!("disturbed:err={err:?}:peer={peer:?}")
+        }
+    });
+    let mut b = [0u8; 1];
+    assert_eq!(udp_ready_r.read(&mut b).expect("wait udp ready"), 1);
+    assert_eq!(
+        other_udp_ready_r
+            .read(&mut b)
+            .expect("wait unselected udp ready"),
+        1
+    );
+
     ip(&["addr", "add", "100.64.8.4/24", "dev", UPLINK]);
     ip(&["addr", "del", "100.64.7.3/24", "dev", UPLINK]);
     ip(&[
@@ -824,6 +944,20 @@ fn network_changes(manager: &mut dataplane::Manager) {
         UPLINK,
     ]);
     assert!(manager.on_network_event().expect("sync addr swap"));
+    udp_go_w.write_all(b"1").expect("release udp holder");
+    other_udp_go_w
+        .write_all(b"1")
+        .expect("release unselected udp holder");
+    let udp_after = udp_holder.collect();
+    let unselected_udp_after = unselected_udp_holder.collect();
+    assert!(
+        udp_after.starts_with("destroyed:"),
+        "selected connected UDP bound to vanished uplink source must be destroyed before prune: {udp_after}"
+    );
+    assert_eq!(
+        unselected_udp_after, "untouched",
+        "unselected UID connected UDP must NOT be destroyed on uplink IP rotation: {unselected_udp_after}"
+    );
     let uplink = manager.network_for_test().v4.clone().expect("swapped IPv4");
     assert_eq!(uplink.source, Ipv4Addr::new(100, 64, 8, 4));
     let self_addrs = manager.self_addresses_for_test();
@@ -858,10 +992,41 @@ fn network_changes(manager: &mut dataplane::Manager) {
     expect_tcp_captured(PROBE_UID, DST_V6, v6_source);
     assert_plan_settled(manager);
 
-    // A quiet socket reports that nothing changed. The writes above echo
-    // back as events once; after that the kernel and the plan agree.
-    let _ = manager.on_network_event().expect("drain echoes");
-    assert!(!manager.on_network_event().expect("quiet"));
+    // W1.6 regression: someone sets flux0 admin-DOWN (same ifindex, IFF_UP cleared).
+    // Linux flushes IPv6 `local dev flux0` routes and rejects `RTM_NEWROUTE` with
+    // `ENETDOWN` ("Nexthop device is not up") unless `Anchor::ensure_alive_and_up()`
+    // checks `IFF_UP` and brings the anchor UP.
+    ip(&["link", "set", ANCHOR, "down"]);
+    expect_blocked(PROBE_UID, DST_V6);
+    assert!(manager
+        .on_network_event()
+        .expect("re-up anchor after admin down"));
+    expect_tcp_captured(PROBE_UID, DST_V4, IpAddr::V4(uplink.source));
+    expect_tcp_captured(PROBE_UID, DST_V6, v6_source);
+    assert_plan_settled(manager);
+
+    // Drain the kernel-originated (`pid == 0`) RTM_NEWLINK emitted by SIOCSIFFLAGS
+    // bringing flux0 back UP, then verify that Flux's own RTNL route/rule writes
+    // are filtered as self-echoes instead of triggering a redundant sync (W1.7).
+    let _ = manager
+        .on_network_event()
+        .expect("drain flux0 SIOCSIFFLAGS");
+    let mut edited = base_policy();
+    edited
+        .cidrs_v4
+        .push(Ipv4Cidr::parse("198.51.100.0/24").unwrap());
+    manager.enforce(&edited).expect("write policy edit");
+    assert!(
+        !manager.on_network_event().expect("self-echo must be quiet"),
+        "self-echoed RTNL writes should not trigger a redundant sync"
+    );
+    manager
+        .enforce(&base_policy())
+        .expect("restore base policy");
+    assert!(
+        !manager.on_network_event().expect("self-echo must be quiet"),
+        "self-echoed RTNL restore should not trigger a redundant sync"
+    );
 }
 
 /// The engine dies and another takes its place, as in a crash or a switch of
@@ -976,6 +1141,44 @@ fn the_engine_is_replaced(manager: &mut dataplane::Manager, engine: Engine) -> E
     if let Some(uplink) = &network.v6 {
         expect_tcp_captured(PROBE_UID, DST_V6, IpAddr::V6(uplink.source));
     }
+
+    // W1.3 regression: hot-switch partial SOCKMAP failure on slot 2 (tcp6)
+    // must restore live engine's slot 0/1 (tcp4/udp4) from fallback instead of
+    // deleting them and blackholing IPv4 traffic.
+    let live_fallback = find_verified_listeners(
+        engine.pid,
+        engine.pidfd.as_raw_fd(),
+        &Engine::expectations(),
+        true,
+    )
+    .expect("inspect live fallback")
+    .into_ready()
+    .expect("4/4 live fallback listeners");
+    let live_clone = find_verified_listeners(
+        engine.pid,
+        engine.pidfd.as_raw_fd(),
+        &Engine::expectations(),
+        true,
+    )
+    .expect("inspect candidate stand-in")
+    .into_ready()
+    .expect("4/4 candidate listeners");
+    let [c_tcp4, c_udp4, _good_tcp6, c_udp6] = live_clone;
+    let (bad_tcp6_file, _keep_pipe) = pipe();
+    let bad_candidate = [c_tcp4, c_udp4, OwnedFd::from(bad_tcp6_file), c_udp6];
+    let err = manager
+        .replace_listeners(&bad_candidate, Some(&live_fallback))
+        .expect_err("non-socket fd in slot 2 must fail SOCKMAP update");
+    assert!(
+        err.code.starts_with("listener_register:tcp6:"),
+        "expected slot 2 failure with clean rollback, got: {err}"
+    );
+    drop(bad_candidate);
+    drop(live_fallback);
+    if let Some(uplink) = &network.v4 {
+        expect_tcp_captured(PROBE_UID, DST_V4, IpAddr::V4(uplink.source));
+        expect_udp_captured(PROBE_UID, DST_V4, IpAddr::V4(uplink.source), 1);
+    }
     assert_eq!(manager.anchor_ifindex_for_test(), Some(anchor));
     engine
 }
@@ -984,9 +1187,41 @@ fn the_engine_is_replaced(manager: &mut dataplane::Manager, engine: Engine) -> E
 fn withdrawal(manager: &mut dataplane::Manager) {
     println!("# the policy is withdrawn");
     let network = manager.network_for_test().clone();
+    // Hold one live captured TCP socket across withdraw() so SOCK_DESTROY runs
+    // during teardown; a clean withdrawal must still clear reset_note warnings.
+    let (mut ready_r, mut ready_w) = pipe();
+    let (mut done_r, mut done_w) = pipe();
+    let holder = network.v4.as_ref().map(|_| {
+        spawn_as_uid(PROBE_UID, move || {
+            let stream =
+                TcpStream::connect_timeout(&DST_V4.parse().unwrap(), Duration::from_secs(3))
+                    .expect("connect captured tcp before withdraw");
+            ready_w.write_all(b"1").expect("ready");
+            let mut b = [0u8; 1];
+            let _ = done_r.read(&mut b);
+            drop(stream);
+            "ok".to_string()
+        })
+    });
+    if holder.is_some() {
+        let mut b = [0u8; 1];
+        assert_eq!(ready_r.read(&mut b).expect("holder ready"), 1);
+    }
+
     manager.withdraw().expect("withdraw");
+    done_w.write_all(b"1").expect("release holder");
+    drop(done_w);
+    if let Some(holder) = holder {
+        assert_eq!(holder.collect(), "ok");
+    }
+
     let status = manager.status();
     assert!(!status.in_force && !status.armed, "{status:?}");
+    assert!(
+        status.warnings.is_empty(),
+        "clean withdrawal must clear stale sock_destroy warnings: {:?}",
+        status.warnings
+    );
     assert_clean("after withdrawal");
     if network.v4.is_some() {
         expect_direct(PROBE_UID, DST_V4);

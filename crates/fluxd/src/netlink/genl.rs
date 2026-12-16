@@ -13,7 +13,9 @@ use super::wire::{
     as_bytes, attr_cstr, attr_u16, attr_u32, attrs, read_struct, Attr, MessageBuilder,
 };
 #[cfg(any(target_os = "linux", target_os = "android"))]
-use super::wire::{DrainResult, RequestSocket, NLMSG_ERROR, NLM_F_DUMP, NLM_F_REQUEST};
+use super::wire::{
+    DrainResult, NonblockingSocket, RequestSocket, NLMSG_ERROR, NLM_F_DUMP, NLM_F_REQUEST,
+};
 
 // Values below are derived from
 // clone/kernel-src/v5.15/include/uapi/linux/genetlink.h.
@@ -68,27 +70,35 @@ pub struct Nl80211Family {
 /// One interface record from `NL80211_CMD_GET_INTERFACE`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WirelessInterface {
-    pub ifindex: u32,
+    /// Netdev interface index when the wireless device has a backing netdev.
+    /// Netdev-less cfg80211 records (such as `NL80211_IFTYPE_P2P_DEVICE = 10`
+    /// on Android Wi-Fi Direct or `NL80211_IFTYPE_NAN = 12`) legitimately omit
+    /// `NL80211_ATTR_IFINDEX` in `nl80211_send_iface()`.
+    pub ifindex: Option<u32>,
     pub iftype: u32,
     /// Raw 802.11 SSID bytes. `None` means the interface is not associated.
     pub ssid: Option<Vec<u8>>,
 }
 
-/// One non-blocking `NETLINK_GENERIC` socket used for resolution, dumps, and events.
+/// Receive buffer for the `nl80211` `mlme` multicast event socket.
 #[cfg(any(target_os = "linux", target_os = "android"))]
-pub struct GenlSocket {
+const EVENTS_RCVBUF: usize = 256 * 1024;
+
+/// Dedicated request/dump `NETLINK_GENERIC` socket (no multicast memberships).
+///
+/// Keeping synchronous `GETFAMILY` / `GET_INTERFACE` dumps separate from `mlme`
+/// multicast events guarantees that a multicast `ENOBUFS` burst can never abort
+/// an active dump or wedge `nlk->cb_running` with `-EBUSY`.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub struct GenlRequest {
     socket: RequestSocket,
 }
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
-impl GenlSocket {
-    /// Opens exactly `NETLINK_GENERIC | SOCK_RAW | SOCK_NONBLOCK | SOCK_CLOEXEC`.
+impl GenlRequest {
+    /// Opens a blocking `NETLINK_GENERIC` request socket with 3s send/recv timeouts.
     pub fn open() -> io::Result<Self> {
-        RequestSocket::open_nonblocking(libc::NETLINK_GENERIC).map(|socket| Self { socket })
-    }
-
-    pub fn as_raw_fd(&self) -> RawFd {
-        self.socket.as_raw_fd()
+        RequestSocket::open_protocol_blocking(libc::NETLINK_GENERIC).map(|socket| Self { socket })
     }
 
     /// Resolves nl80211 and its `mlme` group through the controller family.
@@ -113,29 +123,7 @@ impl GenlSocket {
         parse_family(&response.payload).map(Some)
     }
 
-    /// Joins a generic-netlink multicast group before the first state dump.
-    pub fn join(&self, group: u32) -> io::Result<()> {
-        let group = libc::c_int::try_from(group)
-            .map_err(|_| invalid_data("generic-netlink multicast group id exceeds c_int"))?;
-        // SAFETY: group points to one initialized c_int of the stated size,
-        // and the descriptor is this socket for the duration of the call.
-        let rc = unsafe {
-            libc::setsockopt(
-                self.socket.as_raw_fd(),
-                libc::SOL_NETLINK,
-                libc::NETLINK_ADD_MEMBERSHIP,
-                (&group as *const libc::c_int).cast(),
-                size_of::<libc::c_int>() as libc::socklen_t,
-            )
-        };
-        if rc == 0 {
-            Ok(())
-        } else {
-            Err(io::Error::last_os_error())
-        }
-    }
-
-    /// Takes the authoritative interface snapshot after multicast is joined.
+    /// Takes an authoritative interface snapshot.
     /// Retries boundedly when the kernel marks the dump interrupted
     /// (`NLM_F_DUMP_INTR`) during concurrent wireless link/station changes.
     pub fn dump_interfaces(&mut self, family: u16) -> io::Result<Vec<WirelessInterface>> {
@@ -169,27 +157,46 @@ impl GenlSocket {
             })
             .collect()
     }
+}
 
-    /// Drains all pending multicast records and reports only invalidation or overflow.
+/// Dedicated non-blocking `NETLINK_GENERIC` multicast listener for `nl80211`
+/// `mlme` invalidation events.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub struct GenlEvents {
+    socket: NonblockingSocket,
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+impl GenlEvents {
+    /// Opens a non-blocking `NETLINK_GENERIC` socket and joins `group` before
+    /// the caller takes its initial state snapshot.
+    pub fn open(group: u32) -> io::Result<Self> {
+        let socket = NonblockingSocket::open_protocol(libc::NETLINK_GENERIC, 0, EVENTS_RCVBUF)?;
+        socket.join_group(group)?;
+        Ok(Self { socket })
+    }
+
+    pub fn as_raw_fd(&self) -> RawFd {
+        self.socket.as_raw_fd()
+    }
+
+    /// Drains all pending multicast records completely (past `ENOBUFS` and any
+    /// overrun) and reports only invalidation or overflow.
     pub fn drain(&mut self, family: u16) -> io::Result<DrainResult> {
-        let (messages, resync) = self.socket.drain_messages()?;
-        if resync {
-            return Ok(DrainResult::Resync);
-        }
-        let mut result = DrainResult::Quiet;
-        for message in messages {
+        self.socket.drain_messages_with(|message| {
             if message.kind == NLMSG_ERROR {
                 return Ok(DrainResult::Resync);
             }
             if message.kind != family {
-                continue;
+                return Ok(DrainResult::Quiet);
             }
             let header: GenlMsgHdr = read_struct(&message.payload)?;
             if CHANGE_COMMANDS.contains(&header.cmd) {
-                result = DrainResult::Changed;
+                Ok(DrainResult::Changed)
+            } else {
+                Ok(DrainResult::Quiet)
             }
-        }
-        Ok(result)
+        })
     }
 }
 
@@ -261,7 +268,7 @@ fn parse_interface(payload: &[u8]) -> io::Result<WirelessInterface> {
     }
 
     Ok(WirelessInterface {
-        ifindex: ifindex.ok_or_else(|| invalid_data("interface dump has no ifindex"))?,
+        ifindex,
         iftype: iftype.ok_or_else(|| invalid_data("interface dump has no iftype"))?,
         ssid,
     })
@@ -335,7 +342,7 @@ mod tests {
         assert_eq!(
             parse_interface(&bytes).unwrap(),
             WirelessInterface {
-                ifindex: 24,
+                ifindex: Some(24),
                 iftype: NL80211_IFTYPE_STATION,
                 ssid: Some(vec![0xff, b'x']),
             }
@@ -359,8 +366,60 @@ mod tests {
             message.attr_u32(NL80211_ATTR_IFTYPE, NL80211_IFTYPE_STATION);
         });
         let interface = parse_interface(&bytes).unwrap();
-        assert_eq!(interface.ifindex, 26);
+        assert_eq!(interface.ifindex, Some(26));
         assert_eq!(interface.ssid, None);
+    }
+
+    #[test]
+    fn p2p_device_and_nan_without_ifindex_parse_cleanly_alongside_station() {
+        const NL80211_IFTYPE_P2P_DEVICE: u32 = 10;
+        const NL80211_IFTYPE_NAN: u32 = 12;
+
+        let p2p_bytes = payload(NL80211_CMD_NEW_INTERFACE, |message| {
+            message.attr_u32(NL80211_ATTR_IFTYPE, NL80211_IFTYPE_P2P_DEVICE);
+        });
+        let nan_bytes = payload(NL80211_CMD_NEW_INTERFACE, |message| {
+            message.attr_u32(NL80211_ATTR_IFTYPE, NL80211_IFTYPE_NAN);
+        });
+        let sta_bytes = payload(NL80211_CMD_NEW_INTERFACE, |message| {
+            message.attr_u32(NL80211_ATTR_IFINDEX, 24);
+            message.attr_u32(NL80211_ATTR_IFTYPE, NL80211_IFTYPE_STATION);
+            message.attr(NL80211_ATTR_SSID, b"OfficeWifi");
+        });
+
+        let p2p = parse_interface(&p2p_bytes).expect("P2P_DEVICE without ifindex must parse");
+        assert_eq!(
+            p2p,
+            WirelessInterface {
+                ifindex: None,
+                iftype: NL80211_IFTYPE_P2P_DEVICE,
+                ssid: None,
+            }
+        );
+        let nan = parse_interface(&nan_bytes).expect("NAN without ifindex must parse");
+        assert_eq!(
+            nan,
+            WirelessInterface {
+                ifindex: None,
+                iftype: NL80211_IFTYPE_NAN,
+                ssid: None,
+            }
+        );
+        let sta = parse_interface(&sta_bytes).expect("wlan0 station must parse");
+        assert_eq!(
+            sta,
+            WirelessInterface {
+                ifindex: Some(24),
+                iftype: NL80211_IFTYPE_STATION,
+                ssid: Some(b"OfficeWifi".to_vec()),
+            }
+        );
+
+        let iftypes: Vec<(u32, u32)> = [p2p, nan, sta]
+            .into_iter()
+            .filter_map(|iface| iface.ifindex.map(|idx| (idx, iface.iftype)))
+            .collect();
+        assert_eq!(iftypes, vec![(24, NL80211_IFTYPE_STATION)]);
     }
 
     #[test]

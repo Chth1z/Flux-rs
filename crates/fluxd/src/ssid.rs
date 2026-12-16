@@ -13,7 +13,7 @@ use flux_core::ssid::ssid_verdict;
 
 use crate::epoll::Poller;
 use crate::logger::Logger;
-use crate::netlink::{DrainResult, GenlSocket, Nl80211Family, NL80211_IFTYPE_STATION};
+use crate::netlink::{DrainResult, GenlEvents, GenlRequest, Nl80211Family, NL80211_IFTYPE_STATION};
 
 /// Snapshot of the `[ssid]` configuration fields relevant to monitoring.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -23,7 +23,8 @@ pub struct SsidPolicy {
 }
 
 struct SsidTransport {
-    socket: GenlSocket,
+    events: GenlEvents,
+    requests: GenlRequest,
     family: Nl80211Family,
 }
 
@@ -93,7 +94,7 @@ impl SsidMonitor {
         let Some(transport) = self.transport.as_mut() else {
             return false;
         };
-        let changed = match transport.socket.drain(transport.family.id) {
+        let changed = match transport.events.drain(transport.family.id) {
             Ok(DrainResult::Quiet) => false,
             Ok(DrainResult::Changed) => true,
             Ok(DrainResult::Resync) => {
@@ -155,14 +156,14 @@ impl SsidMonitor {
         }
 
         if self.transport.is_none() && self.setup_failure.as_ref() != Some(policy) {
-            let mut socket = match GenlSocket::open() {
-                Ok(socket) => socket,
+            let mut requests = match GenlRequest::open() {
+                Ok(requests) => requests,
                 Err(error) => {
                     self.mark_setup_failed(policy, "cannot open NETLINK_GENERIC", &error, logger);
                     return (false, false);
                 }
             };
-            let family = match socket.resolve_nl80211() {
+            let family = match requests.resolve_nl80211() {
                 Ok(Some(family)) => family,
                 Ok(None) => {
                     logger.log("nl80211 is unavailable; the [ssid] list is not applied");
@@ -175,16 +176,23 @@ impl SsidMonitor {
                     return (false, false);
                 }
             };
-            if let Err(error) = socket.join(family.mlme_group) {
-                self.mark_setup_failed(policy, "cannot join nl80211 mlme", &error, logger);
-                return (false, false);
-            }
-            if let Err(error) = poller.add(socket.as_raw_fd(), token) {
+            let events = match GenlEvents::open(family.mlme_group) {
+                Ok(events) => events,
+                Err(error) => {
+                    self.mark_setup_failed(policy, "cannot join nl80211 mlme", &error, logger);
+                    return (false, false);
+                }
+            };
+            if let Err(error) = poller.add(events.as_raw_fd(), token) {
                 self.mark_setup_failed(policy, "cannot watch nl80211", &error, logger);
                 return (false, false);
             }
             logger.log("nl80211 SSID event source joined before the initial dump");
-            self.transport = Some(SsidTransport { socket, family });
+            self.transport = Some(SsidTransport {
+                events,
+                requests,
+                family,
+            });
             self.setup_failure = None;
         }
 
@@ -192,7 +200,7 @@ impl SsidMonitor {
             self.mark_unreadable();
             return (false, false);
         };
-        let interfaces = match transport.socket.dump_interfaces(transport.family.id) {
+        let interfaces = match transport.requests.dump_interfaces(transport.family.id) {
             Ok(interfaces) => interfaces,
             Err(error) => {
                 logger.log(&format!("nl80211 interface dump failed: {error}"));
@@ -200,7 +208,7 @@ impl SsidMonitor {
                 return (false, false);
             }
         };
-        let follow_up = match transport.socket.drain(transport.family.id) {
+        let follow_up = match transport.events.drain(transport.family.id) {
             Ok(DrainResult::Quiet) => false,
             Ok(DrainResult::Changed) => true,
             Ok(DrainResult::Resync) => {
@@ -295,7 +303,7 @@ impl SsidMonitor {
         let Some(transport) = self.transport.take() else {
             return;
         };
-        if let Err(error) = poller.del(transport.socket.as_raw_fd()) {
+        if let Err(error) = poller.del(transport.events.as_raw_fd()) {
             logger.log(&format!("cannot remove nl80211 from epoll: {error}"));
         }
         drop(transport);
