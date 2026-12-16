@@ -28,7 +28,6 @@ env:
   FLUX_NDK_REVISION: ${{ inputs.ndk_revision }}
   FLUX_GO_VERSION: ${{ inputs.go_version }}
   FLUX_USE_FREEZE: ${{ inputs.use_freeze && '1' || '' }}
-  GOMODCACHE: ${{ runner.temp }}/gomodcache
 
 jobs:
   rust:
@@ -97,6 +96,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           GO_BIN: ${{ steps.setup-go.outputs.go-bin }}
+          GOMODCACHE: ${{ runner.temp }}/gomodcache
         run: |
           set -euo pipefail
           export PATH="$GO_BIN:$PATH"
@@ -172,6 +172,7 @@ jobs:
           ANDROID_NDK_HOME: ${{ steps.setup-ndk.outputs.ndk-path }}
           GH_TOKEN: ${{ github.token }}
           GO_BIN: ${{ steps.setup-go.outputs.go-bin }}
+          GOMODCACHE: ${{ runner.temp }}/gomodcache
         run: |
           export PATH="$GO_BIN:$PATH"
           cargo xtask verify-package
