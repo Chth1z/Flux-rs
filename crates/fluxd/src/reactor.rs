@@ -16,7 +16,7 @@ use std::io;
 use std::os::fd::AsRawFd;
 use std::time::{Duration, Instant};
 
-use flux_core::control_wire::{Counters, Request, Response, RootManagerStatus, Traffic};
+use flux_core::control_wire::{Counters, Request, Response, RootManagerStatus, State, Traffic};
 use flux_core::runtime::{
     project, ArmDecision, ArmGate, CommittedView, DesiredMode, Observation, Phase,
 };
@@ -42,6 +42,9 @@ const DEBOUNCE: Duration = Duration::from_millis(1_500);
 /// Bounded budget for graceful shutdown to finish engine exit and pending
 /// kernel withdrawal before forcing a loud non-zero exit.
 const SHUTDOWN_DRAIN_BUDGET: Duration = Duration::from_secs(6);
+
+/// Exponential retry delays (ms) for incomplete kernel policy withdrawal outside shutdown.
+const WITHDRAW_RETRY_STEPS_MS: [u64; 7] = [250, 500, 1_000, 2_000, 4_000, 8_000, 30_000];
 
 // Stable epoll tokens (1..=17 contiguous), never raw fd numbers.
 const TOK_SIGNAL: u64 = 1;
@@ -86,16 +89,17 @@ struct RuntimeState {
     diag: DomainDiagnostics,
     current_policy: Option<PolicyCandidate>,
     counter_baseline: Counters,
-    pending_counter_baseline: Option<Counters>,
     debounce_first_armed: Option<Instant>,
     recover_committed_user: Option<(String, Option<String>)>,
     retained_reload_error: Option<(String, Option<String>)>,
     ever_armed: bool,
     unconfigured_idle: bool,
     disable_swept: bool,
+    watch_rebuild_pending: bool,
     shutdown: ShutdownPhase,
     dirty: DirtyFlags,
     crash_count: u32,
+    withdraw_failures: u32,
     backoff_until: Option<Instant>,
     module_prop_status: Option<String>,
 }
@@ -240,6 +244,7 @@ impl Reactor {
         }
 
         let foreign_netns = in_foreign_netns();
+        let ever_armed = dataplane.status().in_force;
         poller.add(signals.as_raw_fd(), TOK_SIGNAL)?;
         poller.add(controls.server_fd(), TOK_CONTROL)?;
         poller.add(controls.timer_fd(), TOK_CONTROL_TIMEOUT)?;
@@ -276,16 +281,17 @@ impl Reactor {
                 diag: DomainDiagnostics::default(),
                 current_policy: None,
                 counter_baseline: Counters::default(),
-                pending_counter_baseline: None,
                 debounce_first_armed: None,
                 recover_committed_user: None,
                 retained_reload_error: None,
-                ever_armed: false,
+                ever_armed,
                 unconfigured_idle: false,
                 disable_swept: false,
+                watch_rebuild_pending: false,
                 shutdown: ShutdownPhase::Running,
                 dirty: DirtyFlags::default(),
                 crash_count: 0,
+                withdraw_failures: 0,
                 backoff_until: None,
                 module_prop_status: None,
             },
@@ -376,7 +382,9 @@ impl Reactor {
             }
             TOK_ENGINE_OUT => {
                 let logger = &mut self.io.logger;
-                self.state.engine.on_active_output(&mut |m| logger.log(m));
+                self.state
+                    .engine
+                    .on_active_output(&self.io.poller, &mut |m| logger.log(m));
             }
             TOK_CONTROL_TIMEOUT => self.expire_controls(),
             TOK_ENGINE_TIMER => {
@@ -399,7 +407,7 @@ impl Reactor {
                 let logger = &mut self.io.logger;
                 self.state
                     .engine
-                    .on_transaction_output(&mut |m| logger.log(m));
+                    .on_transaction_output(&self.io.poller, &mut |m| logger.log(m));
             }
             TOK_CHECK_PIDFD => {
                 let logger = &mut self.io.logger;
@@ -409,16 +417,30 @@ impl Reactor {
                     .on_check_exit(&self.spec, &self.io.poller, &mut |m| logger.log(m));
                 self.handle_engine_event(ev);
             }
-            TOK_CHECK_OUT => self.state.engine.on_check_output(),
+            TOK_CHECK_OUT => self.state.engine.on_check_output(&self.io.poller),
             TOK_RTNETLINK => self.handle_rtnetlink(),
             TOK_NL80211 => {
+                let was_paused = self.state.ssid.is_paused();
                 let changed = self
                     .state
                     .ssid
                     .on_event(self.layout.disabled(), &mut self.io.logger);
                 self.sync_ssid_retry_timer();
                 if changed {
-                    self.arm_debounce();
+                    if was_paused {
+                        // Leaving an excluded Wi-Fi resumes immediately (0 debounce)
+                        // to avoid leaking traffic on the new network. Preserve any
+                        // armed debounce timer if an inotify rebuild retry is pending.
+                        if !self.state.watch_rebuild_pending {
+                            self.disarm_debounce();
+                        }
+                        self.reconcile("nl80211 resume check");
+                        if !self.state.engine.is_busy() {
+                            self.complete_convergence_controls();
+                        }
+                    } else {
+                        self.arm_debounce();
+                    }
                 }
             }
             token if token >= TOK_CONTROL_CONN_BASE => self.handle_control_conn(token, events),
@@ -428,21 +450,30 @@ impl Reactor {
 
     // --------------------------------------------------------------- lifecycle
 
-    fn desired_mode(&self) -> DesiredMode {
+    fn desired_mode_with(&self, disable_present: bool) -> DesiredMode {
         DesiredMode::of(
             self.state.shutdown.is_shutting_down(),
-            self.layout.disabled(),
+            disable_present,
             self.state.ssid.is_paused(),
         )
     }
 
-    fn stopping_reason(&self) -> StoppingReason {
-        match self.desired_mode() {
+    fn desired_mode(&self) -> DesiredMode {
+        self.desired_mode_with(self.layout.disabled())
+    }
+
+    fn stopping_reason_with(&self, disable_present: bool) -> StoppingReason {
+        match self.desired_mode_with(disable_present) {
             DesiredMode::Shutdown => StoppingReason::ShuttingDown,
             DesiredMode::Disabled => StoppingReason::Disabling,
             DesiredMode::SsidPaused => StoppingReason::Pausing,
             DesiredMode::Run => StoppingReason::Reloading,
         }
+    }
+
+    #[cfg(test)]
+    fn stopping_reason(&self) -> StoppingReason {
+        self.stopping_reason_with(self.layout.disabled())
     }
 
     fn withdraw_pending(&self) -> bool {
@@ -462,9 +493,9 @@ impl Reactor {
                 .is_some_and(|child| child.registered)
     }
 
-    fn observation(&self) -> Observation {
+    fn observation_with(&self, disable_present: bool) -> Observation {
         Observation {
-            disable_present: self.layout.disabled(),
+            disable_present,
             shutdown: self.state.shutdown.is_shutting_down(),
             ssid_paused: self.state.ssid.is_paused(),
             stopping: self.state.engine.is_stopping_to_idle(),
@@ -476,22 +507,36 @@ impl Reactor {
         }
     }
 
-    fn phase(&self) -> Phase {
-        Phase::observe(self.observation())
+    fn phase_with(&self, disable_present: bool) -> Phase {
+        Phase::observe(self.observation_with(disable_present))
     }
 
+    fn committed_view_with(&self, disable_present: bool) -> CommittedView {
+        project(
+            self.phase_with(disable_present),
+            self.state.diag.status_error(),
+        )
+    }
+
+    #[cfg(test)]
     fn committed_view(&self) -> CommittedView {
-        project(self.phase(), self.state.diag.status_error())
+        self.committed_view_with(self.layout.disabled())
     }
 
-    fn traffic(&self) -> Traffic {
+    fn traffic_with(&self, state: State) -> Traffic {
         let dataplane = self.state.dataplane.status();
+        let pending = self.withdraw_pending();
         Traffic::of(
-            self.committed_view().state,
-            dataplane.in_force || self.withdraw_pending(),
-            dataplane.selected.max(u32::from(self.withdraw_pending())),
+            state,
+            dataplane.in_force || pending,
+            dataplane.selected.max(u32::from(pending)),
             &dataplane.uplinks,
         )
+    }
+
+    #[cfg(test)]
+    fn traffic(&self) -> Traffic {
+        self.traffic_with(self.committed_view().state)
     }
 
     fn ssid_eval_pending(&self) -> bool {
@@ -547,10 +592,7 @@ impl Reactor {
             .iter()
             .find(|uplink| uplink.class == "wifi")
             .map(|uplink| uplink.ifindex);
-        match primary {
-            Some(ifindex) => self.state.ssid.set_primary_wifi_ifindex(Some(ifindex)),
-            None => false,
-        }
+        self.state.ssid.set_primary_wifi_ifindex(primary)
     }
 
     fn sync_ssid_retry_timer(&mut self) {
@@ -572,7 +614,12 @@ impl Reactor {
                     .arm(WITHDRAW_RETRY_DELAY.min(self.state.shutdown.remaining()));
             }
         } else {
-            self.io.withdraw_timer.arm(WITHDRAW_RETRY_DELAY);
+            let idx =
+                (self.state.withdraw_failures as usize).min(WITHDRAW_RETRY_STEPS_MS.len() - 1);
+            self.state.withdraw_failures = self.state.withdraw_failures.saturating_add(1);
+            self.io
+                .withdraw_timer
+                .arm(Duration::from_millis(WITHDRAW_RETRY_STEPS_MS[idx]));
         }
     }
 
@@ -595,16 +642,15 @@ impl Reactor {
         match self.state.dataplane.withdraw() {
             Ok(()) => {
                 self.io.withdraw_timer.disarm();
+                self.state.withdraw_failures = 0;
                 self.state.diag.dataplane_error = None;
                 self.state.disable_swept = true;
                 self.state.ever_armed = false;
                 self.state.counter_baseline = Counters::default();
-                self.state.pending_counter_baseline = None;
             }
             Err(error) => {
                 if !self.state.dataplane.is_steer_attached() {
                     self.state.counter_baseline = Counters::default();
-                    self.state.pending_counter_baseline = None;
                 }
                 self.record_dataplane_error(context, error);
                 self.arm_withdraw_retry();
@@ -627,7 +673,7 @@ impl Reactor {
             .clear_pause_for_disable(&self.io.poller, &mut self.io.logger);
         self.io.ssid_retry_timer.disarm();
         self.state.unconfigured_idle = false;
-        self.state.pending_counter_baseline = None;
+        self.state.crash_count = 0;
         self.state.recover_committed_user = None;
         self.state.retained_reload_error = None;
         {
@@ -651,7 +697,7 @@ impl Reactor {
             self.state.ever_armed = false;
         }
         self.state.unconfigured_idle = false;
-        self.state.pending_counter_baseline = None;
+        self.state.crash_count = 0;
         self.state.recover_committed_user = None;
         self.state.retained_reload_error = None;
         {
@@ -719,6 +765,7 @@ impl Reactor {
                 libc::SIGHUP => {
                     self.io.logger.log("SIGHUP: reload");
                     if !self.layout.disabled() && !self.state.shutdown.is_shutting_down() {
+                        self.state.crash_count = 0;
                         self.state.recover_committed_user = None;
                         self.state.retained_reload_error = None;
                         self.state.dirty.reload = true;
@@ -756,17 +803,20 @@ impl Reactor {
         let engine_config_changed = events.config || rebuild;
         if rebuild {
             if let Err(error) = self.io.watches.rebuild(&self.layout) {
+                self.state.watch_rebuild_pending = true;
                 self.io
                     .logger
                     .error(&format!("inotify rebuild failed: {error}"));
+            } else {
+                self.state.watch_rebuild_pending = false;
             }
         }
         if events.private_dns {
             let _ = self.state.private_dns.warning();
             self.sync_module_prop();
         }
-        if switch_changed
-            || (rebuild && (self.layout.disabled() || self.phase() == Phase::Disabled))
+        let disabled = self.layout.disabled();
+        if switch_changed || (rebuild && (disabled || self.phase_with(disabled) == Phase::Disabled))
         {
             self.reconcile("disable-file change");
             if !self.state.engine.is_busy() {
@@ -775,6 +825,7 @@ impl Reactor {
         }
         if policy_changed || engine_config_changed {
             if engine_config_changed {
+                self.state.crash_count = 0;
                 self.state.recover_committed_user = None;
                 self.state.retained_reload_error = None;
             }
@@ -792,6 +843,18 @@ impl Reactor {
         self.state.debounce_first_armed = None;
         if self.state.shutdown.is_shutting_down() {
             return;
+        }
+        if self.state.watch_rebuild_pending {
+            if let Err(error) = self.io.watches.rebuild(&self.layout) {
+                self.io
+                    .logger
+                    .error(&format!("inotify rebuild retry failed: {error}"));
+                self.arm_debounce();
+            } else {
+                self.state.watch_rebuild_pending = false;
+                self.state.dirty.policy = true;
+                self.state.dirty.engine_config = true;
+            }
         }
         let ran_reconcile = self
             .state
@@ -852,7 +915,6 @@ impl Reactor {
                     ));
                     let logger = &mut self.io.logger;
                     let ev = self.state.engine.start_generation(
-                        &self.layout,
                         &self.spec,
                         &self.io.poller,
                         user,
@@ -900,16 +962,18 @@ impl Reactor {
 
     fn handle_rtnetlink(&mut self) {
         let was_withdraw_pending = self.withdraw_pending();
-        match self.state.dataplane.on_network_event() {
+        let disabled = self.layout.disabled();
+        let allow_withdraw = self.desired_mode_with(disabled).withdraws_policy();
+        match self.state.dataplane.on_network_event(allow_withdraw) {
             Ok(false) => {}
             Ok(true) if was_withdraw_pending && !self.withdraw_pending() => {
                 self.io.withdraw_timer.disarm();
+                self.state.withdraw_failures = 0;
                 self.state.diag.dataplane_error = None;
                 self.state.disable_swept = true;
                 self.state.ever_armed = false;
                 self.state.counter_baseline = Counters::default();
-                self.state.pending_counter_baseline = None;
-                if self.layout.disabled() && self.state.engine.is_idle() {
+                if disabled && self.state.engine.is_idle() {
                     self.state.diag.clear_on_disable(false);
                 } else if self.state.ssid.is_paused() && self.state.engine.is_idle() {
                     self.state.diag.clear_on_ssid_pause(false);
@@ -935,7 +999,6 @@ impl Reactor {
             Err(error) => {
                 if !self.state.dataplane.is_steer_attached() {
                     self.state.counter_baseline = Counters::default();
-                    self.state.pending_counter_baseline = None;
                 }
                 if self.sync_primary_wifi_ifindex() && self.ssid_eval_pending() {
                     self.arm_debounce();
@@ -1041,7 +1104,13 @@ impl Reactor {
     }
 
     fn check_response(&mut self) -> Response {
-        let report = checks::quick_check(&self.layout, &self.spec);
+        let report = checks::quick_check_cached(
+            &self.layout,
+            &self.spec,
+            self.state.dataplane.cached_probe_warnings(),
+            &mut self.state.packages,
+            &mut self.state.private_dns,
+        );
         let mut response = self.build_status(report.ok());
         for error in &report.errors {
             response.warnings.push(format!("check error: {error}"));
@@ -1070,6 +1139,22 @@ impl Reactor {
     }
 
     fn dispatch_request(&mut self, request: Request) -> DispatchOutcome {
+        if self.state.shutdown.is_shutting_down()
+            && matches!(
+                request,
+                Request::Enable | Request::Disable | Request::Reload
+            )
+        {
+            let mut response = self.build_status(false);
+            response.last_error = Some("daemon_stopping".to_string());
+            response
+                .warnings
+                .push("request rejected because the daemon is shutting down".to_string());
+            return DispatchOutcome::Reply {
+                response: Box::new(response),
+                stop_after: false,
+            };
+        }
         match request {
             Request::Status => DispatchOutcome::Reply {
                 response: Box::new(self.build_status(true)),
@@ -1130,6 +1215,7 @@ impl Reactor {
                 stop_after: false,
             },
             Request::Reload => {
+                self.state.crash_count = 0;
                 self.state.recover_committed_user = None;
                 self.state.retained_reload_error = None;
                 self.state.dirty.reload = true;
@@ -1181,6 +1267,38 @@ impl Reactor {
                         .logger
                         .log("current engine exited while its replacement was being checked");
                 } else if self.desired_mode() == DesiredMode::Run {
+                    if self.state.engine.is_idle() {
+                        if let Some(prev_user) = self.state.engine.take_post_start_rollback(&exit) {
+                            let policy_compatible =
+                                self.state.current_policy.as_ref().is_some_and(|policy| {
+                                    checks::validate_fakeip_bypass(&policy.flux, &prev_user).is_ok()
+                                });
+                            if policy_compatible {
+                                let generation = self.state.engine.generations.allocate();
+                                self.state.retained_reload_error =
+                                    self.state.diag.engine_error.clone();
+                                self.state.recover_committed_user = None;
+                                self.cancel_backoff();
+                                self.io.logger.log(&format!(
+                                    "generation {generation}: engine exited shortly after start ({exit}); rolling back to previous committed config"
+                                ));
+                                let logger = &mut self.io.logger;
+                                let ev = self.state.engine.start_rollback_generation(
+                                    &self.spec,
+                                    &self.io.poller,
+                                    prev_user,
+                                    generation,
+                                    false,
+                                    &mut |m| logger.log(m),
+                                );
+                                self.handle_engine_event(ev);
+                                return;
+                            }
+                            self.io.logger.log(
+                                "skipping post-start rollback: previous config conflicts with current policy FakeIP rules",
+                            );
+                        }
+                    }
                     // C15: the policy stays in force while the engine restarts.
                     self.schedule_engine_restart_backoff();
                 } else {
@@ -1201,7 +1319,7 @@ impl Reactor {
                 retryable,
                 active_lost,
             } => {
-                self.state.pending_counter_baseline = None;
+                let recovery_failed = recovery_error.is_some();
                 let mut detail = error.detail();
                 if let Some(recovery_error) = recovery_error {
                     let note = format!("recovery also failed: {}", recovery_error.token());
@@ -1213,19 +1331,23 @@ impl Reactor {
                 let err_pair = (error.token(), detail);
                 self.state.diag.engine_error = Some(err_pair.clone());
                 if self.state.engine.is_idle() && self.desired_mode() == DesiredMode::Run {
-                    if retryable {
-                        if !active_lost
-                            && self.state.engine.current_user().is_some()
+                    if (active_lost || recovery_failed)
+                        && self.state.engine.current_user().is_some()
+                    {
+                        self.state.recover_committed_user = Some(err_pair);
+                        self.schedule_engine_restart_backoff();
+                    } else if retryable {
+                        if self.state.engine.current_user().is_some()
                             && self.state.retained_reload_error.is_some()
                         {
                             self.state.recover_committed_user =
                                 self.state.retained_reload_error.take();
                         }
                         self.schedule_engine_restart_backoff();
-                    } else if active_lost && self.state.engine.current_user().is_some() {
-                        self.state.recover_committed_user = Some(err_pair);
-                        self.schedule_engine_restart_backoff();
                     }
+                }
+                if !self.state.engine.is_busy() {
+                    self.redirty_policy_if_fakeip_overlap();
                 }
                 self.run_queued_convergence();
                 if !self.state.engine.is_busy() {
@@ -1233,7 +1355,6 @@ impl Reactor {
                 }
             }
             EngineEvent::StopConfirmationFailed => {
-                self.state.pending_counter_baseline = None;
                 self.state.diag.engine_error = Some((
                     "engine_stop_failed".to_string(),
                     Some(
@@ -1252,7 +1373,6 @@ impl Reactor {
                 }
             }
             EngineEvent::Stopped => {
-                self.state.pending_counter_baseline = None;
                 if self.state.shutdown.is_shutting_down() {
                     if self.withdraw_pending() && !self.state.shutdown.is_expired() {
                         self.withdraw_policy("retry pending data-plane teardown on engine stop");
@@ -1273,12 +1393,43 @@ impl Reactor {
     /// Decision 1A cold-start arming point: `sing-box check -c` just passed,
     /// so enforce the data-plane policy BEFORE spawning `sing-box run`.
     fn arm_and_launch_checked(&mut self) {
-        if self.desired_mode().withdraws_policy() || self.state.diag.policy_error.is_some() {
+        if self.desired_mode().withdraws_policy() {
             self.state.engine.abort_checked();
             if !self.state.engine.is_busy() {
                 self.complete_convergence_controls();
             }
             return;
+        }
+        if self.state.dirty.has_queued_convergence() {
+            self.state.engine.abort_checked();
+            self.redirty_policy_if_fakeip_overlap();
+            self.reconcile("re-check after config edit");
+            if !self.state.engine.is_busy() {
+                self.complete_convergence_controls();
+            }
+            return;
+        }
+        if self.state.diag.policy_error.is_some() {
+            self.state.engine.abort_checked();
+            if !self.state.engine.is_busy() {
+                self.complete_convergence_controls();
+            }
+            return;
+        }
+        if let (Some(policy), Some(user)) = (
+            self.state.current_policy.as_ref(),
+            self.state.engine.pending_user(),
+        ) {
+            if let Err(error) = checks::validate_fakeip_bypass(&policy.flux, user) {
+                self.io.logger.log(&format!(
+                    "checked candidate rejected before arming: {error}"
+                ));
+                self.state.diag.policy_error =
+                    Some(("fakeip_bypass_overlap".to_string(), Some(error)));
+                self.state.engine.abort_checked();
+                self.complete_convergence_controls();
+                return;
+            }
         }
         let Some(desired) = self
             .state
@@ -1317,6 +1468,7 @@ impl Reactor {
         match result {
             Ok(()) => {
                 self.io.withdraw_timer.disarm();
+                self.state.withdraw_failures = 0;
                 self.state.ever_armed = true;
                 self.state.dirty.policy_retry_available = true;
                 self.state.diag.dataplane_error = None;
@@ -1328,7 +1480,6 @@ impl Reactor {
                 }
                 if !self.state.dataplane.is_steer_attached() {
                     self.state.counter_baseline = Counters::default();
-                    self.state.pending_counter_baseline = None;
                 }
                 self.queue_policy_retry();
                 self.record_dataplane_error("putting the policy in force", error);
@@ -1379,24 +1530,19 @@ impl Reactor {
             .then(|| self.state.dataplane.counters().unwrap_or_default());
         // Hot switch is sequential (`docs/spec/engine.md`: old sing-box exits before the new one
         // spawns so `cache/sing-box.db` never contends), so `register_listeners`
-        // delegates to `replace_listeners(&listeners, None)`.
+        // replaces listeners directly without a fallback socket set.
         let result = listeners_result
             .and_then(|listeners| self.state.dataplane.register_listeners(&listeners));
         match result {
             Ok(()) => {
-                self.state.pending_counter_baseline = sampled_baseline;
                 self.state.engine.mark_registered();
-                self.finish_activation();
+                self.finish_activation(sampled_baseline);
             }
             Err(error) => {
-                let rollback_broken = error.code == "listener_rollback_failed";
                 let engine_error = EngineError::Io(io::Error::other(format!(
                     "listener registration failed: {error}"
                 )));
                 self.record_dataplane_error("listener registration", error);
-                if rollback_broken {
-                    self.state.engine.mark_unregistered();
-                }
                 let ev = {
                     let logger = &mut self.io.logger;
                     self.state
@@ -1412,9 +1558,8 @@ impl Reactor {
         }
     }
 
-    fn finish_activation(&mut self) {
+    fn finish_activation(&mut self, sampled_baseline: Option<Counters>) {
         if !self.state.engine.has_child() {
-            self.state.pending_counter_baseline = None;
             let error = crate::dataplane::DataplaneError {
                 code: "engine_not_ready".to_string(),
                 detail: "listeners were registered without a supervised engine child".to_string(),
@@ -1426,7 +1571,7 @@ impl Reactor {
             let logger = &mut self.io.logger;
             self.state.engine.commit_activation(&mut |m| logger.log(m))
         };
-        if let Some(baseline) = self.state.pending_counter_baseline.take() {
+        if let Some(baseline) = sampled_baseline {
             self.state.counter_baseline = baseline;
         }
         match recovered_error.or_else(|| self.state.retained_reload_error.take()) {
@@ -1437,10 +1582,26 @@ impl Reactor {
                 self.state.diag.engine_error = None;
             }
         }
+        // Coupled FakeIP/CIDR edit: once the new engine generation commits,
+        // re-evaluate a policy previously rejected for conflicting with the
+        // old engine's FakeIP range.
+        self.redirty_policy_if_fakeip_overlap();
         self.refresh_config_warnings();
         self.run_queued_convergence();
         if !self.state.engine.is_busy() {
             self.complete_convergence_controls();
+        }
+    }
+
+    fn redirty_policy_if_fakeip_overlap(&mut self) {
+        if self
+            .state
+            .diag
+            .policy_error
+            .as_ref()
+            .is_some_and(|(t, _)| t == "fakeip_bypass_overlap")
+        {
+            self.state.dirty.policy = true;
         }
     }
 
@@ -1458,7 +1619,8 @@ impl Reactor {
             self.request_shutdown(reason);
             return;
         }
-        if self.layout.disabled() {
+        let disabled = self.layout.disabled();
+        if disabled {
             self.apply_disable_teardown();
             return;
         }
@@ -1547,6 +1709,12 @@ impl Reactor {
                 &mut self.state.diag,
                 &mut |m| logger.log(m),
             );
+            converge::guard_policy_against_active_engine(
+                &mut candidate_policy,
+                self.state.engine.pending_user(),
+                &mut self.state.diag,
+                &mut |m| logger.log(m),
+            );
         }
 
         // Conditional `[ssid]` evaluation (`docs/spec/control.md`) before engine work.
@@ -1572,7 +1740,7 @@ impl Reactor {
                 self.arm_debounce();
             }
         }
-        if self.desired_mode() == DesiredMode::SsidPaused {
+        if self.desired_mode_with(disabled) == DesiredMode::SsidPaused {
             // Adopt the validated policy BEFORE returning so `current_policy`
             // holds the updated `[ssid]` list (preventing `EngineEvent::Stopped`
             // from re-evaluating stale empty `[ssid]` and unpausing) and so
@@ -1690,11 +1858,13 @@ impl Reactor {
             .as_ref()
             .map(|policy| policy.desired.clone())
         else {
-            if self.state.dataplane.status().in_force || self.withdraw_pending() {
-                self.withdraw_policy("data-plane teardown");
-            }
-            if !self.withdraw_pending() {
-                self.state.ever_armed = false;
+            // In DesiredMode::Run, a missing/invalid policy candidate (e.g.
+            // after SIGKILL into Orphaned state) must never withdraw an
+            // existing kernel policy or clear `ever_armed`.
+            if self.withdraw_pending() {
+                self.state.dataplane.hold_existing_policy();
+                self.io.withdraw_timer.disarm();
+                self.state.withdraw_failures = 0;
             }
             self.state.dirty.clear_engine_triggers();
             return;
@@ -1741,7 +1911,13 @@ impl Reactor {
                 }
                 return;
             }
-            ArmDecision::HoldExistingPolicy => {}
+            ArmDecision::HoldExistingPolicy => {
+                if self.withdraw_pending() {
+                    self.state.dataplane.hold_existing_policy();
+                    self.io.withdraw_timer.disarm();
+                    self.state.withdraw_failures = 0;
+                }
+            }
             ArmDecision::EnforcePolicy => {
                 // On cold start (`!self.state.ever_armed`), verify `sing-box check -c`
                 // BEFORE arming C15 (`docs/spec/failures.md`).
@@ -1804,7 +1980,6 @@ impl Reactor {
         ));
         let logger = &mut self.io.logger;
         let ev = self.state.engine.start_generation(
-            &self.layout,
             &self.spec,
             &self.io.poller,
             user,
@@ -1849,7 +2024,7 @@ impl Reactor {
 
     fn schedule_engine_restart_backoff(&mut self) {
         let wait = BACKOFF_STEPS[(self.state.crash_count as usize).min(BACKOFF_STEPS.len() - 1)];
-        self.state.crash_count += 1;
+        self.state.crash_count = self.state.crash_count.saturating_add(1);
         self.io.logger.log(&format!(
             "restart in {wait}s (crash {})",
             self.state.crash_count
@@ -1881,6 +2056,8 @@ impl Reactor {
     fn sync_module_prop(&mut self) {
         let disable_presence = self.layout.disable_presence();
         let disabled = !matches!(disable_presence, flux_core::snapshot::Presence::Absent);
+        let view = self.committed_view_with(disabled);
+        let traffic = self.traffic_with(view.state);
         let dp = self.state.dataplane.status();
         let warning_count = status_view::active_warning_count(
             disabled,
@@ -1890,10 +2067,10 @@ impl Reactor {
             !disabled && self.state.private_dns.warning().is_some(),
         );
         let status = status_view::module_prop_line(
-            self.committed_view(),
-            self.traffic(),
+            view,
+            traffic,
             disable_presence,
-            self.stopping_reason(),
+            self.stopping_reason_with(disabled),
             self.state.ssid.mode_is_whitelist(),
             self.withdraw_pending(),
             self.state.unconfigured_idle,
@@ -1907,21 +2084,35 @@ impl Reactor {
     }
 
     fn build_convergence_status(&mut self) -> Response {
-        let mut response = self.build_status(true);
+        let disable_presence = self.layout.disable_presence();
+        let disabled = !matches!(disable_presence, flux_core::snapshot::Presence::Absent);
+        let mut response = self.build_status_with(true, disable_presence, disabled);
         response.ok = response.last_error.is_none()
-            && (!self.desired_mode().withdraws_policy() || !self.withdraw_pending());
+            && (!self.desired_mode_with(disabled).withdraws_policy() || !self.withdraw_pending());
         response
     }
 
     fn build_status(&mut self, ok: bool) -> Response {
-        let view = self.committed_view();
-        let traffic = self.traffic();
+        let disable_presence = self.layout.disable_presence();
+        let disabled = !matches!(disable_presence, flux_core::snapshot::Presence::Absent);
+        self.build_status_with(ok, disable_presence, disabled)
+    }
+
+    fn build_status_with(
+        &mut self,
+        ok: bool,
+        disable_presence: flux_core::snapshot::Presence,
+        disabled: bool,
+    ) -> Response {
+        let view = self.committed_view_with(disabled);
+        let traffic = self.traffic_with(view.state);
         let counter_baseline = self.state.counter_baseline;
         let backoff_seconds = self.backoff_seconds();
         let withdraw_pending = self.withdraw_pending();
         status_view::build_status(
             StatusInputs {
                 layout: &self.layout,
+                disable_presence,
                 engine: &self.state.engine,
                 dataplane: &self.state.dataplane,
                 ssid: &self.state.ssid,
@@ -1943,7 +2134,6 @@ impl Reactor {
 mod tests {
     use super::*;
     use crate::engine_process::{generated_bytes_equal, is_retryable};
-    use flux_core::control_wire::State;
 
     static REACTOR_TEST_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
@@ -2026,6 +2216,14 @@ mod tests {
 
     impl Drop for ReactorFixture {
         fn drop(&mut self) {
+            // SAFETY: `_guard` is still held until after `Drop::drop` returns.
+            unsafe {
+                std::env::remove_var("FLUX_TEST_SKIP_DATAPLANE");
+                std::env::remove_var("FLUX_TEST_ALLOW_FOREIGN_NETNS");
+                std::env::remove_var("FLUX_TEST_PACKAGES_LIST");
+                std::env::remove_var("FLUX_TEST_USERS");
+                std::env::remove_var("FLUX_ENGINE_BIN");
+            }
             let _ = fs::remove_dir_all(&self.root);
         }
     }
@@ -2441,5 +2639,201 @@ mod tests {
         fx.reactor.layout.set_disabled().expect("disable cleanup");
         fx.reactor.reconcile("disable cleanup");
         fx.drain_engine_until_idle();
+    }
+
+    #[test]
+    fn draining_rejects_mutating_requests_without_touching_disable_file() {
+        let mut fx = ReactorFixture::new(
+            "draining-rejects",
+            "[apps]\nmode = 'whitelist'\nlist = ['com.example.app']\n",
+            None,
+        );
+        assert!(!fx.reactor.layout.disable_file().exists());
+        fx.reactor.request_shutdown("test");
+        for req in [Request::Disable, Request::Enable, Request::Reload] {
+            match fx.reactor.dispatch_request(req) {
+                DispatchOutcome::Reply {
+                    response,
+                    stop_after,
+                } => {
+                    assert!(!response.ok);
+                    assert!(!stop_after);
+                    assert_eq!(response.last_error.as_deref(), Some("daemon_stopping"));
+                }
+                _ => panic!("draining reactor must reject {req:?} synchronously"),
+            }
+            assert!(!fx.reactor.io.controls.has_waiting_peers());
+            assert!(
+                !fx.reactor.layout.disable_file().exists(),
+                "{req:?} must not mutate disable file while draining"
+            );
+        }
+    }
+
+    #[test]
+    fn broken_policy_while_armed_or_withdrawing_never_withdraws_in_run_mode() {
+        let mut fx = ReactorFixture::new(
+            "p0a-no-withdraw-on-bad-policy",
+            "not valid toml ====\n",
+            Some(r#"{"outbounds":[{"type":"direct","tag":"DIRECT"}]}"#),
+        );
+        fx.reactor.state.ever_armed = true;
+        fx.reactor.test_fail_withdraw = true;
+        fx.reactor.test_withdraw_calls = 0;
+        fx.reactor.reconcile("respawn with broken flux.toml");
+        assert!(fx.reactor.state.ever_armed, "ever_armed must stay set");
+        assert_eq!(
+            fx.reactor.test_withdraw_calls, 0,
+            "broken flux.toml in Run mode must never withdraw existing policy"
+        );
+        let status = fx.reactor.build_status(true);
+        assert_eq!(status.traffic, Traffic::Held);
+        assert_eq!(status.last_error.as_deref(), Some("flux_config_invalid"));
+    }
+
+    #[test]
+    fn withdraw_retry_and_crash_count_saturate_cleanly() {
+        let mut fx = ReactorFixture::new(
+            "saturate-counters",
+            "[apps]\nmode = 'whitelist'\nlist = ['com.example.app']\n",
+            None,
+        );
+        fx.reactor.state.withdraw_failures = u32::MAX;
+        fx.reactor.arm_withdraw_retry();
+        assert_eq!(fx.reactor.state.withdraw_failures, u32::MAX);
+
+        fx.reactor.state.crash_count = u32::MAX;
+        fx.reactor.schedule_engine_restart_backoff();
+        assert_eq!(fx.reactor.state.crash_count, u32::MAX);
+
+        fx.reactor.apply_disable_teardown();
+        assert_eq!(fx.reactor.state.crash_count, 0);
+    }
+
+    #[test]
+    fn policy_edit_overlapping_inflight_checking_fakeip_is_rejected() {
+        let mut fx = ReactorFixture::new(
+            "fakeip-inflight-check",
+            "[apps]\nmode = 'whitelist'\nlist = ['com.example.app']\n",
+            Some(
+                r#"{"dns":{"servers":[{"type":"fakeip","tag":"f","inet4_range":"198.18.0.0/15"}]},"outbounds":[{"type":"direct","tag":"DIRECT"}]}"#,
+            ),
+        );
+        // Use a slow fake engine check so `engine` stays in `Checking` while we edit flux.toml.
+        use std::os::unix::fs::PermissionsExt;
+        let slow = fx.root.join("slow-engine.sh");
+        fs::write(&slow, "#!/bin/sh\nsleep 10\n").expect("write slow engine");
+        fs::set_permissions(&slow, fs::Permissions::from_mode(0o755)).expect("chmod slow engine");
+        fx.reactor.spec = EngineSpec::for_binary(slow, fx.root.clone());
+
+        fx.reactor.reconcile("cold start");
+        assert!(fx.reactor.state.engine.is_busy());
+        assert!(fx.reactor.state.engine.pending_user().is_some());
+
+        // Edit only flux.toml to bypass the pending engine's FakeIP range while `Checking`.
+        fs::write(
+            fx.reactor.layout.flux_toml(),
+            "[apps]\nmode = 'whitelist'\nlist = ['com.example.app']\n\
+             [cidr]\nmode = 'blacklist'\nlist = ['198.18.0.0/15']\n",
+        )
+        .expect("write overlapping flux.toml");
+        fx.reactor.state.dirty.policy = true;
+        fx.reactor.reconcile("policy edit during check");
+
+        assert_eq!(
+            fx.reactor
+                .state
+                .diag
+                .policy_error
+                .as_ref()
+                .map(|(t, _)| t.as_str()),
+            Some("fakeip_bypass_overlap"),
+            "policy overlapping pending_user FakeIP must be rejected while Checking"
+        );
+        assert!(
+            fx.reactor
+                .state
+                .current_policy
+                .as_ref()
+                .expect("previous policy retained")
+                .flux
+                .bypass_v4
+                .is_empty(),
+            "overlapping policy must not overwrite current_policy"
+        );
+
+        fx.reactor.layout.set_disabled().expect("disable cleanup");
+        fx.reactor.reconcile("disable cleanup");
+        fx.drain_engine_until_idle();
+    }
+
+    #[test]
+    fn failed_inflight_check_clears_stale_fakeip_overlap_on_policy_retry() {
+        let mut fx = ReactorFixture::new(
+            "fakeip-stale-after-fail",
+            "[apps]\nmode = 'whitelist'\nlist = ['com.example.app']\n",
+            Some(
+                r#"{"dns":{"servers":[{"type":"fakeip","tag":"f","inet4_range":"198.18.0.0/15"}]},"outbounds":[{"type":"direct","tag":"DIRECT"}]}"#,
+            ),
+        );
+        use std::os::unix::fs::PermissionsExt;
+        let flag = fx.root.join("release-fail");
+        let gated = fx.root.join("gated-fail-engine.sh");
+        fs::write(
+            &gated,
+            format!(
+                "#!/bin/sh\nwhile [ ! -f \"{}\" ]; do sleep 0.01; done\nexit 1\n",
+                flag.display()
+            ),
+        )
+        .expect("write gated engine");
+        fs::set_permissions(&gated, fs::Permissions::from_mode(0o755)).expect("chmod gated engine");
+        fx.reactor.spec = EngineSpec::for_binary(gated, fx.root.clone());
+
+        fx.reactor.reconcile("cold start");
+        assert!(fx.reactor.state.engine.is_busy());
+
+        // Edit flux.toml to overlap the in-flight FakeIP check; rejected against pending_user.
+        fs::write(
+            fx.reactor.layout.flux_toml(),
+            "[apps]\nmode = 'whitelist'\nlist = ['com.example.app']\n\
+             [cidr]\nmode = 'blacklist'\nlist = ['198.18.0.0/15']\n",
+        )
+        .expect("write overlapping flux.toml");
+        fx.reactor.state.dirty.policy = true;
+        fx.reactor.reconcile("policy edit during check");
+        assert_eq!(
+            fx.reactor
+                .state
+                .diag
+                .policy_error
+                .as_ref()
+                .map(|(t, _)| t.as_str()),
+            Some("fakeip_bypass_overlap")
+        );
+        assert!(!fx.reactor.state.dirty.policy);
+
+        // Remove the failing candidate's sing-box.json so after TransactionFailed the
+        // queued policy retry can adopt flux.toml cleanly without restarting a check.
+        fs::remove_file(fx.reactor.layout.sing_box_json()).expect("remove sing-box.json");
+        fs::write(&flag, b"go").expect("release failing check");
+        fx.drain_engine_until_idle();
+
+        assert!(
+            fx.reactor.state.diag.policy_error.is_none(),
+            "stale fakeip_bypass_overlap must clear once the failing check exits: {:?}",
+            fx.reactor.state.diag.policy_error
+        );
+        assert_eq!(
+            fx.reactor
+                .state
+                .current_policy
+                .as_ref()
+                .expect("policy adopted")
+                .flux
+                .bypass_v4
+                .len(),
+            1
+        );
     }
 }

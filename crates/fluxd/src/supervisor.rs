@@ -96,6 +96,7 @@ fn decide_reactor_outcome(
 
 /// Runs the process supervisor and returns its process exit code.
 pub(crate) fn run() -> u8 {
+    ensure_stdio_open();
     crate::epoll::close_inherited_high_fds();
     let layout = Layout::product();
     if let Err(error) = layout.ensure() {
@@ -130,8 +131,6 @@ pub(crate) fn run() -> u8 {
             return 1;
         }
     };
-    cap_service_log(&layout.service_log());
-
     let signal_set = match block_supervised_signals() {
         Ok(signal_set) => signal_set,
         Err(error) => {
@@ -152,6 +151,20 @@ pub(crate) fn run() -> u8 {
     let mut crash_count = 0usize;
 
     loop {
+        match poll_pending_stop_signal(&signal_set) {
+            Ok(true) => {
+                log(format_args!("stop requested before reactor spawn; exiting"));
+                return 0;
+            }
+            Ok(false) => {}
+            Err(error) => {
+                log(format_args!(
+                    "cannot poll pending supervisor signals: {error}"
+                ));
+                return 1;
+            }
+        }
+        cap_service_log(&layout.service_log());
         let reactor_pid = match spawn_reactor(self_exe.as_ref()) {
             Ok(pid) => pid,
             Err(error) => {
@@ -242,6 +255,63 @@ pub(crate) fn run() -> u8 {
                     }
                 }
             }
+        }
+    }
+}
+
+/// Ensures descriptors `0`, `1`, and `2` are open (attaching any closed slot
+/// to `/dev/null` without `O_CLOEXEC`) so `InstanceLock::acquire_supervisor`
+/// can never land on stderr (`fd 2`).
+fn ensure_stdio_open() {
+    for expected in 0..=2 {
+        // SAFETY: probing whether descriptor `expected` is currently open.
+        if unsafe { libc::fcntl(expected, libc::F_GETFD) } >= 0
+            || io::Error::last_os_error().raw_os_error() != Some(libc::EBADF)
+        {
+            continue;
+        }
+        let fd = loop {
+            // SAFETY: NUL-terminated static path; omitting `O_CLOEXEC` keeps
+            // the standard descriptor slot occupied across exec.
+            let fd = unsafe { libc::open(c"/dev/null".as_ptr(), libc::O_RDWR) };
+            if fd >= 0 || io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
+                break fd;
+            }
+        };
+        if fd < 0 {
+            break;
+        }
+        if fd != expected {
+            // SAFETY: `fd` is freshly opened; place it on `expected` and close the extra copy.
+            unsafe {
+                let _ = libc::dup2(fd, expected);
+                libc::close(fd);
+            }
+        }
+    }
+}
+
+/// Drains already-pending supervised signals using a zero-timeout
+/// `sigtimedwait`, returning `true` when `SIGTERM` or `SIGINT` is queued.
+fn poll_pending_stop_signal(signal_set: &libc::sigset_t) -> io::Result<bool> {
+    let zero = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    loop {
+        // SAFETY: `signal_set` is initialized and blocked; zero timeout never blocks.
+        let signal = unsafe { libc::sigtimedwait(signal_set, std::ptr::null_mut(), &zero) };
+        if signal >= 0 {
+            if matches!(signal, libc::SIGTERM | libc::SIGINT) {
+                return Ok(true);
+            }
+            continue;
+        }
+        let error = io::Error::last_os_error();
+        match error.raw_os_error() {
+            Some(libc::EAGAIN) => return Ok(false),
+            Some(libc::EINTR) => continue,
+            _ => return Err(error),
         }
     }
 }
@@ -614,8 +684,8 @@ fn log_outcome(outcome: ReactorOutcome, action: &str) {
     }
 }
 
-/// Caps `run/service.log` at 64 KiB on supervisor startup so `service.sh`'s
-/// `>>` append redirect can never grow unboundedly across reboots. Strictly
+/// Caps `run/service.log` at 64 KiB before each reactor spawn so `service.sh`'s
+/// `>>` append redirect can never grow unboundedly across restarts or reboots. Strictly
 /// skips symlinks and foreign-owned files.
 fn cap_service_log(path: &std::path::Path) {
     let _ = cap_service_log_at(path);

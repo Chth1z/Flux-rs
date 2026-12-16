@@ -33,6 +33,15 @@ use crate::layout::Layout;
 /// Bytes of the daemon log tail included.
 const LOG_TAIL_BYTES: u64 = 256 * 1024;
 
+/// Maximum bytes retained from the tail of each external capture command.
+const MAX_CAPTURE_BYTES: usize = 4 * 1024 * 1024;
+
+/// Maximum bytes read from `/proc/version`.
+const MAX_PROC_VERSION_BYTES: usize = 4 * 1024;
+
+/// Maximum bytes read from `/proc/config.gz`.
+const MAX_PROC_CONFIG_BYTES: usize = 256 * 1024;
+
 /// Deadline for each external capture command (`dmesg`, `logcat`).
 const CAPTURE_DEADLINE: Duration = Duration::from_secs(10);
 
@@ -49,6 +58,26 @@ pub struct BugreportOptions {
 
 /// Collects the report and writes the zip. Returns the written path.
 pub fn run(layout: &Layout, options: &BugreportOptions) -> io::Result<PathBuf> {
+    // Fail fast before running external capture commands if `-o <dir>` exists.
+    let output_dir_fd = match &options.output_dir {
+        Some(dir) => Some(exclusive_create_dir(dir)?),
+        None => None,
+    };
+    let result = run_into(layout, options, output_dir_fd.as_ref());
+    if result.is_err() {
+        drop(output_dir_fd);
+        if let Some(dir) = &options.output_dir {
+            let _ = fs::remove_dir(dir);
+        }
+    }
+    result
+}
+
+fn run_into(
+    layout: &Layout,
+    options: &BugreportOptions,
+    output_dir_fd: Option<&fs::File>,
+) -> io::Result<PathBuf> {
     let redact_on = !options.raw;
     let mut entries = Vec::new();
     let now = SystemTime::now();
@@ -59,7 +88,12 @@ pub fn run(layout: &Layout, options: &BugreportOptions) -> io::Result<PathBuf> {
     // Daemon status over the control socket; absence is itself a finding.
     let status = match control_status(layout) {
         Ok(json) => json,
-        Err(e) => format!("{{\"error\":\"daemon not reachable: {e}\"}}\n"),
+        Err(e) => {
+            let mut line =
+                serde_json::json!({ "error": format!("daemon not reachable: {e}") }).to_string();
+            line.push('\n');
+            line
+        }
     };
     entries.push(zip_entry(
         "status.json",
@@ -110,7 +144,9 @@ pub fn run(layout: &Layout, options: &BugreportOptions) -> io::Result<PathBuf> {
 
     // Kernel facts, read-only. Redact custom build hostnames/usernames in default reports.
     let proc_version =
-        fs::read_to_string("/proc/version").unwrap_or_else(|e| format!("(unreadable: {e})\n"));
+        crate::layout::read_capped(Path::new("/proc/version"), MAX_PROC_VERSION_BYTES)
+            .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+            .unwrap_or_else(|e| format!("(unreadable: {e})\n"));
     entries.push(zip_entry(
         "proc-version.txt",
         maybe_redact(&proc_version, redact_on).into_bytes(),
@@ -123,16 +159,22 @@ pub fn run(layout: &Layout, options: &BugreportOptions) -> io::Result<PathBuf> {
         maybe_redact(&modules_inventory(), redact_on).into_bytes(),
     ));
 
-    // Read-only network observation is collected in-process. The manual Phase
-    // 0 probe feeds its output through this binary's same redactor.
+    // Read-only network observation is collected via external `/system/bin`
+    // commands (`ip`, `bpftool`) and passed through the redactor below.
     let observe = capture_network_observation();
     entries.push(zip_entry(
         "observe.txt",
         maybe_redact(&observe, redact_on).into_bytes(),
     ));
 
-    match fs::read("/proc/config.gz") {
-        Ok(config) => entries.push(zip_entry("proc-config.gz", config)),
+    match crate::layout::read_capped(Path::new("/proc/config.gz"), MAX_PROC_CONFIG_BYTES + 1) {
+        Ok(config) if config.len() <= MAX_PROC_CONFIG_BYTES => {
+            entries.push(zip_entry("proc-config.gz", config));
+        }
+        Ok(_) => entries.push(zip_entry(
+            "proc-config.txt",
+            b"(/proc/config.gz exceeds 256 KiB limit)\n".to_vec(),
+        )),
         Err(e) => entries.push(zip_entry(
             "proc-config.txt",
             format!("(/proc/config.gz unreadable: {e})\n").into_bytes(),
@@ -140,8 +182,11 @@ pub fn run(layout: &Layout, options: &BugreportOptions) -> io::Result<PathBuf> {
     }
 
     // dmesg needs root on Android; a failure is recorded, not fatal.
-    let dmesg = capture_command(system_bin("dmesg"), &[], CAPTURE_DEADLINE)
-        .unwrap_or_else(|e| format!("(dmesg failed: {e})\n"));
+    let dmesg = match system_bin("dmesg") {
+        Some(bin) => capture_command(bin, &[], CAPTURE_DEADLINE)
+            .unwrap_or_else(|e| format!("(dmesg failed: {e})\n")),
+        None => "(dmesg unavailable: /system/bin/dmesg not found)\n".to_string(),
+    };
     // Default reports must not become a device-wide activity transcript.
     // Keep only kernel lines that can diagnose this data plane. `--raw` is an
     // explicit opt-in to the full command output.
@@ -156,9 +201,12 @@ pub fn run(layout: &Layout, options: &BugreportOptions) -> io::Result<PathBuf> {
     ));
 
     if options.with_logcat {
-        let logcat = capture_command(system_bin("logcat"), &["-d", "-b", "all"], CAPTURE_DEADLINE)
-            .map(|out| filter_flux_lines(&out))
-            .unwrap_or_else(|e| format!("(logcat failed: {e})\n"));
+        let logcat = match system_bin("logcat") {
+            Some(bin) => capture_command(bin, &["-d", "-b", "all"], CAPTURE_DEADLINE)
+                .map(|out| filter_flux_lines(&out))
+                .unwrap_or_else(|e| format!("(logcat failed: {e})\n")),
+            None => "(logcat unavailable: /system/bin/logcat not found)\n".to_string(),
+        };
         entries.push(zip_entry(
             "logcat.txt",
             maybe_redact(&logcat, redact_on).into_bytes(),
@@ -175,14 +223,10 @@ pub fn run(layout: &Layout, options: &BugreportOptions) -> io::Result<PathBuf> {
         "flux-rs-bugreport-{}-{commit}-{stamp}.zip",
         flux_core::VERSION
     );
-    let dir = match &options.output_dir {
-        Some(dir) => {
-            exclusive_create_dir(dir)?;
-            dir.clone()
-        }
-        None => layout.run_dir(),
+    let path = match &options.output_dir {
+        Some(dir) => dir.join(&name),
+        None => layout.run_dir().join(&name),
     };
-    let path = dir.join(name);
     let comment = format!(
         "flux-rs {} commit {commit} {}",
         flux_core::VERSION,
@@ -190,8 +234,12 @@ pub fn run(layout: &Layout, options: &BugreportOptions) -> io::Result<PathBuf> {
     );
     let (dos_date, dos_time) = flux_core::zip::dos_datetime(i64::try_from(stamp).unwrap_or(0));
     let archive =
-        flux_core::zip::build_with_comment(&entries, dos_date, dos_time, comment.as_bytes());
-    write_exclusive_file(&path, &archive)?;
+        flux_core::zip::build_with_comment(&entries, dos_date, dos_time, comment.as_bytes())
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    match output_dir_fd {
+        Some(dir_fd) => write_exclusive_at(dir_fd, &name, &archive)?,
+        None => write_exclusive_file(&path, &archive)?,
+    }
     Ok(path)
 }
 
@@ -263,10 +311,12 @@ fn modules_inventory_from(root: &Path) -> String {
         out.push_str("(no /data/adb/modules: not a rooted Android device?)\n");
         return out;
     };
-    for entry in entries.flatten() {
-        if !entry.file_type().is_ok_and(|ft| ft.is_dir()) {
-            continue;
-        }
+    let mut dirs: Vec<_> = entries
+        .flatten()
+        .filter(|entry| entry.file_type().is_ok_and(|ft| ft.is_dir()))
+        .collect();
+    dirs.sort_by_key(fs::DirEntry::file_name);
+    for entry in dirs {
         let dir = entry.path();
         out.push_str(&format!("[{}]\n", entry.file_name().to_string_lossy()));
         if let Ok(bytes) = crate::layout::read_capped(
@@ -279,7 +329,7 @@ fn modules_inventory_from(root: &Path) -> String {
             }
         }
         for flag in ["disable", "remove", "update"] {
-            if dir.join(flag).exists() {
+            if fs::symlink_metadata(dir.join(flag)).is_ok() {
                 out.push_str(&format!("  ({flag} flag present)\n"));
             }
         }
@@ -290,16 +340,117 @@ fn modules_inventory_from(root: &Path) -> String {
     out
 }
 
-fn system_bin(name: &'static str) -> &'static str {
-    match name {
-        "dmesg" if Path::new("/system/bin/dmesg").exists() => "/system/bin/dmesg",
-        "logcat" if Path::new("/system/bin/logcat").exists() => "/system/bin/logcat",
-        "ip" if Path::new("/system/bin/ip").exists() => "/system/bin/ip",
-        _ => name,
+fn system_bin(name: &str) -> Option<&'static str> {
+    let path = match name {
+        "dmesg" => "/system/bin/dmesg",
+        "logcat" => "/system/bin/logcat",
+        "ip" => "/system/bin/ip",
+        "bpftool" => "/system/bin/bpftool",
+        _ => return None,
+    };
+    Path::new(path).is_file().then_some(path)
+}
+
+fn read_tail<R: Read>(mut reader: R, cap: usize) -> Vec<u8> {
+    use std::collections::VecDeque;
+
+    let mut ring: VecDeque<u8> = VecDeque::new();
+    let mut chunk = [0u8; 8192];
+    loop {
+        match reader.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                if cap == 0 {
+                    continue;
+                }
+                let data = &chunk[..n];
+                if data.len() >= cap {
+                    ring.clear();
+                    ring.extend(&data[data.len() - cap..]);
+                } else {
+                    let overflow = (ring.len() + data.len()).saturating_sub(cap);
+                    if overflow > 0 {
+                        ring.drain(..overflow);
+                    }
+                    ring.extend(data);
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+    ring.into()
+}
+
+fn child_exited_unreaped(pid: libc::id_t) -> io::Result<bool> {
+    loop {
+        // SAFETY: `siginfo_t` is plain-old-data; zeroing satisfies POSIX
+        // `waitid(2)` so `WNOHANG` with no waitable child leaves `si_signo == 0`.
+        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        // SAFETY: `pid` is our own unreaped child; `WNOWAIT` peeks without
+        // reaping so the caller can signal `-pgid` before the PID can be reused.
+        let rc = unsafe {
+            libc::waitid(
+                libc::P_PID,
+                pid,
+                &mut info,
+                libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+            )
+        };
+        if rc == 0 {
+            return Ok(info.si_signo != 0);
+        }
+        let err = io::Error::last_os_error();
+        if err.kind() == io::ErrorKind::Interrupted {
+            continue;
+        }
+        return Err(err);
     }
 }
 
-/// Runs an external capture command with a hard deadline; output capped.
+struct CaptureGuard {
+    child: Option<std::process::Child>,
+    reader: Option<std::thread::JoinHandle<Vec<u8>>>,
+    pgid: libc::pid_t,
+}
+
+impl CaptureGuard {
+    fn kill_and_reap(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            if self.pgid > 1 {
+                // SAFETY: `pre_exec` placed `child` in its own session/process
+                // group via `setsid(2)` and `child` has not been reaped yet, so
+                // `pgid` remains pinned and cannot have been reused.
+                unsafe {
+                    libc::kill(-self.pgid, libc::SIGKILL);
+                }
+            } else {
+                let _ = child.kill();
+            }
+            let _ = child.wait();
+        }
+    }
+
+    fn finish(mut self) -> Vec<u8> {
+        self.kill_and_reap();
+        self.reader
+            .take()
+            .and_then(|reader| reader.join().ok())
+            .unwrap_or_default()
+    }
+}
+
+impl Drop for CaptureGuard {
+    fn drop(&mut self) {
+        self.kill_and_reap();
+        if let Some(reader) = self.reader.take() {
+            let _ = reader.join();
+        }
+    }
+}
+
+/// Runs an external capture command with a hard deadline, keeping a rolling
+/// tail of the last [`MAX_CAPTURE_BYTES`] bytes of stdout.
 fn capture_command(program: &str, args: &[&str], deadline: Duration) -> io::Result<String> {
     use std::os::unix::process::CommandExt;
     use std::process::{Command, Stdio};
@@ -310,8 +461,8 @@ fn capture_command(program: &str, args: &[&str], deadline: Duration) -> io::Resu
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
     // SAFETY: `setsid(2)` is async-signal-safe and takes no pointer arguments;
-    // giving the child its own session/process group lets a timeout kill
-    // grandchildren that inherited stdout so `reader.join()` cannot hang.
+    // giving the child its own session/process group lets us kill grandchildren
+    // that inherited stdout so `reader.join()` cannot hang.
     unsafe {
         command.pre_exec(|| {
             if libc::setsid() == -1 {
@@ -321,45 +472,34 @@ fn capture_command(program: &str, args: &[&str], deadline: Duration) -> io::Resu
         });
     }
     let mut child = command.spawn()?;
-    let start = std::time::Instant::now();
-    let mut stdout = child.stdout.take().expect("stdout piped");
-    let mut out = Vec::new();
-    // The reader thread lets the deadline hold even when the pipe stalls.
-    let reader = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        let _ = stdout.by_ref().take(4 * 1024 * 1024).read_to_end(&mut buf);
-        buf
-    });
-    let pgid = child.id() as libc::pid_t;
-    let kill_pgid = || {
-        if pgid > 1 {
-            // SAFETY: `pgid` is the child's own session/process-group leader
-            // created by `setsid(2)`; signalling the group ends any
-            // backgrounded grandchild still holding stdout so `reader.join()`
-            // cannot hang.
-            unsafe {
-                libc::kill(-pgid, libc::SIGKILL);
-            }
-        }
+    let pgid = libc::pid_t::try_from(child.id()).unwrap_or(0);
+    let stdout = child.stdout.take().expect("stdout piped");
+    let mut guard = CaptureGuard {
+        child: Some(child),
+        reader: None,
+        pgid,
     };
-    loop {
-        match child.try_wait()? {
-            Some(_) => {
-                kill_pgid();
-                break;
+    let start = std::time::Instant::now();
+    // The reader thread lets the deadline hold even when the pipe stalls.
+    guard.reader =
+        Some(std::thread::Builder::new().spawn(move || read_tail(stdout, MAX_CAPTURE_BYTES))?);
+    if pgid > 0 {
+        let child_id = pgid as libc::id_t;
+        loop {
+            match child_exited_unreaped(child_id) {
+                Ok(true) => break,
+                Ok(false) if start.elapsed() >= deadline => break,
+                Ok(false) => std::thread::sleep(crate::limits::BUGREPORT_POLL_INTERVAL),
+                Err(err) => {
+                    if err.raw_os_error() == Some(libc::ECHILD) {
+                        guard.child = None;
+                    }
+                    return Err(err);
+                }
             }
-            None if start.elapsed() >= deadline => {
-                kill_pgid();
-                let _ = child.kill();
-                let _ = child.wait();
-                break;
-            }
-            None => std::thread::sleep(crate::limits::BUGREPORT_POLL_INTERVAL),
         }
     }
-    if let Ok(buf) = reader.join() {
-        out = buf;
-    }
+    let out = guard.finish();
     Ok(String::from_utf8_lossy(&out).into_owned())
 }
 
@@ -399,9 +539,12 @@ fn capture_network_observation() -> String {
         ("bpf-links", "bpftool", &["link", "show"][..]),
     ] {
         output.push_str(&format!("########## {heading}\n"));
-        match capture_command(system_bin(program), args, CAPTURE_DEADLINE) {
-            Ok(text) => output.push_str(&text),
-            Err(error) => output.push_str(&format!("({program} failed: {error})\n")),
+        match system_bin(program) {
+            Some(bin) => match capture_command(bin, args, CAPTURE_DEADLINE) {
+                Ok(text) => output.push_str(&text),
+                Err(error) => output.push_str(&format!("({program} failed: {error})\n")),
+            },
+            None => output.push_str(&format!("({program} unavailable: not in /system/bin)\n")),
         }
         if !output.ends_with('\n') {
             output.push('\n');
@@ -473,9 +616,16 @@ fn tail_file(path: &Path, max: u64) -> io::Result<String> {
     use std::os::unix::fs::OpenOptionsExt;
     let mut file = OpenOptions::new()
         .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW | libc::O_CLOEXEC)
         .open(path)?;
-    let len = file.metadata()?.len();
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "not a regular file",
+        ));
+    }
+    let len = meta.len();
     let seeked = len > max;
     if seeked {
         file.seek(io::SeekFrom::Start(len - max))?;
@@ -541,37 +691,91 @@ fn redact_json_value(value: &mut serde_json::Value) {
     }
 }
 
-fn exclusive_create_dir(path: &Path) -> io::Result<()> {
-    fs::create_dir(path).map_err(|error| {
-        if error.kind() == io::ErrorKind::AlreadyExists {
-            io::Error::new(
-                io::ErrorKind::AlreadyExists,
-                format!(
-                    "bugreport -o directory {} already exists; refuse to reuse it",
-                    path.display()
-                ),
-            )
-        } else {
-            error
+fn exclusive_create_dir(path: &Path) -> io::Result<fs::File> {
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .create(path)
+        .map_err(|error| {
+            if error.kind() == io::ErrorKind::AlreadyExists {
+                io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    format!(
+                        "bugreport -o directory {} already exists; refuse to reuse it",
+                        path.display()
+                    ),
+                )
+            } else {
+                error
+            }
+        })?;
+    let dir = match OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(path)
+        .and_then(|dir| {
+            dir.set_permissions(fs::Permissions::from_mode(0o700))?;
+            Ok(dir)
+        }) {
+        Ok(dir) => dir,
+        Err(error) => {
+            let _ = fs::remove_dir(path);
+            return Err(error);
         }
-    })?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
+    };
+    Ok(dir)
+}
+
+fn write_exclusive_at(dir: &fs::File, name: &str, bytes: &[u8]) -> io::Result<()> {
+    use std::ffi::CString;
+    use std::os::fd::{AsRawFd, FromRawFd};
+
+    let c_name = CString::new(name)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "zip name contains NUL"))?;
+    // SAFETY: `dir` is a pinned `O_DIRECTORY` fd owned by the caller, `c_name`
+    // is a NUL-terminated entry name, and `0o600` is passed as `c_uint` (matching
+    // promoted `mode_t` on Linux/Android) for `O_CREAT`.
+    let fd = unsafe {
+        libc::openat(
+            dir.as_raw_fd(),
+            c_name.as_ptr(),
+            libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            0o600 as libc::c_uint,
+        )
+    };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `fd` was just created exclusively by `openat`.
+    let mut file = unsafe { fs::File::from_raw_fd(fd) };
+    if let Err(err) = file.write_all(bytes).and_then(|()| file.sync_all()) {
+        drop(file);
+        // SAFETY: `dir` is our pinned `O_DIRECTORY` fd and `c_name` is the entry
+        // just created with `O_EXCL`.
+        unsafe {
+            libc::unlinkat(dir.as_raw_fd(), c_name.as_ptr(), 0);
+        }
+        return Err(err);
     }
     Ok(())
 }
 
 fn write_exclusive_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    let mut options = OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .mode(0o600)
+        .open(path)?;
+    if let Err(err) = file.write_all(bytes).and_then(|()| file.sync_all()) {
+        drop(file);
+        let _ = fs::remove_file(path);
+        return Err(err);
     }
-    options.open(path)?.write_all(bytes)
+    Ok(())
 }
 
 #[cfg(test)]
@@ -613,13 +817,20 @@ mod tests {
         let _ = fs::remove_dir_all(&parent);
         fs::create_dir_all(&parent).unwrap();
         let dir = parent.join("out");
-        exclusive_create_dir(&dir).unwrap();
+        let dir_fd = exclusive_create_dir(&dir).unwrap();
         assert!(exclusive_create_dir(&dir).is_err());
-        #[cfg(unix)]
+        write_exclusive_at(&dir_fd, "report.zip", b"payload").unwrap();
+        assert!(write_exclusive_at(&dir_fd, "report.zip", b"dup").is_err());
         {
             use std::os::unix::fs::PermissionsExt;
             let mode = fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
             assert_eq!(mode, 0o700);
+            let file_mode = fs::metadata(dir.join("report.zip"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(file_mode, 0o600);
         }
         fs::remove_dir_all(&parent).unwrap();
     }
@@ -708,11 +919,64 @@ mod tests {
         ];
         let (dos_date, dos_time) = flux_core::zip::dos_datetime(0);
         let bytes =
-            flux_core::zip::build_with_comment(&entries, dos_date, dos_time, b"test comment");
+            flux_core::zip::build_with_comment(&entries, dos_date, dos_time, b"test comment")
+                .unwrap();
         assert_eq!(&bytes[0..4], &0x0403_4b50u32.to_le_bytes());
         let eocd = bytes.len() - 22 - "test comment".len();
         assert_eq!(&bytes[eocd..eocd + 4], &0x0605_4b50u32.to_le_bytes());
         assert!(bytes.ends_with(b"test comment"));
         assert_eq!(bytes[eocd + 10], 2);
+    }
+
+    #[test]
+    fn read_tail_keeps_newest_bytes() {
+        assert_eq!(read_tail(&b"abcdef"[..], 0), b"");
+        assert_eq!(read_tail(&b"abc"[..], 5), b"abc");
+        assert_eq!(read_tail(&b"abcde"[..], 5), b"abcde");
+        assert_eq!(read_tail(&b"abcdefghij"[..], 4), b"ghij");
+        let big: Vec<u8> = (0u8..=255).cycle().take(20_000).collect();
+        assert_eq!(read_tail(&big[..], 100), &big[big.len() - 100..]);
+    }
+
+    #[test]
+    fn system_bin_never_falls_back_to_bare_name() {
+        assert_eq!(system_bin("nonexistent-tool"), None);
+        for name in ["dmesg", "logcat", "ip", "bpftool"] {
+            if let Some(path) = system_bin(name) {
+                assert!(path.starts_with("/system/bin/"), "{path}");
+            }
+        }
+    }
+
+    #[test]
+    fn tail_file_rejects_fifo_without_blocking() {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+
+        let dir = std::env::temp_dir().join(format!("flux-tail-fifo-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let fifo = dir.join("pipe.log");
+        let c_fifo = CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        // SAFETY: `c_fifo` is a valid NUL-terminated path inside our temp dir.
+        assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) }, 0);
+        let err = tail_file(&fifo, 128).expect_err("FIFO must be rejected");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn modules_inventory_is_sorted_and_uses_symlink_metadata_for_flags() {
+        let dir = std::env::temp_dir().join(format!("flux-modsort-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("zeta")).unwrap();
+        fs::create_dir_all(dir.join("alpha")).unwrap();
+        std::os::unix::fs::symlink(dir.join("missing"), dir.join("alpha/disable")).unwrap();
+        let inv = modules_inventory_from(&dir);
+        let alpha_pos = inv.find("[alpha]").unwrap();
+        let zeta_pos = inv.find("[zeta]").unwrap();
+        assert!(alpha_pos < zeta_pos, "{inv}");
+        assert!(inv.contains("(disable flag present)"), "{inv}");
+        fs::remove_dir_all(&dir).unwrap();
     }
 }

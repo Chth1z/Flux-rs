@@ -1,4 +1,4 @@
-//! Isolated kernel capability probe (Decision 1A & B1+, `docs/spec/dataplane.md`).
+//! Isolated kernel capability probe (`docs/spec/dataplane.md`).
 //!
 //! 1. Runs BPF map/program/link, TAP anchor creation and rtnetlink rule/route
 //!    writes inside a disposable thread network namespace (`unshare(CLONE_NEWNET)`)
@@ -20,7 +20,7 @@ use flux_core::admission::{
 };
 
 use crate::listeners::SYS_PIDFD_GETFD;
-use crate::netlink::Rtnl;
+use crate::netlink::{wait_fd_until, Rtnl};
 
 use super::anchor::Anchor;
 use super::steer::Steer;
@@ -252,7 +252,7 @@ pub(super) fn probe_pidfd_getfd_cross_process() -> Result<(), DataplaneError> {
     let mut buf = [0u8; 4];
     let mut read_len = 0usize;
     while read_len < buf.len() {
-        wait_readable_until(ready_read.as_raw_fd(), deadline)
+        wait_fd_until(ready_read.as_raw_fd(), libc::POLLIN, deadline)
             .map_err(|error| DataplaneError::io("pidfd_probe_read", error))?;
         // SAFETY: valid fd and writable slice.
         let n = unsafe {
@@ -405,39 +405,6 @@ fn dispatcher_probe_ops(family: Family, anchor_ifindex: u32) -> [Op; 9] {
         Op::AddRule(traffic_udp),
         Op::AddRule(uid_goto),
     ]
-}
-
-fn wait_readable_until(fd: libc::c_int, deadline: Instant) -> io::Result<()> {
-    let mut pfd = libc::pollfd {
-        fd,
-        events: libc::POLLIN,
-        revents: 0,
-    };
-    loop {
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
-            return Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "timed out waiting for pidfd probe child",
-            ));
-        }
-        let timeout_ms = remaining.as_millis().clamp(1, i32::MAX as u128) as libc::c_int;
-        // SAFETY: `pfd` points to one valid `pollfd` for the duration of `poll`.
-        let rc = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
-        if rc > 0 {
-            return Ok(());
-        }
-        if rc == 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "timed out waiting for pidfd probe child",
-            ));
-        }
-        let err = io::Error::last_os_error();
-        if err.kind() != io::ErrorKind::Interrupted {
-            return Err(err);
-        }
-    }
 }
 
 fn socket_inode(socket: &OwnedFd) -> io::Result<u64> {

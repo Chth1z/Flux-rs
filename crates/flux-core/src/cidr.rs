@@ -9,8 +9,8 @@
 //!
 //! Nothing here does I/O; a caller hands in the text.
 
+use std::fmt::Write as _;
 use std::net::{Ipv4Addr, Ipv6Addr};
-use std::sync::OnceLock;
 
 use crate::engine_config::{LISTEN_V4, LISTEN_V6};
 
@@ -24,24 +24,64 @@ use crate::engine_config::{LISTEN_V4, LISTEN_V6};
 /// * The listener's own address is reserved because sing-box's TProxy UDP
 ///   write-back binds the original destination with `IP_TRANSPARENT`; if a
 ///   selected app could target the listener, the write-back would collide
-///   with the listener itself (D7, D16, upstream issue #3646). It
+///   with the listener itself (upstream issue #3646). It
 ///   is the exact address, never its prefix: reserving a whole prefix
 ///   collided with sing-box's conventional fakeip range and made fakeip fail
-///   silently and completely (D21, `docs/spec/engine.md`).
+///   silently and completely (`docs/spec/engine.md`).
 ///
 /// Private address space is deliberately absent. Nothing about `10/8` makes
 /// it undeliverable; whether the local network is direct is a decision, and
 /// decisions are the configuration's.
-const RESERVED_V4_PREFIXES: &[&str] = &[
-    "0.0.0.0/8",
-    "127.0.0.0/8",
-    "169.254.0.0/16",
-    "224.0.0.0/4",
-    "255.255.255.255/32",
+/// Pre-aggregated and sorted in canonical `(addr, prefix_len)` order (no two
+/// entries overlap or form aligned buddies), avoiding re-aggregation on `plan()`.
+pub(crate) const RESERVED_V4: [Ipv4Cidr; 6] = [
+    const_v4(0, 0, 0, 0, 8),
+    const_v4(127, 0, 0, 0, 8),
+    const_v4(169, 254, 0, 0, 16),
+    Ipv4Cidr {
+        addr: LISTEN_V4,
+        prefix_len: 32,
+    },
+    const_v4(224, 0, 0, 0, 4),
+    const_v4(255, 255, 255, 255, 32),
 ];
 
-/// IPv6 counterpart of [`RESERVED_V4_PREFIXES`].
-const RESERVED_V6_PREFIXES: &[&str] = &["::/128", "::1/128", "fe80::/10", "ff00::/8"];
+/// IPv6 counterpart of [`RESERVED_V4`].
+const RESERVED_V6: [Ipv6Cidr; 5] = [
+    const_v6([0; 8], 128),
+    const_v6([0, 0, 0, 0, 0, 0, 0, 1], 128),
+    const_v6([0xfe80, 0, 0, 0, 0, 0, 0, 0], 10),
+    const_v6([0xff00, 0, 0, 0, 0, 0, 0, 0], 8),
+    Ipv6Cidr {
+        addr: LISTEN_V6,
+        prefix_len: 128,
+    },
+];
+
+/// Pre-aggregated, sorted equivalent of [`RESERVED_V6`] (`::/128` + `::1/128`
+/// collapsed into `::/127`).
+pub(crate) const RESERVED_V6_AGG: [Ipv6Cidr; 4] = [
+    const_v6([0; 8], 127),
+    Ipv6Cidr {
+        addr: LISTEN_V6,
+        prefix_len: 128,
+    },
+    const_v6([0xfe80, 0, 0, 0, 0, 0, 0, 0], 10),
+    const_v6([0xff00, 0, 0, 0, 0, 0, 0, 0], 8),
+];
+
+const fn const_v4(a: u8, b: u8, c: u8, d: u8, prefix_len: u8) -> Ipv4Cidr {
+    let addr = Ipv4Addr::new(a, b, c, d);
+    assert!(prefix_len <= 32 && (addr.to_bits() & !mask32(prefix_len)) == 0);
+    Ipv4Cidr { addr, prefix_len }
+}
+
+const fn const_v6(segs: [u16; 8], prefix_len: u8) -> Ipv6Cidr {
+    let [a, b, c, d, e, f, g, h] = segs;
+    let addr = Ipv6Addr::new(a, b, c, d, e, f, g, h);
+    assert!(prefix_len <= 128 && (addr.to_bits() & !mask128(prefix_len)) == 0);
+    Ipv6Cidr { addr, prefix_len }
+}
 
 /// Private address space: RFC 1918 and unique local addresses.
 ///
@@ -77,7 +117,7 @@ pub struct Ipv6Cidr {
     prefix_len: u8,
 }
 
-fn split_prefix(text: &str) -> Result<(&str, u8), CidrError> {
+fn split_prefix(text: &str) -> Result<(&str, &str, u8), CidrError> {
     let (addr, len) = text
         .split_once('/')
         .ok_or_else(|| CidrError::Malformed(text.to_string()))?;
@@ -87,10 +127,36 @@ fn split_prefix(text: &str) -> Result<(&str, u8), CidrError> {
     let prefix_len: u8 = len
         .parse()
         .map_err(|_| CidrError::Malformed(text.to_string()))?;
-    Ok((addr, prefix_len))
+    Ok((addr, len, prefix_len))
+}
+
+fn has_leading_zero(digits: &str) -> bool {
+    digits.len() > 1 && digits.starts_with('0')
+}
+
+/// Fixed stack buffer for allocation-free canonical IPv6 formatting check
+/// (max RFC 5952 IPv6 string length is 39 bytes).
+struct StackBuf {
+    bytes: [u8; 48],
+    len: usize,
+}
+
+impl std::fmt::Write for StackBuf {
+    fn write_str(&mut self, s: &str) -> std::fmt::Result {
+        let end = self.len + s.len();
+        if end > self.bytes.len() {
+            return Err(std::fmt::Error);
+        }
+        self.bytes[self.len..end].copy_from_slice(s.as_bytes());
+        self.len = end;
+        Ok(())
+    }
 }
 
 impl Ipv4Cidr {
+    /// The IPv4 default prefix `0.0.0.0/0`.
+    pub const DEFAULT: Self = const_v4(0, 0, 0, 0, 0);
+
     /// Network address, already masked to `prefix_len`.
     pub fn addr(self) -> Ipv4Addr {
         self.addr
@@ -120,16 +186,18 @@ impl Ipv4Cidr {
     /// below the prefix. It never silently masks: a non-canonical prefix is a
     /// configuration error, not something to fix up.
     pub fn parse(text: &str) -> Result<Self, CidrError> {
-        let (addr_str, prefix_len) = split_prefix(text)?;
+        let (addr_str, len_str, prefix_len) = split_prefix(text)?;
         if prefix_len > 32 {
             return Err(CidrError::PrefixTooLong(prefix_len));
         }
+        if has_leading_zero(len_str) {
+            return Err(CidrError::Malformed(text.to_string()));
+        }
+        // `Ipv4Addr::from_str` already refuses leading zeros and whitespace,
+        // so any successful parse is in canonical dotted-decimal form.
         let addr: Ipv4Addr = addr_str
             .parse()
             .map_err(|_| CidrError::Malformed(text.to_string()))?;
-        if text != format!("{addr}/{prefix_len}") {
-            return Err(CidrError::Malformed(text.to_string()));
-        }
         let bits = u32::from(addr);
         let mask = mask32(prefix_len);
         if bits & !mask != 0 {
@@ -143,7 +211,7 @@ impl Ipv4Cidr {
     /// so non-canonical engine ranges (e.g. `192.168.1.1/24`) cannot bypass
     /// overlap checks while malformed strings still fail cleanly.
     pub fn parse_masked(text: &str) -> Result<Self, CidrError> {
-        let (addr_str, prefix_len) = split_prefix(text.trim())?;
+        let (addr_str, _, prefix_len) = split_prefix(text.trim())?;
         if prefix_len > 32 {
             return Err(CidrError::PrefixTooLong(prefix_len));
         }
@@ -185,6 +253,9 @@ impl std::fmt::Display for Ipv4Cidr {
 }
 
 impl Ipv6Cidr {
+    /// The IPv6 default prefix `::/0`.
+    pub const DEFAULT: Self = const_v6([0; 8], 0);
+
     /// Network address, already masked to `prefix_len`.
     pub fn addr(self) -> Ipv6Addr {
         self.addr
@@ -209,14 +280,21 @@ impl Ipv6Cidr {
     }
     /// Parses a canonical `addr/n`. See [`Ipv4Cidr::parse`] for the rules.
     pub fn parse(text: &str) -> Result<Self, CidrError> {
-        let (addr_str, prefix_len) = split_prefix(text)?;
+        let (addr_str, len_str, prefix_len) = split_prefix(text)?;
         if prefix_len > 128 {
             return Err(CidrError::PrefixTooLong(prefix_len));
+        }
+        if has_leading_zero(len_str) {
+            return Err(CidrError::Malformed(text.to_string()));
         }
         let addr: Ipv6Addr = addr_str
             .parse()
             .map_err(|_| CidrError::Malformed(text.to_string()))?;
-        if text != format!("{addr}/{prefix_len}") {
+        let mut buf = StackBuf {
+            bytes: [0u8; 48],
+            len: 0,
+        };
+        if write!(buf, "{addr}").is_err() || addr_str.as_bytes() != &buf.bytes[..buf.len] {
             return Err(CidrError::Malformed(text.to_string()));
         }
         let bits = u128::from(addr);
@@ -232,7 +310,7 @@ impl Ipv6Cidr {
     /// below `prefix_len` so non-canonical engine ranges (e.g. `fc00::1/18` or
     /// `FD00::/8`) cannot bypass overlap checks while malformed inputs fail.
     pub fn parse_masked(text: &str) -> Result<Self, CidrError> {
-        let (addr_str, prefix_len) = split_prefix(text.trim())?;
+        let (addr_str, _, prefix_len) = split_prefix(text.trim())?;
         if prefix_len > 128 {
             return Err(CidrError::PrefixTooLong(prefix_len));
         }
@@ -271,7 +349,7 @@ impl std::fmt::Display for Ipv6Cidr {
     }
 }
 
-fn mask32(prefix_len: u8) -> u32 {
+pub(crate) const fn mask32(prefix_len: u8) -> u32 {
     match prefix_len {
         0 => 0,
         n if n >= 32 => u32::MAX,
@@ -279,12 +357,49 @@ fn mask32(prefix_len: u8) -> u32 {
     }
 }
 
-fn mask128(prefix_len: u8) -> u128 {
+pub(crate) const fn mask128(prefix_len: u8) -> u128 {
     match prefix_len {
         0 => 0,
         n if n >= 128 => u128::MAX,
         n => u128::MAX << (128 - n),
     }
+}
+
+fn aggregate<C: Copy + Ord>(
+    cidrs: &[C],
+    width: u32,
+    contains: fn(C, &C) -> bool,
+    parts: fn(C) -> (u128, u8),
+    build: fn(u128, u8) -> C,
+) -> Vec<C> {
+    if cidrs.len() <= 1 {
+        return cidrs.to_vec();
+    }
+    let mut sorted = cidrs.to_vec();
+    sorted.sort_unstable();
+    let mut out: Vec<C> = Vec::with_capacity(sorted.len());
+    for cidr in sorted {
+        if out.last().is_some_and(|&last| contains(last, &cidr)) {
+            continue;
+        }
+        out.push(cidr);
+        while out.len() >= 2 {
+            let len = out.len();
+            let (a_bits, a_len) = parts(out[len - 2]);
+            let (b_bits, b_len) = parts(out[len - 1]);
+            if a_len != b_len || a_len == 0 {
+                break;
+            }
+            let bit = 1u128 << (width - u32::from(a_len));
+            if (a_bits ^ b_bits) == bit && (a_bits & bit) == 0 {
+                out.pop();
+                out[len - 2] = build(a_bits, a_len - 1);
+            } else {
+                break;
+            }
+        }
+    }
+    out
 }
 
 /// Collapses `cidrs` into its unique minimal cover of pairwise-disjoint
@@ -294,40 +409,16 @@ fn mask128(prefix_len: u8) -> u128 {
 /// The returned prefixes are sorted in canonical ascending `(addr, prefix_len)`
 /// order and cover the exact same set of IPv4 addresses as `cidrs`.
 pub fn aggregate_v4(cidrs: &[Ipv4Cidr]) -> Vec<Ipv4Cidr> {
-    if cidrs.len() <= 1 {
-        return cidrs.to_vec();
-    }
-    let mut sorted = cidrs.to_vec();
-    sorted.sort_unstable();
-    let mut out: Vec<Ipv4Cidr> = Vec::with_capacity(sorted.len());
-    for cidr in sorted {
-        if out.last().is_some_and(|last| last.contains_prefix(&cidr)) {
-            continue;
-        }
-        out.push(cidr);
-        while out.len() >= 2 {
-            let len = out.len();
-            let a = out[len - 2];
-            let b = out[len - 1];
-            if a.prefix_len != b.prefix_len || a.prefix_len == 0 {
-                break;
-            }
-            let shift = 32 - u32::from(a.prefix_len);
-            let bit = 1u32 << shift;
-            let a_bits = u32::from(a.addr);
-            let b_bits = u32::from(b.addr);
-            if (a_bits ^ b_bits) == bit && (a_bits & bit) == 0 {
-                out.pop();
-                out[len - 2] = Ipv4Cidr {
-                    addr: Ipv4Addr::from(a_bits),
-                    prefix_len: a.prefix_len - 1,
-                };
-            } else {
-                break;
-            }
-        }
-    }
-    out
+    aggregate(
+        cidrs,
+        32,
+        Ipv4Cidr::contains_prefix,
+        |c| (u128::from(u32::from(c.addr)), c.prefix_len),
+        |bits, prefix_len| Ipv4Cidr {
+            addr: Ipv4Addr::from(bits as u32),
+            prefix_len,
+        },
+    )
 }
 
 /// Collapses `cidrs` into its unique minimal cover of pairwise-disjoint
@@ -337,74 +428,26 @@ pub fn aggregate_v4(cidrs: &[Ipv4Cidr]) -> Vec<Ipv4Cidr> {
 /// The returned prefixes are sorted in canonical ascending `(addr, prefix_len)`
 /// order and cover the exact same set of IPv6 addresses as `cidrs`.
 pub fn aggregate_v6(cidrs: &[Ipv6Cidr]) -> Vec<Ipv6Cidr> {
-    if cidrs.len() <= 1 {
-        return cidrs.to_vec();
-    }
-    let mut sorted = cidrs.to_vec();
-    sorted.sort_unstable();
-    let mut out: Vec<Ipv6Cidr> = Vec::with_capacity(sorted.len());
-    for cidr in sorted {
-        if out.last().is_some_and(|last| last.contains_prefix(&cidr)) {
-            continue;
-        }
-        out.push(cidr);
-        while out.len() >= 2 {
-            let len = out.len();
-            let a = out[len - 2];
-            let b = out[len - 1];
-            if a.prefix_len != b.prefix_len || a.prefix_len == 0 {
-                break;
-            }
-            let shift = 128 - u32::from(a.prefix_len);
-            let bit = 1u128 << shift;
-            let a_bits = u128::from(a.addr);
-            let b_bits = u128::from(b.addr);
-            if (a_bits ^ b_bits) == bit && (a_bits & bit) == 0 {
-                out.pop();
-                out[len - 2] = Ipv6Cidr {
-                    addr: Ipv6Addr::from(a_bits),
-                    prefix_len: a.prefix_len - 1,
-                };
-            } else {
-                break;
-            }
-        }
-    }
-    out
+    aggregate(
+        cidrs,
+        128,
+        Ipv6Cidr::contains_prefix,
+        |c| (u128::from(c.addr), c.prefix_len),
+        |bits, prefix_len| Ipv6Cidr {
+            addr: Ipv6Addr::from(bits),
+            prefix_len,
+        },
+    )
 }
 
-/// The reserved IPv4 prefixes, parsed once. The listener `/32` is derived
-/// from [`LISTEN_V4`].
-pub fn reserved_v4() -> &'static [Ipv4Cidr] {
-    static CELL: OnceLock<Vec<Ipv4Cidr>> = OnceLock::new();
-    CELL.get_or_init(|| {
-        let mut entries: Vec<Ipv4Cidr> = RESERVED_V4_PREFIXES
-            .iter()
-            .map(|text| Ipv4Cidr::parse(text).expect("reserved constant is a canonical prefix"))
-            .collect();
-        entries.push(Ipv4Cidr {
-            addr: LISTEN_V4,
-            prefix_len: 32,
-        });
-        entries
-    })
+/// The reserved IPv4 prefixes. The listener `/32` is derived from [`LISTEN_V4`].
+pub const fn reserved_v4() -> &'static [Ipv4Cidr] {
+    &RESERVED_V4
 }
 
-/// The reserved IPv6 prefixes, parsed once. The listener `/128` is derived
-/// from [`LISTEN_V6`].
-pub fn reserved_v6() -> &'static [Ipv6Cidr] {
-    static CELL: OnceLock<Vec<Ipv6Cidr>> = OnceLock::new();
-    CELL.get_or_init(|| {
-        let mut entries: Vec<Ipv6Cidr> = RESERVED_V6_PREFIXES
-            .iter()
-            .map(|text| Ipv6Cidr::parse(text).expect("reserved constant is a canonical prefix"))
-            .collect();
-        entries.push(Ipv6Cidr {
-            addr: LISTEN_V6,
-            prefix_len: 128,
-        });
-        entries
-    })
+/// The reserved IPv6 prefixes. The listener `/128` is derived from [`LISTEN_V6`].
+pub const fn reserved_v6() -> &'static [Ipv6Cidr] {
+    &RESERVED_V6
 }
 
 #[cfg(test)]
@@ -509,8 +552,8 @@ mod tests {
 
     #[test]
     fn the_reserved_set_is_canonical_and_has_no_fakeip_collision() {
-        assert_eq!(reserved_v4().len(), RESERVED_V4_PREFIXES.len() + 1);
-        assert_eq!(reserved_v6().len(), RESERVED_V6_PREFIXES.len() + 1);
+        assert_eq!(reserved_v4().len(), 6);
+        assert_eq!(reserved_v6().len(), 5);
         // The old fakeip-colliding /15 must NOT be present (`docs/spec/engine.md`).
         assert!(!reserved_v4().iter().any(|cidr| cidr.prefix_len == 15));
         assert!(!reserved_v4()
@@ -543,7 +586,7 @@ mod tests {
 
     #[test]
     fn the_listener_is_reserved_as_an_exact_address() {
-        // A /32 and a /128, never a wider prefix (D21).
+        // A /32 and a /128, never a wider prefix.
         let v4 = Ipv4Cidr {
             addr: LISTEN_V4,
             prefix_len: 32,
@@ -715,5 +758,34 @@ mod tests {
             }
             assert_eq!(aggregate_v6(&agg), agg);
         }
+    }
+
+    #[test]
+    fn pre_aggregated_reserved_constants_match_aggregate() {
+        assert_eq!(RESERVED_V4.as_slice(), aggregate_v4(reserved_v4()));
+        assert_eq!(RESERVED_V6_AGG.as_slice(), aggregate_v6(reserved_v6()));
+        assert_eq!(Ipv4Cidr::DEFAULT.to_string(), "0.0.0.0/0");
+        assert_eq!(Ipv6Cidr::DEFAULT.to_string(), "::/0");
+    }
+
+    #[test]
+    fn canonical_parse_rejects_leading_zero_prefix_len_without_alloc() {
+        assert!(matches!(
+            Ipv4Cidr::parse("0.0.0.0/00"),
+            Err(CidrError::Malformed(_))
+        ));
+        assert!(matches!(
+            Ipv4Cidr::parse("10.0.0.0/08"),
+            Err(CidrError::Malformed(_))
+        ));
+        assert!(matches!(
+            Ipv6Cidr::parse("::/00"),
+            Err(CidrError::Malformed(_))
+        ));
+        assert!(matches!(
+            Ipv6Cidr::parse("2001:DB8::/32"),
+            Err(CidrError::Malformed(_))
+        ));
+        assert!(Ipv6Cidr::parse("2001:db8::/32").is_ok());
     }
 }

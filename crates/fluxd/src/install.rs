@@ -16,6 +16,16 @@ use crate::layout::{read_capped, write_private_replace, InstanceLock, Layout, Lo
 /// is intentionally never seeded on install (`docs/spec/engine.md`).
 pub fn run(layout: &Layout, defaults: &Path) -> Result<(), String> {
     layout.ensure().map_err(|error| error.to_string())?;
+    // Pre-validate any existing `flux.toml` read-only before stopping a running
+    // daemon so an invalid config rejects without taking traffic down.
+    if let Some(existing) = optional(&layout.flux_toml(), MAX_CONFIG_BYTES)? {
+        crate::configuration::parse(layout, &existing).map_err(|error| {
+            format!(
+                "installation candidate: {}",
+                crate::configuration::describe_flux_error(&error)
+            )
+        })?;
+    }
     let _lock = stop_and_lock(layout)?;
     // Installation runs with Flux stopped, and stopped means out of the
     // kernel. A daemon that stopped on request took its policy with it; one

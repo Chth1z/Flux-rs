@@ -7,6 +7,78 @@
 //! Entries are written strictly in caller order with no extra fields or data
 //! descriptors, so identical inputs always produce byte-identical archives.
 
+use std::fmt;
+
+/// General-purpose bit flag 11: filename and comment are UTF-8 encoded
+/// (PKWARE APPNOTE Appendix D). Set only on non-ASCII entry names so ASCII
+/// archives keep flags `0` byte-for-byte.
+const FLAG_UTF8: u16 = 1 << 11;
+
+/// Why a ZIP archive could not be built.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ZipError {
+    /// An entry name was empty, started with `/` or `\`, contained `\` or NUL,
+    /// or contained a `.` / `..` path segment.
+    InvalidEntryName(String),
+    /// An entry name exceeded the ZIP32 `u16::MAX` byte limit.
+    EntryNameTooLong {
+        /// Offending entry name.
+        name: String,
+        /// Byte length of `name`.
+        len: usize,
+    },
+    /// The archive contained more than `u16::MAX` entries.
+    TooManyEntries(usize),
+    /// The EOCD archive comment exceeded `u16::MAX` bytes.
+    CommentTooLong(usize),
+    /// An entry's uncompressed or compressed size exceeded `u32::MAX` bytes.
+    EntryTooLarge {
+        /// Offending entry name.
+        name: String,
+        /// Observed byte size.
+        size: usize,
+    },
+    /// The central directory or a local header offset exceeded `u32::MAX` bytes.
+    ArchiveTooLarge(usize),
+}
+
+impl fmt::Display for ZipError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidEntryName(name) => write!(f, "invalid ZIP entry name `{name}`"),
+            Self::EntryNameTooLong { name, len } => {
+                write!(
+                    f,
+                    "ZIP entry name `{name}` is {len} bytes (max {})",
+                    u16::MAX
+                )
+            }
+            Self::TooManyEntries(count) => {
+                write!(f, "ZIP archive has {count} entries (max {})", u16::MAX)
+            }
+            Self::CommentTooLong(len) => {
+                write!(f, "ZIP archive comment is {len} bytes (max {})", u16::MAX)
+            }
+            Self::EntryTooLarge { name, size } => {
+                write!(f, "ZIP entry `{name}` is {size} bytes (max {})", u32::MAX)
+            }
+            Self::ArchiveTooLarge(size) => {
+                write!(f, "ZIP archive offset/size {size} exceeds ZIP32 limit")
+            }
+        }
+    }
+}
+
+impl std::error::Error for ZipError {}
+
+fn is_valid_entry_name(name: &str) -> bool {
+    !name.is_empty()
+        && !name.starts_with('/')
+        && !name.starts_with('\\')
+        && !name.contains(['\\', '\0'])
+        && name.split('/').all(|seg| !matches!(seg, "" | "." | ".."))
+}
+
 /// One file to archive. Directories are not stored: every extractor creates
 /// parents, and omitting them removes an ordering degree of freedom.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -20,7 +92,7 @@ pub struct Entry {
 }
 
 /// Builds a deterministic STORE ZIP archive in memory with no archive comment.
-pub fn build(entries: &[Entry], dos_date: u16, dos_time: u16) -> Vec<u8> {
+pub fn build(entries: &[Entry], dos_date: u16, dos_time: u16) -> Result<Vec<u8>, ZipError> {
     build_with_comment(entries, dos_date, dos_time, &[])
 }
 
@@ -31,7 +103,7 @@ pub fn build_with_comment(
     dos_date: u16,
     dos_time: u16,
     comment: &[u8],
-) -> Vec<u8> {
+) -> Result<Vec<u8>, ZipError> {
     build_with_compressor(entries, dos_date, dos_time, comment, |_| None)
 }
 
@@ -45,32 +117,49 @@ pub fn build_with_compressor<F>(
     dos_time: u16,
     comment: &[u8],
     mut compress: F,
-) -> Vec<u8>
+) -> Result<Vec<u8>, ZipError>
 where
     F: FnMut(&[u8]) -> Option<Vec<u8>>,
 {
+    let entry_count =
+        u16::try_from(entries.len()).map_err(|_| ZipError::TooManyEntries(entries.len()))?;
+    let comment_len =
+        u16::try_from(comment.len()).map_err(|_| ZipError::CommentTooLong(comment.len()))?;
     let mut out = Vec::new();
     let mut central = Vec::new();
 
     for entry in entries {
-        let crc = crc32(&entry.data);
+        if !is_valid_entry_name(&entry.name) {
+            return Err(ZipError::InvalidEntryName(entry.name.clone()));
+        }
         let name = entry.name.as_bytes();
-        let name_len = u16::try_from(name.len()).expect("ZIP entry name exceeds u16::MAX");
+        let name_len = u16::try_from(name.len()).map_err(|_| ZipError::EntryNameTooLong {
+            name: entry.name.clone(),
+            len: name.len(),
+        })?;
         let uncompressed_size =
-            u32::try_from(entry.data.len()).expect("ZIP entry exceeds ZIP32 size limit");
+            u32::try_from(entry.data.len()).map_err(|_| ZipError::EntryTooLarge {
+                name: entry.name.clone(),
+                size: entry.data.len(),
+            })?;
+        let crc = crc32(&entry.data);
         let compressed = compress(&entry.data).filter(|c| c.len() < entry.data.len());
         let (method, payload): (u16, &[u8]) = match compressed.as_deref() {
             Some(bytes) => (8, bytes),
             None => (0, &entry.data),
         };
         let compressed_size =
-            u32::try_from(payload.len()).expect("ZIP compressed entry exceeds ZIP32 size limit");
-        let offset = u32::try_from(out.len()).expect("ZIP local header offset exceeds ZIP32 limit");
+            u32::try_from(payload.len()).map_err(|_| ZipError::EntryTooLarge {
+                name: entry.name.clone(),
+                size: payload.len(),
+            })?;
+        let offset = u32::try_from(out.len()).map_err(|_| ZipError::ArchiveTooLarge(out.len()))?;
+        let flags = if entry.name.is_ascii() { 0 } else { FLAG_UTF8 };
 
         // Local file header.
         out.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
         out.extend_from_slice(&20u16.to_le_bytes()); // version needed
-        out.extend_from_slice(&0u16.to_le_bytes()); // flags
+        out.extend_from_slice(&flags.to_le_bytes());
         out.extend_from_slice(&method.to_le_bytes());
         out.extend_from_slice(&dos_time.to_le_bytes());
         out.extend_from_slice(&dos_date.to_le_bytes());
@@ -86,7 +175,7 @@ where
         central.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
         central.extend_from_slice(&((3u16 << 8) | 20).to_le_bytes()); // made by: unix
         central.extend_from_slice(&20u16.to_le_bytes()); // version needed
-        central.extend_from_slice(&0u16.to_le_bytes()); // flags
+        central.extend_from_slice(&flags.to_le_bytes());
         central.extend_from_slice(&method.to_le_bytes());
         central.extend_from_slice(&dos_time.to_le_bytes());
         central.extend_from_slice(&dos_date.to_le_bytes());
@@ -104,12 +193,9 @@ where
         central.extend_from_slice(name);
     }
 
-    let cd_offset =
-        u32::try_from(out.len()).expect("ZIP central directory offset exceeds ZIP32 limit");
+    let cd_offset = u32::try_from(out.len()).map_err(|_| ZipError::ArchiveTooLarge(out.len()))?;
     let cd_size =
-        u32::try_from(central.len()).expect("ZIP central directory size exceeds ZIP32 limit");
-    let entry_count = u16::try_from(entries.len()).expect("ZIP entry count exceeds u16::MAX");
-    let comment_len = u16::try_from(comment.len()).expect("ZIP comment exceeds u16::MAX");
+        u32::try_from(central.len()).map_err(|_| ZipError::ArchiveTooLarge(central.len()))?;
     out.extend_from_slice(&central);
 
     // End of central directory.
@@ -123,7 +209,7 @@ where
     out.extend_from_slice(&comment_len.to_le_bytes());
     out.extend_from_slice(comment);
 
-    out
+    Ok(out)
 }
 
 /// Converts Unix epoch seconds (UTC) into DOS `(date, time)`.
@@ -132,12 +218,12 @@ where
 /// range clamp deterministically.
 pub fn dos_datetime(epoch_secs: i64) -> (u16, u16) {
     const DOS_EPOCH: i64 = 315_532_800; // 1980-01-01T00:00:00Z
-    let secs = epoch_secs.max(DOS_EPOCH);
+    const DOS_MAX: i64 = 4_354_819_199; // 2107-12-31T23:59:59Z
+    let secs = epoch_secs.clamp(DOS_EPOCH, DOS_MAX);
 
     let days = secs.div_euclid(86_400);
     let tod = secs.rem_euclid(86_400);
     let (year, month, day) = civil_from_days(days);
-    let year = year.clamp(1980, 2107);
 
     let date = (((year - 1980) as u16) << 9) | ((month as u16) << 5) | day as u16;
     let time =
@@ -226,8 +312,8 @@ mod tests {
                 data: vec![0u8; 100],
             },
         ];
-        let one = build(&entries, 0x21, 0);
-        let two = build(&entries, 0x21, 0);
+        let one = build(&entries, 0x21, 0).unwrap();
+        let two = build(&entries, 0x21, 0).unwrap();
         assert_eq!(one, two);
         assert_eq!(&one[0..4], &0x0403_4b50u32.to_le_bytes());
         assert_eq!(
@@ -235,7 +321,7 @@ mod tests {
             &0x0605_4b50u32.to_le_bytes()
         );
 
-        let with_comment = build_with_comment(&entries, 0x21, 0, b"test comment");
+        let with_comment = build_with_comment(&entries, 0x21, 0, b"test comment").unwrap();
         let eocd = with_comment.len() - 22 - "test comment".len();
         assert_eq!(&with_comment[eocd..eocd + 4], &0x0605_4b50u32.to_le_bytes());
         assert!(with_comment.ends_with(b"test comment"));
@@ -266,12 +352,13 @@ mod tests {
             4 => Some(vec![1, 2, 3, 4]), // equal length -> STORE fallback
             _ => None,
         };
-        let a = build_with_compressor(&entries, 0x21, 0, b"", &mut fake);
+        let a = build_with_compressor(&entries, 0x21, 0, b"", &mut fake).unwrap();
         let b = build_with_compressor(&entries, 0x21, 0, b"", |data| match data.len() {
             10 => Some(vec![0x11, 0x22]),
             4 => Some(vec![1, 2, 3, 4]),
             _ => None,
-        });
+        })
+        .unwrap();
         assert_eq!(a, b);
         // Entry 0 ("shrink"): method 8, compressed 2, uncompressed 10.
         assert_eq!(u16::from_le_bytes([a[8], a[9]]), 8);
@@ -290,5 +377,80 @@ mod tests {
         let e2 = e1 + 30 + 4 + 4;
         assert_eq!(u16::from_le_bytes([a[e2 + 8], a[e2 + 9]]), 0);
         assert_eq!(&a[e2 + 30 + 4..e2 + 30 + 4 + 3], b"xyz");
+    }
+
+    #[test]
+    fn dos_time_clamps_monotonically_at_upper_bound() {
+        let max = dos_datetime(4_354_819_199); // 2107-12-31T23:59:59Z
+        assert_eq!(max.0, ((2107 - 1980) << 9) | (12 << 5) | 31);
+        assert_eq!(max.1, (23 << 11) | (59 << 5) | (59 / 2));
+        // 2108-02-29 must clamp to 2107-12-31, never invalid 2107-02-29.
+        assert_eq!(dos_datetime(4_359_916_800), max);
+        assert_eq!(dos_datetime(i64::MAX), max);
+    }
+
+    #[test]
+    fn utf8_flag_and_path_and_limit_validation() {
+        let ascii = build(
+            &[Entry {
+                name: "ok.txt".into(),
+                mode: 0o644,
+                data: b"x".to_vec(),
+            }],
+            0x21,
+            0,
+        )
+        .unwrap();
+        assert_eq!(u16::from_le_bytes([ascii[6], ascii[7]]), 0);
+
+        let utf8 = build(
+            &[Entry {
+                name: "说明.txt".into(),
+                mode: 0o644,
+                data: b"x".to_vec(),
+            }],
+            0x21,
+            0,
+        )
+        .unwrap();
+        assert_eq!(u16::from_le_bytes([utf8[6], utf8[7]]), FLAG_UTF8);
+        let cd_off = 30 + "说明.txt".len() + 1;
+        assert_eq!(
+            u16::from_le_bytes([utf8[cd_off + 8], utf8[cd_off + 9]]),
+            FLAG_UTF8
+        );
+
+        for bad in [
+            "", "/abs", "a/../b", "../esc", "./rel", "a\\b", "a//b", "a\0b",
+        ] {
+            assert_eq!(
+                build(
+                    &[Entry {
+                        name: bad.into(),
+                        mode: 0o644,
+                        data: Vec::new(),
+                    }],
+                    0x21,
+                    0,
+                ),
+                Err(ZipError::InvalidEntryName(bad.into()))
+            );
+        }
+        assert_eq!(
+            build_with_comment(&[], 0x21, 0, &vec![b'a'; u16::MAX as usize + 1]),
+            Err(ZipError::CommentTooLong(u16::MAX as usize + 1))
+        );
+        assert!(matches!(
+            build(
+                &[Entry {
+                    name: "a".repeat(u16::MAX as usize + 1),
+                    mode: 0o644,
+                    data: Vec::new(),
+                }],
+                0x21,
+                0,
+            ),
+            Err(ZipError::EntryNameTooLong { .. })
+        ));
     }
 }

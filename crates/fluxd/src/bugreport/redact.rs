@@ -13,38 +13,262 @@ const SAFE_TAGS: [&str; 15] = [
     "HK", "TW", "JP", "SG", "US",
 ];
 
-const DIAGNOSTIC_FILENAMES: [&str; 8] = [
-    "packages.list",
-    "control.sock",
-    "daemon.lock",
-    "supervisor.lock",
-    "sing-box.db",
-    "module.prop",
-    "settings_global.xml",
-    "service.log",
+const DIAGNOSTIC_EXTENSIONS: [&str; 16] = [
+    "json", "toml", "log", "txt", "zip", "srs", "list", "sock", "lock", "db", "prop", "xml",
+    "original", "cfg", "conf", "raw",
 ];
 
-const DIAGNOSTIC_EXTENSIONS: [&str; 20] = [
-    "json", "toml", "log", "txt", "zip", "srs", "rs", "md", "so", "list", "sock", "lock", "db",
-    "prop", "xml", "original", "sh", "cfg", "conf", "raw",
-];
+/// Extensions that double as real ccTLDs: exempt only on two-label filenames
+/// (e.g. `service.sh`, `main.rs`, `README.md`, `libc.so`), not multi-label
+/// hostnames (e.g. `node.myvpn.sh`).
+const FILENAME_ONLY_EXTENSIONS: [&str; 4] = ["sh", "rs", "md", "so"];
 
 /// Masks IPv4 (keeping the first octet), MAC-like, IPv6-like and quoted
-/// decimal NFLOG-cookie tokens, plus URI payloads/userinfo/paths/queries/fragments,
-/// credential headers/assignments, domain-like tokens, and custom node tags.
+/// decimal NFLOG-cookie tokens, multiline PEM blocks, URI payloads/userinfo/
+/// paths/queries/fragments, credential headers/assignments, domain-like tokens,
+/// and custom node tags.
 pub fn redact(text: &str) -> String {
     redact_with_steps(text).0
+}
+
+fn split_line_ending(line: &str) -> (&str, &str) {
+    if let Some(body) = line.strip_suffix("\r\n") {
+        (body, "\r\n")
+    } else if let Some(body) = line.strip_suffix('\n') {
+        (body, "\n")
+    } else {
+        (line, "")
+    }
+}
+
+fn find_pem_marker(s: &str, prefix: &str) -> Option<(usize, usize)> {
+    let mut from = 0usize;
+    while let Some(rel) = s[from..].find(prefix) {
+        let start = from + rel;
+        let label_start = start + prefix.len();
+        if let Some(close) = s[label_start..].find("-----") {
+            let label = &s[label_start..label_start + close];
+            if !label.is_empty()
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b' ')
+            {
+                return Some((start, label_start + close + 5));
+            }
+        }
+        from = label_start;
+    }
+    None
+}
+
+fn redact_line_passes_into(line: &str, out: &mut String, steps: &mut usize) {
+    let p1 = redact_uris(line, steps);
+    let p2 = redact_assignments(p1.as_ref(), steps);
+    let p3 = redact_tags(p2.as_ref(), steps);
+    let p4 = redact_line_addrs(p3.as_ref(), steps);
+    redact_domains_into(p4.as_ref(), out, steps);
+}
+
+fn redact_inline_pem_spans<'a>(body: &'a str) -> Cow<'a, str> {
+    let Some(mut begin) = find_pem_marker(body, "-----BEGIN ") else {
+        return Cow::Borrowed(body);
+    };
+    let mut out: Option<String> = None;
+    let mut copied = 0usize;
+    loop {
+        let (_, b_end) = begin;
+        let Some((e_rel, e_end_rel)) = find_pem_marker(&body[b_end..], "-----END ") else {
+            break;
+        };
+        let e_start = b_end + e_rel;
+        let e_end = b_end + e_end_rel;
+        if e_start > b_end {
+            let buf = out.get_or_insert_with(|| String::with_capacity(body.len()));
+            buf.push_str(&body[copied..b_end]);
+            buf.push_str("[pem-redacted]");
+            buf.push_str(&body[e_start..e_end]);
+            copied = e_end;
+        }
+        match find_pem_marker(&body[e_end..], "-----BEGIN ") {
+            Some((ns, ne)) => begin = (e_end + ns, e_end + ne),
+            None => break,
+        }
+    }
+    match out {
+        Some(mut buf) => {
+            buf.push_str(&body[copied..]);
+            Cow::Owned(buf)
+        }
+        None => Cow::Borrowed(body),
+    }
+}
+
+fn matches_json_literal(tail: &[u8]) -> bool {
+    [b"null".as_slice(), b"true".as_slice(), b"false".as_slice()]
+        .into_iter()
+        .any(|lit| {
+            tail.starts_with(lit)
+                && !tail
+                    .get(lit.len())
+                    .is_some_and(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+        })
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PemState {
+    None,
+    AfterBegin,
+    InBody,
+}
+
+fn is_pem_outer_punct(b: u8) -> bool {
+    matches!(b, b'"' | b'\'' | b',' | b'\\' | b';' | b']' | b'}')
+}
+
+fn is_pem_line_prefix_only(s: &str) -> bool {
+    s.trim().bytes().all(is_pem_outer_punct)
+}
+
+fn split_pem_log_prefix(s: &str) -> (&str, &str) {
+    match s.rfind(": ") {
+        Some(idx) => (&s[..idx + 2], &s[idx + 2..]),
+        None => ("", s),
+    }
+}
+
+fn split_rfc1421_header(body: &str) -> Option<(&str, &'static str, bool)> {
+    for (hdr, sensitive) in [("Proc-Type:", false), ("DEK-Info:", true)] {
+        if let Some(pos) = body.find(hdr) {
+            let prefix = &body[..pos];
+            if is_pem_line_prefix_only(prefix) || prefix.trim_end().ends_with(':') {
+                return Some((prefix, hdr, sensitive));
+            }
+        }
+    }
+    None
+}
+
+fn is_pem_body_token(token: &str, in_body: bool) -> bool {
+    let token = token.trim_matches(|c: char| c.is_ascii() && is_pem_outer_punct(c as u8));
+    if token == "[pem-redacted]" {
+        return true;
+    }
+    let core = token.trim_end_matches('=');
+    let pad = token.len() - core.len();
+    if pad > 2
+        || core.is_empty()
+        || !core
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/'))
+    {
+        return false;
+    }
+    token.len() >= 16 || pad > 0 || (in_body && token.len() >= 4 && token.len().is_multiple_of(4))
 }
 
 pub(crate) fn redact_with_steps(text: &str) -> (String, usize) {
     let mut out = String::with_capacity(text.len());
     let mut steps = 0usize;
+    let mut pem = PemState::None;
     for line in text.split_inclusive('\n') {
-        let p1 = redact_uris(line, &mut steps);
-        let p2 = redact_assignments(p1.as_ref(), &mut steps);
-        let p3 = redact_tags(p2.as_ref(), &mut steps);
-        let p4 = redact_line_addrs(p3.as_ref(), &mut steps);
-        redact_domains_into(p4.as_ref(), &mut out, &mut steps);
+        let (body, nl) = split_line_ending(line);
+        if pem != PemState::None {
+            if let Some((end_start, end_stop)) = find_pem_marker(body, "-----END ") {
+                steps += line.len();
+                let (prefix, before_end) = split_pem_log_prefix(&body[..end_start]);
+                if !prefix.is_empty() {
+                    redact_line_passes_into(prefix, &mut out, &mut steps);
+                }
+                if is_pem_line_prefix_only(before_end) {
+                    out.push_str(before_end);
+                } else {
+                    out.push_str("[pem-redacted]");
+                }
+                out.push_str(&body[end_start..end_stop]);
+                let rest = &body[end_stop..];
+                if is_pem_line_prefix_only(rest) {
+                    out.push_str(rest);
+                } else {
+                    redact_line_passes_into(rest, &mut out, &mut steps);
+                }
+                out.push_str(nl);
+                pem = PemState::None;
+                continue;
+            }
+            if pem == PemState::AfterBegin {
+                if let Some((prefix, hdr, sensitive)) = split_rfc1421_header(body) {
+                    steps += line.len();
+                    if sensitive {
+                        if is_pem_line_prefix_only(prefix) {
+                            out.push_str(prefix);
+                        } else {
+                            redact_line_passes_into(prefix, &mut out, &mut steps);
+                        }
+                        out.push_str(hdr);
+                        out.push_str(" [pem-redacted]");
+                    } else {
+                        redact_line_passes_into(body, &mut out, &mut steps);
+                    }
+                    out.push_str(nl);
+                    continue;
+                }
+            }
+            let (prefix, tail) = split_pem_log_prefix(body);
+            let trimmed_tail = tail.trim();
+            if pem == PemState::AfterBegin && trimmed_tail.is_empty() {
+                redact_line_passes_into(line, &mut out, &mut steps);
+                continue;
+            }
+            if is_pem_body_token(trimmed_tail, pem == PemState::InBody) {
+                steps += line.len();
+                if !prefix.is_empty() {
+                    redact_line_passes_into(prefix, &mut out, &mut steps);
+                }
+                out.push_str("[pem-redacted]");
+                out.push_str(nl);
+                pem = PemState::InBody;
+                continue;
+            }
+            // Non-PEM line after a `BEGIN` marker (e.g. unclosed prose like
+            // `error: missing: -----BEGIN CERTIFICATE-----`): exit PEM mode and
+            // process this line normally so the rest of the log is never wiped.
+            pem = PemState::None;
+        }
+        if let Some((b_start, b_end)) = find_pem_marker(body, "-----BEGIN ") {
+            let after = &body[b_end..];
+            if find_pem_marker(after, "-----END ").is_none() {
+                let before = &body[..b_start];
+                let starts_line = before
+                    .trim_start()
+                    .bytes()
+                    .all(|b| matches!(b, b'"' | b'\'' | b'\\'));
+                let log_prefixed = before.trim_end().ends_with(':');
+                if starts_line || log_prefixed {
+                    steps += line.len();
+                    if starts_line {
+                        out.push_str(before);
+                    } else {
+                        redact_line_passes_into(before, &mut out, &mut steps);
+                    }
+                    out.push_str(&body[b_start..b_end]);
+                    if is_pem_line_prefix_only(after) {
+                        out.push_str(after);
+                        pem = PemState::AfterBegin;
+                    } else {
+                        out.push_str("[pem-redacted]");
+                        pem = PemState::InBody;
+                    }
+                    out.push_str(nl);
+                    continue;
+                }
+            } else {
+                let scrubbed = redact_inline_pem_spans(body);
+                redact_line_passes_into(scrubbed.as_ref(), &mut out, &mut steps);
+                out.push_str(nl);
+                continue;
+            }
+        }
+        redact_line_passes_into(line, &mut out, &mut steps);
     }
     (out, steps)
 }
@@ -96,32 +320,75 @@ fn is_uri_stop_byte(b: u8) -> bool {
 
 fn is_json_uri_escape(bytes: &[u8]) -> bool {
     bytes.len() >= 6
-        && (bytes[..6].eq_ignore_ascii_case(b"\\u0026")
-            || bytes[..6].eq_ignore_ascii_case(b"\\u003d"))
+        && ((bytes[..5].eq_ignore_ascii_case(b"\\u002")
+            && matches!(bytes[5], b'3' | b'6' | b'f' | b'F'))
+            || (bytes[..5].eq_ignore_ascii_case(b"\\u003")
+                && matches!(
+                    bytes[5],
+                    b'c' | b'C' | b'd' | b'D' | b'e' | b'E' | b'f' | b'F'
+                ))
+            || bytes[..6].eq_ignore_ascii_case(b"\\u0040"))
 }
 
-fn is_known_uri_scheme(s: &str) -> bool {
-    s.eq_ignore_ascii_case("http")
-        || s.eq_ignore_ascii_case("https")
-        || s.eq_ignore_ascii_case("vmess")
-        || s.eq_ignore_ascii_case("vless")
-        || s.eq_ignore_ascii_case("trojan")
-        || s.eq_ignore_ascii_case("ss")
-        || s.eq_ignore_ascii_case("ssr")
-        || s.eq_ignore_ascii_case("hysteria")
-        || s.eq_ignore_ascii_case("hysteria2")
-        || s.eq_ignore_ascii_case("hy2")
-        || s.eq_ignore_ascii_case("tuic")
-        || s.eq_ignore_ascii_case("socks")
-        || s.eq_ignore_ascii_case("socks4")
-        || s.eq_ignore_ascii_case("socks4a")
-        || s.eq_ignore_ascii_case("socks5")
-        || s.eq_ignore_ascii_case("socks5h")
-        || s.eq_ignore_ascii_case("wireguard")
-        || s.eq_ignore_ascii_case("wg")
-        || s.eq_ignore_ascii_case("anytls")
-        || s.eq_ignore_ascii_case("ws")
-        || s.eq_ignore_ascii_case("wss")
+fn find_ascii_or_escape(s: &str, ch: u8, esc: &[u8; 6]) -> Option<(usize, usize)> {
+    let b = s.as_bytes();
+    if !b.contains(&b'\\') {
+        return b.iter().position(|&x| x == ch).map(|p| (p, 1));
+    }
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == ch {
+            return Some((i, 1));
+        }
+        if b[i] == b'\\' && i + 6 <= b.len() && b[i..i + 6].eq_ignore_ascii_case(esc) {
+            return Some((i, 6));
+        }
+        i += 1;
+    }
+    None
+}
+
+fn rfind_ascii_or_escape(s: &str, ch: u8, esc: &[u8; 6]) -> Option<(usize, usize)> {
+    let b = s.as_bytes();
+    if !b.contains(&b'\\') {
+        return b.iter().rposition(|&x| x == ch).map(|p| (p, 1));
+    }
+    let mut last = None;
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == ch {
+            last = Some((i, 1));
+        } else if b[i] == b'\\' && i + 6 <= b.len() && b[i..i + 6].eq_ignore_ascii_case(esc) {
+            last = Some((i, 6));
+            i += 6;
+            continue;
+        }
+        i += 1;
+    }
+    last
+}
+
+fn find_path_delim(s: &str) -> Option<(usize, usize)> {
+    let b = s.as_bytes();
+    if !b.contains(&b'\\') {
+        return b.iter().position(|&x| x == b'/').map(|p| (p, 1));
+    }
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'/' {
+            return Some((i, 1));
+        }
+        if b[i] == b'\\' {
+            if b.get(i + 1) == Some(&b'/') {
+                return Some((i, 2));
+            }
+            if i + 6 <= b.len() && b[i..i + 6].eq_ignore_ascii_case(b"\\u002f") {
+                return Some((i, 6));
+            }
+        }
+        i += 1;
+    }
+    None
 }
 
 /// Single-pass `O(N)` URI redactor masking opaque payloads (`vmess://`,
@@ -129,7 +396,7 @@ fn is_known_uri_scheme(s: &str) -> bool {
 /// `?query` strings, and non-standard `#fragment` node tags without swallowing
 /// surrounding JSON/log delimiters.
 fn redact_uris<'a>(line: &'a str, steps: &mut usize) -> Cow<'a, str> {
-    if !line.contains("://") {
+    if !line.contains("://") && !line.contains(":\\/\\/") {
         *steps += line.len();
         return Cow::Borrowed(line);
     }
@@ -148,32 +415,30 @@ fn redact_uris<'a>(line: &'a str, steps: &mut usize) -> Cow<'a, str> {
                 *steps += 1;
                 s_end += 1;
             }
-            if bytes[s_end..].starts_with(b"://") {
-                let mut scheme_start = i;
-                if let Some(dot) = line[i..s_end].rfind("..") {
-                    let candidate = i + dot + 2;
-                    let candidate = line[candidate..s_end]
-                        .find(|c: char| c.is_ascii_alphabetic())
-                        .map(|off| candidate + off)
-                        .unwrap_or(i);
-                    if candidate > i {
-                        scheme_start = candidate;
-                    }
-                }
-                if let Some(sep) = line[scheme_start..s_end].rfind(['.', '-', '+']) {
-                    let candidate = scheme_start + sep + 1;
-                    if candidate < s_end && is_known_uri_scheme(&line[candidate..s_end]) {
-                        scheme_start = candidate;
-                    }
-                }
-                let scheme = &line[scheme_start..s_end];
-                let tail_scheme = scheme.rsplit(['.', '-', '+']).next().unwrap_or(scheme);
-                let body_start = s_end + 3;
+            let sep_len = if bytes[s_end..].starts_with(b"://") {
+                3
+            } else if bytes[s_end..].starts_with(b":\\/\\/") {
+                5
+            } else {
+                0
+            };
+            if sep_len > 0 {
+                let raw_scheme = &line[i..s_end];
+                let tail_scheme = raw_scheme
+                    .rsplit(['.', '-', '+'])
+                    .next()
+                    .unwrap_or(raw_scheme)
+                    .trim_start_matches(|c: char| !c.is_ascii_alphabetic());
+                let body_start = s_end + sep_len;
                 let mut end = body_start;
                 let mut bracket_depth = 0usize;
                 while end < bytes.len() && !is_uri_stop_byte(bytes[end]) {
                     *steps += 1;
                     if bytes[end] == b'\\' {
+                        if bytes[end..].starts_with(b"\\/") {
+                            end += 2;
+                            continue;
+                        }
                         if is_json_uri_escape(&bytes[end..]) {
                             end += 6;
                             continue;
@@ -193,32 +458,38 @@ fn redact_uris<'a>(line: &'a str, steps: &mut usize) -> Cow<'a, str> {
                     end += 1;
                 }
                 let body = &line[body_start..end];
-                let (no_frag, frag) = match body.find('#') {
-                    Some(h) => (&body[..h], Some(&body[h + 1..])),
+                let (no_frag, frag) = match find_ascii_or_escape(body, b'#', b"\\u0023") {
+                    Some((h, dlen)) => (&body[..h], Some(&body[h + dlen..])),
                     None => (body, None),
                 };
-                let (authority_and_path, query) = match no_frag.find('?') {
-                    Some(q) => (&no_frag[..q], Some(&no_frag[q + 1..])),
-                    None => (no_frag, None),
-                };
-                let (authority, path) = match authority_and_path.find('/') {
-                    Some(sl) => (&authority_and_path[..sl], Some(&authority_and_path[sl..])),
+                let (authority_and_path, query) =
+                    match find_ascii_or_escape(no_frag, b'?', b"\\u003f") {
+                        Some((q, dlen)) => (&no_frag[..q], Some(&no_frag[q + dlen..])),
+                        None => (no_frag, None),
+                    };
+                let (authority, path) = match find_path_delim(authority_and_path) {
+                    Some((sl, dlen)) => (
+                        &authority_and_path[..sl],
+                        Some((
+                            &authority_and_path[sl..sl + dlen],
+                            &authority_and_path[sl + dlen..],
+                        )),
+                    ),
                     None => (authority_and_path, None),
                 };
 
+                let at_split = rfind_ascii_or_escape(authority, b'@', b"\\u0040");
                 let is_opaque = tail_scheme.eq_ignore_ascii_case("vmess")
                     || tail_scheme.eq_ignore_ascii_case("ssr")
-                    || (tail_scheme.eq_ignore_ascii_case("ss") && !authority.contains('@'));
+                    || (tail_scheme.eq_ignore_ascii_case("ss") && at_split.is_none());
 
                 let needs_change = if is_opaque {
                     body != "[payload-redacted]"
                 } else {
-                    authority
-                        .rfind('@')
-                        .is_some_and(|at| &authority[..at] != "[userinfo-redacted]")
-                        || path.is_some_and(|p| {
-                            p.len() > 1
-                                && p != "/[path-redacted]"
+                    at_split.is_some_and(|(at, _)| &authority[..at] != "[userinfo-redacted]")
+                        || path.is_some_and(|(_, rest)| {
+                            !rest.is_empty()
+                                && rest != "[path-redacted]"
                                 && !tail_scheme.eq_ignore_ascii_case("file")
                         })
                         || query.is_some_and(|q| q != "[query-redacted]")
@@ -232,17 +503,19 @@ fn redact_uris<'a>(line: &'a str, steps: &mut usize) -> Cow<'a, str> {
                     if is_opaque {
                         out.push_str("[payload-redacted]");
                     } else {
-                        if let Some(at) = authority.rfind('@') {
+                        if let Some((at, dlen)) = at_split {
                             out.push_str("[userinfo-redacted]@");
-                            out.push_str(&authority[at + 1..]);
+                            out.push_str(&authority[at + dlen..]);
                         } else {
                             out.push_str(authority);
                         }
-                        if let Some(p) = path {
-                            if p.len() > 1 && !tail_scheme.eq_ignore_ascii_case("file") {
-                                out.push_str("/[path-redacted]");
+                        if let Some((delim, rest)) = path {
+                            if !rest.is_empty() && !tail_scheme.eq_ignore_ascii_case("file") {
+                                out.push_str(delim);
+                                out.push_str("[path-redacted]");
                             } else {
-                                out.push_str(p);
+                                out.push_str(delim);
+                                out.push_str(rest);
                             }
                         }
                         if query.is_some() {
@@ -272,38 +545,39 @@ fn redact_uris<'a>(line: &'a str, steps: &mut usize) -> Cow<'a, str> {
 }
 
 fn is_secret_key(raw: &str) -> (bool, bool) {
-    let mut norm = [0u8; 40];
+    let mut stack = [0u8; 128];
+    let mut heap = Vec::new();
     let mut len = 0usize;
     for b in raw.bytes() {
         if b == b'_' || b == b'-' {
             continue;
         }
-        if len >= norm.len() {
-            return (false, false);
+        let lower = b.to_ascii_lowercase();
+        if !heap.is_empty() {
+            heap.push(lower);
+        } else if len < stack.len() {
+            stack[len] = lower;
+            len += 1;
+        } else {
+            heap.extend_from_slice(&stack);
+            heap.push(lower);
         }
-        norm[len] = b.to_ascii_lowercase();
-        len += 1;
     }
-    let key = &norm[..len];
-    let is_auth_header = key.ends_with(b"authorization");
-    let matched = is_auth_header
+    let key = if heap.is_empty() {
+        &stack[..len]
+    } else {
+        heap.as_slice()
+    };
+    let to_eol = key.ends_with(b"authorization")
+        || key.ends_with(b"ssid")
+        || key == b"cookie"
+        || key == b"setcookie";
+    let matched = to_eol
         || matches!(
             key,
-            b"password"
-                | b"passwd"
-                | b"passphrase"
-                | b"secret"
-                | b"token"
-                | b"uuid"
-                | b"auth"
+            b"passwd"
                 | b"authstr"
-                | b"publickey"
-                | b"privatekey"
-                | b"presharedkey"
-                | b"apikey"
-                | b"secretkey"
-                | b"accesskey"
-                | b"authkey"
+                | b"key"
                 | b"clientkey"
                 | b"licensekey"
                 | b"sessionkey"
@@ -313,13 +587,14 @@ fn is_secret_key(raw: &str) -> (bool, bool) {
                 | b"hmackey"
                 | b"psk"
                 | b"pbk"
-                | b"shortid"
                 | b"sid"
-                | b"ssid"
         )
         || key.ends_with(b"password")
         || key.ends_with(b"passphrase")
         || key.ends_with(b"secret")
+        || key.ends_with(b"token")
+        || key.ends_with(b"uuid")
+        || key.ends_with(b"auth")
         || key.ends_with(b"privatekey")
         || key.ends_with(b"publickey")
         || key.ends_with(b"presharedkey")
@@ -327,14 +602,17 @@ fn is_secret_key(raw: &str) -> (bool, bool) {
         || key.ends_with(b"secretkey")
         || key.ends_with(b"accesskey")
         || key.ends_with(b"authkey")
+        || key.ends_with(b"certificatekey")
+        || key.ends_with(b"hostkey")
+        || key.ends_with(b"sharedkey")
+        || key.ends_with(b"credential")
+        || key.ends_with(b"credentials")
         || key.ends_with(b"shortid")
-        || key.ends_with(b"ssid")
-        || key.ends_with(b"authtoken")
-        || key.ends_with(b"accesstoken")
-        || key.ends_with(b"apitoken")
-        || key.ends_with(b"refreshtoken")
-        || key.ends_with(b"bearertoken");
-    (matched, is_auth_header)
+        || key.ends_with(b"shortids")
+        || key.ends_with(b"echconfig")
+        || key.ends_with(b"pinsha256")
+        || key.ends_with(b"certsha256");
+    (matched, to_eol)
 }
 
 /// Scans optional closing key quote (`"` / `'` / `\"` / `\'`), whitespace,
@@ -351,9 +629,7 @@ fn redact_kv_after_key(
 ) -> Option<usize> {
     let bytes = w.line.as_bytes();
     let mut j = key_end;
-    let mut escaped_key_quote = false;
     if j + 1 < bytes.len() && bytes[j] == b'\\' && matches!(bytes[j + 1], b'"' | b'\'') {
-        escaped_key_quote = true;
         j += 2;
     } else if j < bytes.len() && matches!(bytes[j], b'"' | b'\'') {
         j += 1;
@@ -372,10 +648,7 @@ fn redact_kv_after_key(
     }
     let val_start = j;
 
-    let quoted = if escaped_key_quote
-        && j + 1 < bytes.len()
-        && bytes[j] == b'\\'
-        && matches!(bytes[j + 1], b'"' | b'\'')
+    let quoted = if j + 1 < bytes.len() && bytes[j] == b'\\' && matches!(bytes[j + 1], b'"' | b'\'')
     {
         j += 2;
         Some((bytes[j - 1], true))
@@ -392,12 +665,32 @@ fn redact_kv_after_key(
         while j < bytes.len() && bytes[j] != b'\n' {
             *steps += 1;
             if bytes[j] == b'\\' {
-                if escaped && j + 1 < bytes.len() && bytes[j + 1] == quote {
-                    closed = true;
-                    break;
+                let bs_start = j;
+                while j < bytes.len() && bytes[j] == b'\\' {
+                    j += 1;
                 }
-                j += 1;
-                if j < bytes.len() && bytes[j] != b'\n' {
+                let count = j - bs_start;
+                *steps += count.saturating_sub(1);
+                if bytes.get(j) == Some(&quote) {
+                    if escaped {
+                        if count % 4 == 1 {
+                            // `\"` or `\\\\\"`: closes the inner escaped quote.
+                            j -= 1;
+                            closed = true;
+                            break;
+                        }
+                        if count.is_multiple_of(2) {
+                            // `\\"`: closes an outer unescaped quote; leave it intact.
+                            break;
+                        }
+                        // `\\\"`: escaped quote inside the inner string; keep scanning.
+                        j += 1;
+                        continue;
+                    }
+                    if count.is_multiple_of(2) {
+                        closed = true;
+                        break;
+                    }
                     j += 1;
                 }
                 continue;
@@ -432,23 +725,48 @@ fn redact_kv_after_key(
         return Some(after);
     }
 
-    if to_eol {
+    if bytes.get(val_start) == Some(&b'{') {
+        return Some(val_start + 1);
+    }
+    let skip_to_eol =
+        bytes.get(val_start) == Some(&b'[') || matches_json_literal(&bytes[val_start..]);
+    if to_eol && !skip_to_eol {
         while j < bytes.len() && !matches!(bytes[j], b'\r' | b'\n') {
             *steps += 1;
             j += 1;
         }
     } else {
         let mut bracket_depth = 0usize;
-        while j < bytes.len() && !bytes[j].is_ascii_whitespace() {
+        let mut in_quote: Option<u8> = None;
+        while j < bytes.len() {
+            let b = bytes[j];
+            if matches!(b, b'\r' | b'\n') {
+                break;
+            }
+            if bracket_depth == 0 && b.is_ascii_whitespace() {
+                break;
+            }
             *steps += 1;
-            if bytes[j] == b'[' {
+            if let Some(q) = in_quote {
+                if b == b'\\' && j + 1 < bytes.len() && !matches!(bytes[j + 1], b'\r' | b'\n') {
+                    j += 2;
+                    continue;
+                }
+                if b == q {
+                    in_quote = None;
+                }
+            } else if bracket_depth > 0 && matches!(b, b'"' | b'\'') {
+                in_quote = Some(b);
+            } else if b == b'[' {
                 bracket_depth += 1;
-            } else if bytes[j] == b']' {
+            } else if b == b']' {
                 if bracket_depth == 0 {
                     break;
                 }
                 bracket_depth -= 1;
-            } else if matches!(bytes[j], b',' | b'}' | b')' | b';' | b'"' | b'\'' | b'\\') {
+            } else if bracket_depth == 0
+                && matches!(b, b',' | b'}' | b')' | b';' | b'"' | b'\'' | b'\\')
+            {
                 break;
             }
             j += 1;
@@ -552,25 +870,11 @@ fn key_at(bytes: &[u8], i: usize, key: &[u8]) -> bool {
 }
 
 fn is_dash_mac_at(bytes: &[u8], i: usize) -> bool {
-    if i + 17 > bytes.len() {
-        return false;
-    }
-    if i > 0 && (bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'-') {
-        return false;
-    }
-    if i + 17 < bytes.len() && (bytes[i + 17].is_ascii_alphanumeric() || bytes[i + 17] == b'-') {
-        return false;
-    }
-    for (idx, &byte) in bytes[i..i + 17].iter().enumerate() {
-        if idx % 3 == 2 {
-            if byte != b'-' {
-                return false;
-            }
-        } else if !byte.is_ascii_hexdigit() {
-            return false;
-        }
-    }
-    true
+    i + 17 <= bytes.len()
+        && (i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'-'))
+        && (i + 17 == bytes.len()
+            || !(bytes[i + 17].is_ascii_alphanumeric() || bytes[i + 17] == b'-'))
+        && is_mac_sep(&bytes[i..i + 17], b'-')
 }
 
 fn redact_line_addrs<'a>(line: &'a str, steps: &mut usize) -> Cow<'a, str> {
@@ -678,10 +982,13 @@ impl AddrMask<'_> {
 
 fn write_masked_addr(w: &mut CowWriter<'_>, token_start: usize, token_end: usize) {
     let token = &w.line[token_start..token_end];
-    let (leading_colon, core) = if token.starts_with(':') && !token.starts_with("::") {
-        (true, &token[1..])
+    let (lead, core) = if token.starts_with(':') && !token.starts_with("::") {
+        (&token[..1], &token[1..])
+    } else if token.starts_with('.') {
+        let rest = token.trim_start_matches('.');
+        (&token[..token.len() - rest.len()], rest)
     } else {
-        (false, token)
+        ("", token)
     };
     let mut trimmed = core.trim_end_matches('.');
     if trimmed.ends_with(":::") || (trimmed.ends_with(':') && !trimmed.ends_with("::")) {
@@ -696,10 +1003,13 @@ fn write_masked_addr(w: &mut CowWriter<'_>, token_start: usize, token_end: usize
         (None, mask)
     } else if let Some((prefix, rest)) = trimmed.split_once(':') {
         if !prefix.is_empty() && prefix.bytes().all(|b| b.is_ascii_hexdigit()) && !rest.is_empty() {
-            let Some(mask) = classify_trimmed_address(rest) else {
+            if let Some(mask) = classify_trimmed_address(rest) {
+                (Some(prefix), mask)
+            } else if let Some((pfx, mask)) = split_trailing_ipv4(trimmed) {
+                (Some(pfx), mask)
+            } else {
                 return;
-            };
-            (Some(prefix), mask)
+            }
         } else {
             return;
         }
@@ -708,15 +1018,40 @@ fn write_masked_addr(w: &mut CowWriter<'_>, token_start: usize, token_end: usize
     };
 
     let out = w.splice(token_start, token_end);
-    if leading_colon {
-        out.push(':');
-    }
+    out.push_str(lead);
     if let Some(prefix) = hex_prefix {
         out.push_str(prefix);
         out.push(':');
     }
     mask.write_into(out);
     out.push_str(trail);
+}
+
+/// Splits multi-label hex prefixes such as `a:b:203.0.113.9` or `a:b:203.0.113.9:8443`
+/// in `O(token.len())` time without quadratic slicing.
+fn split_trailing_ipv4(trimmed: &str) -> Option<(&str, AddrMask<'_>)> {
+    let pos1 = trimmed.rfind(':')?;
+    let try_split = |pos: usize| {
+        let (pfx, rest) = (&trimmed[..pos], &trimmed[pos + 1..]);
+        if !pfx.is_empty()
+            && pfx.bytes().all(|b| b.is_ascii_hexdigit() || b == b':')
+            && !pfx.ends_with(':')
+        {
+            if let Some((first_octet, port)) = parse_ipv4_parts(rest) {
+                return Some((pfx, AddrMask::Ipv4 { first_octet, port }));
+            }
+        }
+        None
+    };
+    if let Some(hit) = try_split(pos1) {
+        return Some(hit);
+    }
+    if trimmed[pos1 + 1..].bytes().all(|b| b.is_ascii_digit()) {
+        if let Some(pos2) = trimmed[..pos1].rfind(':') {
+            return try_split(pos2);
+        }
+    }
+    None
 }
 
 fn classify_trimmed_address(trimmed: &str) -> Option<AddrMask<'_>> {
@@ -761,14 +1096,14 @@ fn parse_ipv4_parts(token: &str) -> Option<(&str, Option<&str>)> {
     Some((first, port))
 }
 
-/// Zero-allocation six `:`-separated two-hex-digit MAC check.
-fn is_mac(token: &str) -> bool {
-    if token.len() != 17 {
+/// Zero-allocation six `sep`-separated two-hex-digit MAC check.
+fn is_mac_sep(bytes: &[u8], sep: u8) -> bool {
+    if bytes.len() != 17 {
         return false;
     }
-    for (idx, &b) in token.as_bytes().iter().enumerate() {
+    for (idx, &b) in bytes.iter().enumerate() {
         if idx % 3 == 2 {
-            if b != b':' {
+            if b != sep {
                 return false;
             }
         } else if !b.is_ascii_hexdigit() {
@@ -776,6 +1111,17 @@ fn is_mac(token: &str) -> bool {
         }
     }
     true
+}
+
+fn is_mac(token: &str) -> bool {
+    is_mac_sep(token.as_bytes(), b':')
+}
+
+fn is_port(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 5
+        && s.bytes().all(|b| b.is_ascii_digit())
+        && s.parse::<u32>().is_ok_and(|p| (1..=65535).contains(&p))
 }
 
 fn is_hextet(group: &str) -> bool {
@@ -815,6 +1161,9 @@ fn is_ipv6_like(token: &str) -> bool {
         if head_ok && (is_hextet(last) || parse_ipv4_parts(last).is_some()) {
             return true;
         }
+        if rlen >= 2 && head_ok && is_port(last) {
+            return true;
+        }
         return rlen >= 2
             && right_groups[..rlen - 2].iter().copied().all(is_hextet)
             && parse_ipv4_parts(right_groups[rlen - 2]).is_some()
@@ -832,6 +1181,9 @@ fn is_ipv6_like(token: &str) -> bool {
         glen += 1;
     }
     if glen == 8 && groups[..8].iter().copied().all(is_hextet) {
+        return true;
+    }
+    if glen == 9 && groups[..8].iter().copied().all(is_hextet) && is_port(groups[8]) {
         return true;
     }
     if glen == 8
@@ -906,7 +1258,7 @@ fn is_domain_like(token: &str) -> bool {
             || label.len() > 63
             || !label
                 .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
             || !label.as_bytes()[0].is_ascii_alphanumeric()
             || !label.as_bytes()[label.len() - 1].is_ascii_alphanumeric()
         {
@@ -918,15 +1270,16 @@ fn is_domain_like(token: &str) -> bool {
     if label_count < 2 {
         return false;
     }
-    if DIAGNOSTIC_FILENAMES
-        .iter()
-        .any(|known| token.eq_ignore_ascii_case(known))
-    {
-        return false;
-    }
     if DIAGNOSTIC_EXTENSIONS
         .iter()
         .any(|ext| last_label.eq_ignore_ascii_case(ext))
+    {
+        return false;
+    }
+    if label_count == 2
+        && FILENAME_ONLY_EXTENSIONS
+            .iter()
+            .any(|ext| last_label.eq_ignore_ascii_case(ext))
     {
         return false;
     }
@@ -1241,5 +1594,207 @@ mod tests {
                 sample.len()
             );
         }
+    }
+
+    #[test]
+    fn phase3_redaction_fixes_false_negatives_and_stays_idempotent() {
+        const S: &str = "TopSecretCanary42";
+        let long_key = format!("{}_secret", "very_long_prefix".repeat(4));
+        let input = format!(
+            "nested \\\"password\\\":\\\"pre\\\\\\\"{S}\\\"\n\
+             {{\"private_key\": [\"{S}1\", \"{S}2\"], \"ok\": true}}\n\
+             password=\\\"{S}\\\"\n\
+             {long_key}={S}\n\
+             Cookie: session={S}; theme=dark\n\
+             Set-Cookie: sid={S}; HttpOnly\n\
+             {{\"key\":\"{S}\",\"certificate_key\":\"{S}\",\"host_key\":\"{S}\",\"shared_key\":\"{S}\",\"credentials\":\"{S}\",\"short_ids\":[\"{S}\"],\"ech_config\":\"{S}\",\"pin_sha256\":\"{S}\",\"cert_sha256\":\"{S}\",\"id_token\":\"{S}\",\"session_uuid\":\"{S}\",\"proxy_auth\":\"{S}\"}}\n\
+             -----BEGIN PRIVATE KEY-----\n\
+             MIIE{S}BodyLine1\n\
+             MIIE{S}BodyLine2\n\
+             -----END PRIVATE KEY-----\n\
+             SSID: My Home {S} WiFi\n\
+             {{\"u\":\"https://a.example/api?x=1\\u003ctag\\u003e\\u0026k={S}\\u0023{S}\"}}\n\
+             {{\"e\":\"https:\\/\\/user:{S}@a.example\\/sub\\/{S}?t={S}\"}}\n\
+             domains node.myvpn.sh api.example.rs my_node.example.com keep service.sh main.rs README.md libc.so\n\
+             addrs 2001:db8::1:51820 2408:8207:1820:5410:1024:7788:9900:1234:443 host.203.0.113.9 a:b:203.0.113.9:8443\n"
+        );
+        let out = redact(&input);
+        assert!(!out.contains(S), "secret leaked:\n{out}");
+        assert!(
+            out.contains("\"ok\": true"),
+            "array redaction ate sibling:\n{out}"
+        );
+        assert!(out.contains("-----BEGIN PRIVATE KEY-----"), "{out}");
+        assert!(out.contains("-----END PRIVATE KEY-----"), "{out}");
+        assert!(
+            !out.contains("My Home") && !out.contains("WiFi"),
+            "SSID with spaces leaked:\n{out}"
+        );
+        assert!(
+            !out.contains("node.myvpn.sh"),
+            "multi-label .sh leaked:\n{out}"
+        );
+        assert!(
+            !out.contains("api.example.rs"),
+            "multi-label .rs leaked:\n{out}"
+        );
+        assert!(
+            !out.contains("my_node.example.com"),
+            "underscored domain leaked:\n{out}"
+        );
+        for keep in ["service.sh", "main.rs", "README.md", "libc.so"] {
+            assert!(
+                out.contains(keep),
+                "diagnostic filename `{keep}` stripped:\n{out}"
+            );
+        }
+        assert!(!out.contains("2001:db8"), "v6:51820 leaked:\n{out}");
+        assert!(
+            !out.contains("2408:8207"),
+            "all-digit v6:443 leaked:\n{out}"
+        );
+        assert!(out.contains("host.203.x.x.x"), "host.IPv4 leaked:\n{out}");
+        assert!(
+            out.contains("a:b:203.x.x.x:8443"),
+            "a:b:IPv4 leaked:\n{out}"
+        );
+        assert_eq!(out.matches('\n').count(), input.matches('\n').count());
+        assert_eq!(redact(&out), out, "not idempotent:\n{out}");
+    }
+
+    #[test]
+    fn pem_inline_and_unclosed_prose_and_json_ssid_literals() {
+        const S: &str = "PemCanary918273";
+        // Inline single-line PEM must redact payload without leaking or entering in_pem.
+        let inline =
+            format!("-----BEGIN PRIVATE KEY-----MIIE{S}-----END PRIVATE KEY-----\nafter line ok\n");
+        let inline_out = redact(&inline);
+        assert!(!inline_out.contains(S), "{inline_out}");
+        assert!(
+            inline_out
+                .contains("-----BEGIN PRIVATE KEY-----[pem-redacted]-----END PRIVATE KEY-----"),
+            "{inline_out}"
+        );
+        assert!(inline_out.contains("after line ok"), "{inline_out}");
+        assert_eq!(redact(&inline_out), inline_out);
+
+        // Line-start BEGIN with trailing payload (even ending in `-----`) must mask tail.
+        let trailing =
+            format!("-----BEGIN PRIVATE KEY-----MIIE{S}-----\n-----END PRIVATE KEY-----\nkept\n");
+        let trailing_out = redact(&trailing);
+        assert!(!trailing_out.contains(S), "{trailing_out}");
+        assert!(
+            trailing_out.starts_with("-----BEGIN PRIVATE KEY-----[pem-redacted]\n"),
+            "{trailing_out}"
+        );
+        assert!(trailing_out.contains("kept"), "{trailing_out}");
+        assert_eq!(redact(&trailing_out), trailing_out);
+
+        // Mid-line prose mentioning a BEGIN marker must NOT wipe subsequent lines.
+        let prose =
+            "error: expected -----BEGIN CERTIFICATE----- header\nstill visible diagnostic\n";
+        let prose_out = redact(prose);
+        assert!(
+            prose_out.contains("still visible diagnostic"),
+            "{prose_out}"
+        );
+
+        // JSON null/object/array under `ssid` must not swallow trailing sibling fields.
+        let json_null = r#"{"ssid": null, "error": "timeout"}"#;
+        let json_null_out = redact(json_null);
+        assert!(
+            json_null_out.contains("\"error\": \"timeout\""),
+            "{json_null_out}"
+        );
+
+        let json_obj = r#"{"ssid": {"connected": true}, "error": "ok"}"#;
+        let json_obj_out = redact(json_obj);
+        assert!(
+            json_obj_out.contains("\"connected\": true"),
+            "{json_obj_out}"
+        );
+        assert!(json_obj_out.contains("\"error\": \"ok\""), "{json_obj_out}");
+
+        let json_arr = format!(r#"{{"ssid": ["Home{S}", "Guest"], "error": "ok"}}"#);
+        let json_arr_out = redact(&json_arr);
+        assert!(!json_arr_out.contains(S), "{json_arr_out}");
+        assert!(json_arr_out.contains("\"error\": \"ok\""), "{json_arr_out}");
+
+        // Timestamp/log-prefixed multiline PEM is redacted while keeping log tags.
+        let prefixed = format!(
+            "12-17 06:00:00.123  1000  1000 E sing-box: -----BEGIN PRIVATE KEY-----\n\
+             12-17 06:00:00.123  1000  1000 E sing-box: MIIEvQIB{S}BgkqhkiG\n\
+             12-17 06:00:00.123  1000  1000 E sing-box: AAAA==\n\
+             12-17 06:00:00.123  1000  1000 E sing-box: -----END PRIVATE KEY-----\n\
+             12-17 06:00:00.124  1000  1000 I sing-box: resumed ok\n"
+        );
+        let prefixed_out = redact(&prefixed);
+        assert!(!prefixed_out.contains(S), "{prefixed_out}");
+        assert!(!prefixed_out.contains("AAAA=="), "{prefixed_out}");
+        assert!(
+            prefixed_out.contains("E sing-box: -----BEGIN PRIVATE KEY-----"),
+            "{prefixed_out}"
+        );
+        assert!(
+            prefixed_out.contains("E sing-box: [pem-redacted]"),
+            "{prefixed_out}"
+        );
+        assert!(
+            prefixed_out.contains("E sing-box: -----END PRIVATE KEY-----"),
+            "{prefixed_out}"
+        );
+        assert!(
+            prefixed_out.contains("I sing-box: resumed ok"),
+            "{prefixed_out}"
+        );
+        assert_eq!(redact(&prefixed_out), prefixed_out);
+
+        // Unclosed colon-prefixed prose must NOT wipe subsequent non-PEM lines.
+        let colon_prose =
+            "error: missing: -----BEGIN CERTIFICATE-----\nstill visible diagnostic\nfoo=bar\n";
+        let colon_out = redact(colon_prose);
+        assert!(
+            colon_out.contains("still visible diagnostic"),
+            "{colon_out}"
+        );
+        assert!(colon_out.contains("foo=bar"), "{colon_out}");
+        assert_eq!(redact(&colon_out), colon_out);
+
+        // Multiline quoted JSON-array PEM (incl. short unpadded 4/8/12-char final lines).
+        let json_pem = format!(
+            "  \"key\": [\n    \"-----BEGIN PRIVATE KEY-----\",\n    \"MIIEvQIB{S}BgkqhkiG\",\n    \"ABCD\",\n    \"EFGH1234\",\n    \"IJKL5678MNOP\",\n    \"-----END PRIVATE KEY-----\"\n  ]\n  \"after\": \"kept\"\n"
+        );
+        let json_pem_out = redact(&json_pem);
+        for leaked in [S, "ABCD", "EFGH1234", "IJKL5678MNOP"] {
+            assert!(
+                !json_pem_out.contains(leaked),
+                "leaked {leaked}:\n{json_pem_out}"
+            );
+        }
+        assert!(
+            json_pem_out.contains("\"after\": \"kept\""),
+            "{json_pem_out}"
+        );
+        assert_eq!(redact(&json_pem_out), json_pem_out);
+
+        // RFC 1421 encrypted private key (Proc-Type, DEK-Info IV, blank line, body).
+        let enc_pem = format!(
+            "-----BEGIN RSA PRIVATE KEY-----\n\
+             Proc-Type: 4,ENCRYPTED\n\
+             DEK-Info: AES-256-CBC,0123456789ABCDEF{S}\n\
+             \n\
+             MIIEpAIB{S}AAKCAQEA\n\
+             WXYZ\n\
+             -----END RSA PRIVATE KEY-----\n\
+             after encrypted pem\n"
+        );
+        let enc_out = redact(&enc_pem);
+        assert!(!enc_out.contains(S), "{enc_out}");
+        assert!(!enc_out.contains("0123456789ABCDEF"), "{enc_out}");
+        assert!(!enc_out.contains("WXYZ"), "{enc_out}");
+        assert!(enc_out.contains("Proc-Type: 4,ENCRYPTED"), "{enc_out}");
+        assert!(enc_out.contains("DEK-Info: [pem-redacted]"), "{enc_out}");
+        assert!(enc_out.contains("after encrypted pem"), "{enc_out}");
+        assert_eq!(redact(&enc_out), enc_out);
     }
 }

@@ -98,6 +98,136 @@ pub fn write_bytes(path: &Path, data: &[u8]) -> Result<(), String> {
     std::fs::write(path, data).map_err(|e| format!("write {}: {e}", path.display()))
 }
 
+/// Android NDK API 31 clang driver name.
+pub const ANDROID_CLANG: &str = "aarch64-linux-android31-clang";
+
+/// Returns the 40-character lowercase hex commit SHA of `git rev-parse HEAD`.
+pub fn git_head(root: &Path) -> Result<String, String> {
+    let output = Command::new("git")
+        .current_dir(root)
+        .args(["rev-parse", "HEAD"])
+        .output()
+        .map_err(|error| format!("git rev-parse HEAD: {error}"))?;
+    if !output.status.success() {
+        return Err("git rev-parse HEAD failed".into());
+    }
+    let commit = String::from_utf8(output.stdout)
+        .map_err(|_| "git commit is not UTF-8".to_string())?
+        .trim()
+        .to_ascii_lowercase();
+    if commit.len() != 40 || !commit.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(format!("git HEAD `{commit}` is not a 40-character SHA"));
+    }
+    Ok(commit)
+}
+
+fn is_executable_file(path: &Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.is_file() && meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        meta.is_file()
+    }
+}
+
+/// Searches `PATH` for `name` (also checking `.exe` and `.cmd` wrappers).
+pub fn find_in_path(name: &str) -> Option<PathBuf> {
+    let path = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path) {
+        let candidates = if cfg!(windows) {
+            vec![
+                dir.join(format!("{name}.exe")),
+                dir.join(format!("{name}.cmd")),
+                dir.join(name),
+            ]
+        } else {
+            vec![dir.join(name)]
+        };
+        if let Some(found) = candidates.into_iter().find(|c| is_executable_file(c)) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+/// Reads `Pkg.Revision` from `<ndk_root>/source.properties`.
+pub fn ndk_revision(ndk_root: &Path) -> Result<String, String> {
+    let properties = read_text(&ndk_root.join("source.properties"))?;
+    properties
+        .lines()
+        .find_map(|line| {
+            line.strip_prefix("Pkg.Revision")
+                .and_then(|rest| rest.trim().strip_prefix('='))
+        })
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+        .ok_or_else(|| "NDK source.properties has no Pkg.Revision".to_string())
+}
+
+/// Locates `aarch64-linux-android31-clang` (or `.cmd` on Windows) inside `ndk`.
+pub fn find_android_clang_in(ndk: &Path) -> Option<PathBuf> {
+    let host = if cfg!(target_os = "linux") {
+        "linux-x86_64"
+    } else if cfg!(target_os = "macos") {
+        "darwin-x86_64"
+    } else {
+        "windows-x86_64"
+    };
+    let preferred = ndk.join("toolchains/llvm/prebuilt").join(host).join("bin");
+    let probe = |bin: &Path| {
+        let candidates = if cfg!(windows) {
+            [
+                bin.join(format!("{ANDROID_CLANG}.cmd")),
+                bin.join(ANDROID_CLANG),
+            ]
+        } else {
+            [
+                bin.join(ANDROID_CLANG),
+                bin.join(format!("{ANDROID_CLANG}.cmd")),
+            ]
+        };
+        candidates
+            .into_iter()
+            .find(|candidate| is_executable_file(candidate))
+    };
+    if let Some(found) = probe(&preferred) {
+        return Some(found);
+    }
+    ndk.join("toolchains/llvm/prebuilt")
+        .read_dir()
+        .ok()?
+        .flatten()
+        .find_map(|entry| probe(&entry.path().join("bin")))
+}
+
+/// Runs `program` and captures stdout as text (lossy), failing on non-zero exit.
+pub fn command_text(program: &Path, args: &[&str]) -> Result<String, String> {
+    let output = Command::new(program)
+        .args(args)
+        .output()
+        .map_err(|error| format!("run `{}`: {error}", program.display()))?;
+    if !output.status.success() {
+        return Err(format!(
+            "`{}` {} failed: {}",
+            program.display(),
+            args.join(" "),
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+pub fn first_line(text: &str) -> String {
+    text.lines().next().unwrap_or_default().trim().to_string()
+}
+
 /// CRLF -> LF. Packaged text files are LF regardless of the checkout;
 /// `module.prop` in particular must be LF for the Magisk parser.
 pub fn normalize_lf(text: &[u8]) -> Vec<u8> {

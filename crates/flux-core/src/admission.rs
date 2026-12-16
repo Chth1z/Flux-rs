@@ -49,12 +49,16 @@
 //! the objects that should exist, and [`transition`] orders the writes that
 //! get there from what does exist.
 
-use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
+use std::hash::Hash;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::num::NonZeroU32;
+use std::ops::BitAnd;
 
-use crate::cidr::{aggregate_v4, aggregate_v6, reserved_v4, reserved_v6, Ipv4Cidr, Ipv6Cidr};
+use crate::cidr::{
+    aggregate_v4, aggregate_v6, mask128, mask32, Ipv4Cidr, Ipv6Cidr, RESERVED_V4, RESERVED_V6_AGG,
+};
 use crate::config::{ListMode, NetworkPolicy};
 use crate::egress::EgressClass;
 use crate::selector::AppSelectionSummary;
@@ -158,12 +162,10 @@ pub enum Prefix {
 
 impl Prefix {
     /// The default route of `family`.
-    pub fn default_of(family: Family) -> Self {
+    pub const fn default_of(family: Family) -> Self {
         match family {
-            Family::V4 => {
-                Self::V4(Ipv4Cidr::from_octets([0; 4], 0).expect("0.0.0.0/0 is canonical"))
-            }
-            Family::V6 => Self::V6(Ipv6Cidr::from_octets([0; 16], 0).expect("::/0 is canonical")),
+            Family::V4 => Self::V4(Ipv4Cidr::DEFAULT),
+            Family::V6 => Self::V6(Ipv6Cidr::DEFAULT),
         }
     }
 
@@ -328,8 +330,8 @@ pub struct Route {
 pub struct Plan {
     /// Every rule.
     pub rules: BTreeSet<Rule>,
-    /// Every route, sorted and deduplicated by `(table, dst, metric)`.
-    pub routes: Vec<Route>,
+    /// Every route, guaranteed sorted and deduplicated by `(table, dst, metric)`.
+    routes: Vec<Route>,
 }
 
 fn route_key(route: &Route) -> (u32, Prefix, u32) {
@@ -337,6 +339,32 @@ fn route_key(route: &Route) -> (u32, Prefix, u32) {
 }
 
 impl Plan {
+    /// Builds a [`Plan`], sorting and deduplicating `routes` by
+    /// `(table, dst, metric)` (keeping the last entry for duplicate keys).
+    pub fn new(rules: BTreeSet<Rule>, mut routes: Vec<Route>) -> Self {
+        routes.sort_by_key(route_key);
+        let mut write = 0usize;
+        for read in 0..routes.len() {
+            if write > 0 && route_key(&routes[write - 1]) == route_key(&routes[read]) {
+                routes[write - 1] = routes[read];
+            } else {
+                routes[write] = routes[read];
+                write += 1;
+            }
+        }
+        routes.truncate(write);
+        Self { rules, routes }
+    }
+
+    /// Every route, sorted and unique by `(table, dst, metric)`.
+    pub fn routes(&self) -> &[Route] {
+        &self.routes
+    }
+
+    /// Consumes the plan and returns its sorted, unique routes.
+    pub fn into_routes(self) -> Vec<Route> {
+        self.routes
+    }
     /// The kernel state that realises this plan exactly.
     pub fn observed(&self) -> Observed {
         Observed {
@@ -480,155 +508,101 @@ pub fn union_uid_count(rules: &[Rule]) -> u32 {
     UidRange::count_uids(&normalized)
 }
 
-type PrefixBucket<K> = Option<HashMap<K, (u32, Verdict)>>;
+trait PrefixKey: Copy + Eq + Hash + BitAnd<Output = Self> {
+    const WIDTH: u8;
+    fn mask(prefix_len: u8) -> Self;
+}
 
+impl PrefixKey for u32 {
+    const WIDTH: u8 = 32;
+    fn mask(prefix_len: u8) -> Self {
+        mask32(prefix_len)
+    }
+}
+
+impl PrefixKey for u128 {
+    const WIDTH: u8 = 128;
+    fn mask(prefix_len: u8) -> Self {
+        mask128(prefix_len)
+    }
+}
+
+/// Bitmask-guided per-prefix-length hash map shared by [`LookupIndex`] and
+/// [`LocalPrefixIndex`] for both IPv4 (`u32`) and IPv6 (`u128`).
 #[derive(Debug)]
-struct V4Table {
-    present_lens: u64,
-    buckets: [PrefixBucket<u32>; 33],
-}
-
-impl Default for V4Table {
-    fn default() -> Self {
-        Self {
-            present_lens: 0,
-            buckets: std::array::from_fn(|_| None),
-        }
-    }
-}
-
-impl V4Table {
-    fn insert(&mut self, cidr: Ipv4Cidr, metric: u32, verdict: Verdict) {
-        let plen = usize::from(cidr.prefix_len());
-        self.present_lens |= 1u64 << plen;
-        let bucket = self.buckets[plen].get_or_insert_with(HashMap::new);
-        let key = u32::from(cidr.addr());
-        // `<=` matches `Iterator::max_by_key`'s last-wins tie-break on equal
-        // `(prefix_len, Reverse(metric))`.
-        match bucket.get_mut(&key) {
-            Some((best_metric, best_verdict)) if metric <= *best_metric => {
-                *best_metric = metric;
-                *best_verdict = verdict;
-            }
-            Some(_) => {}
-            None => {
-                bucket.insert(key, (metric, verdict));
-            }
-        }
-    }
-
-    fn lookup(&self, addr: Ipv4Addr) -> Option<Verdict> {
-        let bits = u32::from(addr);
-        let mut mask = self.present_lens;
-        while mask != 0 {
-            let plen = 63 - mask.leading_zeros();
-            mask &= !(1u64 << plen);
-            let net = bits & mask32(plen as u8);
-            if let Some(bucket) = &self.buckets[plen as usize] {
-                if let Some(&(_, verdict)) = bucket.get(&net) {
-                    return Some(verdict);
-                }
-            }
-        }
-        None
-    }
-}
-
-#[derive(Debug)]
-struct V6Table {
+struct PrefixBuckets<K: PrefixKey, V> {
     has_128: bool,
-    present_hi: u64,
-    present_lo: u64,
-    buckets: Box<[PrefixBucket<u128>; 129]>,
+    present: u128,
+    buckets: Box<[Option<HashMap<K, V>>]>,
 }
 
-impl Default for V6Table {
+impl<K: PrefixKey, V> Default for PrefixBuckets<K, V> {
     fn default() -> Self {
         Self {
             has_128: false,
-            present_hi: 0,
-            present_lo: 0,
-            buckets: vec![None; 129]
-                .into_boxed_slice()
-                .try_into()
-                .expect("129 buckets"),
+            present: 0,
+            buckets: (0..=usize::from(K::WIDTH)).map(|_| None).collect(),
         }
     }
 }
 
-impl V6Table {
-    fn insert(&mut self, cidr: Ipv6Cidr, metric: u32, verdict: Verdict) {
-        let plen = usize::from(cidr.prefix_len());
+impl<K: PrefixKey, V> PrefixBuckets<K, V> {
+    fn insert_with(
+        &mut self,
+        key: K,
+        plen: u8,
+        insert: impl FnOnce() -> V,
+        update: impl FnOnce(&mut V),
+    ) {
         if plen == 128 {
             self.has_128 = true;
-        } else if plen >= 64 {
-            self.present_hi |= 1u64 << (plen - 64);
         } else {
-            self.present_lo |= 1u64 << plen;
+            self.present |= 1u128 << plen;
         }
-        let bucket = self.buckets[plen].get_or_insert_with(HashMap::new);
-        let key = u128::from(cidr.addr());
+        let bucket = self.buckets[usize::from(plen)].get_or_insert_with(HashMap::new);
         match bucket.get_mut(&key) {
-            Some((best_metric, best_verdict)) if metric <= *best_metric => {
-                *best_metric = metric;
-                *best_verdict = verdict;
-            }
-            Some(_) => {}
+            Some(existing) => update(existing),
             None => {
-                bucket.insert(key, (metric, verdict));
+                bucket.insert(key, insert());
             }
         }
     }
 
-    fn lookup(&self, addr: Ipv6Addr) -> Option<Verdict> {
-        let bits = u128::from(addr);
-        if self.has_128 {
-            if let Some(bucket) = &self.buckets[128] {
-                if let Some(&(_, verdict)) = bucket.get(&bits) {
-                    return Some(verdict);
-                }
+    fn get_exact(&self, key: K, plen: u8) -> Option<&V> {
+        let present = if plen == 128 {
+            self.has_128
+        } else {
+            (self.present & (1u128 << plen)) != 0
+        };
+        if !present {
+            return None;
+        }
+        self.buckets[usize::from(plen)].as_ref()?.get(&key)
+    }
+
+    fn lookup_at_most(&self, bits: K, max_plen: u8) -> Option<&V> {
+        if max_plen >= 128 && self.has_128 {
+            if let Some(val) = self.buckets[128].as_ref().and_then(|b| b.get(&bits)) {
+                return Some(val);
             }
         }
-        let mut hi = self.present_hi;
-        while hi != 0 {
-            let bit = 63 - hi.leading_zeros();
-            hi &= !(1u64 << bit);
-            let plen = 64 + bit;
-            let net = bits & mask128(plen as u8);
-            if let Some(bucket) = &self.buckets[plen as usize] {
-                if let Some(&(_, verdict)) = bucket.get(&net) {
-                    return Some(verdict);
-                }
-            }
-        }
-        let mut lo = self.present_lo;
-        while lo != 0 {
-            let plen = 63 - lo.leading_zeros();
-            lo &= !(1u64 << plen);
-            let net = bits & mask128(plen as u8);
-            if let Some(bucket) = &self.buckets[plen as usize] {
-                if let Some(&(_, verdict)) = bucket.get(&net) {
-                    return Some(verdict);
-                }
+        let mut mask = if max_plen >= 127 {
+            self.present
+        } else {
+            self.present & ((1u128 << (max_plen + 1)) - 1)
+        };
+        while mask != 0 {
+            let plen = 127 - mask.leading_zeros();
+            mask &= !(1u128 << plen);
+            let net = bits & K::mask(plen as u8);
+            if let Some(val) = self.buckets[plen as usize]
+                .as_ref()
+                .and_then(|b| b.get(&net))
+            {
+                return Some(val);
             }
         }
         None
-    }
-}
-
-fn mask32(prefix_len: u8) -> u32 {
-    match prefix_len {
-        0 => 0,
-        n if n >= 32 => u32::MAX,
-        n => u32::MAX << (32 - n),
-    }
-}
-
-fn mask128(prefix_len: u8) -> u128 {
-    match prefix_len {
-        0 => 0,
-        n if n >= 128 => u128::MAX,
-        n => u128::MAX << (128 - n),
     }
 }
 
@@ -702,8 +676,30 @@ pub struct LookupIndex {
     any_uid_v6: bool,
     uids_v4: Vec<UidRange>,
     uids_v6: Vec<UidRange>,
-    tables_v4: BTreeMap<u32, V4Table>,
-    tables_v6: BTreeMap<u32, V6Table>,
+    tables_v4: BTreeMap<u32, PrefixBuckets<u32, (u32, Verdict)>>,
+    tables_v6: BTreeMap<u32, PrefixBuckets<u128, (u32, Verdict)>>,
+}
+
+fn insert_verdict<K: PrefixKey>(
+    table: &mut PrefixBuckets<K, (u32, Verdict)>,
+    key: K,
+    plen: u8,
+    metric: u32,
+    verdict: Verdict,
+) {
+    // `<=` matches `Iterator::max_by_key`'s last-wins tie-break on equal
+    // `(prefix_len, Reverse(metric))`.
+    table.insert_with(
+        key,
+        plen,
+        || (metric, verdict),
+        |(best_metric, best_verdict)| {
+            if metric <= *best_metric {
+                *best_metric = metric;
+                *best_verdict = verdict;
+            }
+        },
+    );
 }
 
 impl LookupIndex {
@@ -725,24 +721,24 @@ impl LookupIndex {
         let (any_uid_v4, uids_v4) = merge_uid_ranges(&rules_v4);
         let (any_uid_v6, uids_v6) = merge_uid_ranges(&rules_v6);
 
-        let mut tables_v4: BTreeMap<u32, V4Table> = BTreeMap::new();
-        let mut tables_v6: BTreeMap<u32, V6Table> = BTreeMap::new();
+        let mut tables_v4: BTreeMap<u32, PrefixBuckets<u32, (u32, Verdict)>> = BTreeMap::new();
+        let mut tables_v6: BTreeMap<u32, PrefixBuckets<u128, (u32, Verdict)>> = BTreeMap::new();
         for route in routes {
             match route.dst {
-                Prefix::V4(cidr) => {
-                    tables_v4.entry(route.table).or_default().insert(
-                        cidr,
-                        route.metric,
-                        route.verdict,
-                    );
-                }
-                Prefix::V6(cidr) => {
-                    tables_v6.entry(route.table).or_default().insert(
-                        cidr,
-                        route.metric,
-                        route.verdict,
-                    );
-                }
+                Prefix::V4(cidr) => insert_verdict(
+                    tables_v4.entry(route.table).or_default(),
+                    u32::from(cidr.addr()),
+                    cidr.prefix_len(),
+                    route.metric,
+                    route.verdict,
+                ),
+                Prefix::V6(cidr) => insert_verdict(
+                    tables_v6.entry(route.table).or_default(),
+                    u128::from(cidr.addr()),
+                    cidr.prefix_len(),
+                    route.metric,
+                    route.verdict,
+                ),
             }
         }
 
@@ -766,16 +762,24 @@ impl LookupIndex {
                 if !self.any_uid_v4 && !uid_in_sorted_ranges(&self.uids_v4, uid) {
                     return Outcome::Direct;
                 }
+                let bits = u32::from(addr);
                 eval_rules(&self.rules_v4, uid, transport, port, |table| {
-                    self.tables_v4.get(&table).and_then(|t| t.lookup(addr))
+                    self.tables_v4
+                        .get(&table)
+                        .and_then(|t| t.lookup_at_most(bits, u32::WIDTH))
+                        .map(|&(_, v)| v)
                 })
             }
             IpAddr::V6(addr) => {
                 if !self.any_uid_v6 && !uid_in_sorted_ranges(&self.uids_v6, uid) {
                     return Outcome::Direct;
                 }
+                let bits = u128::from(addr);
                 eval_rules(&self.rules_v6, uid, transport, port, |table| {
-                    self.tables_v6.get(&table).and_then(|t| t.lookup(addr))
+                    self.tables_v6
+                        .get(&table)
+                        .and_then(|t| t.lookup_at_most(bits, u128::WIDTH))
+                        .map(|&(_, v)| v)
                 })
             }
         }
@@ -883,21 +887,6 @@ impl Network {
                 .map(|uplink| (uplink.class, IpAddr::V6(uplink.source))),
         }
     }
-
-    /// Whether at least one default uplink exists and every existing uplink
-    /// belongs to a class that `network` turned off.
-    pub fn all_uplinks_excluded(&self, network: NetworkPolicy) -> bool {
-        let mut saw_any = false;
-        for family in Family::ALL {
-            if let Some((class, _)) = self.uplink(family) {
-                saw_any = true;
-                if admits(network, class) {
-                    return false;
-                }
-            }
-        }
-        saw_any
-    }
 }
 
 /// Whether `network` proxies flows while the default network is of `class`.
@@ -999,7 +988,7 @@ fn is_uid_goto_rule(rule: &Rule) -> bool {
 
 fn is_skip_rule(rule: &Rule) -> bool {
     rule.priority == SKIP_RULE_PRIORITY
-        && matches!(rule.action, RuleAction::Goto(_))
+        && rule.action == RuleAction::Goto(END_RULE_PRIORITY)
         && rule.uids.is_none()
 }
 
@@ -1098,20 +1087,29 @@ const WEIGHT_PROXIED: u64 = 2;
 #[derive(Clone, Copy)]
 struct TrieNode {
     addr: u128,
+    dp: [u64; 2],
+    children: [Option<NonZeroU32>; 2],
     len: u8,
     bg: Color,
-    children: [Option<usize>; 2],
-    dp: [u64; 2],
+}
+
+const _: () = assert!(std::mem::size_of::<TrieNode>() <= 48);
+
+fn node_ref(idx: usize) -> NonZeroU32 {
+    u32::try_from(idx)
+        .ok()
+        .and_then(NonZeroU32::new)
+        .expect("ORTC node index fits in NonZeroU32")
 }
 
 impl TrieNode {
     const fn leaf(addr: u128, len: u8, bg: Color) -> Self {
         Self {
             addr,
+            dp: [0, 0],
+            children: [None, None],
             len,
             bg,
-            children: [None, None],
-            dp: [0, 0],
         }
     }
 }
@@ -1164,6 +1162,7 @@ fn branch_dp(nodes: &[TrieNode], u: usize, dir: usize) -> [u64; 2] {
     match node.children[dir] {
         None => leaf_dp(node.bg),
         Some(c) => {
+            let c = c.get() as usize;
             let gap = nodes[c].len - node.len - 1;
             lift_dp(nodes[c].dp, gap, node.bg)
         }
@@ -1185,9 +1184,10 @@ fn paint_prefix(nodes: &mut Vec<TrieNode>, width: u8, addr: u128, len: u8, color
             }
             let new_idx = nodes.len();
             nodes.push(TrieNode::leaf(addr, len, color));
-            nodes[cur].children[dir] = Some(new_idx);
+            nodes[cur].children[dir] = Some(node_ref(new_idx));
             return;
         };
+        let child = child.get() as usize;
         let c_addr = nodes[child].addr;
         let c_len = nodes[child].len;
         let lcp = lcp_len(width, addr, len, c_addr, c_len);
@@ -1214,16 +1214,16 @@ fn paint_prefix(nodes: &mut Vec<TrieNode>, width: u8, addr: u128, len: u8, color
         nodes.push(TrieNode::leaf(addr, len, color));
         let split_idx = nodes.len();
         let mut children = [None, None];
-        children[old_dir] = Some(child);
-        children[new_dir] = Some(new_idx);
+        children[old_dir] = Some(node_ref(child));
+        children[new_dir] = Some(node_ref(new_idx));
         nodes.push(TrieNode {
             addr: split_addr,
+            dp: [0, 0],
+            children,
             len: lcp,
             bg: split_bg,
-            children,
-            dp: [0, 0],
         });
-        nodes[cur].children[dir] = Some(split_idx);
+        nodes[cur].children[dir] = Some(node_ref(split_idx));
         return;
     }
 }
@@ -1282,7 +1282,7 @@ fn ortc_family(
     while let Some(u) = stack.pop() {
         order.push(u);
         for c in nodes[u].children.into_iter().flatten() {
-            stack.push(c);
+            stack.push(c.get() as usize);
         }
     }
     for &u in order.iter().rev() {
@@ -1341,6 +1341,7 @@ fn ortc_family(
                 }
                 continue;
             };
+            let c = c.get() as usize;
             let child = nodes[c];
             let gap = child.len - top_len;
             if gap == 0 || child_inh == node.bg {
@@ -1383,10 +1384,8 @@ fn destinations_for_family(policy: &Policy, family: Family) -> (Vec<Prefix>, Vec
                 .into_iter()
                 .map(|c| (u128::from(u32::from(c.addr())), c.prefix_len()))
                 .collect();
-            let res: Vec<(u128, u8)> = aggregate_v4(reserved_v4())
-                .into_iter()
-                .map(|c| (u128::from(u32::from(c.addr())), c.prefix_len()))
-                .collect();
+            let res: [(u128, u8); RESERVED_V4.len()] =
+                RESERVED_V4.map(|c| (u128::from(u32::from(c.addr())), c.prefix_len()));
             let (d, p) = ortc_family(32, policy.cidr_mode, &user, &res);
             let to_prefix = |(addr, len): (u128, u8)| {
                 Prefix::V4(
@@ -1404,10 +1403,8 @@ fn destinations_for_family(policy: &Policy, family: Family) -> (Vec<Prefix>, Vec
                 .into_iter()
                 .map(|c| (u128::from(c.addr()), c.prefix_len()))
                 .collect();
-            let res: Vec<(u128, u8)> = aggregate_v6(reserved_v6())
-                .into_iter()
-                .map(|c| (u128::from(c.addr()), c.prefix_len()))
-                .collect();
+            let res: [(u128, u8); RESERVED_V6_AGG.len()] =
+                RESERVED_V6_AGG.map(|c| (u128::from(c.addr()), c.prefix_len()));
             let (d, p) = ortc_family(128, policy.cidr_mode, &user, &res);
             let to_prefix = |(addr, len): (u128, u8)| {
                 Prefix::V6(
@@ -1423,13 +1420,13 @@ fn destinations_for_family(policy: &Policy, family: Family) -> (Vec<Prefix>, Vec
     }
 }
 
-/// Whether `[network]` turns `family` off on `network` (either this family's
-/// default uplink is excluded, or this family has no uplink and every present
-/// uplink is excluded; matches `Traffic::of`).
+/// Whether `[network]` turns `family` off on `network` (strictly per-family:
+/// an absent uplink keeps its fail-closed `RTN_UNREACHABLE` floor even when
+/// the other family's uplink is excluded).
 fn family_excluded(family: Family, policy: &Policy, network: &Network) -> bool {
-    let uplink = network.uplink(family);
-    uplink.is_some_and(|(class, _)| !admits(policy.network, class))
-        || (uplink.is_none() && network.all_uplinks_excluded(policy.network))
+    network
+        .uplink(family)
+        .is_some_and(|(class, _)| !admits(policy.network, class))
 }
 
 /// Sends `dst` in `table` to the proxy: a floor under it, and the capture
@@ -1510,10 +1507,10 @@ pub fn plan(policy: &Policy, network: &Network, anchor: Option<u32>) -> Plan {
         }
 
         // Who resolves names: the engine, wherever the question was addressed,
-        // except where it cannot be delivered to a proxy at all (aggregated).
+        // except where it cannot be delivered to a proxy at all (pre-aggregated).
         match family {
             Family::V4 => {
-                for cidr in aggregate_v4(reserved_v4()) {
+                for cidr in RESERVED_V4 {
                     routes.push(Route {
                         table: LOOKUP_TABLE,
                         dst: Prefix::V4(cidr),
@@ -1523,7 +1520,7 @@ pub fn plan(policy: &Policy, network: &Network, anchor: Option<u32>) -> Plan {
                 }
             }
             Family::V6 => {
-                for cidr in aggregate_v6(reserved_v6()) {
+                for cidr in RESERVED_V6_AGG {
                     routes.push(Route {
                         table: LOOKUP_TABLE,
                         dst: Prefix::V6(cidr),
@@ -1670,155 +1667,21 @@ fn rank(verdict: Verdict) -> Rank {
     }
 }
 
-type LocalBucket<K> = Option<HashMap<K, u32>>;
-
-struct LocalV4Table {
-    present_lens: u64,
-    buckets: [LocalBucket<u32>; 33],
-}
-
-impl Default for LocalV4Table {
-    fn default() -> Self {
-        Self {
-            present_lens: 0,
-            buckets: std::array::from_fn(|_| None),
-        }
-    }
-}
-
-impl LocalV4Table {
-    fn insert(&mut self, cidr: Ipv4Cidr, metric: u32) {
-        let plen = usize::from(cidr.prefix_len());
-        self.present_lens |= 1u64 << plen;
-        let bucket = self.buckets[plen].get_or_insert_with(HashMap::new);
-        let key = u32::from(cidr.addr());
-        bucket
-            .entry(key)
-            .and_modify(|best| *best = (*best).max(metric))
-            .or_insert(metric);
-    }
-
-    fn is_shadowed(&self, cidr: Ipv4Cidr, metric: u32) -> bool {
-        let plen = u32::from(cidr.prefix_len());
-        let bits = u32::from(cidr.addr());
-        if (self.present_lens & (1u64 << plen)) != 0
-            && self.buckets[plen as usize]
-                .as_ref()
-                .and_then(|bucket| bucket.get(&bits))
-                .is_some_and(|&max_metric| max_metric >= metric)
-        {
-            return true;
-        }
-        let mut broader = self.present_lens & ((1u64 << plen) - 1);
-        while broader != 0 {
-            let p = 63 - broader.leading_zeros();
-            broader &= !(1u64 << p);
-            let net = bits & mask32(p as u8);
-            if self.buckets[p as usize]
-                .as_ref()
-                .is_some_and(|bucket| bucket.contains_key(&net))
-            {
-                return true;
-            }
-        }
-        false
-    }
-}
-
-struct LocalV6Table {
-    present_hi: u64,
-    present_lo: u64,
-    buckets: Box<[LocalBucket<u128>; 129]>,
-}
-
-impl Default for LocalV6Table {
-    fn default() -> Self {
-        Self {
-            present_hi: 0,
-            present_lo: 0,
-            buckets: vec![None; 129]
-                .into_boxed_slice()
-                .try_into()
-                .expect("129 buckets"),
-        }
-    }
-}
-
-impl LocalV6Table {
-    fn insert(&mut self, cidr: Ipv6Cidr, metric: u32) {
-        let plen = usize::from(cidr.prefix_len());
-        if plen < 128 {
-            if plen >= 64 {
-                self.present_hi |= 1u64 << (plen - 64);
-            } else {
-                self.present_lo |= 1u64 << plen;
-            }
-        }
-        let bucket = self.buckets[plen].get_or_insert_with(HashMap::new);
-        let key = u128::from(cidr.addr());
-        bucket
-            .entry(key)
-            .and_modify(|best| *best = (*best).max(metric))
-            .or_insert(metric);
-    }
-
-    fn is_shadowed(&self, cidr: Ipv6Cidr, metric: u32) -> bool {
-        let plen = u32::from(cidr.prefix_len());
-        let bits = u128::from(cidr.addr());
-        if self.buckets[plen as usize]
-            .as_ref()
-            .and_then(|bucket| bucket.get(&bits))
-            .is_some_and(|&max_metric| max_metric >= metric)
-        {
-            return true;
-        }
-        if plen > 64 {
-            let mask = if plen == 128 {
-                u64::MAX
-            } else {
-                (1u64 << (plen - 64)) - 1
-            };
-            let mut hi = self.present_hi & mask;
-            while hi != 0 {
-                let bit = 63 - hi.leading_zeros();
-                hi &= !(1u64 << bit);
-                let p = 64 + bit;
-                let net = bits & mask128(p as u8);
-                if self.buckets[p as usize]
-                    .as_ref()
-                    .is_some_and(|bucket| bucket.contains_key(&net))
-                {
-                    return true;
-                }
-            }
-        }
-        if plen > 0 {
-            let mask = if plen >= 64 {
-                u64::MAX
-            } else {
-                (1u64 << plen) - 1
-            };
-            let mut lo = self.present_lo & mask;
-            while lo != 0 {
-                let p = 63 - lo.leading_zeros();
-                lo &= !(1u64 << p);
-                let net = bits & mask128(p as u8);
-                if self.buckets[p as usize]
-                    .as_ref()
-                    .is_some_and(|bucket| bucket.contains_key(&net))
-                {
-                    return true;
-                }
-            }
-        }
-        false
-    }
-}
-
 #[derive(Default)]
 struct LocalPrefixIndex {
-    v4: BTreeMap<u32, LocalV4Table>,
-    v6: BTreeMap<u32, LocalV6Table>,
+    v4: BTreeMap<u32, PrefixBuckets<u32, u32>>,
+    v6: BTreeMap<u32, PrefixBuckets<u128, u32>>,
+}
+
+fn is_local_shadowed<K: PrefixKey>(
+    tbl: &PrefixBuckets<K, u32>,
+    bits: K,
+    plen: u8,
+    metric: u32,
+) -> bool {
+    tbl.get_exact(bits, plen)
+        .is_some_and(|&max_metric| max_metric >= metric)
+        || (plen > 0 && tbl.lookup_at_most(bits, plen - 1).is_some())
 }
 
 impl LocalPrefixIndex {
@@ -1828,17 +1691,20 @@ impl LocalPrefixIndex {
             if !matches!(route.verdict, Verdict::Local { .. }) {
                 continue;
             }
+            let metric = route.metric;
             match route.dst {
-                Prefix::V4(cidr) => index
-                    .v4
-                    .entry(route.table)
-                    .or_default()
-                    .insert(cidr, route.metric),
-                Prefix::V6(cidr) => index
-                    .v6
-                    .entry(route.table)
-                    .or_default()
-                    .insert(cidr, route.metric),
+                Prefix::V4(cidr) => index.v4.entry(route.table).or_default().insert_with(
+                    u32::from(cidr.addr()),
+                    cidr.prefix_len(),
+                    || metric,
+                    |best| *best = (*best).max(metric),
+                ),
+                Prefix::V6(cidr) => index.v6.entry(route.table).or_default().insert_with(
+                    u128::from(cidr.addr()),
+                    cidr.prefix_len(),
+                    || metric,
+                    |best| *best = (*best).max(metric),
+                ),
             }
         }
         index
@@ -1846,14 +1712,12 @@ impl LocalPrefixIndex {
 
     fn is_shadowed(&self, table: u32, dst: Prefix, metric: u32) -> bool {
         match dst {
-            Prefix::V4(cidr) => self
-                .v4
-                .get(&table)
-                .is_some_and(|tbl| tbl.is_shadowed(cidr, metric)),
-            Prefix::V6(cidr) => self
-                .v6
-                .get(&table)
-                .is_some_and(|tbl| tbl.is_shadowed(cidr, metric)),
+            Prefix::V4(cidr) => self.v4.get(&table).is_some_and(|tbl| {
+                is_local_shadowed(tbl, u32::from(cidr.addr()), cidr.prefix_len(), metric)
+            }),
+            Prefix::V6(cidr) => self.v6.get(&table).is_some_and(|tbl| {
+                is_local_shadowed(tbl, u128::from(cidr.addr()), cidr.prefix_len(), metric)
+            }),
         }
     }
 }
@@ -1966,29 +1830,7 @@ fn route_ops(observed: &Observed, desired: &Plan) -> Vec<Op> {
     let mut obs: Vec<&Route> = observed.routes.iter().collect();
     obs.sort_unstable_by_key(|route| route_key(route));
 
-    let des: Cow<'_, [Route]> = if desired
-        .routes
-        .windows(2)
-        .all(|w| route_key(&w[0]) < route_key(&w[1]))
-    {
-        Cow::Borrowed(&desired.routes)
-    } else {
-        let mut owned = desired.routes.clone();
-        owned.sort_by_key(route_key);
-        // Keep last entry for duplicate keys (matching BTreeMap::insert).
-        let mut deduped: Vec<Route> = Vec::with_capacity(owned.len());
-        for route in owned {
-            if deduped
-                .last()
-                .is_some_and(|prev| route_key(prev) == route_key(&route))
-            {
-                *deduped.last_mut().expect("non-empty") = route;
-            } else {
-                deduped.push(route);
-            }
-        }
-        Cow::Owned(deduped)
-    };
+    let des = &desired.routes;
 
     let mut puts: Vec<Route> = Vec::new();
     let mut deletes: Vec<Route> = Vec::new();
@@ -2064,6 +1906,7 @@ fn route_ops(observed: &Observed, desired: &Plan) -> Vec<Op> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cidr::{reserved_v4, reserved_v6};
 
     const ANCHOR_IF: u32 = 77;
     /// A port that is not a name lookup.
@@ -2570,32 +2413,41 @@ mod tests {
     }
 
     #[test]
-    fn single_stack_excluded_uplink_leaves_missing_family_unfloored_while_offline_stays_floored() {
+    fn single_stack_excluded_uplink_keeps_missing_family_floored() {
         let mut policy = policy(&[10_100]);
         policy.network = NetworkPolicy {
             wifi: false,
             cellular: true,
         };
 
-        // IPv4-only Wi-Fi with wifi=false: every present uplink is excluded,
-        // so neither IPv4 nor the absent IPv6 family emits any route.
+        // IPv4-only Wi-Fi with wifi=false: IPv4 is excluded (0 routes), while
+        // the absent IPv6 family still retains its fail-closed floor so
+        // `android_setsocknetwork(cellular)` IPv6 cannot leak directly.
         let v4_only_wifi = Network {
             v4: Some(uplink4(EgressClass::Wifi)),
             v6: None,
         };
-        assert!(v4_only_wifi.all_uplinks_excluded(policy.network));
         let plan_wifi = plan(&policy, &v4_only_wifi, Some(ANCHOR_IF));
-        assert!(plan_wifi.routes.is_empty());
+        assert!(plan_wifi
+            .routes()
+            .iter()
+            .all(|r| r.dst.family() == Family::V6));
+        assert!(floored(&plan_wifi, Prefix::default_of(Family::V6)));
+        assert_eq!(
+            plan_wifi
+                .observed()
+                .outcome(10_100, TCP, HTTPS, "1.1.1.1".parse().unwrap()),
+            Outcome::Direct
+        );
         assert_eq!(
             plan_wifi
                 .observed()
                 .outcome(10_100, TCP, HTTPS, "2001:db8:9::1".parse().unwrap()),
-            Outcome::Direct
+            Outcome::Blocked
         );
 
         // Truly offline (no uplink in either family): still fail-closed on both.
         let offline = Network::default();
-        assert!(!offline.all_uplinks_excluded(policy.network));
         let plan_offline = plan(&policy, &offline, Some(ANCHOR_IF));
         assert!(floored(&plan_offline, Prefix::default_of(Family::V4)));
         assert!(floored(&plan_offline, Prefix::default_of(Family::V6)));
@@ -3064,10 +2916,40 @@ mod tests {
         flows
     }
 
+    /// Evaluates every flow using raw brute-force route scans (independent of
+    /// [`LookupIndex`]), hoisting only the per-family rule sort out of the
+    /// inner loop so randomized transition tests avoid 432x redundant sorts.
     fn outcomes(kernel: &Observed, flows: &[(u32, u8, u16, IpAddr)]) -> Vec<Outcome> {
+        let mut rules_v4: Vec<Rule> = kernel
+            .rules
+            .iter()
+            .copied()
+            .filter(|rule| rule.family == Family::V4)
+            .collect();
+        rules_v4.sort_by_key(|rule| rule.priority);
+        let mut rules_v6: Vec<Rule> = kernel
+            .rules
+            .iter()
+            .copied()
+            .filter(|rule| rule.family == Family::V6)
+            .collect();
+        rules_v6.sort_by_key(|rule| rule.priority);
         flows
             .iter()
-            .map(|&(uid, transport, port, dst)| kernel.outcome(uid, transport, port, dst))
+            .map(|&(uid, transport, port, dst)| {
+                let rules = match dst {
+                    IpAddr::V4(_) => &rules_v4,
+                    IpAddr::V6(_) => &rules_v6,
+                };
+                eval_rules(rules, uid, transport, port, |table| {
+                    kernel
+                        .routes
+                        .iter()
+                        .filter(|route| route.table == table && route.dst.contains(dst))
+                        .max_by_key(|route| (route.dst.len(), std::cmp::Reverse(route.metric)))
+                        .map(|route| route.verdict)
+                })
+            })
             .collect()
     }
 
@@ -3297,17 +3179,17 @@ mod tests {
             let ops = transition(&kernel, &desired);
             let possible_withdrawal = has_possible_withdrawal(&kernel, &desired, &ops);
 
-            for &(uid, transport, port, dst) in &test_flows {
+            let before_raw = outcomes(&kernel, &test_flows);
+            let after_raw = outcomes(&after_obs, &test_flows);
+            for (i, &(uid, transport, port, dst)) in test_flows.iter().enumerate() {
                 let before_out = before_idx.outcome(uid, transport, port, dst);
                 let after_out = after_idx.outcome(uid, transport, port, dst);
                 assert_eq!(
-                    before_out,
-                    kernel.outcome(uid, transport, port, dst),
+                    before_out, before_raw[i],
                     "trial {trial} before mismatch on ({uid}, {transport}, {port}, {dst})"
                 );
                 assert_eq!(
-                    after_out,
-                    after_obs.outcome(uid, transport, port, dst),
+                    after_out, after_raw[i],
                     "trial {trial} after mismatch on ({uid}, {transport}, {port}, {dst})"
                 );
                 if !possible_withdrawal {
@@ -3331,11 +3213,11 @@ mod tests {
             for op in ops {
                 apply(&mut kernel, op);
                 let step_idx = kernel.index();
+                let step_raw = outcomes(&kernel, &test_flows);
                 for (i, &(uid, transport, port, dst)) in test_flows.iter().enumerate() {
                     let now = step_idx.outcome(uid, transport, port, dst);
                     assert_eq!(
-                        now,
-                        kernel.outcome(uid, transport, port, dst),
+                        now, step_raw[i],
                         "trial {trial} step index mismatch after {op:?}"
                     );
                     assert!(
@@ -4076,5 +3958,39 @@ mod tests {
             &des_b,
             &[Op::AddRule(skip_v4)]
         ));
+    }
+
+    #[test]
+    fn plan_new_sorts_and_deduplicates_routes_and_skip_rule_requires_end_target() {
+        let r_a1 = Route {
+            table: TABLE,
+            dst: Prefix::V4(v4("10.0.0.0/8")),
+            metric: ANSWER_METRIC,
+            verdict: Verdict::Throw,
+        };
+        let r_a2 = Route {
+            table: TABLE,
+            dst: Prefix::V4(v4("10.0.0.0/8")),
+            metric: ANSWER_METRIC,
+            verdict: Verdict::Unreachable,
+        };
+        let r_b = Route {
+            table: TABLE,
+            dst: Prefix::V4(v4("0.0.0.0/0")),
+            metric: FLOOR_METRIC,
+            verdict: Verdict::Unreachable,
+        };
+        let built = Plan::new(BTreeSet::new(), vec![r_a1, r_b, r_a2]);
+        assert_eq!(built.routes(), &[r_b, r_a2]);
+
+        let wrong_skip = Rule {
+            family: Family::V4,
+            priority: SKIP_RULE_PRIORITY,
+            action: RuleAction::Goto(LOOKUP_TCP_PRIORITY),
+            uids: None,
+            transport: None,
+            dport: None,
+        };
+        assert!(!is_skip_rule(&wrong_skip));
     }
 }

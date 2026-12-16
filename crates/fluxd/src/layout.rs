@@ -24,8 +24,14 @@ pub(crate) fn read_capped(path: &Path, cap: usize) -> io::Result<Vec<u8>> {
     use std::io::Read;
     let file = fs::OpenOptions::new()
         .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
         .open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "expected a regular file",
+        ));
+    }
     let mut buf = Vec::new();
     file.take(cap as u64).read_to_end(&mut buf)?;
     Ok(buf)
@@ -39,19 +45,21 @@ pub const RUNTIME_ROOT: &str = "/data/adb/flux-rs";
 /// only those two files and never creates, moves or deletes it itself.
 pub const MODULE_DIR: &str = "/data/adb/modules/flux-rs";
 
-/// Environment override for the runtime root. A test hook only: it lets the
-/// integration tests run a full daemon against a temp directory as an ordinary
-/// user. Production (`service.sh`) never sets it.
+/// Environment override for the runtime root. Root-only integration and
+/// release device-harness seam (used by `daemon_device` and module lifecycle
+/// scripts). Production `service.sh` relies on the default when unset.
 pub const RUNTIME_ROOT_ENV: &str = "FLUX_RUNTIME_ROOT";
 
-/// Environment override for the module directory. Same status as
-/// [`RUNTIME_ROOT_ENV`]: a test hook so integration tests can own a writable
-/// switch directory. Production never sets it.
+/// Environment override for the module directory. Root-only integration and
+/// release device-harness seam so tests can own a writable switch directory.
+/// Production never sets it.
 pub const MODULE_DIR_ENV: &str = "FLUX_MODULE_DIR";
 
-/// Environment override for the engine binary path. Same status as
-/// [`RUNTIME_ROOT_ENV`]: a test hook, never set in production, where the
-/// binary is the module-shipped `sing-box` next to `fluxd`.
+/// Environment override for the engine binary path. Root-only integration and
+/// release device-harness seam (kept active in release builds because
+/// `daemon_device` spawns the release `fluxd` binary against a test engine).
+/// Production never sets it, defaulting to the module-shipped `sing-box` next
+/// to `fluxd`.
 pub const ENGINE_BIN_ENV: &str = "FLUX_ENGINE_BIN";
 
 /// The runtime paths of one Flux instance. All accessors are pure path
@@ -196,8 +204,7 @@ impl Layout {
         let Ok(pid) = holder.parse::<i32>() else {
             return;
         };
-        // SAFETY: getpid has no preconditions and cannot fail.
-        let own_pid = unsafe { libc::getpid() };
+        let own_pid = std::process::id() as i32;
         if pid <= 1 || pid == own_pid {
             return;
         }
@@ -284,12 +291,6 @@ impl Layout {
         self.run_dir().join("service.log")
     }
 
-    /// The legacy per-generation engine config path (`docs/spec/control.md`).
-    #[allow(dead_code)]
-    pub fn effective_path(&self, generation: u64) -> PathBuf {
-        self.run_dir().join(format!("sing-box.{generation}.json"))
-    }
-
     /// Makes the root, `run/` and `config/` exist as directories owned by this
     /// uid with mode 0700, and returns one line per repair it had to make so
     /// the caller can log it.
@@ -312,8 +313,8 @@ impl Layout {
     fn ensure_directories(
         dirs: impl IntoIterator<Item = PathBuf>,
     ) -> Result<Vec<String>, RootError> {
-        // SAFETY: geteuid has no preconditions and cannot fail.
-        let own_uid = unsafe { libc::geteuid() };
+        // SAFETY: geteuid and getegid have no preconditions and cannot fail.
+        let (own_uid, own_gid) = unsafe { (libc::geteuid(), libc::getegid()) };
         let mut repairs = Vec::new();
         for dir in dirs {
             match fs::DirBuilder::new().mode(0o700).create(&dir) {
@@ -328,7 +329,7 @@ impl Layout {
             if meta.file_type().is_symlink() || !meta.is_dir() {
                 return Err(RootError::NotADirectory(dir));
             }
-            let mode = meta.permissions().mode() & 0o777;
+            let mode = meta.permissions().mode() & 0o7777;
             if mode != 0o700 {
                 fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).map_err(|error| {
                     RootError::Io {
@@ -341,17 +342,18 @@ impl Layout {
                     dir.display()
                 ));
             }
-            if meta.uid() != own_uid {
-                std::os::unix::fs::chown(&dir, Some(own_uid), None).map_err(|error| {
+            if meta.uid() != own_uid || meta.gid() != own_gid {
+                std::os::unix::fs::chown(&dir, Some(own_uid), Some(own_gid)).map_err(|error| {
                     RootError::Io {
                         path: dir.clone(),
                         error,
                     }
                 })?;
                 repairs.push(format!(
-                    "{}: owner uid {} restored to {own_uid}",
+                    "{}: owner {}:{} restored to {own_uid}:{own_gid}",
                     dir.display(),
-                    meta.uid()
+                    meta.uid(),
+                    meta.gid()
                 ));
             }
         }
@@ -519,19 +521,15 @@ fn stale_atomic_temp_pid(name: &OsStr) -> Option<u32> {
     pid_str.parse::<u32>().ok().filter(|&pid| pid > 0)
 }
 
-/// Strictly `sing-box.<u64>.json` or `check-<u64>.json`.
+/// Strictly `sing-box.<u64>.json`.
 fn is_effective_name(name: &OsStr) -> bool {
     let Some(name) = name.to_str() else {
         return false;
     };
-    let middle = name
+    let Some(middle) = name
         .strip_prefix("sing-box.")
         .and_then(|rest| rest.strip_suffix(".json"))
-        .or_else(|| {
-            name.strip_prefix("check-")
-                .and_then(|rest| rest.strip_suffix(".json"))
-        });
-    let Some(middle) = middle else {
+    else {
         return false;
     };
     !middle.is_empty()
@@ -655,7 +653,7 @@ impl InstanceLock {
             let err = io::Error::last_os_error();
             if err.raw_os_error() == Some(libc::EWOULDBLOCK) {
                 let mut holder = String::new();
-                let _ = file.read_to_string(&mut holder);
+                let _ = file.take(64).read_to_string(&mut holder);
                 let holder = holder.trim().to_string();
                 return Err(LockError::Held((!holder.is_empty()).then_some(holder)));
             }
@@ -666,8 +664,7 @@ impl InstanceLock {
         // instance. Best effort; the lock itself is the authority.
         let _ = file.set_len(0);
         let _ = file.rewind();
-        // SAFETY: getpid has no preconditions and cannot fail.
-        let pid = unsafe { libc::getpid() };
+        let pid = std::process::id();
         let _ = writeln!(file, "{pid}");
         let _ = file.flush();
 
@@ -761,8 +758,7 @@ pub fn write_atomic(path: &Path, data: &[u8], mode: u32, sync_dir: bool) -> io::
     use std::io::Write;
     use std::os::unix::fs::PermissionsExt;
     let dir = path.parent().unwrap_or(Path::new("."));
-    // SAFETY: getpid has no preconditions and cannot fail.
-    let pid = unsafe { libc::getpid() };
+    let pid = std::process::id();
     let tmp = dir.join(format!(
         ".{}.flux.{pid}.tmp",
         path.file_name()
@@ -807,8 +803,7 @@ mod tests {
 
     fn tmp_layout(tag: &str) -> Layout {
         let mut dir = std::env::temp_dir();
-        // SAFETY: getpid has no preconditions and cannot fail.
-        let pid = unsafe { libc::getpid() };
+        let pid = std::process::id();
         dir.push(format!("flux-layout-{tag}-{pid}"));
         let _ = fs::remove_dir_all(&dir);
         Layout::at(dir)

@@ -4,8 +4,6 @@
 //! metadata sanitization, and atomic `module.prop` updates stay isolated from
 //! epoll event mutation and reconciliation state.
 
-use std::fs;
-
 use flux_core::config::NetworkPolicy;
 use flux_core::control_wire::{
     counter_hints, Counters, EngineStatus, PolicyCounts, Response, RootManagerStatus, Traffic,
@@ -44,6 +42,7 @@ impl StoppingReason {
 /// Borrowed immutable runtime snapshot consumed by [`build_status`].
 pub(crate) struct StatusInputs<'a> {
     pub layout: &'a Layout,
+    pub disable_presence: Presence,
     pub engine: &'a EngineSupervisor,
     pub dataplane: &'a crate::dataplane::Manager,
     pub ssid: &'a SsidMonitor,
@@ -78,6 +77,10 @@ fn human_error(token: &str) -> std::borrow::Cow<'static, str> {
         "engine_spawn_failed" | "engine_start_failed" => Cow::Borrowed("engine start failed"),
         "withdraw_incomplete" => Cow::Borrowed("teardown incomplete"),
         "capability_missing" => Cow::Borrowed("unsupported kernel"),
+        "fakeip_bypass_overlap" => Cow::Borrowed("FakeIP bypass conflict"),
+        "selector_empty_after_resolve" => Cow::Borrowed("no apps matched"),
+        "netns_mismatch" => Cow::Borrowed("wrong network namespace"),
+        t if t.starts_with("unsupported_page_size:") => Cow::Borrowed("unsupported page size"),
         t if t == "engine_not_ready" || t.starts_with("engine_not_ready:") => {
             Cow::Borrowed("engine not ready")
         }
@@ -187,14 +190,7 @@ pub(crate) fn module_prop_line(
             if uplinks.is_empty() {
                 return format!("🥱 [IDLE] {t} · no active uplink");
             }
-            if matches!(
-                selection,
-                AppSelectionSummary::Whitelist {
-                    matched_apps: 0,
-                    ..
-                }
-            ) && traffic == Traffic::Direct
-            {
+            if selection.uid_slots() == 0 && traffic == Traffic::Direct {
                 return "🥱 [IDLE] direct · no apps selected".into();
             }
             let selection_text = match selection {
@@ -234,7 +230,10 @@ pub(crate) fn sync_module_prop(layout: &Layout, cache: &mut Option<String>, stat
         return;
     }
     let path = layout.module_prop();
-    let Ok(current) = fs::read_to_string(&path) else {
+    let Ok(bytes) = layout::read_capped(&path, 64 * 1024) else {
+        return;
+    };
+    let Ok(current) = String::from_utf8(bytes) else {
         return;
     };
     let updated = flux_core::version::module_prop_with_status(&current, &status);
@@ -250,7 +249,7 @@ pub(crate) fn build_status(
     private_dns: &mut PrivateDnsCache,
     ok: bool,
 ) -> Response {
-    let disable_presence = inputs.layout.disable_presence();
+    let disable_presence = inputs.disable_presence;
     let disabled = !matches!(disable_presence, Presence::Absent);
     let state = inputs.view.state;
     let engine_status = match (inputs.view.engine_running, inputs.engine.child()) {
@@ -981,14 +980,14 @@ mod tests {
             None,
         );
 
-        // 17-package whitelist across user 0 + 95 -> 17 apps, 34 UID slots.
+        // 17-package whitelist across user 0 + 95 -> 17 apps, 68 UID slots (incl. SDK sandboxes).
         let wl_toml = format!(
             "[apps]\nmode = \"whitelist\"\nlist = [{}]\n",
             wl_entries.join(", ")
         );
         let wl_cfg = FluxConfig::parse(wl_toml.as_bytes()).unwrap();
         let wl_resolved = wl_cfg.resolve_apps(&index, &[0, 95]).unwrap();
-        assert_eq!(wl_resolved.summary.uid_slots(), 34);
+        assert_eq!(wl_resolved.summary.uid_slots(), 68);
         assert_eq!(wl_resolved.summary.app_count(), 17);
         let wl_policy = crate::dataplane::Policy {
             uid_ranges: wl_resolved.ranges,
@@ -998,7 +997,7 @@ mod tests {
             cidrs_v6: wl_cfg.bypass_v6,
             network: wl_cfg.network,
         };
-        assert_eq!(wl_policy.selected_uid_count(), 34);
+        assert_eq!(wl_policy.selected_uid_count(), 68);
         let wl_traffic = Traffic::of(
             active_view.state,
             true,
@@ -1033,7 +1032,7 @@ mod tests {
         let bl_cfg = FluxConfig::parse(bl_toml).unwrap();
         let bl_resolved = bl_cfg.resolve_apps(&index, &[0, 95]).unwrap();
         assert_eq!(bl_resolved.summary.app_count(), 2);
-        assert_eq!(bl_resolved.summary.uid_slots(), 19_996);
+        assert_eq!(bl_resolved.summary.uid_slots(), 39_992);
         let bl_policy = crate::dataplane::Policy {
             uid_ranges: bl_resolved.ranges,
             selection: bl_resolved.summary,
@@ -1042,7 +1041,7 @@ mod tests {
             cidrs_v6: bl_cfg.bypass_v6,
             network: bl_cfg.network,
         };
-        assert_eq!(bl_policy.selected_uid_count(), 19_996);
+        assert_eq!(bl_policy.selected_uid_count(), 39_992);
         let bl_traffic = Traffic::of(
             active_view.state,
             true,

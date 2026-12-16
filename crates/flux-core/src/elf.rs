@@ -29,13 +29,13 @@ impl LoadSegment {
         }
         let mask = page_size - 1;
         self.align >= page_size
-            && (self.align & mask) == 0
+            && self.align.is_power_of_two()
             && (self.offset & mask) == (self.vaddr & mask)
     }
 }
 
-fn u16le(b: &[u8], off: usize) -> u64 {
-    u64::from(u16::from_le_bytes([b[off], b[off + 1]]))
+fn u16le(b: &[u8], off: usize) -> u16 {
+    u16::from_le_bytes([b[off], b[off + 1]])
 }
 
 fn u32le(b: &[u8], off: usize) -> u32 {
@@ -217,5 +217,12 @@ mod tests {
         }]);
         assert!(supports_page_size(&valid, 0).is_err());
         assert!(supports_page_size(&valid, 12_288).is_err());
+
+        let non_pow2 = sample(&[LoadSegment {
+            offset: 0,
+            vaddr: 0,
+            align: 3 * 0x4000,
+        }]);
+        assert!(!supports_page_size(&non_pow2, 16_384).unwrap());
     }
 }

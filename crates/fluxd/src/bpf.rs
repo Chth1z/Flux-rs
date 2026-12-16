@@ -168,6 +168,11 @@ impl Map {
         self.fd.as_raw_fd()
     }
 
+    /// Required byte length of the output buffer passed to [`Self::lookup`].
+    pub fn lookup_len(&self) -> usize {
+        self.expected_lookup_len
+    }
+
     fn elem(&self, key: &[u8], value: u64) -> MapElem {
         assert_eq!(key.len(), self.spec.key_size as usize, "{}", self.spec.name);
         MapElem {
@@ -309,7 +314,7 @@ pub fn attach_netns(program: &OwnedFd) -> io::Result<OwnedFd> {
 }
 
 /// Number of possible CPUs: how many slots a per-CPU lookup returns.
-pub fn possible_cpus() -> io::Result<usize> {
+fn possible_cpus() -> io::Result<usize> {
     let text = std::fs::read_to_string("/sys/devices/system/cpu/possible")?;
     parse_cpu_list(text.trim()).ok_or_else(|| {
         io::Error::new(

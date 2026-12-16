@@ -22,4 +22,6 @@ pub use route::Answer;
 #[cfg(any(target_os = "linux", target_os = "android"))]
 pub use route::{Egress, EventSocket, Link, Rtnl};
 #[cfg(any(target_os = "linux", target_os = "android"))]
+pub(crate) use wire::wait_fd_until;
+#[cfg(any(target_os = "linux", target_os = "android"))]
 pub use wire::DrainResult;

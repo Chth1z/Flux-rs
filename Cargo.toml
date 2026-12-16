@@ -11,10 +11,10 @@ publish = false
 
 [workspace.dependencies]
 flux-core = { path = "crates/flux-core" }
-serde = { version = "*", features = ["derive"] }
-serde_json = { version = "*", features = ["preserve_order"] }
-toml = "*"
-libc = "*"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+toml = "1"
+libc = "0.2"
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"

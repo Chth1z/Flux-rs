@@ -105,6 +105,7 @@ fn main() {
     isolated_probe_and_no_host_mutation(netns);
     if netns {
         cold_start_arm_failure_leaves_no_floor();
+        persistent_tap_flux0_is_rejected(&mut manager);
         cold_start_read_network_failure_leaves_no_floor(&mut manager);
         nlm_f_dump_intr_drains_without_ebusy();
         non_transparent_decoy_listener_rejected();
@@ -114,7 +115,7 @@ fn main() {
         // cold-start `in_force_before_any_engine` starts with a quiet
         // `EventSocket`.
         let _ = manager
-            .on_network_event()
+            .on_network_event(true)
             .expect("drain pre-cold-start test mutations");
     }
 
@@ -211,9 +212,81 @@ fn cold_start_arm_failure_leaves_no_floor() {
     assert_clean("after cold-start arm failure");
 }
 
+/// When a persistent TAP device named `flux0` already exists, `Anchor::open`
+/// passes `IFF_TUN_EXCL` and fails with `EBUSY` instead of silently attaching
+/// to a netdev that would outlive `fluxd`.
+fn persistent_tap_flux0_is_rejected(manager: &mut dataplane::Manager) {
+    println!("# pre-existing persistent TAP flux0 is rejected (IFF_TUN_EXCL)");
+    fn set_persistent_tap(persist: libc::c_int) {
+        #[repr(C)]
+        struct IfReq {
+            name: [u8; 16],
+            data: [u8; 24],
+        }
+        const IFF_TAP: u16 = 0x0002;
+        const IFF_NO_PI: u16 = 0x1000;
+        const TUNSETIFF: u32 = 0x4004_54ca;
+        const TUNSETPERSIST: u32 = 0x4004_54cb;
+        let open = |path: &str| {
+            std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(path)
+        };
+        let dev = open("/dev/tun")
+            .or_else(|_| open("/dev/net/tun"))
+            .expect("open tun clone device");
+        let mut req = IfReq {
+            name: [0; 16],
+            data: [0; 24],
+        };
+        req.name[..ANCHOR.len()].copy_from_slice(ANCHOR.as_bytes());
+        req.data[..2].copy_from_slice(&(IFF_TAP | IFF_NO_PI).to_ne_bytes());
+        // SAFETY: `req` is a valid `struct ifreq` and `persist` is an int flag.
+        unsafe {
+            assert_eq!(
+                libc::ioctl(dev.as_raw_fd(), TUNSETIFF as _, &mut req as *mut IfReq),
+                0,
+                "TUNSETIFF failed: {}",
+                io::Error::last_os_error()
+            );
+            assert_eq!(
+                libc::ioctl(dev.as_raw_fd(), TUNSETPERSIST as _, persist),
+                0,
+                "TUNSETPERSIST({persist}) failed: {}",
+                io::Error::last_os_error()
+            );
+        }
+    }
+    struct RemoveGuard;
+    impl Drop for RemoveGuard {
+        fn drop(&mut self) {
+            if if_index(ANCHOR) != 0 {
+                set_persistent_tap(0);
+            }
+        }
+    }
+
+    set_persistent_tap(1);
+    let _guard = RemoveGuard;
+    assert_ne!(if_index(ANCHOR), 0, "persistent flux0 should exist");
+    let err = manager
+        .enforce(&base_policy())
+        .expect_err("persistent flux0 must be rejected");
+    assert_eq!(err.code, "anchor_unavailable:EBUSY", "unexpected: {err}");
+    assert!(
+        !manager.status().in_force && !manager.status().armed,
+        "failed enforce must stay Disarmed: {:?}",
+        manager.status()
+    );
+    drop(_guard);
+    assert_eq!(if_index(ANCHOR), 0, "persistent flux0 cleanup failed");
+    assert_clean("after persistent TAP rejection");
+}
+
 /// When `read_network()` fails during cold start (after `arm()` succeeded),
 /// `Manager::enforce` must roll straight back to `Disarmed` with zero Flux
-/// rules, zero routes (no C15 floor), and no anchor left behind.
+/// rules, zero routes (no floor), and no anchor left behind.
 fn cold_start_read_network_failure_leaves_no_floor(manager: &mut dataplane::Manager) {
     println!("# cold-start read_network() failure leaves no floor");
     manager.inject_read_network_error(dataplane::DataplaneError {
@@ -280,7 +353,7 @@ fn post_arm_read_network_failure_and_recovery(manager: &mut dataplane::Manager) 
     expect_tcp_captured(PROBE_UID, DST_V4, v4_source);
     assert!(
         !manager
-            .on_network_event()
+            .on_network_event(true)
             .expect("self-echo must be quiet after recovery"),
         "recovery enforce leaked RTNL events into EventSocket"
     );
@@ -752,7 +825,7 @@ fn in_force_before_any_engine(manager: &mut dataplane::Manager) {
     // `EventSocket` must be completely quiet right after cold-start `enforce`.
     assert!(
         !manager
-            .on_network_event()
+            .on_network_event(true)
             .expect("cold-start anchor creation must leave EventSocket quiet"),
         "cold-start flux0 creation leaked RTNL events into EventSocket"
     );
@@ -1048,7 +1121,7 @@ fn a_large_destination_list(manager: &mut dataplane::Manager) {
     // starts (proving cold-start does not trigger a redundant 2nd full pass).
     assert!(
         !manager
-            .on_network_event()
+            .on_network_event(true)
             .expect("cold-start anchor creation must leave EventSocket quiet"),
         "flux0 creation RTM_NEWLINK leaked into EventSocket"
     );
@@ -1155,7 +1228,9 @@ fn a_large_destination_list(manager: &mut dataplane::Manager) {
     // RTNL port id; self-echo filtering plus mid-burst draining keeps the event
     // socket quiet without triggering a redundant second full reconciliation.
     assert!(
-        !manager.on_network_event().expect("self-echo must be quiet"),
+        !manager
+            .on_network_event(true)
+            .expect("self-echo must be quiet"),
         "the echo of the daemon's own writes triggered a redundant reconciliation"
     );
 
@@ -1182,7 +1257,7 @@ fn a_large_destination_list(manager: &mut dataplane::Manager) {
         .expect("enforce burst over foreign event");
     assert!(
         manager
-            .on_network_event()
+            .on_network_event(true)
             .expect("foreign RTNL event drained mid-burst must not be swallowed"),
         "mid-burst self-echo drain swallowed a foreign RTNL notification"
     );
@@ -1199,7 +1274,7 @@ fn a_large_destination_list(manager: &mut dataplane::Manager) {
         .enforce(&base_policy())
         .expect("restore base policy after burst");
     let _ = manager
-        .on_network_event()
+        .on_network_event(true)
         .expect("drain foreign table 218 cleanup");
 }
 
@@ -1214,7 +1289,7 @@ fn network_changes(manager: &mut dataplane::Manager) {
     ip(&["-4", "addr", "flush", "dev", UPLINK]);
     expect_held(PROBE_UID, DST_V4);
     assert!(
-        manager.on_network_event().expect("sync"),
+        manager.on_network_event(true).expect("sync"),
         "events were pending"
     );
     assert!(manager.network_for_test().v4.is_none());
@@ -1254,7 +1329,7 @@ fn network_changes(manager: &mut dataplane::Manager) {
     // Between the network coming back and the daemon reacting, the floor
     // still answers: the new network is not a way round the proxy.
     expect_blocked(PROBE_UID, DST_V4);
-    assert!(manager.on_network_event().expect("sync"));
+    assert!(manager.on_network_event(true).expect("sync"));
     let uplink = manager.network_for_test().v4.clone().expect("IPv4 is back");
     assert_eq!(uplink.source, Ipv4Addr::new(100, 64, 7, 3));
     assert!(
@@ -1335,7 +1410,7 @@ fn network_changes(manager: &mut dataplane::Manager) {
         "dev",
         UPLINK,
     ]);
-    assert!(manager.on_network_event().expect("sync addr swap"));
+    assert!(manager.on_network_event(true).expect("sync addr swap"));
     udp_go_w.write_all(b"1").expect("release udp holder");
     other_udp_go_w
         .write_all(b"1")
@@ -1364,7 +1439,7 @@ fn network_changes(manager: &mut dataplane::Manager) {
     ip(&["rule", "del", "pref", &UID_RULE_PRIORITY.to_string()]);
     ip(&["rule", "del", "pref", &TRAFFIC_TCP_PRIORITY.to_string()]);
     expect_direct(PROBE_UID, DST_V4);
-    assert!(manager.on_network_event().expect("sync"));
+    assert!(manager.on_network_event(true).expect("sync"));
     expect_tcp_captured(PROBE_UID, DST_V4, IpAddr::V4(uplink.source));
     assert_plan_settled(manager);
 
@@ -1376,7 +1451,7 @@ fn network_changes(manager: &mut dataplane::Manager) {
     assert_eq!(if_index(ANCHOR), 0);
     expect_blocked(PROBE_UID, DST_V4);
     expect_blocked(PROBE_UID, DST_V6);
-    assert!(manager.on_network_event().expect("sync"));
+    assert!(manager.on_network_event(true).expect("sync"));
     let after = manager.anchor_ifindex_for_test().expect("a new anchor");
     assert_ne!(before, after, "a new anchor is a new netdev");
     assert_eq!(if_index(ANCHOR), after);
@@ -1391,7 +1466,7 @@ fn network_changes(manager: &mut dataplane::Manager) {
     ip(&["link", "set", ANCHOR, "down"]);
     expect_blocked(PROBE_UID, DST_V6);
     assert!(manager
-        .on_network_event()
+        .on_network_event(true)
         .expect("re-up anchor after admin down"));
     expect_tcp_captured(PROBE_UID, DST_V4, IpAddr::V4(uplink.source));
     expect_tcp_captured(PROBE_UID, DST_V6, v6_source);
@@ -1401,7 +1476,7 @@ fn network_changes(manager: &mut dataplane::Manager) {
     // bringing flux0 back UP, then verify that Flux's own RTNL route/rule writes
     // are filtered as self-echoes instead of triggering a redundant sync (W1.7).
     let _ = manager
-        .on_network_event()
+        .on_network_event(true)
         .expect("drain flux0 SIOCSIFFLAGS");
     let mut edited = base_policy();
     edited
@@ -1409,14 +1484,18 @@ fn network_changes(manager: &mut dataplane::Manager) {
         .push(Ipv4Cidr::parse("198.51.100.0/24").unwrap());
     manager.enforce(&edited).expect("write policy edit");
     assert!(
-        !manager.on_network_event().expect("self-echo must be quiet"),
+        !manager
+            .on_network_event(true)
+            .expect("self-echo must be quiet"),
         "self-echoed RTNL writes should not trigger a redundant sync"
     );
     manager
         .enforce(&base_policy())
         .expect("restore base policy");
     assert!(
-        !manager.on_network_event().expect("self-echo must be quiet"),
+        !manager
+            .on_network_event(true)
+            .expect("self-echo must be quiet"),
         "self-echoed RTNL restore should not trigger a redundant sync"
     );
 }
@@ -1441,7 +1520,9 @@ fn the_engine_is_replaced(manager: &mut dataplane::Manager, engine: Engine) -> E
     if network.v6.is_some() {
         families.push(("v6", DST_V6, "[::]:0"));
     }
+    println!("  before counters: {before:?}");
     let mut expected_misses = 0;
+    let mut details = Vec::new();
     for (family, dst, any) in families {
         expect_held(PROBE_UID, dst);
         expected_misses += 1;
@@ -1454,10 +1535,12 @@ fn the_engine_is_replaced(manager: &mut dataplane::Manager, engine: Engine) -> E
 
         let bystander = std::net::TcpListener::bind(any).expect("bind a TCP bystander");
         bystander.set_nonblocking(true).expect("nonblocking");
-        let target = SocketAddr::new(dst.ip(), bystander.local_addr().unwrap().port());
+        let tcp_port = bystander.local_addr().unwrap().port();
+        let tcp_target = SocketAddr::new(dst.ip(), tcp_port);
         let report = as_uid(PROBE_UID, move || {
-            tcp_probe_to(target, Duration::from_millis(500))
+            tcp_probe_to(tcp_target, Duration::from_millis(500))
         });
+        let tcp_ans = kernel_answer_over(PROBE_UID, TCP, &tcp_target.to_string());
         assert!(
             matches!(bystander.accept(), Err(ref error) if error.kind() == io::ErrorKind::WouldBlock),
             "{family}: an admitted TCP flow was handed to a bystander ({report})"
@@ -1468,22 +1551,27 @@ fn the_engine_is_replaced(manager: &mut dataplane::Manager, engine: Engine) -> E
         bystander
             .set_read_timeout(Some(Duration::from_millis(300)))
             .expect("timeout");
-        let target = SocketAddr::new(dst.ip(), bystander.local_addr().unwrap().port());
-        as_uid(PROBE_UID, move || {
+        let udp_port = bystander.local_addr().unwrap().port();
+        let udp_target = SocketAddr::new(dst.ip(), udp_port);
+        let udp_report = as_uid(PROBE_UID, move || {
             let socket = UdpSocket::bind(any).expect("bind");
-            match socket.send_to(b"ping", target) {
+            match socket.send_to(b"ping", udp_target) {
                 Ok(_) => "sent".to_string(),
                 Err(error) => format!("unsent {:?}", error.kind()),
             }
         });
+        let udp_ans = kernel_answer_over(PROBE_UID, UDP, &udp_target.to_string());
         let mut buffer = [0u8; 16];
         assert!(
             bystander.recv_from(&mut buffer).is_err(),
             "{family}: an admitted datagram was handed to a bystander"
         );
         expected_misses += 1;
+        details.push(format!(
+            "{family} tcp={tcp_target} report={report:?} ans={tcp_ans:?} udp={udp_target} report={udp_report:?} ans={udp_ans:?}"
+        ));
         println!(
-            "  uid {PROBE_UID} {family}, bystanders bound to the port: nothing delivered to them"
+            "  uid {PROBE_UID} {family}, bystanders bound (tcp={tcp_port} udp={udp_port}): nothing delivered to them"
         );
     }
 
@@ -1491,7 +1579,7 @@ fn the_engine_is_replaced(manager: &mut dataplane::Manager, engine: Engine) -> E
     println!("  counters: {after:?}");
     assert!(
         after.miss.total() >= before.miss.total() + expected_misses,
-        "the misses were not counted"
+        "the misses were not counted: before={before:?} after={after:?} expected_misses={expected_misses} details={details:?}"
     );
     assert_eq!(after.steered.total(), before.steered.total());
 
@@ -1534,18 +1622,9 @@ fn the_engine_is_replaced(manager: &mut dataplane::Manager, engine: Engine) -> E
         expect_tcp_captured(PROBE_UID, DST_V6, IpAddr::V6(uplink.source));
     }
 
-    // W1.3 regression: hot-switch partial SOCKMAP failure on slot 2 (tcp6)
-    // must restore live engine's slot 0/1 (tcp4/udp4) from fallback instead of
-    // deleting them and blackholing IPv4 traffic.
-    let live_fallback = find_verified_listeners(
-        engine.pid,
-        engine.pidfd.as_raw_fd(),
-        &Engine::expectations(),
-        true,
-    )
-    .expect("inspect live fallback")
-    .into_ready()
-    .expect("4/4 live fallback listeners");
+    // Partial SOCKMAP failure on slot 2 (tcp6) must return
+    // `listener_register:tcp6:*` and delete earlier slots rather than exposing
+    // a half-registered table; re-registering the live engine restores capture.
     let live_clone = find_verified_listeners(
         engine.pid,
         engine.pidfd.as_raw_fd(),
@@ -1559,14 +1638,14 @@ fn the_engine_is_replaced(manager: &mut dataplane::Manager, engine: Engine) -> E
     let (bad_tcp6_file, _keep_pipe) = pipe();
     let bad_candidate = [c_tcp4, c_udp4, OwnedFd::from(bad_tcp6_file), c_udp6];
     let err = manager
-        .replace_listeners(&bad_candidate, Some(&live_fallback))
+        .register_listeners(&bad_candidate)
         .expect_err("non-socket fd in slot 2 must fail SOCKMAP update");
     assert!(
         err.code.starts_with("listener_register:tcp6:"),
-        "expected slot 2 failure with clean rollback, got: {err}"
+        "expected slot 2 failure, got: {err}"
     );
     drop(bad_candidate);
-    drop(live_fallback);
+    register(manager, &engine);
     if let Some(uplink) = &network.v4 {
         expect_tcp_captured(PROBE_UID, DST_V4, IpAddr::V4(uplink.source));
         expect_udp_captured(PROBE_UID, DST_V4, IpAddr::V4(uplink.source), 1);
@@ -1691,6 +1770,35 @@ fn a_killed_daemon_leaves_its_floor() {
     expect_direct(PROBE_UID, DST_V4_BYPASSED);
     expect_direct(OTHER_UID, DST_V4);
 
+    // A fresh manager adopts the surviving floor as `Orphaned` instead of
+    // starting `Disarmed`, and a failed `enforce()` must not roll it back.
+    let mut adopted = dataplane::Manager::open().expect("open adopting manager");
+    let adopted_status = adopted.status().clone();
+    assert!(
+        adopted_status.in_force && !adopted_status.armed && adopted_status.selected >= 1,
+        "expected Orphaned adoption status, got: {adopted_status:?}"
+    );
+    assert!(
+        !adopted.withdraw_pending(),
+        "adopted Orphaned state must not report withdraw_pending"
+    );
+    adopted.inject_read_network_error(dataplane::DataplaneError {
+        code: "route_query:EIO".to_string(),
+        detail: "injected read_network failure while Orphaned".to_string(),
+    });
+    let err = adopted
+        .enforce(&base_policy())
+        .expect_err("enforce with injected read_network failure must fail");
+    assert_eq!(err.code, "route_query:EIO");
+    assert!(
+        adopted.status().in_force && !adopted.status().armed,
+        "failed enforce from Orphaned must keep floor held: {:?}",
+        adopted.status()
+    );
+    assert_eq!(rtnl.observed().expect("dump after failed enforce"), left);
+    expect_blocked(PROBE_UID, DST_V4);
+    drop(adopted);
+
     // "Off" without a daemon: what `stop` and `disable` fall back on.
     let removed = dataplane::sweep().expect("sweep");
     assert_eq!(removed, left.rules.len() + left.routes.len());
@@ -1773,6 +1881,10 @@ fn expect_direct(uid: u32, dst: &'static str) {
 /// else: the kernel's answer is still "here".
 fn expect_held(uid: u32, dst: &'static str) {
     let report = as_uid(uid, move || tcp_probe(dst, Duration::from_millis(500)));
+    assert_ne!(
+        report, "unreachable PermissionDenied",
+        "uid {uid} tcp {dst} was rejected with EPERM before sk_lookup — is Android Doze (FIREWALL_CHAIN_DOZABLE) active?"
+    );
     assert!(
         report.starts_with("unreachable"),
         "uid {uid} tcp {dst} must reach nobody: {report}"

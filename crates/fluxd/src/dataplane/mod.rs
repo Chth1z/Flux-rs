@@ -57,7 +57,7 @@ mod platform {
 
     use super::anchor::{Anchor, AnchorHealth};
     use super::probe::{probe_in_isolated_netns, probe_pidfd_getfd_cross_process, ProbeReport};
-    use super::steer::{RegisterError, Steer};
+    use super::steer::Steer;
 
     /// Maximum homogeneous RTNL operations pipelined per slab ACK drain
     /// (`128 * 512 B = 64 KiB` fits inside `RequestSocket`'s initial receive
@@ -207,6 +207,13 @@ mod platform {
 
     enum PlaneState {
         Disarmed,
+        /// Flux-tagged rules or floor routes already existed on open (e.g.
+        /// after `SIGKILL`), or the caller chose to hold the existing floor
+        /// without a valid policy. Kept in force until `enforce()` succeeds or
+        /// `withdraw()` clears it; never rolled back as a cold start.
+        Orphaned {
+            selected: u32,
+        },
         Enforcing {
             desired: Policy,
             committed: Option<Policy>,
@@ -221,17 +228,22 @@ mod platform {
         },
     }
 
+    enum PriorRetained {
+        Orphaned(u32),
+        Withdrawing(AppSelectionSummary, u32),
+    }
+
     impl PlaneState {
         fn arm_ref(&self) -> Option<&KernelArm> {
             match self {
-                Self::Disarmed => None,
+                Self::Disarmed | Self::Orphaned { .. } => None,
                 Self::Enforcing { arm, .. } | Self::Withdrawing { arm, .. } => Some(arm),
             }
         }
 
         fn arm_mut(&mut self) -> Option<&mut KernelArm> {
             match self {
-                Self::Disarmed => None,
+                Self::Disarmed | Self::Orphaned { .. } => None,
                 Self::Enforcing { arm, .. } | Self::Withdrawing { arm, .. } => Some(arm),
             }
         }
@@ -247,9 +259,17 @@ mod platform {
         fn desired_policy(&self) -> Option<&Policy> {
             match self {
                 Self::Enforcing { desired, .. } => Some(desired),
-                Self::Disarmed | Self::Withdrawing { .. } => None,
+                Self::Disarmed | Self::Orphaned { .. } | Self::Withdrawing { .. } => None,
             }
         }
+    }
+
+    struct LinkCache {
+        links: Vec<Link>,
+        /// Populated once `nl80211` succeeds (including empty when `cfg80211`
+        /// is absent). Left `None` if an optional (`!require_iftypes`) dump
+        /// failed so enabling strict `[network]` filtering retries cleanly.
+        iftypes: Option<BTreeMap<u32, u32>>,
     }
 
     struct ReconcileOutcome {
@@ -274,6 +294,26 @@ mod platform {
         self_addresses: u32,
     }
 
+    impl Default for StatusProjection {
+        fn default() -> Self {
+            Self {
+                in_force: false,
+                armed: false,
+                selection: AppSelectionSummary::default(),
+                selected: 0,
+                uid_ranges: 0,
+                cidr_mode: ListMode::Blacklist,
+                cidrs_v4: 0,
+                cidrs_v6: 0,
+                network: NetworkPolicy::default(),
+                has_committed: false,
+                show_uplinks: false,
+                withdraw_pending: false,
+                self_addresses: 0,
+            }
+        }
+    }
+
     pub struct Manager {
         rtnl: Rtnl,
         events: EventSocket,
@@ -287,7 +327,10 @@ mod platform {
         /// a network-change signal even if `EventSocket` was already drained.
         pending_foreign_event: bool,
         status: DataplaneStatus,
-        capability_ok: bool,
+        probe_warnings: Option<Vec<String>>,
+        nl80211_family: Option<Option<u16>>,
+        link_cache: Option<LinkCache>,
+        prune_pending: bool,
         test_bypass: bool,
         #[cfg(test)]
         fail_next_read_network: Option<DataplaneError>,
@@ -298,29 +341,65 @@ mod platform {
         /// fall between the first dump and the subscription (`docs/spec/control.md`).
         pub fn open() -> io::Result<Self> {
             let events = EventSocket::open()?;
-            let rtnl = Rtnl::open()?;
-            Ok(Self {
+            let mut rtnl = Rtnl::open()?;
+            // The daemon E2E exercises engine transactions without root.
+            // Release builds cannot enable this seam; the real lifecycle
+            // has its own root-only suite.
+            let test_bypass = cfg!(debug_assertions)
+                && std::env::var_os("FLUX_TEST_SKIP_DATAPLANE").as_deref()
+                    == Some(std::ffi::OsStr::new("1"));
+            let state = if test_bypass {
+                PlaneState::Disarmed
+            } else {
+                match rtnl.observed_with_foreign() {
+                    Ok(dump) => {
+                        let has_foreign = !dump.foreign_rules.is_empty();
+                        if dump.observed.rules.is_empty()
+                            && dump.observed.routes.is_empty()
+                            && !has_foreign
+                        {
+                            PlaneState::Disarmed
+                        } else {
+                            PlaneState::Orphaned {
+                                selected: compute_withdraw_pending_selected(
+                                    &dump.observed,
+                                    has_foreign,
+                                    1,
+                                )
+                                .max(1),
+                            }
+                        }
+                    }
+                    Err(error)
+                        if matches!(error.raw_os_error(), Some(libc::EACCES | libc::EPERM)) =>
+                    {
+                        PlaneState::Disarmed
+                    }
+                    Err(error) => return Err(error),
+                }
+            };
+            let mut manager = Self {
                 rtnl,
                 events,
-                state: PlaneState::Disarmed,
+                state,
                 network: Network::default(),
                 reset_note: None,
                 pending_foreign_event: false,
                 status: DataplaneStatus::default(),
-                capability_ok: false,
-                // The daemon E2E exercises engine transactions without root.
-                // Release builds cannot enable this seam; the real lifecycle
-                // has its own root-only suite.
-                test_bypass: cfg!(debug_assertions)
-                    && std::env::var_os("FLUX_TEST_SKIP_DATAPLANE").as_deref()
-                        == Some(std::ffi::OsStr::new("1")),
+                probe_warnings: None,
+                nl80211_family: None,
+                link_cache: None,
+                prune_pending: false,
+                test_bypass,
                 #[cfg(test)]
                 fail_next_read_network: None,
-            })
+            };
+            manager.project();
+            Ok(manager)
         }
 
         /// Proves this kernel accepts the full data plane without mutating the
-        /// host network namespace (Decisions 1A & B1+, `docs/spec/dataplane.md`).
+        /// host network namespace (`docs/spec/dataplane.md`).
         pub fn probe() -> Result<ProbeReport, DataplaneError> {
             let mut report = probe_in_isolated_netns()?;
             probe_pidfd_getfd_cross_process()?;
@@ -330,15 +409,27 @@ mod platform {
         }
 
         /// Runs [`Self::probe`] once per capability verification and caches
-        /// success (Decision 1A). Returns immediately in debug E2E test-bypass
-        /// mode. Failed probes are never cached so subsequent reloads retry.
+        /// its warnings. Returns immediately in debug E2E test-bypass mode.
+        /// Failed probes are never cached so subsequent reloads retry.
         pub fn ensure_capable(&mut self) -> Result<Vec<String>, DataplaneError> {
-            if self.test_bypass || self.capability_ok {
+            if self.test_bypass {
                 return Ok(Vec::new());
             }
+            if let Some(warnings) = &self.probe_warnings {
+                return Ok(warnings.clone());
+            }
             let report = Self::probe()?;
-            self.capability_ok = true;
+            self.probe_warnings = Some(report.warnings.clone());
             Ok(report.warnings)
+        }
+
+        /// Returns cached warnings from the last successful
+        /// [`Self::ensure_capable`], or `None` before capability is verified.
+        pub fn cached_probe_warnings(&self) -> Option<&[String]> {
+            if self.test_bypass {
+                return Some(&[]);
+            }
+            self.probe_warnings.as_deref()
         }
 
         pub fn event_fd(&self) -> RawFd {
@@ -369,15 +460,27 @@ mod platform {
         /// Puts `policy` in force and holds the kernel to it.
         pub fn enforce(&mut self, policy: &Policy) -> Result<(), DataplaneError> {
             let cold_start = matches!(self.state, PlaneState::Disarmed);
-            let (committed, arm, prior_withdrawing) =
+            let (committed, arm, prior_retained) =
                 match std::mem::replace(&mut self.state, PlaneState::Disarmed) {
                     PlaneState::Disarmed => (None, KernelArm::Bare, None),
+                    PlaneState::Orphaned { selected } => (
+                        None,
+                        KernelArm::Bare,
+                        Some(PriorRetained::Orphaned(selected)),
+                    ),
                     PlaneState::Enforcing { committed, arm, .. } => (committed, arm, None),
                     PlaneState::Withdrawing {
                         retained_selection,
                         retained_selected,
                         arm,
-                    } => (None, arm, Some((retained_selection, retained_selected))),
+                    } => (
+                        None,
+                        arm,
+                        Some(PriorRetained::Withdrawing(
+                            retained_selection,
+                            retained_selected,
+                        )),
+                    ),
                 };
             if self.test_bypass {
                 self.network = Network {
@@ -408,7 +511,7 @@ mod platform {
             };
             let result = self.sync_with_cold_guard(cold_start);
             if result.is_err() {
-                if let Some((retained_selection, retained_selected)) = prior_withdrawing {
+                if let Some(prior) = prior_retained {
                     if matches!(
                         self.state,
                         PlaneState::Enforcing {
@@ -419,10 +522,19 @@ mod platform {
                         if let PlaneState::Enforcing { arm, .. } =
                             std::mem::replace(&mut self.state, PlaneState::Disarmed)
                         {
-                            self.state = PlaneState::Withdrawing {
-                                retained_selection,
-                                retained_selected,
-                                arm,
+                            self.state = match prior {
+                                PriorRetained::Orphaned(selected) => {
+                                    drop(arm);
+                                    PlaneState::Orphaned { selected }
+                                }
+                                PriorRetained::Withdrawing(
+                                    retained_selection,
+                                    retained_selected,
+                                ) => PlaneState::Withdrawing {
+                                    retained_selection,
+                                    retained_selected,
+                                    arm,
+                                },
                             };
                             self.project();
                         }
@@ -432,12 +544,30 @@ mod platform {
             result
         }
 
+        /// Transitions a pending withdrawal to `Orphaned` so `withdraw_pending`
+        /// clears while the existing kernel floor stays held (for example when
+        /// re-enabling without a valid policy). No-op in other states.
+        pub fn hold_existing_policy(&mut self) {
+            if let PlaneState::Withdrawing {
+                retained_selected, ..
+            } = self.state
+            {
+                self.state = PlaneState::Orphaned {
+                    selected: retained_selected.max(1),
+                };
+                self.project();
+            }
+        }
+
         /// Takes Flux out of the kernel: no rule, no route, no anchor and no
         /// program remain, and every flow is Android's again.
         pub fn withdraw(&mut self) -> Result<(), DataplaneError> {
             let (retained_selection, retained_selected, arm) =
                 match std::mem::replace(&mut self.state, PlaneState::Disarmed) {
                     PlaneState::Disarmed => (AppSelectionSummary::default(), 0, KernelArm::Bare),
+                    PlaneState::Orphaned { selected } => {
+                        (AppSelectionSummary::default(), selected, KernelArm::Bare)
+                    }
                     PlaneState::Enforcing {
                         desired,
                         committed,
@@ -472,7 +602,8 @@ mod platform {
         }
 
         fn finish_withdraw(&mut self) -> Result<(), DataplaneError> {
-            let rec = self.reconcile(None, false).map(|_| ());
+            let mut diag = None;
+            let rec = self.reconcile(None, false, &mut diag).map(|_| ());
             let (retained_selection, fallback_selected, arm) =
                 match std::mem::replace(&mut self.state, PlaneState::Disarmed) {
                     PlaneState::Withdrawing {
@@ -494,6 +625,7 @@ mod platform {
                     drop(arm);
                     self.network = Network::default();
                     self.reset_note = None;
+                    self.prune_pending = false;
                     rec
                 }
                 Ok(dump) => {
@@ -545,65 +677,46 @@ mod platform {
             }
         }
 
-        /// Atomically hands the engine's four pre-verified listener descriptors
-        /// to the steering program's `SOCKMAP` in slot order (`tcp4, udp4, tcp6,
-        /// udp6`). On cold start, partial failure deletes earlier slots.
+        /// Hands the engine's four pre-verified listener descriptors to the
+        /// steering program's `SOCKMAP` in slot order (`tcp4, udp4, tcp6,
+        /// udp6`). Partial failure deletes earlier slots so half-registered
+        /// state is never exposed.
         pub fn register_listeners(
             &mut self,
             listeners: &[OwnedFd; 4],
-        ) -> Result<(), DataplaneError> {
-            self.replace_listeners(listeners, None)
-        }
-
-        /// Replaces the four `SOCKMAP` listener slots; when `fallback` is
-        /// `Some(previous)` (hot switch over a still-running generation),
-        /// partial failure restores `previous`'s slots instead of deleting them.
-        ///
-        /// If rollback itself fails, returns error code
-        /// `"listener_rollback_failed"` so the caller transitions into recovery
-        /// rather than staying `Active` with empty slots.
-        pub fn replace_listeners(
-            &mut self,
-            listeners: &[OwnedFd; 4],
-            fallback: Option<&[OwnedFd; 4]>,
         ) -> Result<(), DataplaneError> {
             if self.test_bypass {
                 return Ok(());
             }
             let steer = self.state.steer().ok_or_else(steer_missing)?;
-            steer.register_all(listeners, fallback).map_err(|err| match err {
-                RegisterError::Failed { slot, error } => {
-                    DataplaneError::io(&format!("listener_register:{}", slot.as_str()), error)
-                }
-                RegisterError::RollbackFailed {
-                    slot,
-                    error,
-                    rollback_slot,
-                    rollback_error,
-                } => DataplaneError::new(
-                    "listener_rollback_failed",
-                    format!(
-                        "listener_register:{} failed ({error}) and restoring {} also failed ({rollback_error})",
-                        slot.as_str(),
-                        rollback_slot.as_str()
-                    ),
-                ),
+            steer.register_all(listeners).map_err(|err| {
+                DataplaneError::io(
+                    &format!("listener_register:{}", err.slot.as_str()),
+                    err.error,
+                )
             })
         }
 
         /// Reacts to rtnetlink. Returns whether any non-echo change occurred.
-        pub fn on_network_event(&mut self) -> Result<bool, DataplaneError> {
+        ///
+        /// When `allow_withdraw` is `false`, a `Withdrawing` state is left
+        /// untouched instead of retrying `finish_withdraw()`.
+        pub fn on_network_event(&mut self, allow_withdraw: bool) -> Result<bool, DataplaneError> {
             let pending = std::mem::take(&mut self.pending_foreign_event);
             let drained = match self.events.drain_ignoring(Some(self.rtnl.port_id())) {
                 Ok(DrainResult::Quiet) => false,
                 Ok(DrainResult::Changed | DrainResult::Resync) => true,
                 Err(error) => {
                     self.pending_foreign_event = pending;
+                    self.link_cache = None;
                     return Err(DataplaneError::io("rtnetlink_events", error));
                 }
             };
             let changed = pending || drained;
-            if changed && !self.test_bypass {
+            if changed {
+                self.link_cache = None;
+            }
+            if !self.test_bypass && (changed || self.prune_pending) {
                 match self.state {
                     PlaneState::Enforcing { .. } => {
                         self.sync_with_cold_guard(false)?;
@@ -611,13 +724,15 @@ mod platform {
                         // and returning `Ok(true)` surfaces the route change now.
                         self.pending_foreign_event = false;
                     }
-                    PlaneState::Withdrawing { .. } => {
+                    PlaneState::Withdrawing { .. } if changed && allow_withdraw => {
                         let result = self.finish_withdraw();
                         self.project();
                         result?;
                         self.pending_foreign_event = false;
                     }
-                    PlaneState::Disarmed => {}
+                    PlaneState::Disarmed
+                    | PlaneState::Orphaned { .. }
+                    | PlaneState::Withdrawing { .. } => {}
                 }
             }
             Ok(changed)
@@ -677,6 +792,12 @@ mod platform {
             }
 
             let old_sources = self.network_sources();
+            let prev_classes = (
+                self.network.v4.as_ref().map(|u| u.class),
+                self.network.v6.as_ref().map(|u| u.class),
+            );
+            let mut diag: Option<sock_diag::Session> = None;
+            let mut withheld_outcome: Option<ReconcileOutcome> = None;
             let mut addr_res: Result<(), DataplaneError> = Ok(());
             let mut observed_addresses: Option<Vec<IpAddr>> = None;
             if self.state.steer().is_some() {
@@ -699,44 +820,62 @@ mod platform {
                                     Some(libc::E2BIG | libc::ENOSPC)
                                 ) =>
                             {
-                                // First prune only addresses NOT referenced by
-                                // live `self.network` routes.
-                                let protected_retry = {
-                                    let steer = self.state.steer_mut().expect("steer checked Some");
-                                    steer
-                                        .prune_addresses(&addresses, &old_sources)
-                                        .and_then(|()| steer.add_addresses(&addresses))
-                                };
-                                match protected_retry {
-                                    Ok(()) => Ok(()),
-                                    Err(err)
-                                        if !cold_start
-                                            && matches!(
-                                                err.raw_os_error(),
-                                                Some(libc::E2BIG | libc::ENOSPC)
-                                            ) =>
+                                // First reset UDP and prune only addresses NOT
+                                // referenced by live `self.network` routes.
+                                match self.prune_vanished_addresses(
+                                    &addresses,
+                                    &old_sources,
+                                    true,
+                                    &mut diag,
+                                    None,
+                                ) {
+                                    Err(err) => Err(err),
+                                    Ok(()) => match self
+                                        .state
+                                        .steer_mut()
+                                        .expect("steer checked Some")
+                                        .add_addresses(&addresses)
                                     {
-                                        // Still full: withhold capture routes
-                                        // first so no live `RTN_LOCAL` names an
-                                        // old source. Only perform a full prune
-                                        // if withholding actually succeeded.
-                                        match self.reconcile(None, false) {
-                                            Ok(_) => {
-                                                let steer = self
-                                                    .state
-                                                    .steer_mut()
-                                                    .expect("steer checked Some");
-                                                steer
-                                                    .prune_addresses(&addresses, &[])
-                                                    .and_then(|()| steer.add_addresses(&addresses))
-                                                    .map_err(|e| {
-                                                        DataplaneError::io("self_addresses", e)
+                                        Ok(()) => Ok(()),
+                                        Err(err)
+                                            if !cold_start
+                                                && matches!(
+                                                    err.raw_os_error(),
+                                                    Some(libc::E2BIG | libc::ENOSPC)
+                                                ) =>
+                                        {
+                                            // Still full: withhold capture routes
+                                            // first so no live `RTN_LOCAL` names an
+                                            // old source. Only perform a full prune
+                                            // if withholding actually succeeded.
+                                            match self.reconcile(None, drain_echoes, &mut diag) {
+                                                Ok(outcome) => {
+                                                    withheld_outcome = Some(outcome);
+                                                    self.prune_vanished_addresses(
+                                                        &addresses,
+                                                        &[],
+                                                        true,
+                                                        &mut diag,
+                                                        withheld_outcome.as_mut(),
+                                                    )
+                                                    .and_then(|()| {
+                                                        self.state
+                                                            .steer_mut()
+                                                            .expect("steer checked Some")
+                                                            .add_addresses(&addresses)
+                                                            .map_err(|e| {
+                                                                DataplaneError::io(
+                                                                    "self_addresses",
+                                                                    e,
+                                                                )
+                                                            })
                                                     })
+                                                }
+                                                Err(reconcile_err) => Err(reconcile_err),
                                             }
-                                            Err(reconcile_err) => Err(reconcile_err),
                                         }
-                                    }
-                                    Err(err) => Err(DataplaneError::io("self_addresses", err)),
+                                        Err(err) => Err(DataplaneError::io("self_addresses", err)),
+                                    },
                                 }
                             }
                             Err(error) => Err(DataplaneError::io("self_addresses", error)),
@@ -771,8 +910,8 @@ mod platform {
                 Err(error) => {
                     // Clear stale network classification before reconciling so
                     // `admission::plan()` cannot honor a stale `[network]`
-                    // exclusion (e.g. `Wifi`) and drop C15 floors (fail-open)
-                    // while `project()` reports `uplinks: []` / `Held`.
+                    // exclusion (e.g. `Wifi`) and drop `RTN_UNREACHABLE` floors
+                    // (fail-open) while `project()` reports `uplinks: []` / `Held`.
                     self.network = Network::default();
                     Err(error)
                 }
@@ -789,16 +928,29 @@ mod platform {
 
             // Never hang RTN_LOCAL capture routes when self4/self6 could not
             // be populated completely OR when `read_network()` failed (leaving
-            // `self.network` stale). Withhold the anchor so the C15 floor holds
+            // `self.network` stale). Withhold the anchor so the floor holds
             // fail-closed instead.
             let anchor = if addrs_ok && net_res.is_ok() {
                 self.state.arm_ref().and_then(KernelArm::anchor_ifindex)
             } else {
                 None
             };
-            let (written, mut rec_outcome) = match self.reconcile(anchor, drain_echoes) {
-                Ok(outcome) => (Ok(()), Some(outcome)),
-                Err(err) => (Err(err), None),
+            let new_classes = (
+                self.network.v4.as_ref().map(|u| u.class),
+                self.network.v6.as_ref().map(|u| u.class),
+            );
+            let withheld_saw_foreign = withheld_outcome
+                .as_ref()
+                .is_some_and(|outcome| outcome.saw_foreign);
+            let reused = withheld_outcome
+                .take()
+                .filter(|_| anchor.is_none() && new_classes == prev_classes);
+            let (written, mut rec_outcome) = match reused {
+                Some(outcome) => (Ok(()), Some(outcome)),
+                None => match self.reconcile(anchor, drain_echoes, &mut diag) {
+                    Ok(outcome) => (Ok(()), Some(outcome)),
+                    Err(err) => (Err(err), None),
+                },
             };
 
             if cold_start && written.is_err() {
@@ -841,75 +993,105 @@ mod platform {
             if written.is_ok() && addrs_ok && net_res.is_ok() {
                 if let Some(addresses) = observed_addresses.as_deref() {
                     let live_sources = self.network_sources();
-                    let vanished_sources = self
-                        .state
-                        .steer()
-                        .map(|steer| steer.stale_addresses(addresses, &live_sources))
-                        .unwrap_or_default();
-                    let mut skip_prune = false;
-                    if !vanished_sources.is_empty() {
-                        // Reset ONLY selected apps' connected UDP sockets still
-                        // stamped with a vanished source about to be pruned
-                        // from `self4`/`self6`, preventing post-handover
-                        // `SK_PASS` without disturbing unselected apps.
-                        let selected_ranges = self
-                            .state
-                            .desired_policy()
-                            .map(Policy::effective_uid_ranges)
-                            .unwrap_or_default();
-                        if !selected_ranges.is_empty() {
-                            let udp_res =
-                                sock_diag::destroy_connected_udp_from(&vanished_sources, |uid| {
-                                    let idx = selected_ranges.partition_point(|r| r.last < uid);
-                                    selected_ranges
-                                        .get(idx)
-                                        .is_some_and(|r| r.first <= uid && uid <= r.last)
-                                });
-                            if let Some(outcome) = rec_outcome.as_mut() {
-                                match udp_res {
-                                    Ok(udp_outcome) => {
-                                        outcome.reset_report.merge(udp_outcome.report);
-                                        if let Some(err) = udp_outcome.dump_error {
-                                            if sock_diag::dump_retryable(&err) {
-                                                skip_prune = true;
-                                            }
-                                            if outcome.reset_error.is_none() {
-                                                outcome.reset_error = Some(err);
-                                            }
-                                        }
-                                    }
-                                    Err(err) => {
-                                        skip_prune = true;
-                                        if outcome.reset_error.is_none() {
-                                            outcome.reset_error = Some(err);
-                                        }
-                                    }
-                                }
-                                self.reset_note = format_reset_note(
-                                    outcome.reset_report,
-                                    outcome.reset_error.as_ref(),
-                                );
-                            }
-                        }
-                        if let Some(steer) = self.state.steer_mut() {
-                            if !skip_prune || steer.is_family_at_capacity() {
-                                prune_res = steer
-                                    .prune_known(&vanished_sources)
-                                    .map_err(|error| DataplaneError::io("self_addresses", error));
-                            }
-                        }
-                    }
+                    prune_res = self.prune_vanished_addresses(
+                        addresses,
+                        &live_sources,
+                        false,
+                        &mut diag,
+                        rec_outcome.as_mut(),
+                    );
                 }
             }
 
-            let saw_foreign = rec_outcome
-                .as_ref()
-                .is_some_and(|outcome| outcome.saw_foreign);
+            let saw_foreign = withheld_saw_foreign
+                || rec_outcome
+                    .as_ref()
+                    .is_some_and(|outcome| outcome.saw_foreign);
             self.project();
             (
                 armed.and(addr_res).and(net_res).and(written).and(prune_res),
                 saw_foreign,
             )
+        }
+
+        /// Resets selected apps' connected UDP sockets stamped with any
+        /// vanished source before pruning those entries from `self4`/`self6`,
+        /// preventing post-handover `SK_PASS` without disturbing unselected
+        /// apps. Defers pruning via `prune_pending` when `sock_diag` fails
+        /// retryably and the map is below capacity (unless `force` is set for
+        /// `E2BIG`/`ENOSPC` recovery).
+        fn prune_vanished_addresses(
+            &mut self,
+            addresses: &[IpAddr],
+            protected: &[IpAddr],
+            force: bool,
+            diag: &mut Option<sock_diag::Session>,
+            outcome: Option<&mut ReconcileOutcome>,
+        ) -> Result<(), DataplaneError> {
+            let vanished = self
+                .state
+                .steer()
+                .map(|steer| steer.stale_addresses(addresses, protected))
+                .unwrap_or_default();
+            if vanished.is_empty() {
+                if !force {
+                    self.prune_pending = false;
+                }
+                return Ok(());
+            }
+            let mut skip_prune = false;
+            let selected_ranges = self
+                .state
+                .desired_policy()
+                .map(Policy::effective_uid_ranges)
+                .unwrap_or_default();
+            if !selected_ranges.is_empty() {
+                let udp_res = open_diag(diag).and_then(|session| {
+                    session.destroy_connected_udp_from(&vanished, |uid| {
+                        let idx = selected_ranges.partition_point(|r| r.last < uid);
+                        selected_ranges
+                            .get(idx)
+                            .is_some_and(|r| r.first <= uid && uid <= r.last)
+                    })
+                });
+                let (udp_report, udp_err) = match udp_res {
+                    Ok(udp_outcome) => {
+                        skip_prune = udp_outcome
+                            .dump_error
+                            .as_ref()
+                            .is_some_and(sock_diag::dump_retryable);
+                        (Some(udp_outcome.report), udp_outcome.dump_error)
+                    }
+                    Err(err) => {
+                        skip_prune = true;
+                        (None, Some(err))
+                    }
+                };
+                if let Some(outcome) = outcome {
+                    if let Some(report) = udp_report {
+                        outcome.reset_report.merge(report);
+                    }
+                    if outcome.reset_error.is_none() {
+                        outcome.reset_error = udp_err;
+                    }
+                    self.reset_note =
+                        format_reset_note(outcome.reset_report, outcome.reset_error.as_ref());
+                }
+            }
+            let should_prune = force
+                || !skip_prune
+                || self.state.steer().is_some_and(Steer::is_family_at_capacity);
+            if should_prune {
+                self.prune_pending = false;
+                if let Some(steer) = self.state.steer_mut() {
+                    steer
+                        .prune_known(&vanished)
+                        .map_err(|error| DataplaneError::io("self_addresses", error))?;
+                }
+            } else {
+                self.prune_pending = true;
+            }
+            Ok(())
         }
 
         fn network_sources(&self) -> Vec<IpAddr> {
@@ -985,6 +1167,7 @@ mod platform {
                     Ok(DrainResult::Quiet) => {}
                     Ok(DrainResult::Changed | DrainResult::Resync) | Err(_) => {
                         self.pending_foreign_event = true;
+                        self.link_cache = None;
                     }
                 }
             }
@@ -999,16 +1182,26 @@ mod platform {
         /// error) is observed; once observed, draining stops immediately so any
         /// subsequent foreign events remain unread in `EventSocket` and
         /// `pending_foreign_event` records the change.
+        fn drain_self_echoes(&mut self) -> bool {
+            !matches!(
+                self.events.drain_ignoring(Some(self.rtnl.port_id())),
+                Ok(DrainResult::Quiet)
+            )
+        }
+
         fn reconcile(
             &mut self,
             anchor: Option<u32>,
             drain_echoes: bool,
+            diag: &mut Option<sock_diag::Session>,
         ) -> Result<ReconcileOutcome, DataplaneError> {
             let desired = match &self.state {
                 PlaneState::Enforcing { desired, .. } => {
                     admission::plan(desired, &self.network, anchor)
                 }
-                PlaneState::Disarmed | PlaneState::Withdrawing { .. } => Plan::default(),
+                PlaneState::Disarmed
+                | PlaneState::Orphaned { .. }
+                | PlaneState::Withdrawing { .. } => Plan::default(),
             };
             let dump = self
                 .rtnl
@@ -1021,12 +1214,12 @@ mod platform {
             let had_withdrawal = known_withdrawal || had_foreign;
             let mut reset_report = sock_diag::DestroyReport::default();
             let mut reset_error: Option<io::Error> = None;
+            let mut indices: Option<(LookupIndex, LookupIndex)> = None;
 
-            let indices = if had_withdrawal {
-                let before_idx = observed.index();
-                let after_idx = desired.index();
+            if had_withdrawal {
                 if known_withdrawal {
-                    match reset_leaving_flows(&before_idx, &after_idx, false, false) {
+                    match reset_leaving_flows(&observed, &desired, &mut indices, diag, false, false)
+                    {
                         Ok(outcome) => {
                             reset_report.merge(outcome.report);
                             if outcome.dump_error.is_some() {
@@ -1036,11 +1229,9 @@ mod platform {
                         Err(error) => reset_error = Some(error),
                     }
                 }
-                Some((before_idx, after_idx))
             } else {
                 self.reset_note = None;
-                None
-            };
+            }
 
             let mut refused = None;
             let mut apply_err = None;
@@ -1062,46 +1253,51 @@ mod platform {
                     ops_since_drain += batch.len();
                     if ops_since_drain >= ECHO_DRAIN_STRIDE {
                         ops_since_drain = 0;
-                        match self.events.drain_ignoring(Some(self.rtnl.port_id())) {
-                            Ok(DrainResult::Quiet) => {}
-                            Ok(DrainResult::Changed | DrainResult::Resync) | Err(_) => {
-                                saw_foreign = true;
-                            }
-                        }
+                        saw_foreign = self.drain_self_echoes();
                     }
                 }
             }
             if apply_err.is_none() {
                 for raw in &dump.foreign_rules {
+                    ops_since_drain += 1;
                     if let Err(error) = self.rtnl.delete_raw_rule(raw) {
                         apply_err.get_or_insert_with(|| DataplaneError::io("rule_del", error));
                     }
                 }
             }
+            if drain_echoes && !saw_foreign && ops_since_drain > 0 {
+                saw_foreign = self.drain_self_echoes();
+            }
             if saw_foreign {
                 self.pending_foreign_event = true;
+                self.link_cache = None;
             }
 
             if had_withdrawal {
                 if apply_err.is_none() {
-                    if let Some((before_idx, after_idx)) = indices.as_ref() {
-                        // Post-apply sweep closes the pre-DelRule race window;
-                        // TCP targets require a live UID-0 accepted mirror so
-                        // brand-new Direct TCP reconnects are never killed.
-                        // When foreign `proto 202` rules were deleted, also
-                        // include mirror-verified TCP flows outside `after`
-                        // without touching unrelated direct UDP sockets.
-                        match reset_leaving_flows(before_idx, after_idx, true, had_foreign) {
-                            Ok(outcome) => {
-                                reset_report.merge(outcome.report);
-                                if reset_error.is_none() && outcome.dump_error.is_some() {
-                                    reset_error = outcome.dump_error;
-                                }
+                    // Post-apply sweep closes the pre-DelRule race window;
+                    // TCP targets require a live UID-0 accepted mirror so
+                    // brand-new Direct TCP reconnects are never killed.
+                    // When foreign `proto 202` rules were deleted, also
+                    // include mirror-verified TCP flows outside `after`
+                    // without touching unrelated direct UDP sockets.
+                    match reset_leaving_flows(
+                        &observed,
+                        &desired,
+                        &mut indices,
+                        diag,
+                        true,
+                        had_foreign,
+                    ) {
+                        Ok(outcome) => {
+                            reset_report.merge(outcome.report);
+                            if reset_error.is_none() && outcome.dump_error.is_some() {
+                                reset_error = outcome.dump_error;
                             }
-                            Err(error) => {
-                                if reset_error.is_none() {
-                                    reset_error = Some(error);
-                                }
+                        }
+                        Err(error) => {
+                            if reset_error.is_none() {
+                                reset_error = Some(error);
                             }
                         }
                     }
@@ -1138,27 +1334,61 @@ mod platform {
             if v4.is_none() && v6.is_none() {
                 return Ok(Network::default());
             }
-            let links = self
-                .rtnl
-                .links()
-                .map_err(|error| DataplaneError::io("link_dump", error))?;
-            // When `[network]` excludes Wi-Fi or cellular, propagate real
-            // nl80211 errors (ENOENT = no cfg80211 returns empty) so a
-            // transient dump error never misclassifies Wi-Fi as Other under
-            // `[network] wifi = false`. When both are enabled, classification
-            // is diagnostic only.
-            let iftypes = if require_iftypes {
-                wireless_iftypes().map_err(|error| DataplaneError::io("wireless_iftypes", error))?
-            } else {
-                wireless_iftypes().unwrap_or_default()
-            };
+            let cache_miss = self.link_cache.as_ref().is_none_or(|cache| {
+                [v4.as_ref(), v6.as_ref()]
+                    .into_iter()
+                    .flatten()
+                    .any(|egress| {
+                        !cache
+                            .links
+                            .iter()
+                            .any(|link| link.ifindex == egress.ifindex)
+                    })
+            });
+            if cache_miss {
+                let links = self
+                    .rtnl
+                    .links()
+                    .map_err(|error| DataplaneError::io("link_dump", error))?;
+                self.link_cache = Some(LinkCache {
+                    links,
+                    iftypes: None,
+                });
+            }
+            // Populate `nl80211` iftypes into the cache even when both Wi-Fi
+            // and cellular are enabled so `status.uplinks` and `[ssid]`
+            // primary-Wi-Fi tracking keep accurate `Wifi` classification across
+            // policy-only `enforce()` calls (zero extra dumps on cache hit).
+            // Propagate real `nl80211` errors only when `[network]` excludes
+            // Wi-Fi or cellular; otherwise leave `iftypes` uncached to retry
+            // if a later policy enables strict filtering.
+            if self
+                .link_cache
+                .as_ref()
+                .is_some_and(|cache| cache.iftypes.is_none())
+            {
+                match self.wireless_iftypes() {
+                    Ok(iftypes) => {
+                        if let Some(cache) = self.link_cache.as_mut() {
+                            cache.iftypes = Some(iftypes);
+                        }
+                    }
+                    Err(error) if require_iftypes => {
+                        return Err(DataplaneError::io("wireless_iftypes", error));
+                    }
+                    Err(_) => {}
+                }
+            }
+            let empty_iftypes = BTreeMap::new();
+            let cache = self.link_cache.as_ref().expect("link cache populated");
+            let iftypes = cache.iftypes.as_ref().unwrap_or(&empty_iftypes);
             let mut network = Network::default();
             if let Some(netlink::Egress {
                 ifindex,
                 source: IpAddr::V4(source),
             }) = v4
             {
-                let (ifname, class) = classify_uplink(ifindex, &links, &iftypes);
+                let (ifname, class) = classify_uplink(ifindex, &cache.links, iftypes);
                 network.v4 = Some(Uplink {
                     source,
                     ifindex,
@@ -1171,7 +1401,7 @@ mod platform {
                 source: IpAddr::V6(source),
             }) = v6
             {
-                let (ifname, class) = classify_uplink(ifindex, &links, &iftypes);
+                let (ifname, class) = classify_uplink(ifindex, &cache.links, iftypes);
                 network.v6 = Some(Uplink {
                     source,
                     ifindex,
@@ -1182,23 +1412,63 @@ mod platform {
             Ok(network)
         }
 
+        /// `nl80211` interface types by ifindex, caching the resolved family id.
+        ///
+        /// Returns `Ok(empty)` only when `nl80211` / `cfg80211` is absent
+        /// (`ENOENT`, `EAFNOSUPPORT`, `EPROTONOSUPPORT`).
+        fn wireless_iftypes(&mut self) -> io::Result<BTreeMap<u32, u32>> {
+            if self.nl80211_family == Some(None) {
+                return Ok(BTreeMap::new());
+            }
+            let mut socket = match GenlRequest::open() {
+                Ok(socket) => socket,
+                Err(error)
+                    if matches!(
+                        error.raw_os_error(),
+                        Some(libc::EAFNOSUPPORT | libc::EPROTONOSUPPORT | libc::ENOENT)
+                    ) =>
+                {
+                    self.nl80211_family = Some(None);
+                    return Ok(BTreeMap::new());
+                }
+                Err(error) => return Err(error),
+            };
+            if let Some(Some(family_id)) = self.nl80211_family {
+                match socket.dump_interfaces(family_id) {
+                    Ok(interfaces) => {
+                        return Ok(interfaces
+                            .into_iter()
+                            .filter_map(|iface| iface.ifindex.map(|idx| (idx, iface.iftype)))
+                            .collect());
+                    }
+                    Err(error)
+                        if matches!(error.raw_os_error(), Some(libc::ENOENT | libc::EINVAL)) =>
+                    {
+                        self.nl80211_family = None;
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
+            let Some(family) = socket.resolve_nl80211()? else {
+                self.nl80211_family = Some(None);
+                return Ok(BTreeMap::new());
+            };
+            self.nl80211_family = Some(Some(family.id));
+            let interfaces = socket.dump_interfaces(family.id)?;
+            Ok(interfaces
+                .into_iter()
+                .filter_map(|iface| iface.ifindex.map(|idx| (idx, iface.iftype)))
+                .collect())
+        }
+
         /// Rebuilds `status` from the state it describes.
         fn project(&mut self) {
             let proj = match &self.state {
-                PlaneState::Disarmed => StatusProjection {
-                    in_force: false,
-                    armed: false,
-                    selection: AppSelectionSummary::default(),
-                    selected: 0,
-                    uid_ranges: 0,
-                    cidr_mode: ListMode::Blacklist,
-                    cidrs_v4: 0,
-                    cidrs_v6: 0,
-                    network: NetworkPolicy::default(),
-                    has_committed: false,
-                    show_uplinks: false,
-                    withdraw_pending: false,
-                    self_addresses: 0,
+                PlaneState::Disarmed => StatusProjection::default(),
+                PlaneState::Orphaned { selected } => StatusProjection {
+                    in_force: true,
+                    selected: *selected,
+                    ..StatusProjection::default()
                 },
                 PlaneState::Enforcing {
                     committed,
@@ -1261,18 +1531,11 @@ mod platform {
                     arm,
                 } => StatusProjection {
                     in_force: true,
-                    armed: false,
                     selection: *retained_selection,
                     selected: *retained_selected,
-                    uid_ranges: 0,
-                    cidr_mode: ListMode::Blacklist,
-                    cidrs_v4: 0,
-                    cidrs_v6: 0,
-                    network: NetworkPolicy::default(),
-                    has_committed: false,
-                    show_uplinks: false,
                     withdraw_pending: true,
                     self_addresses: arm.steer().map_or(0, |steer| steer.known_len() as u32),
+                    ..StatusProjection::default()
                 },
             };
 
@@ -1432,23 +1695,35 @@ mod platform {
         }
     }
 
-    /// Resets live TCP and connected UDP flows that `before` delivers to the
-    /// engine and `after` would not, using pre-indexed `LookupIndex` (`O(log U)`
-    /// fast reject for unselected UIDs, `O(R + W)` for selected UIDs).
+    fn open_diag(diag: &mut Option<sock_diag::Session>) -> io::Result<&mut sock_diag::Session> {
+        match diag {
+            Some(session) => Ok(session),
+            None => Ok(diag.insert(sock_diag::Session::open()?)),
+        }
+    }
+
+    /// Resets live TCP and connected UDP flows that `observed` delivers to the
+    /// engine and `desired` would not, building `LookupIndex` lazily on the
+    /// first resettable candidate socket.
     fn reset_leaving_flows(
-        before: &LookupIndex,
-        after: &LookupIndex,
+        observed: &Observed,
+        desired: &Plan,
+        indices: &mut Option<(LookupIndex, LookupIndex)>,
+        diag: &mut Option<sock_diag::Session>,
         require_tcp_uid0_mirror: bool,
         include_foreign_tcp: bool,
     ) -> io::Result<sock_diag::DestroyOutcome> {
+        let session = open_diag(diag)?;
         let leaving = |uid: u32, protocol: u8, destination: IpAddr, port: u16| {
+            let (before, after) =
+                indices.get_or_insert_with(|| (observed.index(), desired.index()));
             if after.admits(uid, protocol, port, destination) {
                 return false;
             }
             before.admits(uid, protocol, port, destination)
                 || (include_foreign_tcp && uid != 0 && protocol == libc::IPPROTO_TCP as u8)
         };
-        sock_diag::destroy_flows_where(leaving, require_tcp_uid0_mirror)
+        session.destroy_flows_where(leaving, require_tcp_uid0_mirror)
     }
 
     fn format_reset_note(
@@ -1560,21 +1835,32 @@ mod platform {
         }
     }
 
-    /// Splits `ops` into consecutive homogeneous runs of at most `max_len` ops
-    /// so pipelined batches never cross an admission transition rank boundary.
-    fn homogeneous_batches(ops: &[Op], max_len: usize) -> Vec<&[Op]> {
-        let mut out = Vec::new();
-        let mut start = 0;
-        while start < ops.len() {
-            let kind = batch_kind(&ops[start]);
-            let mut end = start + 1;
-            while end < ops.len() && end - start < max_len && batch_kind(&ops[end]) == kind {
+    struct HomogeneousBatches<'a> {
+        ops: &'a [Op],
+        max_len: usize,
+    }
+
+    impl<'a> Iterator for HomogeneousBatches<'a> {
+        type Item = &'a [Op];
+
+        fn next(&mut self) -> Option<Self::Item> {
+            let first = self.ops.first()?;
+            let kind = batch_kind(first);
+            let limit = self.ops.len().min(self.max_len.max(1));
+            let mut end = 1;
+            while end < limit && batch_kind(&self.ops[end]) == kind {
                 end += 1;
             }
-            out.push(&ops[start..end]);
-            start = end;
+            let (batch, rest) = self.ops.split_at(end);
+            self.ops = rest;
+            Some(batch)
         }
-        out
+    }
+
+    /// Splits `ops` into consecutive homogeneous runs of at most `max_len` ops
+    /// so pipelined batches never cross an admission transition rank boundary.
+    fn homogeneous_batches(ops: &[Op], max_len: usize) -> HomogeneousBatches<'_> {
+        HomogeneousBatches { ops, max_len }
     }
 
     enum BatchOutcome {
@@ -1622,35 +1908,6 @@ mod platform {
             Op::AddRule(_) => "rule_add",
             Op::DelRule(_) => "rule_del",
         }
-    }
-
-    /// nl80211's interface types by ifindex.
-    ///
-    /// Returns `Ok(empty)` ONLY when `nl80211` / `cfg80211` is absent on this
-    /// kernel (`ENOENT`, `EAFNOSUPPORT`, `EPROTONOSUPPORT`). Real dump errors
-    /// propagate so `read_network()` can fail closed instead of silently
-    /// misclassifying Wi-Fi as `EgressClass::Other` under `[network] wifi = false`.
-    fn wireless_iftypes() -> io::Result<BTreeMap<u32, u32>> {
-        let mut socket = match GenlRequest::open() {
-            Ok(socket) => socket,
-            Err(error)
-                if matches!(
-                    error.raw_os_error(),
-                    Some(libc::EAFNOSUPPORT | libc::EPROTONOSUPPORT | libc::ENOENT)
-                ) =>
-            {
-                return Ok(BTreeMap::new());
-            }
-            Err(error) => return Err(error),
-        };
-        let Some(family) = socket.resolve_nl80211()? else {
-            return Ok(BTreeMap::new());
-        };
-        let interfaces = socket.dump_interfaces(family.id)?;
-        Ok(interfaces
-            .into_iter()
-            .filter_map(|interface| interface.ifindex.map(|idx| (idx, interface.iftype)))
-            .collect())
     }
 
     pub(crate) fn errno_name(errno: i32) -> String {
@@ -1900,8 +2157,7 @@ mod platform {
                 Op::PutRoute(floor),
                 Op::DelRoute(floor),
             ];
-            let batches = homogeneous_batches(&ops, 2);
-            let lens: Vec<usize> = batches.iter().map(|b| b.len()).collect();
+            let lens: Vec<usize> = homogeneous_batches(&ops, 2).map(<[Op]>::len).collect();
             assert_eq!(lens, vec![2, 1, 1, 1, 1]);
         }
 
@@ -1954,11 +2210,50 @@ mod platform {
                 Op::DelRule(skip),
                 Op::DelRule(nop),
             ];
-            let lens: Vec<usize> = homogeneous_batches(&ops, 16)
-                .iter()
-                .map(|b| b.len())
-                .collect();
+            let lens: Vec<usize> = homogeneous_batches(&ops, 16).map(<[Op]>::len).collect();
             assert_eq!(lens, vec![1, 1, 1, 2, 2, 1, 1, 1]);
+        }
+
+        #[test]
+        fn hold_existing_policy_allow_withdraw_and_cached_probe_warnings() {
+            let mut manager = Manager::open().expect("open manager");
+            manager.test_bypass = false;
+
+            assert_eq!(manager.cached_probe_warnings(), None);
+            let cached = vec!["probe_unshare_denied: test".to_string()];
+            manager.probe_warnings = Some(cached.clone());
+            assert_eq!(manager.cached_probe_warnings(), Some(cached.as_slice()));
+            assert_eq!(manager.ensure_capable().expect("cached probe"), cached);
+
+            // `on_network_event(false)` must leave `Withdrawing` untouched.
+            manager.state = PlaneState::Withdrawing {
+                retained_selection: AppSelectionSummary::default(),
+                retained_selected: 0,
+                arm: KernelArm::Bare,
+            };
+            manager.pending_foreign_event = true;
+            manager.project();
+            assert!(manager.withdraw_pending());
+            assert!(manager.on_network_event(false).expect("event blocked"));
+            assert!(manager.withdraw_pending());
+
+            // `hold_existing_policy()` transitions `Withdrawing` -> `Orphaned`
+            // with `selected >= 1` and clears `withdraw_pending`.
+            manager.hold_existing_policy();
+            assert!(!manager.withdraw_pending());
+            assert!(manager.status().in_force && !manager.status().armed);
+            assert_eq!(manager.status().selected, 1);
+
+            // No-op when already `Orphaned` or `Disarmed`.
+            manager.hold_existing_policy();
+            assert!(matches!(
+                manager.state,
+                PlaneState::Orphaned { selected: 1 }
+            ));
+            manager.state = PlaneState::Disarmed;
+            manager.project();
+            manager.hold_existing_policy();
+            assert!(matches!(manager.state, PlaneState::Disarmed));
         }
     }
 }

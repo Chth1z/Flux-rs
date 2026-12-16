@@ -2,7 +2,9 @@
 //! Pure parsing stays in flux-core; this boundary owns paths and bounded reads.
 
 use crate::layout::{read_capped, Layout};
-use flux_core::config::{ConfigError, FluxConfig, MAX_CONFIG_BYTES};
+use flux_core::config::{
+    ConfigError, FluxConfig, MAX_CONFIG_BYTES, MAX_EXPANDED_LIST_BYTES, MAX_LIST_FILES, MAX_SSIDS,
+};
 use flux_core::selector::SelectorError;
 
 pub fn load(layout: &Layout) -> Result<FluxConfig, (String, Option<String>)> {
@@ -57,6 +59,17 @@ pub fn describe_flux_error(e: &ConfigError) -> String {
         ConfigError::TooManyApps(n) => format!("{n} UID ranges exceed the kernel selection limit"),
         ConfigError::TooManyBypassV4(n) => format!("{n} IPv4 bypass prefixes exceed the limit"),
         ConfigError::TooManyBypassV6(n) => format!("{n} IPv6 bypass prefixes exceed the limit"),
+        ConfigError::TooManySsids(n) => {
+            format!("{n} SSID entries exceed the limit of {MAX_SSIDS}")
+        }
+        ConfigError::TooManyListFiles(n) => {
+            format!("{n} `@file` references exceed the limit of {MAX_LIST_FILES}")
+        }
+        ConfigError::ListExpansionTooLarge(size) => {
+            format!(
+                "expanded `@file` lists total {size} bytes, the limit is {MAX_EXPANDED_LIST_BYTES}"
+            )
+        }
         ConfigError::DuplicateApp(app) => format!("app `{app}` is listed twice"),
         ConfigError::DuplicateBypass(prefix) => format!("CIDR `{prefix}` is listed twice"),
         ConfigError::DuplicateSsid(_) => "an SSID entry is listed twice".to_string(),

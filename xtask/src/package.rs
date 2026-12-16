@@ -58,7 +58,7 @@ pub fn run() -> Result<(), String> {
 /// Two full runs from clean cross-build state must agree byte for byte.
 pub fn verify() -> Result<(), String> {
     let root = util::repo_root();
-    let inputs = prepare_inputs_from(&root, resolve_engine(&root)?)?;
+    let inputs = prepare_inputs(&root)?;
     verify_with(&inputs)
 }
 
@@ -72,7 +72,13 @@ fn verify_with(inputs: &Inputs) -> Result<(), String> {
     std::fs::copy(&zip_path, &first_copy)
         .map_err(|e| format!("copy {}: {e}", zip_path.display()))?;
 
-    let (zip_path, second) = package_once(&work.join("run2"), inputs)?;
+    let (zip_path, second) = match package_once(&work.join("run2"), inputs) {
+        Ok(result) => result,
+        Err(error) => {
+            let _ = std::fs::remove_file(&first_copy);
+            return Err(error);
+        }
+    };
 
     if first != second {
         return Err(format!(
@@ -112,14 +118,28 @@ pub fn release(tag: &str) -> Result<(), String> {
         ));
     }
     let freeze = freeze::load(&root)?;
-    let actual_go = engine_release::parse_go_version_token(&engine_release::go_version_line()?)?;
-    check_frozen_go_version(freeze.go_version()?, &actual_go)?;
-    freeze.install_lockfile(&root)?;
-    let inputs = prepare_inputs_from(&root, freeze.engine()?)?;
+    let manifest_path = freeze::dir(&root).join("manifest.toml");
+    let manifest: toml::Value = toml::from_str(&util::read_text(&manifest_path)?)
+        .map_err(|error| format!("parse {}: {error}", manifest_path.display()))?;
     let provenance = git_provenance_from_tree(&root)?;
     if provenance.ends_with("-dirty") {
         return Err("release requires a clean working tree".into());
     }
+    let actual_go = engine_release::parse_go_version_token(&engine_release::go_version_line()?)?;
+    check_frozen_go_version(freeze.go_version()?, &actual_go)?;
+    let actual_rustc = util::command_text(Path::new("rustc"), &["-vV"])?;
+    let clang = find_android_clang()?;
+    let actual_ndk = ndk_revision_for_clang(&clang)?;
+    let actual_clang = util::first_line(&util::command_text(&clang, &["--version"])?);
+    check_frozen_manifest(
+        &manifest,
+        &actual_rustc,
+        &actual_ndk,
+        &actual_clang,
+        |expected_commit| verify_frozen_source_commit(&root, expected_commit),
+    )?;
+    freeze.install_lockfile(&root)?;
+    let inputs = prepare_inputs_from(&root, freeze.engine()?, true)?;
     let inputs = Inputs {
         release_name: true,
         ..inputs
@@ -183,7 +203,11 @@ fn package_once(target: &Path, inputs: &Inputs) -> Result<(PathBuf, [u8; 32]), S
     let zip_name = if inputs.release_name {
         flux_core::version::artifact_name(&version)
     } else {
-        let provenance = git_provenance(&root)?;
+        let provenance = if inputs.frozen {
+            git_provenance_from_tree(&root)?
+        } else {
+            git_provenance(&root)?
+        };
         let revision = provenance.strip_suffix("-dirty").unwrap_or(&provenance);
         flux_core::version::development_artifact_name(
             &version,
@@ -235,7 +259,13 @@ fn package_once(target: &Path, inputs: &Inputs) -> Result<(PathBuf, [u8; 32]), S
         .into_bytes();
 
     // 3. Cross-built daemon.
-    let fluxd = build_fluxd(&root, target, &inputs.clang)?;
+    let fluxd = build_fluxd(
+        &root,
+        target,
+        &inputs.clang,
+        inputs.release_name,
+        inputs.frozen,
+    )?;
 
     // 4 + 5. Stage the allowlist and write the archive.
     let entries = collect_entries(
@@ -246,10 +276,9 @@ fn package_once(target: &Path, inputs: &Inputs) -> Result<(PathBuf, [u8; 32]), S
         &fluxd,
         &build_info,
     )?;
-    debug_assert!(
-        names_follow_allowlist(&entries),
-        "ZIP names must be exactly the allowlist, in order"
-    );
+    if !names_follow_allowlist(&entries) {
+        return Err("ZIP names must be exactly the allowlist, in order".into());
+    }
 
     let stage = target.join("xtask/stage");
     if stage.exists() {
@@ -264,14 +293,12 @@ fn package_once(target: &Path, inputs: &Inputs) -> Result<(PathBuf, [u8; 32]), S
         stage.display()
     );
 
-    let epoch = std::env::var("SOURCE_DATE_EPOCH")
-        .ok()
-        .and_then(|v| v.parse::<i64>().ok())
-        .unwrap_or(0);
+    let epoch = parse_source_date_epoch(std::env::var("SOURCE_DATE_EPOCH"))?;
     let (dos_date, dos_time) = zip::dos_datetime(epoch);
     let archive = zip::build_with_compressor(&entries, dos_date, dos_time, &[], |data| {
         Some(miniz_oxide::deflate::compress_to_vec(data, 6))
-    });
+    })
+    .map_err(|e| format!("build ZIP archive: {e}"))?;
     let digest = sha256::digest(&archive);
 
     let zip_path = root.join("dist").join(&zip_name);
@@ -299,6 +326,7 @@ fn workspace_version(root: &Path) -> Result<String, String> {
 
 struct Inputs {
     release_name: bool,
+    frozen: bool,
     release: engine_release::Release,
     source: engine_release::PreparedSource,
     host: engine_release::BuiltBinary,
@@ -322,14 +350,28 @@ fn resolve_gomodcache(root: &Path, base_target: &Path) -> PathBuf {
 }
 
 fn prepare_inputs(root: &Path) -> Result<Inputs, String> {
-    prepare_inputs_from(root, engine_release::Release::resolve()?)
+    let (release, frozen) = resolve_engine(root)?;
+    prepare_inputs_from(root, release, frozen)
 }
 
-fn resolve_engine(root: &Path) -> Result<engine_release::Release, String> {
+fn resolve_engine(root: &Path) -> Result<(engine_release::Release, bool), String> {
     if std::env::var("FLUX_USE_FREEZE").is_ok_and(|value| value.trim() == "1") {
-        freeze::load(root)?.engine()
+        Ok((freeze::load(root)?.engine()?, true))
     } else {
-        engine_release::Release::resolve()
+        Ok((engine_release::Release::resolve()?, false))
+    }
+}
+
+fn parse_source_date_epoch(raw: Result<String, std::env::VarError>) -> Result<i64, String> {
+    match raw {
+        Err(std::env::VarError::NotPresent) => Ok(0),
+        Err(std::env::VarError::NotUnicode(_)) => {
+            Err("SOURCE_DATE_EPOCH is not valid UTF-8".into())
+        }
+        Ok(value) => value
+            .trim()
+            .parse::<i64>()
+            .map_err(|_| format!("invalid SOURCE_DATE_EPOCH `{value}`: expected an integer")),
     }
 }
 
@@ -342,7 +384,127 @@ fn check_frozen_go_version(expected: &str, actual: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn prepare_inputs_from(root: &Path, release: engine_release::Release) -> Result<Inputs, String> {
+fn is_lowercase_sha1(value: &str) -> bool {
+    value.len() == 40
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+}
+
+/// Verifies that `expected_commit` is an ancestor of `HEAD` and that only
+/// `dist/freeze/` (never source/build/workflow files) changed between them,
+/// avoiding the impossible fixed point where `dist/freeze/manifest.toml` hashes
+/// the very commit that adds it.
+fn verify_frozen_source_commit(root: &Path, expected_commit: &str) -> Result<(), String> {
+    if !is_lowercase_sha1(expected_commit) {
+        return Err(format!(
+            "freeze manifest `source_commit` `{expected_commit}` is not a 40-char lowercase SHA"
+        ));
+    }
+    let ancestor = Command::new("git")
+        .current_dir(root)
+        .args(["merge-base", "--is-ancestor", expected_commit, "HEAD"])
+        .status()
+        .map_err(|error| format!("git merge-base: {error}"))?;
+    if !ancestor.success() {
+        return Err(format!(
+            "frozen source_commit `{expected_commit}` is not an ancestor of HEAD"
+        ));
+    }
+    let diff = Command::new("git")
+        .current_dir(root)
+        .args([
+            "diff",
+            "--name-only",
+            expected_commit,
+            "HEAD",
+            "--",
+            ".",
+            ":!dist/freeze",
+        ])
+        .output()
+        .map_err(|error| format!("git diff: {error}"))?;
+    if !diff.status.success() {
+        return Err(format!(
+            "git diff failed: {}",
+            String::from_utf8_lossy(&diff.stderr).trim()
+        ));
+    }
+    let changed = String::from_utf8_lossy(&diff.stdout);
+    let changed = changed.trim();
+    if !changed.is_empty() {
+        return Err(format!(
+            "files outside dist/freeze/ changed since frozen source_commit `{expected_commit}`:\n{changed}"
+        ));
+    }
+    Ok(())
+}
+
+/// Normalizes `rustc -vV` output for cross-host comparison (ignoring `host:`).
+fn normalize_rustc_verbose(text: &str) -> String {
+    text.replace("\r\n", "\n")
+        .lines()
+        .map(str::trim_end)
+        .filter(|line| !line.starts_with("host:"))
+        .collect::<Vec<_>>()
+        .join("\n")
+        .trim()
+        .to_string()
+}
+
+fn check_frozen_manifest(
+    manifest: &toml::Value,
+    rustc_verbose: &str,
+    ndk_revision: &str,
+    clang_android_version: &str,
+    verify_commit: impl FnOnce(&str) -> Result<(), String>,
+) -> Result<(), String> {
+    let require_str = |path: &[&str]| -> Result<&str, String> {
+        let mut cursor = manifest;
+        for segment in path {
+            cursor = cursor
+                .get(*segment)
+                .ok_or_else(|| format!("freeze manifest is missing `{}`", path.join(".")))?;
+        }
+        cursor
+            .as_str()
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| {
+                format!(
+                    "freeze manifest `{}` is not a non-empty string",
+                    path.join(".")
+                )
+            })
+    };
+
+    let expected_commit = require_str(&["source_commit"])?;
+    verify_commit(expected_commit)?;
+    let expected_rustc = require_str(&["toolchain", "rustc_verbose"])?;
+    if normalize_rustc_verbose(rustc_verbose) != normalize_rustc_verbose(expected_rustc) {
+        return Err(format!(
+            "active rustc does not match frozen [toolchain].rustc_verbose\nexpected:\n{expected_rustc}\nactual:\n{rustc_verbose}"
+        ));
+    }
+    let expected_ndk = require_str(&["ndk", "revision"])?;
+    if ndk_revision != expected_ndk {
+        return Err(format!(
+            "active NDK revision `{ndk_revision}` does not match frozen [ndk].revision `{expected_ndk}`"
+        ));
+    }
+    let expected_clang = require_str(&["clang", "android_version"])?;
+    if clang_android_version != expected_clang {
+        return Err(format!(
+            "active Android clang `{clang_android_version}` does not match frozen [clang].android_version `{expected_clang}`"
+        ));
+    }
+    Ok(())
+}
+
+fn prepare_inputs_from(
+    root: &Path,
+    release: engine_release::Release,
+    frozen: bool,
+) -> Result<Inputs, String> {
     let base_target = util::target_dir(root)?;
     let cache = base_target.join("xtask/engine");
     let gomodcache = resolve_gomodcache(root, &base_target);
@@ -358,6 +520,7 @@ fn prepare_inputs_from(root: &Path, release: engine_release::Release) -> Result<
     let tools = build_tools(&clang)?;
     Ok(Inputs {
         release_name: false,
+        frozen,
         release,
         source,
         host,
@@ -368,57 +531,38 @@ fn prepare_inputs_from(root: &Path, release: engine_release::Release) -> Result<
 }
 
 fn find_android_clang() -> Result<PathBuf, String> {
-    const LINKER: &str = "aarch64-linux-android31-clang";
-    find_in_path(LINKER)
+    util::find_in_path(util::ANDROID_CLANG)
         .or_else(|| {
-            let bin = ndk_bin_dir()?;
-            [bin.join(LINKER), bin.join(format!("{LINKER}.cmd"))]
-                .into_iter()
-                .find(|candidate| candidate.is_file())
+            let ndk = PathBuf::from(std::env::var_os("ANDROID_NDK_HOME")?);
+            util::find_android_clang_in(&ndk)
         })
         .ok_or_else(|| {
             format!(
-                "`{LINKER}` is not on PATH and ANDROID_NDK_HOME is not set; configure an NDK with the API 31 driver"
+                "`{}` is not on PATH and ANDROID_NDK_HOME is not set; configure an NDK with the API 31 driver",
+                util::ANDROID_CLANG
             )
         })
 }
 
-fn build_tools(linker: &Path) -> Result<toml::Value, String> {
-    let version = |tool: &Path| -> Result<toml::Value, String> {
-        let output = Command::new(tool)
-            .arg("--version")
-            .output()
-            .map_err(|error| format!("run {}: {error}", tool.display()))?;
-        if !output.status.success() {
-            return Err(format!("{} --version failed", tool.display()));
-        }
-        Ok(String::from_utf8_lossy(&output.stdout)
-            .lines()
-            .next()
-            .unwrap_or_default()
-            .trim()
-            .to_string()
-            .into())
-    };
+fn ndk_revision_for_clang(linker: &Path) -> Result<String, String> {
     let ndk_root = linker
         .ancestors()
         .find(|path| path.join("source.properties").is_file())
         .ok_or("cannot locate NDK root from its compiler path")?;
-    let properties = util::read_text(&ndk_root.join("source.properties"))?;
-    let revision = properties
-        .lines()
-        .find_map(|line| {
-            line.strip_prefix("Pkg.Revision")
-                .and_then(|rest| rest.trim().strip_prefix('='))
-        })
-        .map(str::trim)
-        .ok_or("NDK source.properties has no Pkg.Revision")?;
+    util::ndk_revision(ndk_root)
+}
+
+fn build_tools(linker: &Path) -> Result<toml::Value, String> {
+    let version = |tool: &Path| -> Result<toml::Value, String> {
+        Ok(util::first_line(&util::command_text(tool, &["--version"])?).into())
+    };
+    let revision = ndk_revision_for_clang(linker)?;
     Ok(toml::Value::Table(toml::Table::from_iter([
         ("rustc".into(), version(Path::new("rustc"))?),
         ("cargo".into(), version(Path::new(&util::cargo()))?),
         ("go".into(), engine_release::go_version_line()?.into()),
         ("android_clang".into(), version(linker)?),
-        ("ndk".into(), revision.to_string().into()),
+        ("ndk".into(), revision.into()),
         (
             "android_api".into(),
             (engine_release::ANDROID_API as i64).into(),
@@ -428,38 +572,126 @@ fn build_tools(linker: &Path) -> Result<toml::Value, String> {
 
 // ------------------------------------------------------------------- fluxd
 
+fn encode_rustflags(
+    existing_encoded: Option<&str>,
+    existing_rustflags: Option<&str>,
+    root: &Path,
+    target: &Path,
+    cargo_home: Option<&Path>,
+    rustup_home: Option<&Path>,
+) -> Result<String, String> {
+    let mut flags: Vec<String> = match existing_encoded {
+        Some(encoded) if !encoded.is_empty() => encoded.split('\x1f').map(str::to_string).collect(),
+        Some(_) => Vec::new(),
+        None => existing_rustflags
+            .map(|raw| raw.split_whitespace().map(str::to_string).collect())
+            .unwrap_or_default(),
+    };
+    flags.extend(
+        [
+            "-C",
+            "link-arg=-Wl,-z,max-page-size=16384",
+            "-C",
+            "link-arg=-Wl,-z,common-page-size=16384",
+        ]
+        .into_iter()
+        .map(str::to_string),
+    );
+    let mut push_remap = |label: &str, path: &Path, dest: &str| -> Result<(), String> {
+        let text = path
+            .to_str()
+            .ok_or_else(|| format!("{label} path is not valid UTF-8: {}", path.display()))?;
+        if text.contains('\x1f') {
+            return Err(format!("{label} path contains ASCII unit separator (0x1f)"));
+        }
+        flags.push(format!("--remap-path-prefix={text}={dest}"));
+        Ok(())
+    };
+    push_remap("repository root", root, "/flux-rs")?;
+    push_remap("target directory", target, "/flux-target")?;
+    if let Some(path) = cargo_home.filter(|p| !p.as_os_str().is_empty()) {
+        push_remap("CARGO_HOME", path, "/cargo")?;
+    }
+    if let Some(path) = rustup_home.filter(|p| !p.as_os_str().is_empty()) {
+        push_remap("RUSTUP_HOME", path, "/rustup")?;
+    }
+    Ok(flags.join("\x1f"))
+}
+
 /// Cross-build `fluxd` with the 16 KiB page-size link flags, then enforce
 /// 16 KiB `p_align` and `p_offset ≡ p_vaddr (mod 0x4000)` congruence on every
 /// LOAD segment.
-fn build_fluxd(root: &Path, target: &Path, clang: &Path) -> Result<PathBuf, String> {
-    let provenance = git_provenance(root)?;
+fn build_fluxd(
+    root: &Path,
+    target: &Path,
+    clang: &Path,
+    release_name: bool,
+    frozen: bool,
+) -> Result<PathBuf, String> {
+    let provenance = if release_name || frozen {
+        git_provenance_from_tree(root)?
+    } else {
+        git_provenance(root)?
+    };
+    let existing_encoded = match std::env::var("CARGO_ENCODED_RUSTFLAGS") {
+        Ok(value) => Some(value),
+        Err(std::env::VarError::NotPresent) => None,
+        Err(std::env::VarError::NotUnicode(_)) => {
+            return Err("CARGO_ENCODED_RUSTFLAGS is not valid UTF-8".into());
+        }
+    };
+    let existing_rustflags = match std::env::var("RUSTFLAGS") {
+        Ok(value) => Some(value),
+        Err(std::env::VarError::NotPresent) => None,
+        Err(std::env::VarError::NotUnicode(_)) => {
+            return Err("RUSTFLAGS is not valid UTF-8".into());
+        }
+    };
+    let home = std::env::var_os("HOME")
+        .filter(|v| !v.is_empty())
+        .or_else(|| std::env::var_os("USERPROFILE").filter(|v| !v.is_empty()))
+        .map(PathBuf::from);
+    let default_home_dir = |subdir: &str| {
+        home.as_deref()
+            .map(|h| h.join(subdir))
+            .filter(|p| p.exists())
+    };
+    let cargo_home = std::env::var_os("CARGO_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| default_home_dir(".cargo"));
+    let rustup_home = std::env::var_os("RUSTUP_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| default_home_dir(".rustup"));
+    let encoded_flags = encode_rustflags(
+        existing_encoded.as_deref(),
+        existing_rustflags.as_deref(),
+        root,
+        target,
+        cargo_home.as_deref(),
+        rustup_home.as_deref(),
+    )?;
+
     let mut cmd = Command::new(util::cargo());
-    cmd.current_dir(root)
-        .args([
-            "build",
-            "--release",
-            "-p",
-            "fluxd",
-            "--target",
-            "aarch64-linux-android",
-        ])
-        .arg("--target-dir")
+    cmd.current_dir(root).args([
+        "build",
+        "--release",
+        "-p",
+        "fluxd",
+        "--target",
+        "aarch64-linux-android",
+    ]);
+    if frozen {
+        cmd.arg("--locked");
+    }
+    cmd.arg("--target-dir")
         .arg(target)
         .env("FLUX_COMMIT", &provenance)
-        // RUSTFLAGS replaces the [target.aarch64-linux-android] rustflags from
-        // .cargo/config.toml. crt-static is intentionally absent: a fully
-        // static binary cannot reach netd's resolver.
-        .env(
-            "RUSTFLAGS",
-            format!(
-                "-C link-arg=-Wl,-z,max-page-size=16384 \
-                 -C link-arg=-Wl,-z,common-page-size=16384 \
-                 --remap-path-prefix={}=/flux-rs \
-                 --remap-path-prefix={}=/flux-target",
-                root.display(),
-                target.display()
-            ),
-        );
+        // CARGO_ENCODED_RUSTFLAGS preserves spaces in paths safely. crt-static
+        // is intentionally absent: a fully static binary cannot reach netd's resolver.
+        .env_remove("RUSTFLAGS")
+        .env("CARGO_ENCODED_RUSTFLAGS", encoded_flags);
 
     if let Some(ndk_bin) = clang.parent() {
         let path = std::env::var_os("PATH").unwrap_or_default();
@@ -498,27 +730,13 @@ fn git_provenance(root: &Path) -> Result<String, String> {
         if valid_provenance(value) {
             return Ok(value.to_string());
         }
-        return Err("FLUX_COMMIT is not a 7-64 character hex commit provenance".into());
+        return Err("FLUX_COMMIT is not a 7-64 character lowercase hex commit provenance".into());
     }
     git_provenance_from_tree(root)
 }
 
 fn git_provenance_from_tree(root: &Path) -> Result<String, String> {
-    let output = Command::new("git")
-        .current_dir(root)
-        .args(["rev-parse", "HEAD"])
-        .output()
-        .map_err(|error| format!("read git commit: {error}"))?;
-    if !output.status.success() {
-        return Err("git rev-parse HEAD failed; set FLUX_COMMIT explicitly".into());
-    }
-    let commit = String::from_utf8(output.stdout)
-        .map_err(|_| "git commit is not UTF-8".to_string())?
-        .trim()
-        .to_string();
-    if !valid_provenance(&commit) {
-        return Err(format!("git returned invalid commit provenance `{commit}`"));
-    }
+    let commit = util::git_head(root)?;
     let status = Command::new("git")
         .current_dir(root)
         .args(["status", "--porcelain", "--untracked-files=normal"])
@@ -536,35 +754,10 @@ fn git_provenance_from_tree(root: &Path) -> Result<String, String> {
 
 fn valid_provenance(value: &str) -> bool {
     let commit = value.strip_suffix("-dirty").unwrap_or(value);
-    (7..=64).contains(&commit.len()) && commit.bytes().all(|byte| byte.is_ascii_hexdigit())
-}
-
-fn find_in_path(name: &str) -> Option<PathBuf> {
-    let path = std::env::var_os("PATH")?;
-    for dir in std::env::split_paths(&path) {
-        for candidate in [dir.join(name), dir.join(format!("{name}.cmd"))] {
-            if candidate.is_file() {
-                return Some(candidate);
-            }
-        }
-    }
-    None
-}
-
-fn ndk_bin_dir() -> Option<PathBuf> {
-    let ndk = std::env::var_os("ANDROID_NDK_HOME")?;
-    let host = if cfg!(target_os = "linux") {
-        "linux-x86_64"
-    } else if cfg!(target_os = "macos") {
-        "darwin-x86_64"
-    } else {
-        "windows-x86_64"
-    };
-    let bin = PathBuf::from(ndk)
-        .join("toolchains/llvm/prebuilt")
-        .join(host)
-        .join("bin");
-    bin.is_dir().then_some(bin)
+    (7..=64).contains(&commit.len())
+        && commit
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 // ----------------------------------------------------------------- staging
@@ -728,14 +921,17 @@ fn validate_example_config_shape(example: &str) -> Result<(), String> {
         .as_object()
         .ok_or_else(|| "module/sing-box.example.json must be a JSON object".to_string())?;
 
-    if top.contains_key("inbounds") {
+    if flux_core::engine_config::get_field(top, "inbounds").is_some() {
         return Err(
             "module/sing-box.example.json must not declare inbounds: Flux injects its own".into(),
         );
     }
-    if user.pointer("/experimental/clash_api").is_some() {
+    if flux_core::engine_config::iter_field(top, "experimental")
+        .filter_map(serde_json::Value::as_object)
+        .any(|exp| flux_core::engine_config::get_field(exp, "clash_api").is_some())
+    {
         return Err(
-            "module/sing-box.example.json must not ship active experimental.clash_api (C10)".into(),
+            "module/sing-box.example.json must not ship active experimental.clash_api".into(),
         );
     }
 
@@ -790,9 +986,14 @@ fn validate_example_config_shape(example: &str) -> Result<(), String> {
         }
     }
 
-    let rules = user
-        .pointer("/route/rules")
-        .and_then(|value| value.as_array())
+    let route_field = |name: &str| {
+        flux_core::engine_config::iter_field(top, "route")
+            .filter_map(serde_json::Value::as_object)
+            .filter_map(|route| flux_core::engine_config::get_field(route, name))
+            .last()
+            .and_then(|value| value.as_array())
+    };
+    let rules = route_field("rules")
         .ok_or_else(|| "module/sing-box.example.json route.rules must be an array".to_string())?;
     if rules
         .first()
@@ -805,21 +1006,28 @@ fn validate_example_config_shape(example: &str) -> Result<(), String> {
     if !flux_core::engine_config::has_dns_hijack_rule(&user) {
         return Err("module/sing-box.example.json has no hijack-dns route rule".into());
     }
-    let rule_sets = user
-        .pointer("/route/rule_set")
-        .and_then(|value| value.as_array())
-        .ok_or_else(|| {
-            "module/sing-box.example.json route.rule_set must be an array".to_string()
-        })?;
+    let rule_sets = route_field("rule_set").ok_or_else(|| {
+        "module/sing-box.example.json route.rule_set must be an array".to_string()
+    })?;
     for entry in rule_sets {
         let Some(url) = entry.get("url").and_then(|value| value.as_str()) else {
             continue;
         };
-        if !url.starts_with("https://raw.githubusercontent.com/SagerNet/") || !url.ends_with(".srs")
-        {
+        let valid = url
+            .strip_prefix("https://raw.githubusercontent.com/SagerNet/")
+            .is_some_and(|rest| {
+                let lower = rest.to_ascii_lowercase();
+                url.ends_with(".srs")
+                    && !rest.contains(['\\', '?', '#'])
+                    && !lower.contains("%2e")
+                    && !lower.contains("%2f")
+                    && !lower.contains("%5c")
+                    && rest.split('/').all(|seg| !matches!(seg, "" | "." | ".."))
+            });
+        if !valid {
             return Err(format!(
                 "module/sing-box.example.json remote rule_set URL `{url}` must come directly from official \
-                 upstream SagerNet .srs repositories (no third-party mirrors or personal forks)"
+                 upstream SagerNet .srs repositories (no third-party mirrors, personal forks, or traversal)"
             ));
         }
     }
@@ -831,42 +1039,54 @@ fn validate_example_config_shape(example: &str) -> Result<(), String> {
 /// A fakeip range must not land inside a prefix the shipped configuration
 /// never proxies.
 fn validate_fakeip_outside_reserved(user: &flux_core::engine_config::Value) -> Result<(), String> {
-    use flux_core::cidr::{reserved_v4, reserved_v6, Ipv4Cidr, Ipv6Cidr, PRIVATE_PREFIXES};
-    use flux_core::engine_config::{validate_fakeip_no_overlap, FakeIpError, FakeIpMode};
+    use flux_core::cidr::{Ipv4Cidr, Ipv6Cidr, PRIVATE_PREFIXES};
+    use flux_core::config::ListMode;
+    use flux_core::engine_config::{validate_fakeip_captured, FakeIpError, FakeIpMode};
 
-    let mut direct_v4 = reserved_v4().to_vec();
-    let mut direct_v6 = reserved_v6().to_vec();
+    let mut private_v4 = Vec::new();
+    let mut private_v6 = Vec::new();
     for text in PRIVATE_PREFIXES {
         match (Ipv4Cidr::parse(text), Ipv6Cidr::parse(text)) {
-            (Ok(prefix), _) => direct_v4.push(prefix),
-            (_, Ok(prefix)) => direct_v6.push(prefix),
+            (Ok(prefix), _) => private_v4.push(prefix),
+            (_, Ok(prefix)) => private_v6.push(prefix),
             _ => return Err(format!("private prefix `{text}` is not canonical")),
         }
     }
 
-    validate_fakeip_no_overlap(user, &direct_v4, &direct_v6, FakeIpMode::Canonical).map_err(
-        |err| match err {
-            FakeIpError::NonStringRange { field } => {
-                format!("module/sing-box.example.json fakeip {field} must be a CIDR string")
-            }
-            FakeIpError::InvalidCidr { field, raw, error } => {
-                format!("module/sing-box.example.json fakeip {field} `{raw}`: {error:?}")
-            }
-            FakeIpError::OverlapV4 { raw, direct, .. } => format!(
-                "module/sing-box.example.json fakeip inet4_range {raw} overlaps {direct}, which the \
-                 shipped configuration never proxies; overlapping fakeip addresses would be routed direct"
-            ),
-            FakeIpError::OverlapV6 { raw, direct, .. } => format!(
-                "module/sing-box.example.json fakeip inet6_range {raw} overlaps {direct}, which the \
-                 shipped configuration never proxies; overlapping fakeip addresses would be routed direct"
-            ),
-        },
+    validate_fakeip_captured(
+        user,
+        ListMode::Blacklist,
+        &private_v4,
+        &private_v6,
+        FakeIpMode::Canonical,
     )
+    .map_err(|err| match err {
+        FakeIpError::NonStringRange { field } => {
+            format!("module/sing-box.example.json fakeip {field} must be a CIDR string")
+        }
+        FakeIpError::InvalidCidr { field, raw, error } => {
+            format!("module/sing-box.example.json fakeip {field} `{raw}`: {error:?}")
+        }
+        FakeIpError::OverlapV4 { raw, direct, .. } => format!(
+            "module/sing-box.example.json fakeip inet4_range {raw} overlaps {direct}, which the \
+             shipped configuration never proxies; overlapping fakeip addresses would be routed direct"
+        ),
+        FakeIpError::OverlapV6 { raw, direct, .. } => format!(
+            "module/sing-box.example.json fakeip inet6_range {raw} overlaps {direct}, which the \
+             shipped configuration never proxies; overlapping fakeip addresses would be routed direct"
+        ),
+        FakeIpError::UncoveredV4 { raw, .. } => format!(
+            "module/sing-box.example.json fakeip inet4_range {raw} is not covered by [cidr]"
+        ),
+        FakeIpError::UncoveredV6 { raw, .. } => format!(
+            "module/sing-box.example.json fakeip inet6_range {raw} is not covered by [cidr]"
+        ),
+    })
 }
 
 pub fn engine_check() -> Result<(), String> {
     let root = util::repo_root();
-    let release = resolve_engine(&root)?;
+    let (release, _) = resolve_engine(&root)?;
     let base_target = util::target_dir(&root)?;
     let cache = base_target.join("xtask/engine");
     let gomodcache = resolve_gomodcache(&root, &base_target);
@@ -1133,6 +1353,7 @@ mod tests {
         ));
         assert!(!valid_provenance("012345"));
         assert!(!valid_provenance("0123456-unknown"));
+        assert!(!valid_provenance("0123456ABCDEF"));
         assert!(!valid_provenance("not-a-commit"));
     }
 
@@ -1160,5 +1381,190 @@ mod tests {
             assert!(path.is_dir());
         }
         assert!(!path.exists());
+    }
+
+    #[test]
+    fn source_date_epoch_rejects_unparseable_values() {
+        assert_eq!(
+            parse_source_date_epoch(Err(std::env::VarError::NotPresent)),
+            Ok(0)
+        );
+        assert_eq!(
+            parse_source_date_epoch(Ok("1700000000".into())),
+            Ok(1_700_000_000)
+        );
+        assert!(parse_source_date_epoch(Ok(String::new())).is_err());
+        assert!(parse_source_date_epoch(Ok("not-a-number".into())).is_err());
+    }
+
+    #[test]
+    fn rule_set_url_rejects_path_traversal() {
+        let root = util::repo_root();
+        let example = util::read_text(&root.join("module/sing-box.example.json")).unwrap();
+        let prefix = "https://raw.githubusercontent.com/SagerNet/";
+        for bad in [
+            "https://raw.githubusercontent.com/SagerNet/../evil/",
+            "https://raw.githubusercontent.com/SagerNet/./",
+            "https://raw.githubusercontent.com/SagerNet//",
+            "https://raw.githubusercontent.com/SagerNet/%2e%2e/evil/",
+            "https://raw.githubusercontent.com/SagerNet/foo\\../",
+        ] {
+            let mutated = example.replacen(prefix, bad, 1);
+            assert!(
+                validate_example_config_shape(&mutated).is_err(),
+                "must reject {bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn encode_rustflags_merges_and_preserves_spaces() {
+        let encoded = encode_rustflags(
+            None,
+            Some("-D warnings"),
+            Path::new("/my repo"),
+            Path::new("/my target"),
+            Some(Path::new("/my cargo")),
+            Some(Path::new("/my rustup")),
+        )
+        .unwrap();
+        let parts: Vec<&str> = encoded.split('\x1f').collect();
+        assert_eq!(parts[0], "-D");
+        assert_eq!(parts[1], "warnings");
+        assert!(parts.contains(&"--remap-path-prefix=/my repo=/flux-rs"));
+        assert!(parts.contains(&"--remap-path-prefix=/my target=/flux-target"));
+        assert!(parts.contains(&"--remap-path-prefix=/my cargo=/cargo"));
+        assert!(parts.contains(&"--remap-path-prefix=/my rustup=/rustup"));
+
+        let from_empty_encoded = encode_rustflags(
+            Some(""),
+            Some("-D warnings"),
+            Path::new("/r"),
+            Path::new("/t"),
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(from_empty_encoded.starts_with("-C\x1f"));
+        assert!(!from_empty_encoded.split('\x1f').any(str::is_empty));
+
+        let from_encoded = encode_rustflags(
+            Some("-C\x1fdebuginfo=0"),
+            Some("-D warnings"),
+            Path::new("/r"),
+            Path::new("/t"),
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(from_encoded.starts_with("-C\x1fdebuginfo=0\x1f-C\x1f"));
+    }
+
+    #[test]
+    fn check_frozen_manifest_enforces_all_pinned_fields() {
+        let sha = "0123456789abcdef0123456789abcdef01234567";
+        let rustc =
+            "rustc 1.97.0\ncommit-hash: abcdef\nhost: x86_64-unknown-linux-gnu\nrelease: 1.97.0\n";
+        let rustc_win =
+            "rustc 1.97.0\r\ncommit-hash: abcdef\r\nhost: x86_64-pc-windows-msvc\r\nrelease: 1.97.0\r\n";
+        let manifest: toml::Value = toml::from_str(&format!(
+            "source_commit = \"{sha}\"\n\
+             [toolchain]\nrustc_verbose = {rustc:?}\n\
+             [ndk]\nrevision = \"27.3.13750724\"\n\
+             [clang]\nandroid_version = \"Android clang version 18.0.3\"\n"
+        ))
+        .unwrap();
+        let exact = |expected: &str| {
+            if expected == sha {
+                Ok(())
+            } else {
+                Err("mismatch".into())
+            }
+        };
+        check_frozen_manifest(
+            &manifest,
+            rustc,
+            "27.3.13750724",
+            "Android clang version 18.0.3",
+            exact,
+        )
+        .unwrap();
+        // Different `host:` triple with identical release/commit-hash is accepted.
+        check_frozen_manifest(
+            &manifest,
+            rustc_win,
+            "27.3.13750724",
+            "Android clang version 18.0.3",
+            exact,
+        )
+        .unwrap();
+        assert!(check_frozen_manifest(
+            &manifest,
+            rustc,
+            "27.3.13750724",
+            "Android clang version 18.0.3",
+            |_| Err("not ancestor".into()),
+        )
+        .is_err());
+        assert!(check_frozen_manifest(
+            &manifest,
+            "rustc 1.98.0\n",
+            "27.3.13750724",
+            "Android clang version 18.0.3",
+            exact,
+        )
+        .is_err());
+        assert!(check_frozen_manifest(
+            &manifest,
+            rustc,
+            "28.0.0",
+            "Android clang version 18.0.3",
+            exact,
+        )
+        .is_err());
+        assert!(check_frozen_manifest(
+            &manifest,
+            rustc,
+            "27.3.13750724",
+            "Android clang version 19.0.0",
+            exact,
+        )
+        .is_err());
+
+        // Real git repo: accepts same commit and freeze-only follow-up commit,
+        // rejects post-freeze edits outside `dist/freeze/` and bad SHAs.
+        let repo = util::work_dir(&std::env::temp_dir(), "flux-freeze-commit").unwrap();
+        let git = |args: &[&str]| {
+            util::run(
+                Command::new("git")
+                    .current_dir(&repo)
+                    .args(["-c", "user.name=Test", "-c", "user.email=test@example.com"])
+                    .args(args),
+                "git",
+            )
+            .unwrap();
+        };
+        git(&["init"]);
+        util::write_bytes(&repo.join("src.txt"), b"v1\n").unwrap();
+        git(&["add", "src.txt"]);
+        git(&["commit", "-m", "base"]);
+        let base_sha = util::git_head(&repo).unwrap();
+        verify_frozen_source_commit(&repo, &base_sha).unwrap();
+
+        util::write_bytes(&repo.join("dist/freeze/manifest.toml"), b"ok = true\n").unwrap();
+        git(&["add", "dist/freeze/manifest.toml"]);
+        git(&["commit", "-m", "freeze"]);
+        verify_frozen_source_commit(&repo, &base_sha).unwrap();
+
+        assert!(verify_frozen_source_commit(&repo, "--all").is_err());
+        assert!(
+            verify_frozen_source_commit(&repo, "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef").is_err()
+        );
+
+        util::write_bytes(&repo.join("src.txt"), b"v2\n").unwrap();
+        git(&["add", "src.txt"]);
+        git(&["commit", "-m", "post-freeze code edit"]);
+        assert!(verify_frozen_source_commit(&repo, &base_sha).is_err());
+        let _ = std::fs::remove_dir_all(&repo);
     }
 }

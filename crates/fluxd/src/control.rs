@@ -18,6 +18,7 @@ use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::path::Path;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use flux_core::control_wire::{self, Request, Response, MAX_REQUEST_BYTES};
@@ -249,11 +250,27 @@ impl ControlConn {
     }
 
     /// Sends one response frame.
+    #[cfg(test)]
     pub fn send_response(&self, response: &Response) -> io::Result<()> {
-        let line = control_wire::to_line(response)
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
-        send_once(&self.fd, line.as_bytes())
+        let payload = encode_response(response)?;
+        send_once(&self.fd, &payload)
     }
+}
+
+fn encode_response(response: &Response) -> io::Result<Arc<[u8]>> {
+    let line = control_wire::to_line(response)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+    let bytes = line.into_bytes();
+    if bytes.len() > MAX_RESPONSE_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "response exceeds {MAX_RESPONSE_BYTES} bytes ({})",
+                bytes.len()
+            ),
+        ));
+    }
+    Ok(Arc::from(bytes))
 }
 
 /// One accepted control connection. The reactor only multiplexes epoll;
@@ -265,7 +282,7 @@ pub(crate) enum PendingControl {
     },
     Writing {
         conn: ControlConn,
-        response: Box<Response>,
+        payload: Arc<[u8]>,
         deadline: Instant,
         stop_after: bool,
     },
@@ -320,13 +337,6 @@ pub(crate) enum ControlEvent {
     Request { token: u64, request: Request },
     /// A `stop` reply finished writing; the daemon should shut down.
     StopCompleted,
-}
-
-struct PendingWrite {
-    conn: ControlConn,
-    response: Box<Response>,
-    deadline: Instant,
-    stop_after: bool,
 }
 
 /// Non-blocking epoll owner for the listening control socket, accepted peers
@@ -482,7 +492,7 @@ impl ControlPool {
             }
             PendingControl::Writing {
                 conn,
-                response,
+                payload,
                 deadline,
                 stop_after,
             } => {
@@ -493,7 +503,7 @@ impl ControlPool {
                         ControlEvent::None
                     }
                 } else {
-                    match conn.send_response(&response) {
+                    match send_once(&conn.fd, &payload) {
                         Ok(()) => {
                             if stop_after {
                                 ControlEvent::StopCompleted
@@ -506,7 +516,7 @@ impl ControlPool {
                                 token,
                                 PendingControl::Writing {
                                     conn,
-                                    response,
+                                    payload,
                                     deadline,
                                     stop_after,
                                 },
@@ -586,17 +596,13 @@ impl ControlPool {
             DispatchOutcome::Reply {
                 response,
                 stop_after,
-            } => self.send_or_queue(
-                token,
-                PendingWrite {
-                    conn,
-                    response,
-                    deadline: Instant::now() + CONTROL_TIMEOUT,
-                    stop_after,
-                },
-                poller,
-                logger,
-            ),
+            } => match encode_response(&response) {
+                Ok(payload) => self.send_or_queue(token, conn, payload, stop_after, poller, logger),
+                Err(e) => {
+                    log_send_error(logger, &e);
+                    stop_after
+                }
+            },
         };
         self.rearm_timer();
         stop_after
@@ -629,58 +635,23 @@ impl ControlPool {
                 _ => continue,
             };
             logger.warn("control convergence response budget elapsed; returning current status");
-            let response = Box::new(build_timeout_status(kind));
-            let _ = self.send_or_queue(
-                token,
-                PendingWrite {
-                    conn,
-                    response,
-                    deadline: Instant::now() + CONTROL_TIMEOUT,
-                    stop_after,
-                },
-                poller,
-                logger,
-            );
+            let response = build_timeout_status(kind);
+            match encode_response(&response) {
+                Ok(payload) => {
+                    let _ = self.send_or_queue(token, conn, payload, stop_after, poller, logger);
+                }
+                Err(e) => log_send_error(logger, &e),
+            }
         }
         self.rearm_timer();
     }
 
     /// Completes waiting `Converging` peers with a freshly built response.
-    pub fn complete_waiting<F>(&mut self, poller: &Poller, logger: &mut Logger, mut build: F)
+    pub fn complete_waiting<F>(&mut self, poller: &Poller, logger: &mut Logger, build: F)
     where
         F: FnMut() -> Response,
     {
-        let tokens: Vec<u64> = self
-            .conns
-            .iter()
-            .filter_map(|(token, pending)| {
-                matches!(pending, PendingControl::Converging { .. }).then_some(*token)
-            })
-            .collect();
-        if tokens.is_empty() {
-            return;
-        }
-        let template = build();
-        for token in tokens {
-            let Some(pending) = self.conns.remove(&token) else {
-                continue;
-            };
-            let PendingControl::Converging { conn, .. } = pending else {
-                continue;
-            };
-            let _ = self.send_or_queue(
-                token,
-                PendingWrite {
-                    conn,
-                    response: Box::new(template.clone()),
-                    deadline: Instant::now() + CONTROL_TIMEOUT,
-                    stop_after: false,
-                },
-                poller,
-                logger,
-            );
-        }
-        self.rearm_timer();
+        self.complete_matching(false, poller, logger, build);
     }
 
     /// Sends a best-effort reply (such as `daemon_stopping`) to every parked
@@ -698,7 +669,7 @@ impl ControlPool {
         if tokens.is_empty() {
             return;
         }
-        let encoded = control_wire::to_line(response).ok();
+        let encoded = encode_response(response).ok();
         for token in tokens {
             let Some(pending) = self.conns.remove(&token) else {
                 continue;
@@ -706,47 +677,65 @@ impl ControlPool {
             let PendingControl::Converging { conn, .. } = pending else {
                 continue;
             };
-            if let Some(line) = &encoded {
-                let _ = send_once(&conn.fd, line.as_bytes());
+            if let Some(payload) = &encoded {
+                let _ = send_once(&conn.fd, payload);
             }
         }
         self.rearm_timer();
     }
 
     /// Completes every parked `Stop` client once the engine has exited.
-    pub fn complete_stopping<F>(&mut self, poller: &Poller, logger: &mut Logger, mut build: F)
+    pub fn complete_stopping<F>(&mut self, poller: &Poller, logger: &mut Logger, build: F)
     where
+        F: FnMut() -> Response,
+    {
+        self.complete_matching(true, poller, logger, build);
+    }
+
+    fn complete_matching<F>(
+        &mut self,
+        stopping: bool,
+        poller: &Poller,
+        logger: &mut Logger,
+        mut build: F,
+    ) where
         F: FnMut() -> Response,
     {
         let tokens: Vec<u64> = self
             .conns
             .iter()
             .filter_map(|(token, pending)| {
-                matches!(pending, PendingControl::Stopping { .. }).then_some(*token)
+                let matched = if stopping {
+                    matches!(pending, PendingControl::Stopping { .. })
+                } else {
+                    matches!(pending, PendingControl::Converging { .. })
+                };
+                matched.then_some(*token)
             })
             .collect();
         if tokens.is_empty() {
             return;
         }
-        let template = build();
+        let payload = match encode_response(&build()) {
+            Ok(payload) => payload,
+            Err(e) => {
+                log_send_error(logger, &e);
+                for token in tokens {
+                    self.conns.remove(&token);
+                }
+                self.rearm_timer();
+                return;
+            }
+        };
         for token in tokens {
-            let Some(pending) = self.conns.remove(&token) else {
+            let Some(conn) = self.conns.remove(&token).and_then(|pending| match pending {
+                PendingControl::Stopping { conn, .. } if stopping => Some(conn),
+                PendingControl::Converging { conn, .. } if !stopping => Some(conn),
+                _ => None,
+            }) else {
                 continue;
             };
-            let PendingControl::Stopping { conn, .. } = pending else {
-                continue;
-            };
-            let _ = self.send_or_queue(
-                token,
-                PendingWrite {
-                    conn,
-                    response: Box::new(template.clone()),
-                    deadline: Instant::now() + CONTROL_TIMEOUT,
-                    stop_after: true,
-                },
-                poller,
-                logger,
-            );
+            let _ = self.send_or_queue(token, conn, Arc::clone(&payload), stopping, poller, logger);
         }
         self.rearm_timer();
     }
@@ -754,17 +743,13 @@ impl ControlPool {
     fn send_or_queue(
         &mut self,
         token: u64,
-        pending: PendingWrite,
+        conn: ControlConn,
+        payload: Arc<[u8]>,
+        stop_after: bool,
         poller: &Poller,
         logger: &mut Logger,
     ) -> bool {
-        let PendingWrite {
-            conn,
-            response,
-            deadline,
-            stop_after,
-        } = pending;
-        match conn.send_response(&response) {
+        match send_once(&conn.fd, &payload) {
             Ok(()) => stop_after,
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
                 if let Err(watch_err) =
@@ -779,8 +764,8 @@ impl ControlPool {
                     token,
                     PendingControl::Writing {
                         conn,
-                        response,
-                        deadline,
+                        payload,
+                        deadline: Instant::now() + CONTROL_TIMEOUT,
                         stop_after,
                     },
                 );

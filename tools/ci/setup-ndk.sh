@@ -22,7 +22,17 @@ need_sdkmanager() {
   [ -n "$sdkmanager" ] || { echo "sdkmanager is neither on PATH nor under $sdk/cmdline-tools" >&2; exit 1; }
 }
 
+validate_revision() {
+  case "$1" in
+    ""|"."|".."|*..*|*[!A-Za-z0-9._-]*)
+      printf 'Invalid NDK revision: %s\n' "$1" >&2
+      exit 1
+      ;;
+  esac
+}
+
 if [ -n "${FLUX_NDK_REVISION:-}" ]; then
+  validate_revision "$FLUX_NDK_REVISION"
   package="ndk;$FLUX_NDK_REVISION"
 else
   need_sdkmanager
@@ -35,6 +45,7 @@ else
 fi
 [ -n "$package" ] || { echo "No stable NDK package in the official SDK channel" >&2; exit 1; }
 revision=${package#ndk;}
+validate_revision "$revision"
 ndk_path="$sdk/ndk/$revision"
 clang="$ndk_path/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android31-clang"
 
@@ -45,5 +56,7 @@ if [ ! -x "$clang" ]; then
   yes | "$sdkmanager" --channel=0 "$package"
 fi
 test -x "$clang"
-printf 'ndk-path=%s\n' "$ndk_path" >> "$GITHUB_OUTPUT"
+if [ -n "${GITHUB_OUTPUT:-}" ]; then
+  printf 'ndk-path=%s\n' "$ndk_path" >> "$GITHUB_OUTPUT"
+fi
 printf 'NDK: %s\n' "$revision"

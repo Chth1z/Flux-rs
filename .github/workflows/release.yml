@@ -5,6 +5,8 @@ on:
     tags:
       - "v*"
 
+permissions: {}
+
 jobs:
   freeze:
     name: require freeze list
@@ -16,6 +18,8 @@ jobs:
       go_version: ${{ steps.read.outputs.go_version }}
     steps:
       - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # 2026-09-17
+        with:
+          persist-credentials: false
       - id: read
         name: Read freeze sidecars
         run: |
@@ -46,11 +50,13 @@ jobs:
     steps:
       - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # 2026-09-17
         with:
+          persist-credentials: false
           fetch-depth: 0
 
       # A lightweight or unsigned annotated tag is not a release authority.
       # GitHub's tag-object verification handles both GPG and SSH signatures.
-      - name: Verify signed annotated tag
+      - id: verify-tag
+        name: Verify signed annotated tag
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -61,10 +67,18 @@ jobs:
           test "$object_type" = tag || {
             echo "release tag must be annotated and signed"; exit 1;
           }
-          verified=$(gh api "repos/$GITHUB_REPOSITORY/git/tags/$object_sha" --jq '.verification.verified')
+          tag_data=$(gh api "repos/$GITHUB_REPOSITORY/git/tags/$object_sha")
+          verified=$(printf '%s' "$tag_data" | jq -r '.verification.verified')
           test "$verified" = true || {
             echo "GitHub did not verify the release-tag signature"; exit 1;
           }
+          peeled_type=$(printf '%s' "$tag_data" | jq -r '.object.type')
+          peeled_sha=$(printf '%s' "$tag_data" | jq -r '.object.sha')
+          head_sha=$(git rev-parse HEAD)
+          test "$peeled_type" = commit && test "$peeled_sha" = "$GITHUB_SHA" && test "$head_sha" = "$GITHUB_SHA" || {
+            echo "verified tag does not match checked-out commit ($peeled_type $peeled_sha != $GITHUB_SHA / $head_sha)"; exit 1;
+          }
+          printf 'tag-sha=%s\n' "$object_sha" >> "$GITHUB_OUTPUT"
 
       - name: Set up NDK from freeze list
         id: setup-ndk
@@ -81,17 +95,23 @@ jobs:
       - name: Build release and Corresponding Source
         env:
           ANDROID_NDK_HOME: ${{ steps.setup-ndk.outputs.ndk-path }}
-          GH_TOKEN: ${{ github.token }}
           GO_BIN: ${{ steps.setup-go.outputs.go-bin }}
         run: |
+          set -eu
           export PATH="$GO_BIN:$PATH"
-          cargo xtask release "$GITHUB_REF_NAME"
+          cp dist/freeze/Cargo.lock Cargo.lock
+          cargo run --locked -p xtask -- release "$GITHUB_REF_NAME"
 
       - name: Publish GitHub release
         env:
           GH_TOKEN: ${{ github.token }}
+          VERIFIED_TAG_SHA: ${{ steps.verify-tag.outputs.tag-sha }}
         run: |
           set -eu
+          current_sha=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$GITHUB_REF_NAME" --jq '.object.sha')
+          test "$current_sha" = "$VERIFIED_TAG_SHA" || {
+            echo "release tag moved after verification ($current_sha != $VERIFIED_TAG_SHA)"; exit 1;
+          }
           PRERELEASE=""
           case "$GITHUB_REF_NAME" in
             *-rc.*) PRERELEASE="--prerelease" ;;

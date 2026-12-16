@@ -168,9 +168,12 @@ impl Timer {
     /// Drains the 8-byte expiration counter after epoll reports readability.
     pub fn drain(&self) {
         let mut expirations = [0u8; 8];
-        // SAFETY: valid fd and an 8-byte buffer, as timerfd reads require.
-        unsafe {
-            libc::read(self.fd.as_raw_fd(), expirations.as_mut_ptr().cast(), 8);
+        loop {
+            // SAFETY: valid fd and an 8-byte buffer, as timerfd reads require.
+            let n = unsafe { libc::read(self.fd.as_raw_fd(), expirations.as_mut_ptr().cast(), 8) };
+            if n >= 0 || io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
+                break;
+            }
         }
     }
 }
@@ -225,6 +228,12 @@ impl SignalFd {
                     std::mem::size_of::<libc::signalfd_siginfo>(),
                 )
             };
+            if n < 0 {
+                if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                break;
+            }
             if n != std::mem::size_of::<libc::signalfd_siginfo>() as isize {
                 break;
             }
@@ -284,7 +293,7 @@ pub fn mark_fds_cloexec_from(first_fd: libc::c_int) {
 /// Safe to invoke inside `pre_exec` or right before `execv`/`execveat`: keeps
 /// exec-error pipes and `exe_fd` open until `exec` succeeds, while guaranteeing
 /// the executed child inherits strictly stdio (`0`, `1`, `2`).
-pub(crate) unsafe fn mark_high_fds_cloexec() {
+pub(crate) fn mark_high_fds_cloexec() {
     mark_fds_cloexec_from(3);
 }
 

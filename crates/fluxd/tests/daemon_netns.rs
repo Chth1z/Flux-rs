@@ -351,11 +351,11 @@ mod linux {
             .expect("read run dir")
             .flatten()
             .map(|e| e.file_name().to_string_lossy().into_owned())
-            .filter(|name| name.starts_with("sing-box."))
+            .filter(|name| name.starts_with("sing-box.") || name.starts_with("check-"))
             .collect();
         assert!(
             leftovers.is_empty(),
-            "memfd engine delivery must write zero sing-box.* files to run/: {leftovers:?}"
+            "memfd engine delivery must write zero sing-box.*/check-* files to run/: {leftovers:?}"
         );
     }
 
@@ -427,7 +427,7 @@ mod linux {
         // 1. Cold start -> real BPF sk_lookup + flux0 + IP_TRANSPARENT capture (v4 + v6).
         let s1 = wait_active(&env, 1, Duration::from_secs(15));
         assert_eq!(s1.generation, 1);
-        assert_eq!(s1.policy.selected(), 1);
+        assert_eq!(s1.policy.selected(), 2);
         assert_no_disk_effective_configs(&root);
         let active_desc = read_prop_description(&root);
         assert!(
@@ -463,7 +463,7 @@ mod linux {
             counters.steered.tcp4 >= 1 && counters.steered.tcp6 >= 1,
             "BPF counters must record both v4 and v6 steering: {counters:?}"
         );
-        println!("PASS [1/6] cold start + dual-stack sk_lookup capture ({b4})");
+        println!("PASS [1/7] cold start + dual-stack sk_lookup capture ({b4})");
 
         // 2. Hot reload -> generation 2, new ports, continued capture.
         Env::write_template(&root, "gen-2");
@@ -481,7 +481,7 @@ mod linux {
             b4_gen2, b4,
             "generation 2 must steer to the new engine ports"
         );
-        println!("PASS [2/6] hot reload gen-1 -> gen-2 ({b4_gen2})");
+        println!("PASS [2/7] hot reload gen-1 -> gen-2 ({b4_gen2})");
 
         // 3. Disable -> kernel completely clean -> Enable -> capture restored.
         let (code, stdout, stderr) = env.run(&["disable"]);
@@ -507,7 +507,7 @@ mod linux {
         )
         .expect("re-enabled IPv4 capture");
         assert!(b4_gen3.starts_with("FLUX_CAPTURED:"));
-        println!("PASS [3/6] disable cleans kernel completely, enable restores capture");
+        println!("PASS [3/7] disable cleans kernel completely, enable restores capture");
 
         // 4. Parked control peer disconnect causes zero epoll CPU busy-spin,
         //    and reactor `/proc/<pid>/comm` reports `"fluxd"` (not `"exe"`).
@@ -552,7 +552,7 @@ mod linux {
             ticks_after.saturating_sub(ticks_before) < 10,
             "disconnected control client spun reactor CPU: before={ticks_before} after={ticks_after}"
         );
-        println!("PASS [4/6] disconnected parked control peer caused zero epoll spin");
+        println!("PASS [4/7] disconnected parked control peer caused zero epoll spin");
 
         // 5. SIGKILL reactor -> C15 floor holds (EHOSTUNREACH/ENETUNREACH), supervisor recovers.
         let reactor_pid = read_lock_pid(&root.join("run/daemon.lock"));
@@ -588,15 +588,66 @@ mod linux {
         .expect("recovered reactor must restore capture");
         assert!(b4_recovered.starts_with("FLUX_CAPTURED:"));
         println!(
-            "PASS [5/6] SIGKILL reactor held C15 floor (errno {crashed_err}), supervisor recovered (pid {new_reactor_pid})"
+            "PASS [5/7] SIGKILL reactor held C15 floor (errno {crashed_err}), supervisor recovered (pid {new_reactor_pid})"
         );
 
-        // 6. SIGKILL reactor + immediate `fluxd stop` during supervisor backoff -> zero ghost resurrection!
-        // SAFETY: SIGKILL the fresh reactor so supervisor enters wait_backoff().
+        // 6. SIGKILL reactor + corrupt flux.toml -> respawned reactor enters
+        //    Orphaned fail-closed state (Traffic::Held) and MUST NOT wipe rules.
+        // SAFETY: SIGKILL the fresh reactor while Active.
         let rc = unsafe { libc::kill(new_reactor_pid, libc::SIGKILL) };
         assert_eq!(rc, 0);
         let kill_wait = Instant::now() + Duration::from_secs(2);
         while Path::new(&format!("/proc/{new_reactor_pid}")).exists() && Instant::now() < kill_wait
+        {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let saved_flux = fs::read(root.join("config/flux.toml")).expect("read flux.toml");
+        fs::write(root.join("config/flux.toml"), "not valid toml ====\n")
+            .expect("corrupt flux.toml");
+        let orphan_deadline = Instant::now() + Duration::from_secs(12);
+        let orphaned = loop {
+            let (code, stdout, _) = env.run(&["status", "--json"]);
+            if code == 0 {
+                if let Ok(resp) = serde_json::from_str::<Response>(&stdout) {
+                    if resp.last_error.as_deref() == Some("flux_config_invalid") {
+                        break resp;
+                    }
+                }
+            }
+            assert!(
+                Instant::now() < orphan_deadline,
+                "timed out waiting for respawned reactor in Orphaned fail-closed state"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        };
+        assert_eq!(orphaned.state, State::Inactive);
+        assert_eq!(
+            orphaned.traffic,
+            Traffic::Held,
+            "respawned reactor with broken flux.toml must keep existing floor Held: {orphaned:?}"
+        );
+        let orphan_err = probe_tcp_as_uid(
+            SELECTED_UID,
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 15)), 443),
+        )
+        .expect_err("Orphaned reactor MUST keep C15 floor intact");
+        assert!(
+            orphan_err == libc::EHOSTUNREACH || orphan_err == libc::ENETUNREACH,
+            "expected EHOSTUNREACH/ENETUNREACH in Orphaned state, got errno {orphan_err}"
+        );
+        fs::write(root.join("config/flux.toml"), saved_flux).expect("restore flux.toml");
+        let orphan_reactor_pid = read_lock_pid(&root.join("run/daemon.lock"));
+        println!(
+            "PASS [6/7] SIGKILL + invalid flux.toml stayed Orphaned/Held without wiping rules (pid {orphan_reactor_pid})"
+        );
+
+        // 7. SIGKILL reactor + immediate `fluxd stop` during supervisor backoff -> zero ghost resurrection!
+        // SAFETY: SIGKILL the fresh reactor so supervisor enters wait_backoff().
+        let rc = unsafe { libc::kill(orphan_reactor_pid, libc::SIGKILL) };
+        assert_eq!(rc, 0);
+        let kill_wait = Instant::now() + Duration::from_secs(2);
+        while Path::new(&format!("/proc/{orphan_reactor_pid}")).exists()
+            && Instant::now() < kill_wait
         {
             std::thread::sleep(Duration::from_millis(10));
         }
@@ -611,7 +662,7 @@ mod linux {
         std::thread::sleep(Duration::from_millis(300));
         let (status_code, _, _) = env.run(&["status"]);
         assert_ne!(status_code, 0, "no ghost daemon may resurrect after stop");
-        println!("PASS [6/6] stop during supervisor backoff terminated cleanly with zero ghost resurrection");
+        println!("PASS [7/7] stop during supervisor backoff terminated cleanly with zero ghost resurrection");
 
         let _ = fs::remove_dir_all(&root);
         println!("DAEMON_NETNS_OK");

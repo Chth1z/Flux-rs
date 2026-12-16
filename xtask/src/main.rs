@@ -75,41 +75,62 @@ fn ci() -> Result<(), String> {
     }
     // cargo-deny is a separate install; CI runs it in its own job, so a
     // missing binary here is reported but not fatal to the local loop.
-    match Command::new(&cargo)
-        .args(["deny", "check"])
-        .current_dir(&root)
-        .status()
-    {
-        Ok(status) if status.success() => {}
-        Ok(status) => return Err(format!("cargo deny check exited with {status}")),
-        Err(_) => {
-            println!("ci: cargo-deny not installed, skipping (CI's supply-chain job runs it)")
-        }
+    // Probe `cargo-deny` directly because `cargo deny` exits 101 via `cargo`
+    // rather than returning `NotFound` when the subcommand is absent.
+    if let Some(cargo_deny) = util::find_in_path("cargo-deny") {
+        util::run(
+            Command::new(cargo_deny).arg("check").current_dir(&root),
+            "cargo-deny check",
+        )?;
+    } else {
+        println!("ci: cargo-deny not installed, skipping (CI's supply-chain job runs it)");
     }
     doc_check::run()
 }
 
 fn main() -> ExitCode {
-    let Some(task) = std::env::args().nth(1) else {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let Some((task, rest)) = args.split_first() else {
         eprint!("{}", usage());
         return ExitCode::from(2);
     };
 
-    let result = match task.as_str() {
-        "help" | "-h" | "--help" => {
-            print!("{}", usage());
-            return ExitCode::SUCCESS;
+    if matches!(task.as_str(), "help" | "-h" | "--help") {
+        if !rest.is_empty() {
+            eprintln!("xtask {task}: unexpected argument `{}`", rest[0]);
+            return ExitCode::from(2);
         }
+        print!("{}", usage());
+        return ExitCode::SUCCESS;
+    }
+
+    if TASKS.contains(&task.as_str())
+        && rest
+            .iter()
+            .any(|arg| matches!(arg.as_str(), "-h" | "--help"))
+    {
+        print!("{}", usage());
+        return ExitCode::SUCCESS;
+    }
+
+    if task == "release" {
+        if rest.len() != 1 {
+            eprintln!("xtask release: expected exactly one v* tag argument");
+            return ExitCode::from(2);
+        }
+    } else if TASKS.contains(&task.as_str()) && !rest.is_empty() {
+        eprintln!("xtask {task}: unexpected argument `{}`", rest[0]);
+        return ExitCode::from(2);
+    }
+
+    let result = match task.as_str() {
         "ci" => ci(),
         "engine-check" => package::engine_check(),
         "doc-check" => doc_check::run(),
         "package" => package::run(),
         "verify-package" => package::verify(),
         "freeze" => freeze::run(),
-        "release" => match std::env::args().nth(2) {
-            Some(tag) => package::release(&tag),
-            None => Err("release requires the pushed v* tag as its only argument".into()),
-        },
+        "release" => package::release(&rest[0]),
         other => {
             eprintln!("xtask: unknown task `{other}`");
             eprint!("{}", usage());

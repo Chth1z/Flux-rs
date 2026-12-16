@@ -35,6 +35,12 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # 2026-09-17
+        with:
+          persist-credentials: false
+
+      - name: Install frozen Cargo.lock
+        if: ${{ inputs.use_freeze }}
+        run: cp dist/freeze/Cargo.lock Cargo.lock
 
       # The toolchain, including its components and the aarch64-linux-android
       # target, follows stable through rust-toolchain.toml.
@@ -49,10 +55,10 @@ jobs:
         run: cargo fmt --all -- --check
 
       - name: Clippy
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: cargo clippy ${{ inputs.use_freeze && '--locked' || '' }} --workspace --all-targets -- -D warnings
 
       - name: Test
-        run: cargo test --workspace
+        run: cargo test ${{ inputs.use_freeze && '--locked' || '' }} --workspace
 
       # The data plane against this runner's kernel: the real
       # steering program through the real verifier, real rules and routes,
@@ -66,7 +72,7 @@ jobs:
       - name: Data plane in a network namespace
         run: |
           set -eu
-          bin=$(cargo test -p fluxd --test plane --no-run --message-format=json \
+          bin=$(cargo test ${{ inputs.use_freeze && '--locked' || '' }} -p fluxd --test plane --no-run --message-format=json \
             | jq -r 'select(.reason == "compiler-artifact" and .target.name == "plane") | .executable // empty' \
             | tail -n 1)
           test -x "$bin"
@@ -76,7 +82,7 @@ jobs:
       - name: Real daemon in a network namespace
         run: |
           set -eu
-          bin=$(cargo test -p fluxd --test daemon_netns --no-run --message-format=json \
+          bin=$(cargo test ${{ inputs.use_freeze && '--locked' || '' }} -p fluxd --test daemon_netns --no-run --message-format=json \
             | jq -r 'select(.reason == "compiler-artifact" and .target.name == "daemon_netns") | .executable // empty' \
             | tail -n 1)
           test -x "$bin"
@@ -86,7 +92,7 @@ jobs:
       # Documentation checks: relative links, live xtask commands, and workflow
       # action SHA pins.
       - name: Doc check
-        run: cargo xtask doc-check
+        run: cargo run ${{ inputs.use_freeze && '--locked' || '' }} -p xtask -- doc-check
 
       - name: Set up Go
         id: setup-go
@@ -100,14 +106,14 @@ jobs:
         run: |
           set -euo pipefail
           export PATH="$GO_BIN:$PATH"
-          cargo xtask engine-check | tee engine_check.log
+          cargo run ${{ inputs.use_freeze && '--locked' || '' }} -p xtask -- engine-check | tee engine_check.log
 
       - name: Real trimmed sing-box in 2-namespace veth
         run: |
           set -euo pipefail
           singbox=$(sed -n 's/^engine-check: host-binary=//p' engine_check.log | tail -n 1)
           test -x "$singbox"
-          bin=$(cargo test -p fluxd --test singbox_netns --no-run --message-format=json \
+          bin=$(cargo test ${{ inputs.use_freeze && '--locked' || '' }} -p fluxd --test singbox_netns --no-run --message-format=json \
             | jq -r 'select(.reason == "compiler-artifact" and .target.name == "singbox_netns") | .executable // empty' \
             | tail -n 1)
           test -x "$bin"
@@ -125,21 +131,31 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # 2026-09-17
+        with:
+          persist-credentials: false
+      - name: Install frozen Cargo.lock
+        if: ${{ inputs.use_freeze }}
+        run: Copy-Item -Path dist/freeze/Cargo.lock -Destination Cargo.lock
       - uses: Swatinem/rust-cache@f0d9c3887740aee45f6153b24b3a6b815192ec16 # 2026-09-17
       - name: Test pure logic
-        run: cargo test -p flux-core
+        run: cargo test ${{ inputs.use_freeze && '--locked' || '' }} -p flux-core
       - name: Test packaging logic
-        run: cargo test -p xtask
+        run: cargo test ${{ inputs.use_freeze && '--locked' || '' }} -p xtask
       - name: Test the daemon binary target
-        run: cargo test -p fluxd --bin fluxd
+        run: cargo test ${{ inputs.use_freeze && '--locked' || '' }} -p fluxd --bin fluxd
       - name: Doc check
-        run: cargo xtask doc-check
+        run: cargo run ${{ inputs.use_freeze && '--locked' || '' }} -p xtask -- doc-check
 
   android:
     name: aarch64-linux-android
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # 2026-09-17
+        with:
+          persist-credentials: false
+      - name: Install frozen Cargo.lock
+        if: ${{ inputs.use_freeze }}
+        run: cp dist/freeze/Cargo.lock Cargo.lock
       - uses: Swatinem/rust-cache@f0d9c3887740aee45f6153b24b3a6b815192ec16 # 2026-09-17
 
       - name: Set up NDK
@@ -161,8 +177,8 @@ jobs:
         run: |
           export PATH="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin:$PATH"
           command -v aarch64-linux-android31-clang
-          cargo build --workspace --target aarch64-linux-android
-          cargo clippy -p fluxd --target aarch64-linux-android --all-targets -- -D warnings
+          cargo build ${{ inputs.use_freeze && '--locked' || '' }} -p flux-core -p fluxd --target aarch64-linux-android
+          cargo clippy ${{ inputs.use_freeze && '--locked' || '' }} -p fluxd --target aarch64-linux-android --all-targets -- -D warnings
 
       # Two
       # clean packaging runs must produce byte-identical archives, with the
@@ -175,7 +191,7 @@ jobs:
           GOMODCACHE: ${{ runner.temp }}/gomodcache
         run: |
           export PATH="$GO_BIN:$PATH"
-          cargo xtask verify-package
+          cargo run ${{ inputs.use_freeze && '--locked' || '' }} -p xtask -- verify-package
 
       # A short-lived CI artifact is for device acceptance only. It is not a
       # release channel; signed v* tags are published by release.yml.
@@ -194,15 +210,24 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # 2026-09-17
-      - uses: EmbarkStudios/cargo-deny-action@9c67a826e39827395bfa619cd85cb2aaeb43cfaa # 2026-09-17
         with:
-          command: check
+          persist-credentials: false
+      - name: Install frozen Cargo.lock
+        if: ${{ inputs.use_freeze }}
+        run: cp dist/freeze/Cargo.lock Cargo.lock
+      - uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2 (2026-12-16)
+        with:
+          tool: cargo-deny
+      - name: Check advisories, bans, licenses and sources
+        run: cargo-deny ${{ inputs.use_freeze && '--locked' || '' }} check
 
   shell:
     name: shellcheck
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # 2026-09-17
+        with:
+          persist-credentials: false
       - name: Check module scripts
         run: |
           sudo apt-get update

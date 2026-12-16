@@ -10,11 +10,11 @@ use std::mem::size_of;
 use std::os::fd::RawFd;
 
 use super::wire::{
-    as_bytes, attr_cstr, attr_iter, attr_u16, attr_u32, read_struct, AttrIter, MessageBuilder,
+    as_bytes, attr_cstr, attr_iter, attr_u16, attr_u32, read_struct, AttrIter, WireBytes,
 };
 #[cfg(any(target_os = "linux", target_os = "android"))]
 use super::wire::{
-    DrainResult, NonblockingSocket, RequestSocket, DUMP_ATTEMPTS, NLMSG_ERROR, NLM_F_DUMP,
+    DrainResult, MessageBuilder, NonblockingSocket, RequestSocket, DUMP_ATTEMPTS, NLMSG_ERROR,
     NLM_F_REQUEST,
 };
 
@@ -62,6 +62,9 @@ struct GenlMsgHdr {
     version: u8,
     reserved: u16,
 }
+
+// SAFETY: `GenlMsgHdr` is `u8 + u8 + u16` (4 bytes, no padding).
+unsafe impl WireBytes for GenlMsgHdr {}
 
 /// The dynamic nl80211 family and its `mlme` multicast group.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -136,30 +139,22 @@ impl GenlRequest {
             reserved: 0,
         };
         let mut interfaces = Vec::new();
-        let mut attempts_left = DUMP_ATTEMPTS;
-        loop {
-            let seq = self.socket.next_seq();
-            let request =
-                MessageBuilder::new(family, NLM_F_REQUEST | NLM_F_DUMP, seq, as_bytes(&header))
-                    .finish();
-            attempts_left -= 1;
-            interfaces.clear();
-            match self.socket.dump_with(&request, seq, |kind, payload| {
+        self.socket.dump_retry(
+            family,
+            as_bytes(&header),
+            DUMP_ATTEMPTS,
+            &mut interfaces,
+            |kind, payload, out| {
                 if kind != family {
                     return Err(invalid_data(
                         "interface dump replied with the wrong family id",
                     ));
                 }
-                interfaces.push(parse_interface(payload)?);
+                out.push(parse_interface(payload)?);
                 Ok(())
-            }) {
-                Err(error) if error.kind() == io::ErrorKind::Interrupted && attempts_left > 0 => {}
-                result => {
-                    result?;
-                    return Ok(interfaces);
-                }
-            }
-        }
+            },
+        )?;
+        Ok(interfaces)
     }
 }
 
@@ -302,7 +297,7 @@ fn invalid_data(message: &str) -> io::Error {
 
 #[cfg(test)]
 mod tests {
-    use super::super::wire::NlMsgHdr;
+    use super::super::wire::{MessageBuilder, NlMsgHdr};
     use super::*;
 
     fn payload(cmd: u8, fill: impl FnOnce(&mut MessageBuilder)) -> Vec<u8> {

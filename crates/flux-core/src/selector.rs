@@ -1,32 +1,60 @@
 //! App selector resolution: `"packageName"` / `"userId:packageName"` -> kernel UID ranges.
 //!
-//! See `docs/spec/control.md` (D8/D9, Decisions 2A/4A):
+//! See `docs/spec/control.md`:
 //!
-//! * **Multi-user semantics (Decision 4A):** A bare `"packageName"` carries
+//! * **Multi-user semantics:** A bare `"packageName"` carries
 //!   [`UserScope::AllActive`] and applies to every active Android user (`0`,
 //!   Work Profile `10`, Private Space `11+`, Dual Apps `95`/`999`). An explicit
 //!   `"userId:packageName"` carries [`UserScope::One`] and applies only to that
 //!   user.
 //! * **Range-subtraction blacklist:** Blacklist mode starts from
-//!   `[u * 100000 + 10000 ..= u * 100000 + 19999]` for each active user `u` and
-//!   subtracts the excluded UIDs, yielding canonical [`UidRange`] intervals
-//!   directly instead of enumerating installed UIDs. That keeps kernel policy
-//!   rules minimal (`~4-32` per family), covers newly installed apps with zero
-//!   rule churn, and never sweeps system UIDs in.
-//! * **Root is unrepresentable (D9):** `appId` 0 is always rejected.
-//! * **No Binder dependency (D8):** The caller hands in `/data/system/packages.list`
-//!   text and the active user IDs read from `/data/user_de/`.
+//!   `[u * 100000 + 10000 ..= u * 100000 + 29999]` (application UIDs plus their
+//!   adjacent Android 13+ SDK Runtime sandbox UIDs) for each active user `u`
+//!   and subtracts the excluded UIDs and their mirrored sandbox UIDs, yielding
+//!   canonical [`UidRange`] intervals directly instead of enumerating installed
+//!   UIDs. That keeps kernel policy rules minimal (`1` rule/user when the list
+//!   is empty), covers newly installed apps with zero rule churn, and never
+//!   sweeps system UIDs in.
+//! * **Root is unrepresentable:** `appId` 0 is always rejected.
+//! * **No Binder dependency:** The caller hands in `/data/system/packages.list`
+//!   text and the active user IDs read from `/data/user_de/` and `/data/user/`.
 
 use std::collections::{BTreeMap, BTreeSet};
+
+use crate::version::canonical_number;
 
 /// Lowest Android application UID (`FIRST_APPLICATION_UID`).
 pub const APP_ID_MIN: u32 = 10_000;
 /// Highest Android application UID (`LAST_APPLICATION_UID`).
 pub const APP_ID_MAX: u32 = 19_999;
+/// Lowest Android SDK Runtime sandbox UID (`FIRST_SDK_SANDBOX_UID`, Android 13+).
+pub const SDK_SANDBOX_ID_MIN: u32 = 20_000;
+/// Highest Android SDK Runtime sandbox UID (`LAST_SDK_SANDBOX_UID`, Android 13+).
+pub const SDK_SANDBOX_ID_MAX: u32 = 29_999;
+/// Offset from an application UID to its SDK sandbox UID (`Process.toSdkSandboxUid`).
+pub const SDK_SANDBOX_UID_OFFSET: u32 = SDK_SANDBOX_ID_MIN - APP_ID_MIN;
 /// Android per-user UID stride.
 pub const USER_ID_STRIDE: u32 = 100_000;
 /// Highest accepted Android user id.
 pub const USER_ID_MAX: u32 = 999;
+
+const _: () = {
+    assert!(SDK_SANDBOX_ID_MIN == APP_ID_MAX + 1);
+    assert!(SDK_SANDBOX_UID_OFFSET == 10_000);
+};
+
+/// Returns the Android 13+ SDK Runtime sandbox `app_id` corresponding to an
+/// ordinary application `app_id` (`app_id + 10_000`), matching AOSP
+/// `Process.toSdkSandboxUid`. Returns `None` for any `app_id` outside
+/// `APP_ID_MIN..=APP_ID_MAX` so platform UIDs (`< 10_000`) are never shifted
+/// into the application range.
+pub const fn sdk_sandbox_app_id(app_id: u32) -> Option<u32> {
+    if app_id >= APP_ID_MIN && app_id <= APP_ID_MAX {
+        Some(app_id + SDK_SANDBOX_UID_OFFSET)
+    } else {
+        None
+    }
+}
 
 /// An inclusive range of kernel UIDs (`first <= last`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -56,6 +84,19 @@ impl UidRange {
         Ok(Self {
             first: base + APP_ID_MIN,
             last: base + APP_ID_MAX,
+        })
+    }
+
+    /// The Android 13+ SDK Runtime sandbox range for `user_id`
+    /// (`[user_id * 100000 + 20000 ..= user_id * 100000 + 29999]`).
+    pub fn user_sdk_sandbox_range(user_id: u32) -> Result<Self, SelectorError> {
+        if user_id > USER_ID_MAX {
+            return Err(SelectorError::UserIdOutOfRange(user_id));
+        }
+        let base = user_id * USER_ID_STRIDE;
+        Ok(Self {
+            first: base + SDK_SANDBOX_ID_MIN,
+            last: base + SDK_SANDBOX_ID_MAX,
         })
     }
 
@@ -358,14 +399,8 @@ impl AppSelector {
         }
         let (scope, package) = match trimmed.split_once(':') {
             Some((user, package)) => {
-                if (user.len() > 1 && user.starts_with('0'))
-                    || !user.bytes().all(|byte| byte.is_ascii_digit())
-                {
-                    return Err(SelectorError::Malformed(text.to_string()));
-                }
-                let user_id: u32 = user
-                    .parse()
-                    .map_err(|_| SelectorError::Malformed(text.to_string()))?;
+                let user_id = canonical_number(user)
+                    .ok_or_else(|| SelectorError::Malformed(text.to_string()))?;
                 if user_id > USER_ID_MAX {
                     return Err(SelectorError::UserIdOutOfRange(user_id));
                 }
@@ -373,7 +408,7 @@ impl AppSelector {
             }
             None => (UserScope::AllActive, trimmed),
         };
-        if package.is_empty() || package.contains(':') {
+        if package.is_empty() || package.contains(':') || package.chars().any(char::is_whitespace) {
             return Err(SelectorError::Malformed(text.to_string()));
         }
         Ok(Self {
@@ -428,7 +463,6 @@ impl PackageIndex {
     /// Parses the package database infallibly.
     pub fn parse(text: &str) -> Self {
         let mut by_package = BTreeMap::new();
-        let mut by_app_id: BTreeMap<u32, Vec<String>> = BTreeMap::new();
         for line in text.lines() {
             let mut fields = line.split_whitespace();
             let Some(package) = fields.next() else {
@@ -437,15 +471,14 @@ impl PackageIndex {
             let Some(uid) = fields.next().and_then(|f| f.parse::<u32>().ok()) else {
                 continue;
             };
-            let app_id = uid % USER_ID_STRIDE;
-            by_package.insert(package.to_string(), app_id);
-            let bucket = by_app_id.entry(app_id).or_default();
-            if !bucket.iter().any(|p| p == package) {
-                bucket.push(package.to_string());
-            }
+            by_package.insert(package.to_string(), uid % USER_ID_STRIDE);
         }
-        for bucket in by_app_id.values_mut() {
-            bucket.sort();
+        // Build `by_app_id` in a second pass over the sorted `by_package` map
+        // so duplicate package lines with a changed UID never leave stale
+        // entries behind and buckets stay sorted without per-bucket sorting.
+        let mut by_app_id: BTreeMap<u32, Vec<String>> = BTreeMap::new();
+        for (package, &app_id) in &by_package {
+            by_app_id.entry(app_id).or_default().push(package.clone());
         }
         Self {
             by_package,
@@ -456,11 +489,6 @@ impl PackageIndex {
     /// The app id (user-0 uid) of a package, if present.
     pub fn app_id(&self, package: &str) -> Option<u32> {
         self.by_package.get(package).copied()
-    }
-
-    /// Whether any installed package holds `app_id` (`uid % 100000`).
-    pub fn contains_app_id(&self, app_id: u32) -> bool {
-        self.by_app_id.contains_key(&app_id)
     }
 
     /// Every package that shares an app id, sorted. Empty if the id is unknown.
@@ -830,5 +858,32 @@ com.example.rootowned 0 0 /data/system default none 0
             index.resolve(&AppSelector::parse("0:com.absent").unwrap()),
             Err(SelectorError::UnknownPackage("com.absent".to_string()))
         );
+    }
+
+    #[test]
+    fn duplicate_package_line_drops_stale_app_id_and_whitespace_rejected() {
+        let index = PackageIndex::parse(
+            "com.example.moved 10100 0 /data/user/0/a default none 0\n\
+             com.example.moved 10200 0 /data/user/0/a default none 0\n",
+        );
+        assert_eq!(index.app_id("com.example.moved"), Some(10_200));
+        assert!(index.shared_with(10_100).is_empty());
+        assert_eq!(index.shared_with(10_200), vec!["com.example.moved"]);
+
+        for bad in ["0: com.foo", "com.foo bar", "0:com.foo\tbar", "10 :com.foo"] {
+            assert!(matches!(
+                AppSelector::parse(bad),
+                Err(SelectorError::Malformed(_))
+            ));
+        }
+
+        // SDK sandbox mapping applies strictly to `10_000..=19_999`.
+        assert_eq!(sdk_sandbox_app_id(0), None);
+        assert_eq!(sdk_sandbox_app_id(1000), None);
+        assert_eq!(sdk_sandbox_app_id(9_999), None);
+        assert_eq!(sdk_sandbox_app_id(10_000), Some(20_000));
+        assert_eq!(sdk_sandbox_app_id(19_999), Some(29_999));
+        assert_eq!(sdk_sandbox_app_id(20_000), None);
+        assert_eq!(sdk_sandbox_app_id(99_000), None);
     }
 }

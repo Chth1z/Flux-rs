@@ -32,7 +32,7 @@ use std::net::{Ipv4Addr, Ipv6Addr};
 /// device or its network can reach by naming it: not a local address, so no
 /// app can connect to the inbound directly and make the engine proxy to
 /// itself. It is deliberately clear of `198.18.0.0/15`, which sing-box
-/// conventionally uses for fakeip (D21, `docs/spec/engine.md`).
+/// conventionally uses for fakeip (`docs/spec/engine.md`).
 pub const LISTEN_V4: Ipv4Addr = Ipv4Addr::new(198, 51, 100, 1);
 /// RFC 3849 documentation address the IPv6 tproxy inbound binds. See
 /// [`LISTEN_V4`].
@@ -84,20 +84,69 @@ pub enum EngineConfigError {
     EmptyOutbounds,
 }
 
+/// Matches `key` against an ASCII schema field name `target` using Go's
+/// `strings.EqualFold` semantics (used by `sing-box`'s `contextjson` when
+/// decoding struct fields): ASCII case folding plus the only two non-ASCII
+/// Unicode scalar values that simple-case-fold to ASCII (`U+017F` `ſ` -> `s`
+/// and `U+212A` `K` -> `k`).
+fn eq_fold(key: &str, target: &str) -> bool {
+    if key.is_ascii() {
+        return key.eq_ignore_ascii_case(target);
+    }
+    let fold = |c: char| match c {
+        '\u{017F}' => 's',
+        '\u{212A}' => 'k',
+        c => c.to_ascii_lowercase(),
+    };
+    key.chars()
+        .map(fold)
+        .eq(target.bytes().map(|b| char::from(b.to_ascii_lowercase())))
+}
+
+/// Iterates every value in `map` whose key matches the ASCII field name `key`
+/// under Go's `strings.EqualFold` semantics, in document order.
+///
+/// Prefer this over [`get_field`] for nested JSON objects (`route`,
+/// `experimental`, `cache_file`, `clash_api`, `dns`), because Go's
+/// `encoding/json` merges duplicate folded struct keys in order rather than
+/// discarding earlier objects.
+pub fn iter_field<'a>(
+    map: &'a serde_json::Map<String, Value>,
+    key: &'a str,
+) -> impl Iterator<Item = &'a Value> + 'a {
+    map.iter()
+        .filter(move |(k, _)| eq_fold(k, key))
+        .map(|(_, v)| v)
+}
+
+/// Returns the last value in `map` whose key matches the ASCII field name `key`
+/// under Go's `strings.EqualFold` semantics (matching `sing-box`'s
+/// `contextjson`, where duplicate folded scalar/slice fields apply in input
+/// order and the last entry wins).
+pub fn get_field<'a>(map: &'a serde_json::Map<String, Value>, key: &str) -> Option<&'a Value> {
+    map.iter()
+        .filter(|(k, _)| eq_fold(k, key))
+        .map(|(_, v)| v)
+        .next_back()
+}
+
 /// Counts outbound objects whose `tls.insecure` is `true`.
 pub fn count_insecure_tls_outbounds(value: &Value) -> usize {
     value
-        .get("outbounds")
+        .as_object()
+        .and_then(|root| get_field(root, "outbounds"))
         .and_then(Value::as_array)
         .map_or(0, |outbounds| {
             outbounds
                 .iter()
                 .filter(|outbound| {
-                    outbound
-                        .get("tls")
-                        .and_then(|tls| tls.get("insecure"))
-                        .and_then(Value::as_bool)
-                        == Some(true)
+                    outbound.as_object().is_some_and(|obj| {
+                        iter_field(obj, "tls").any(|tls| {
+                            tls.as_object().is_some_and(|t| {
+                                get_field(t, "insecure").and_then(Value::as_bool) == Some(true)
+                            })
+                        })
+                    })
                 })
                 .count()
         })
@@ -105,22 +154,23 @@ pub fn count_insecure_tls_outbounds(value: &Value) -> usize {
 
 /// Injects Flux-owned inbounds into one validated user engine configuration.
 ///
-/// Deep-copies the user config, asserts it declares no inbound, provides a
+/// Deep-copies the user config, asserts it declares no inbound (including
+/// case-folded variants accepted by `sing-box`'s `contextjson`), provides a
 /// non-empty `outbounds` array, and carries no reserved tag, then writes
 /// exactly the two tproxy inbounds. Nothing else is altered: routing and DNS
 /// are the user's authority (`docs/spec/engine.md`).
 pub fn build_effective(user: &Value, params: &EngineParams) -> Result<Value, EngineConfigError> {
     let user_obj = user.as_object().ok_or(EngineConfigError::NotAnObject)?;
 
-    match user_obj.get("inbounds") {
-        None => {}
-        Some(Value::Array(items)) if items.is_empty() => {}
-        Some(Value::Array(_)) => return Err(EngineConfigError::UserSuppliedInbound),
-        Some(_) => return Err(EngineConfigError::InboundsNotArray),
+    for inbounds in iter_field(user_obj, "inbounds") {
+        match inbounds {
+            Value::Array(items) if items.is_empty() => {}
+            Value::Array(_) => return Err(EngineConfigError::UserSuppliedInbound),
+            _ => return Err(EngineConfigError::InboundsNotArray),
+        }
     }
 
-    let outbounds = user_obj
-        .get("outbounds")
+    let outbounds = get_field(user_obj, "outbounds")
         .and_then(Value::as_array)
         .ok_or(EngineConfigError::OutboundsNotArray)?;
     if outbounds.is_empty() {
@@ -132,23 +182,49 @@ pub fn build_effective(user: &Value, params: &EngineParams) -> Result<Value, Eng
     }
 
     let mut effective = user_obj.clone();
+    effective.retain(|k, _| !eq_fold(k, "inbounds"));
     effective.insert("inbounds".to_string(), injected_inbounds(params));
     Ok(Value::Object(effective))
 }
 
 /// Supplies the engine's default cache destination only when enabled and not
 /// explicitly set. All native explicit paths retain their meaning.
+///
+/// Iterates all folded `experimental` and `cache_file` objects in document
+/// order to mirror Go `encoding/json` struct-field merging; JSON `null` leaves
+/// an existing scalar field unchanged (so a standalone `"path": null` leaves
+/// `path` empty and is completed, while an earlier explicit path is kept).
 pub fn complete_cache_path(config: &mut Value, path: &str) {
-    let Some(cache) = config
-        .pointer_mut("/experimental/cache_file")
-        .and_then(Value::as_object_mut)
-    else {
+    let Some(root) = config.as_object_mut() else {
         return;
     };
-    if cache.get("enabled") == Some(&Value::Bool(true))
-        && (cache.get("path").is_none() || cache.get("path") == Some(&Value::String(String::new())))
+    let mut enabled = false;
+    let mut has_path = false;
+    let mut last_cache = None;
+    for exp in root
+        .iter_mut()
+        .filter(|(k, _)| eq_fold(k, "experimental"))
+        .filter_map(|(_, v)| v.as_object_mut())
     {
-        cache.insert("path".into(), Value::String(path.into()));
+        for cache in exp
+            .iter_mut()
+            .filter(|(k, _)| eq_fold(k, "cache_file"))
+            .filter_map(|(_, v)| v.as_object_mut())
+        {
+            for v in iter_field(cache, "enabled").filter(|v| !v.is_null()) {
+                enabled = v == &Value::Bool(true);
+            }
+            for v in iter_field(cache, "path").filter(|v| !v.is_null()) {
+                has_path = v != &Value::String(String::new());
+            }
+            last_cache = Some(cache);
+        }
+    }
+    if enabled && !has_path {
+        if let Some(cache) = last_cache {
+            cache.retain(|k, _| !eq_fold(k, "path"));
+            cache.insert("path".into(), Value::String(path.into()));
+        }
     }
 }
 
@@ -176,9 +252,11 @@ fn injected_inbounds(params: &EngineParams) -> Value {
 fn first_reserved_tag(value: &Value) -> Option<String> {
     match value {
         Value::Object(map) => {
-            if let Some(Value::String(tag)) = map.get("tag") {
-                if RESERVED_TAGS.contains(&tag.as_str()) {
-                    return Some(tag.clone());
+            for val in iter_field(map, "tag") {
+                if let Value::String(tag) = val {
+                    if RESERVED_TAGS.contains(&tag.as_str()) {
+                        return Some(tag.clone());
+                    }
                 }
             }
             map.values().find_map(first_reserved_tag)
@@ -194,11 +272,12 @@ fn first_reserved_tag(value: &Value) -> Option<String> {
 /// A false result means `fluxd check` must WARN, not reject: the user may
 /// deliberately want DNS forwarded verbatim.
 pub fn has_dns_hijack_rule(config: &Value) -> bool {
-    route_rules(config)
-        .is_some_and(|rules| rules.iter().any(|rule| rule_action_is(rule, "hijack-dns")))
+    route_array(config, "rules")
+        .iter()
+        .any(|rule| rule_has_action(rule, "hijack-dns"))
 }
 
-/// Whether any route rule speaks about private destinations.
+/// Whether any route rule speaks about private destinations (`ip_is_private: true`).
 ///
 /// A user who takes private address space off the direct list hands it to
 /// these rules. If none of them mentions it, it follows `route.final`, which
@@ -207,19 +286,22 @@ pub fn has_private_rule(config: &Value) -> bool {
     fn mentions(value: &Value) -> bool {
         match value {
             Value::Object(object) => {
-                object.contains_key("ip_is_private") || object.values().any(mentions)
+                get_field(object, "ip_is_private") == Some(&Value::Bool(true))
+                    || object.values().any(mentions)
             }
             Value::Array(items) => items.iter().any(mentions),
             _ => false,
         }
     }
-    route_rules(config).is_some_and(|rules| rules.iter().any(mentions))
+    route_array(config, "rules").iter().any(mentions)
 }
 
 /// Whether the config has a `sniff` route action, which the shipped example
 /// config must carry (`docs/spec/engine.md`).
 pub fn has_sniff_rule(config: &Value) -> bool {
-    route_rules(config).is_some_and(|rules| rules.iter().any(|rule| rule_action_is(rule, "sniff")))
+    route_array(config, "rules")
+        .iter()
+        .any(|rule| rule_has_action(rule, "sniff"))
 }
 
 /// Whether the config declares any `"type": "remote"` rule set under `route.rule_set`.
@@ -228,21 +310,38 @@ pub fn has_sniff_rule(config: &Value) -> bool {
 /// requires downloading those rule sets before `sing-box` binds its inbound
 /// listeners.
 pub fn has_remote_rule_set(config: &Value) -> bool {
+    route_array(config, "rule_set").iter().any(|entry| {
+        entry
+            .as_object()
+            .is_some_and(|obj| iter_field(obj, "type").any(|v| v.as_str() == Some("remote")))
+    })
+}
+
+/// Returns the effective slice field (`rules` or `rule_set`) across all folded
+/// `route` objects: Go merges duplicate `route` structs in document order while
+/// replacing slice fields (including with `nil` on JSON `null`).
+fn route_array<'a>(config: &'a Value, field: &'a str) -> &'a [Value] {
     config
-        .pointer("/route/rule_set")
+        .as_object()
+        .into_iter()
+        .flat_map(|root| iter_field(root, "route"))
+        .filter_map(Value::as_object)
+        .flat_map(|route| iter_field(route, field))
+        .last()
         .and_then(Value::as_array)
-        .is_some_and(|sets| {
-            sets.iter()
-                .any(|entry| entry.get("type").and_then(Value::as_str) == Some("remote"))
-        })
+        .map_or(&[], Vec::as_slice)
 }
 
-fn route_rules(config: &Value) -> Option<&Vec<Value>> {
-    config.get("route")?.get("rules")?.as_array()
-}
-
-fn rule_action_is(rule: &Value, action: &str) -> bool {
-    rule.get("action").and_then(Value::as_str) == Some(action)
+fn rule_has_action(rule: &Value, action: &str) -> bool {
+    let Some(obj) = rule.as_object() else {
+        return false;
+    };
+    if get_field(obj, "action").and_then(Value::as_str) == Some(action) {
+        return true;
+    }
+    get_field(obj, "rules")
+        .and_then(Value::as_array)
+        .is_some_and(|nested| nested.iter().any(|child| rule_has_action(child, action)))
 }
 
 /// Masks JSONC comments with whitespace, preserving token boundaries and error
@@ -312,7 +411,7 @@ pub fn parse_jsonc(text: &str) -> Result<Value, serde_json::Error> {
     serde_json::from_str(&strip_jsonc_comments(text))
 }
 
-/// Parsing strictness for FakeIP CIDR extraction (`ENG-4` single source of truth).
+/// Parsing strictness for FakeIP CIDR extraction (single source of truth).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FakeIpMode {
     /// Strict canonical CIDR syntax and unconditional `/dns/fakeip` inspection
@@ -358,6 +457,22 @@ pub enum FakeIpError {
         /// Overlapping reserved/direct prefix.
         direct: crate::cidr::Ipv6Cidr,
     },
+    /// In `whitelist` mode, an IPv4 FakeIP range is not fully covered by the
+    /// user's aggregated IPv4 whitelist (uncovered addresses would go direct).
+    UncoveredV4 {
+        /// Raw string from the config.
+        raw: String,
+        /// Parsed FakeIP prefix.
+        fake: crate::cidr::Ipv4Cidr,
+    },
+    /// In `whitelist` mode, an IPv6 FakeIP range is not fully covered by the
+    /// user's aggregated IPv6 whitelist (uncovered addresses would go direct).
+    UncoveredV6 {
+        /// Raw string from the config.
+        raw: String,
+        /// Parsed FakeIP prefix.
+        fake: crate::cidr::Ipv6Cidr,
+    },
 }
 
 /// Extracted `(raw_string, parsed_cidr)` FakeIP ranges for IPv4 and IPv6.
@@ -371,43 +486,131 @@ pub type FakeIpRanges = (
 pub fn collect_fakeip_ranges(user: &Value, mode: FakeIpMode) -> Result<FakeIpRanges, FakeIpError> {
     let mut v4 = Vec::new();
     let mut v6 = Vec::new();
-    if let Some(legacy) = user.pointer("/dns/fakeip").and_then(Value::as_object) {
-        let inspect_legacy = match mode {
-            FakeIpMode::Canonical => true,
-            FakeIpMode::MaskedRuntime => {
-                legacy.get("enabled").and_then(Value::as_bool) == Some(true)
+    if let Some(root) = user.as_object() {
+        for dns in iter_field(root, "dns").filter_map(Value::as_object) {
+            for legacy in iter_field(dns, "fakeip").filter_map(Value::as_object) {
+                let inspect_legacy = match mode {
+                    FakeIpMode::Canonical => true,
+                    FakeIpMode::MaskedRuntime => {
+                        iter_field(legacy, "enabled").any(|v| v.as_bool() == Some(true))
+                    }
+                };
+                if inspect_legacy {
+                    extract_fakeip_map(legacy, mode, &mut v4, &mut v6)?;
+                }
             }
-        };
-        if inspect_legacy {
-            extract_fakeip_map(legacy, mode, &mut v4, &mut v6)?;
         }
     }
     collect_fakeip_tree(user, mode, &mut v4, &mut v6)?;
     Ok((v4, v6))
 }
 
-/// Validates that no FakeIP range in `user` overlaps any prefix in `direct_v4`
-/// or `direct_v6` (`docs/spec/engine.md`).
-pub fn validate_fakeip_no_overlap(
+/// Validates that every FakeIP range declared in `user` is captured under the
+/// given `[cidr]` policy (`docs/spec/engine.md`):
+///
+/// * Reserved prefixes (`crate::cidr::reserved_v4` / `reserved_v6`) are always
+///   direct and must never overlap any FakeIP range.
+/// * In [`ListMode::Blacklist`], FakeIP ranges must also be disjoint from
+///   `user_v4` / `user_v6`.
+/// * In [`ListMode::Whitelist`], every FakeIP range must be completely covered
+///   by the aggregated union of `user_v4` / `user_v6` (by uniqueness of the
+///   minimal buddy-merged dyadic cover, containment in the union holds iff a
+///   single aggregated prefix contains the FakeIP prefix).
+pub fn validate_fakeip_captured(
     user: &Value,
-    direct_v4: &[crate::cidr::Ipv4Cidr],
-    direct_v6: &[crate::cidr::Ipv6Cidr],
+    cidr_mode: crate::config::ListMode,
+    user_v4: &[crate::cidr::Ipv4Cidr],
+    user_v6: &[crate::cidr::Ipv6Cidr],
     mode: FakeIpMode,
 ) -> Result<(), FakeIpError> {
+    use crate::cidr::{aggregate_v4, aggregate_v6, reserved_v4, reserved_v6, Ipv4Cidr, Ipv6Cidr};
+    use crate::config::ListMode;
+
     let (fake_v4, fake_v6) = collect_fakeip_ranges(user, mode)?;
-    for (raw, fake) in fake_v4 {
-        for &direct in direct_v4 {
-            if fake.overlaps(direct) {
-                return Err(FakeIpError::OverlapV4 { raw, fake, direct });
-            }
+    let overlap_v4 = |raw, fake, direct| FakeIpError::OverlapV4 { raw, fake, direct };
+    let overlap_v6 = |raw, fake, direct| FakeIpError::OverlapV6 { raw, fake, direct };
+    reject_overlap(&fake_v4, reserved_v4(), Ipv4Cidr::overlaps, overlap_v4)?;
+    reject_overlap(&fake_v6, reserved_v6(), Ipv6Cidr::overlaps, overlap_v6)?;
+    match cidr_mode {
+        ListMode::Blacklist => {
+            reject_overlap(&fake_v4, user_v4, Ipv4Cidr::overlaps, overlap_v4)?;
+            reject_overlap(&fake_v6, user_v6, Ipv6Cidr::overlaps, overlap_v6)?;
+        }
+        ListMode::Whitelist => {
+            reject_uncovered(
+                &fake_v4,
+                user_v4,
+                aggregate_v4,
+                Ipv4Cidr::contains_prefix,
+                |raw, fake| FakeIpError::UncoveredV4 { raw, fake },
+            )?;
+            reject_uncovered(
+                &fake_v6,
+                user_v6,
+                aggregate_v6,
+                Ipv6Cidr::contains_prefix,
+                |raw, fake| FakeIpError::UncoveredV6 { raw, fake },
+            )?;
         }
     }
-    for (raw, fake) in fake_v6 {
-        for &direct in direct_v6 {
-            if fake.overlaps(direct) {
-                return Err(FakeIpError::OverlapV6 { raw, fake, direct });
-            }
+    Ok(())
+}
+
+fn reject_overlap<C: Copy>(
+    fakes: &[(String, C)],
+    directs: &[C],
+    overlaps: fn(C, C) -> bool,
+    err: fn(String, C, C) -> FakeIpError,
+) -> Result<(), FakeIpError> {
+    for (raw, fake) in fakes {
+        if let Some(&direct) = directs.iter().find(|&&d| overlaps(*fake, d)) {
+            return Err(err(raw.clone(), *fake, direct));
         }
+    }
+    Ok(())
+}
+
+fn reject_uncovered<C: Copy>(
+    fakes: &[(String, C)],
+    user: &[C],
+    aggregate: fn(&[C]) -> Vec<C>,
+    contains: fn(C, &C) -> bool,
+    err: fn(String, C) -> FakeIpError,
+) -> Result<(), FakeIpError> {
+    if fakes.is_empty() {
+        return Ok(());
+    }
+    let allowed = aggregate(user);
+    for (raw, fake) in fakes {
+        if !allowed.iter().any(|&a| contains(a, fake)) {
+            return Err(err(raw.clone(), *fake));
+        }
+    }
+    Ok(())
+}
+
+fn extract_fakeip_field<C>(
+    object: &serde_json::Map<String, Value>,
+    field: &'static str,
+    mode: FakeIpMode,
+    parse: fn(&str) -> Result<C, crate::cidr::CidrError>,
+    parse_masked: fn(&str) -> Result<C, crate::cidr::CidrError>,
+    out: &mut Vec<(String, C)>,
+) -> Result<(), FakeIpError> {
+    let parser = match mode {
+        FakeIpMode::Canonical => parse,
+        FakeIpMode::MaskedRuntime => parse_masked,
+    };
+    for raw_val in iter_field(object, field).filter(|v| !v.is_null()) {
+        let range = raw_val
+            .as_str()
+            .ok_or(FakeIpError::NonStringRange { field })?;
+        let parsed = parser(range).map_err(|error| FakeIpError::InvalidCidr {
+            field,
+            raw: range.to_string(),
+            error,
+        })?;
+        out.push((range.to_string(), parsed));
     }
     Ok(())
 }
@@ -420,37 +623,22 @@ fn extract_fakeip_map(
 ) -> Result<(), FakeIpError> {
     use crate::cidr::{Ipv4Cidr, Ipv6Cidr};
 
-    if let Some(raw_val) = object.get("inet4_range").filter(|v| !v.is_null()) {
-        let range = raw_val.as_str().ok_or(FakeIpError::NonStringRange {
-            field: "inet4_range",
-        })?;
-        let parsed = match mode {
-            FakeIpMode::Canonical => Ipv4Cidr::parse(range),
-            FakeIpMode::MaskedRuntime => Ipv4Cidr::parse_masked(range),
-        }
-        .map_err(|error| FakeIpError::InvalidCidr {
-            field: "inet4_range",
-            raw: range.to_string(),
-            error,
-        })?;
-        v4.push((range.to_string(), parsed));
-    }
-    if let Some(raw_val) = object.get("inet6_range").filter(|v| !v.is_null()) {
-        let range = raw_val.as_str().ok_or(FakeIpError::NonStringRange {
-            field: "inet6_range",
-        })?;
-        let parsed = match mode {
-            FakeIpMode::Canonical => Ipv6Cidr::parse(range),
-            FakeIpMode::MaskedRuntime => Ipv6Cidr::parse_masked(range),
-        }
-        .map_err(|error| FakeIpError::InvalidCidr {
-            field: "inet6_range",
-            raw: range.to_string(),
-            error,
-        })?;
-        v6.push((range.to_string(), parsed));
-    }
-    Ok(())
+    extract_fakeip_field(
+        object,
+        "inet4_range",
+        mode,
+        Ipv4Cidr::parse,
+        Ipv4Cidr::parse_masked,
+        v4,
+    )?;
+    extract_fakeip_field(
+        object,
+        "inet6_range",
+        mode,
+        Ipv6Cidr::parse,
+        Ipv6Cidr::parse_masked,
+        v6,
+    )
 }
 
 fn collect_fakeip_tree(
@@ -461,7 +649,7 @@ fn collect_fakeip_tree(
 ) -> Result<(), FakeIpError> {
     match value {
         Value::Object(object) => {
-            if object.get("type").and_then(Value::as_str) == Some("fakeip") {
+            if iter_field(object, "type").any(|v| v.as_str() == Some("fakeip")) {
                 extract_fakeip_map(object, mode, v4, v6)?;
             }
             for child in object.values() {
@@ -496,6 +684,7 @@ mod tests {
         for cache in [
             json!({"enabled": true}),
             json!({"enabled": true, "path": ""}),
+            json!({"enabled": true, "path": null}),
         ] {
             let mut config =
                 json!({"experimental": {"cache_file": cache}, "route": {"final": "DIRECT"}});
@@ -509,7 +698,7 @@ mod tests {
         for cache in [
             json!({"enabled": false}),
             json!({"enabled": true, "path": "user.db"}),
-            json!({"enabled": true, "path": null}),
+            json!({"enabled": true, "path": 123}),
         ] {
             let mut config = json!({"experimental": {"cache_file": cache}});
             let original = config.clone();
@@ -720,7 +909,7 @@ mod tests {
             "example config lacks a hijack-dns rule"
         );
 
-        // A shipped example must never open a control port (C10).
+        // A shipped example must never open a control port.
         assert!(
             config.pointer("/experimental/clash_api").is_none(),
             "the example config must not ship a clash_api listener"
@@ -749,7 +938,7 @@ mod tests {
 
         // The IPv6 fakeip range must stay out of fc00::/7: the shipped
         // flux.toml lists ULA as direct, so a fakeip inside it would be sent
-        // direct and every IPv6 fakeip connection would fail silently (D21).
+        // direct and every IPv6 fakeip connection would fail silently.
         for server in config["dns"]["servers"].as_array().expect("dns servers") {
             if server["type"] == "fakeip" {
                 let range = server["inet6_range"].as_str().unwrap_or_default();
@@ -785,6 +974,97 @@ mod tests {
         let none = json!({ "route": { "rules": [{ "action": "sniff" }], "final": "proxy" } });
         assert!(!has_private_rule(&none));
         assert!(!has_private_rule(&json!({ "outbounds": [] })));
+        let negated = json!({ "route": { "rules": [
+            { "ip_is_private": false, "outbound": "proxy" }
+        ]}});
+        assert!(!has_private_rule(&negated));
+        let logical_hijack = json!({ "route": { "rules": [
+            { "type": "logical", "mode": "and", "rules": [
+                { "port": 53, "action": "hijack-dns" }
+            ]}
+        ]}});
+        assert!(has_dns_hijack_rule(&logical_hijack));
+    }
+
+    #[test]
+    fn validate_fakeip_captured_enforces_whitelist_cover_and_reserved() {
+        use crate::cidr::{Ipv4Cidr, Ipv6Cidr};
+        use crate::config::ListMode;
+
+        let cfg = json!({
+            "dns": { "servers": [{
+                "type": "fakeip",
+                "inet4_range": "198.18.0.0/15",
+                "inet6_range": "2001:db8:f::/48"
+            }]}
+        });
+        let p = |s: &str| Ipv4Cidr::parse(s).unwrap();
+        let p6 = |s: &str| Ipv6Cidr::parse(s).unwrap();
+
+        // Blacklist: disjoint ok, overlap rejected.
+        assert!(validate_fakeip_captured(
+            &cfg,
+            ListMode::Blacklist,
+            &[p("10.0.0.0/8")],
+            &[p6("fc00::/7")],
+            FakeIpMode::Canonical,
+        )
+        .is_ok());
+        assert!(matches!(
+            validate_fakeip_captured(
+                &cfg,
+                ListMode::Blacklist,
+                &[p("198.19.0.0/16")],
+                &[],
+                FakeIpMode::Canonical,
+            ),
+            Err(FakeIpError::OverlapV4 { .. })
+        ));
+
+        // Whitelist: uncovered or partially covered rejected; split buddy cover accepted.
+        assert!(matches!(
+            validate_fakeip_captured(
+                &cfg,
+                ListMode::Whitelist,
+                &[p("198.18.0.0/16")],
+                &[p6("2001:db8:f::/48")],
+                FakeIpMode::Canonical,
+            ),
+            Err(FakeIpError::UncoveredV4 { .. })
+        ));
+        assert!(matches!(
+            validate_fakeip_captured(
+                &cfg,
+                ListMode::Whitelist,
+                &[p("198.18.0.0/16"), p("198.19.0.0/16")],
+                &[p6("2001:db8:f::/49")],
+                FakeIpMode::Canonical,
+            ),
+            Err(FakeIpError::UncoveredV6 { .. })
+        ));
+        assert!(validate_fakeip_captured(
+            &cfg,
+            ListMode::Whitelist,
+            &[p("198.18.0.0/16"), p("198.19.0.0/16")],
+            &[p6("2001:db8:f::/49"), p6("2001:db8:f:8000::/49")],
+            FakeIpMode::Canonical,
+        )
+        .is_ok());
+
+        // Reserved listener address is always rejected even when whitelist is 0.0.0.0/0.
+        let bad_res = json!({
+            "dns": { "servers": [{ "type": "fakeip", "inet4_range": "198.51.100.0/24" }] }
+        });
+        assert!(matches!(
+            validate_fakeip_captured(
+                &bad_res,
+                ListMode::Whitelist,
+                &[p("0.0.0.0/0")],
+                &[],
+                FakeIpMode::Canonical,
+            ),
+            Err(FakeIpError::OverlapV4 { .. })
+        ));
     }
 
     #[test]
@@ -834,5 +1114,163 @@ mod tests {
         });
         assert_eq!(count_insecure_tls_outbounds(&config), 2);
         assert_eq!(count_insecure_tls_outbounds(&json!({})), 0);
+    }
+
+    #[test]
+    fn case_folded_and_unicode_equalfold_keys_are_enforced() {
+        use crate::cidr::Ipv4Cidr;
+        use crate::config::ListMode;
+
+        // Mixed-case `Inbounds` is rejected; duplicate with empty `inbounds` cannot hide it.
+        let mixed_in = json!({
+            "Inbounds": [{ "type": "mixed", "tag": "m", "listen": "127.0.0.1", "listen_port": 17890 }],
+            "inbounds": [],
+            "outbounds": [{ "type": "direct", "tag": "d" }]
+        });
+        assert_eq!(
+            build_effective(&mixed_in, &params()),
+            Err(EngineConfigError::UserSuppliedInbound)
+        );
+
+        // Non-array and empty folded `Inbounds` (including Unicode long s U+017F -> s).
+        let long_s_in = json!({
+            "inbound\u{017F}": [{ "type": "mixed" }],
+            "outbounds": [{ "type": "direct" }]
+        });
+        assert_eq!(
+            build_effective(&long_s_in, &params()),
+            Err(EngineConfigError::UserSuppliedInbound)
+        );
+
+        let empty_folded = json!({
+            "Inbounds": [],
+            "outbounds": [{ "type": "direct", "tag": "d", "headers": { "User-Agent": "ok" } }]
+        });
+        let eff = build_effective(&empty_folded, &params()).unwrap();
+        let eff_obj = eff.as_object().unwrap();
+        assert!(!eff_obj.contains_key("Inbounds"));
+        assert_eq!(eff_obj["inbounds"].as_array().unwrap().len(), 2);
+        assert_eq!(eff_obj["outbounds"][0]["headers"]["User-Agent"], "ok");
+
+        // Reserved tag behind mixed-case `Tag` alongside a benign `tag`.
+        let folded_tag = json!({
+            "outbounds": [{ "type": "direct", "tag": "ok", "Tag": INBOUND_TAG_V4 }]
+        });
+        assert_eq!(
+            build_effective(&folded_tag, &params()),
+            Err(EngineConfigError::ReservedTag(INBOUND_TAG_V4.to_string()))
+        );
+
+        // Mixed-case `DNS` / `Servers` / `Inet4_Range` and Kelvin sign U+212A `faKeip` legacy key.
+        let folded_fakeip = json!({
+            "DNS": {
+                "Servers": [{ "type": "fakeip", "tag": "f", "Inet4_Range": "198.18.0.0/15" }],
+                "fa\u{212A}eip": { "Enabled": true, "INET4_RANGE": "10.0.0.0/8" }
+            }
+        });
+        assert!(matches!(
+            validate_fakeip_captured(
+                &folded_fakeip,
+                ListMode::Blacklist,
+                &[Ipv4Cidr::parse("198.18.0.0/15").unwrap()],
+                &[],
+                FakeIpMode::MaskedRuntime,
+            ),
+            Err(FakeIpError::OverlapV4 { .. })
+        ));
+        assert!(matches!(
+            validate_fakeip_captured(
+                &folded_fakeip,
+                ListMode::Blacklist,
+                &[Ipv4Cidr::parse("10.0.0.0/8").unwrap()],
+                &[],
+                FakeIpMode::MaskedRuntime,
+            ),
+            Err(FakeIpError::OverlapV4 { .. })
+        ));
+
+        // Folded `Experimental.Cache_File` completion and `TLS.Insecure` counting.
+        let mut cache_cfg = json!({
+            "Experimental": { "Cache_File": { "Enabled": true, "Path": "" } },
+            "Outbounds": [{ "type": "trojan", "TLS": { "Insecure": true } }],
+            "Route": { "Rules": [{ "IP_Is_Private": true, "Action": "hijack-dns" }] }
+        });
+        complete_cache_path(&mut cache_cfg, "/tmp/db");
+        assert_eq!(cache_cfg["Experimental"]["Cache_File"]["path"], "/tmp/db");
+        assert!(!cache_cfg["Experimental"]["Cache_File"]
+            .as_object()
+            .unwrap()
+            .contains_key("Path"));
+        assert_eq!(count_insecure_tls_outbounds(&cache_cfg), 1);
+        assert!(has_private_rule(&cache_cfg));
+        assert!(has_dns_hijack_rule(&cache_cfg));
+    }
+
+    #[test]
+    fn duplicate_folded_struct_merge_and_null_cache_path() {
+        // Go merges duplicate `route` structs without dropping earlier `rules`/`rule_set`.
+        let merged_route = json!({
+            "route": {
+                "rule_set": [{ "type": "remote", "tag": "r" }],
+                "rules": [{ "ip_is_private": true, "action": "sniff" }]
+            },
+            "Route": { "final": "direct" }
+        });
+        assert!(has_remote_rule_set(&merged_route));
+        assert!(has_private_rule(&merged_route));
+        assert!(has_sniff_rule(&merged_route));
+
+        // A later folded `rules` slice replaces the earlier one (including `[]` / `null`).
+        let replaced_route = json!({
+            "route": { "rules": [{ "action": "hijack-dns" }] },
+            "Route": { "Rules": [] }
+        });
+        assert!(!has_dns_hijack_rule(&replaced_route));
+        let nulled_route = json!({
+            "route": { "rule_set": [{ "type": "remote" }] },
+            "Route": { "rule_set": null }
+        });
+        assert!(!has_remote_rule_set(&nulled_route));
+
+        // Duplicate `experimental` merges `cache_file` and completes into the last `cache_file`.
+        let mut merged_exp = json!({
+            "experimental": { "cache_file": { "enabled": true } },
+            "Experimental": { "clash_api": {} }
+        });
+        complete_cache_path(&mut merged_exp, "/tmp/db");
+        assert_eq!(merged_exp["experimental"]["cache_file"]["path"], "/tmp/db");
+
+        // Later folded `cache_file.enabled: false` suppresses completion.
+        let mut disabled_exp = json!({
+            "experimental": { "cache_file": { "enabled": true } },
+            "Experimental": { "Cache_File": { "enabled": false } }
+        });
+        let orig = disabled_exp.clone();
+        complete_cache_path(&mut disabled_exp, "/tmp/db");
+        assert_eq!(disabled_exp, orig);
+
+        // Standalone `"path": null` is completed, while `"Path": null` after an explicit
+        // path leaves the explicit path intact (Go `encoding/json` null-is-no-op on string).
+        let mut null_path =
+            json!({ "experimental": { "cache_file": { "enabled": true, "Path": null } } });
+        complete_cache_path(&mut null_path, "/tmp/db");
+        assert_eq!(null_path["experimental"]["cache_file"]["path"], "/tmp/db");
+
+        let mut kept_path = json!({
+            "experimental": { "cache_file": { "enabled": true, "path": "user.db" } },
+            "Experimental": { "cache_file": { "Path": null } }
+        });
+        let orig_kept = kept_path.clone();
+        complete_cache_path(&mut kept_path, "/tmp/db");
+        assert_eq!(kept_path, orig_kept);
+
+        // Public `get_field` / `iter_field` sanity check (including U+017F / U+212A).
+        let obj = json!({ "a": 1, "A": 2, "key": 3, "\u{212A}ey": 4 });
+        let map = obj.as_object().unwrap();
+        assert_eq!(get_field(map, "a"), Some(&json!(2)));
+        assert_eq!(
+            iter_field(map, "KEY").collect::<Vec<_>>(),
+            vec![&json!(3), &json!(4)]
+        );
     }
 }

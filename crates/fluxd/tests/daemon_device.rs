@@ -110,11 +110,11 @@ mod tests {
             .expect("read run dir")
             .flatten()
             .map(|e| e.file_name().to_string_lossy().into_owned())
-            .filter(|name| name.starts_with("sing-box."))
+            .filter(|name| name.starts_with("sing-box.") || name.starts_with("check-"))
             .collect();
         assert!(
             leftovers.is_empty(),
-            "memfd engine delivery must write zero sing-box.* files to run/: {leftovers:?}"
+            "memfd engine delivery must write zero sing-box.*/check-* files to run/: {leftovers:?}"
         );
     }
 
@@ -161,8 +161,8 @@ mod tests {
                 )
         });
         assert_eq!(active.traffic, Traffic::Proxied);
-        assert_eq!(active.policy.selected(), 1);
-        assert_eq!(active.policy.uid_ranges, 1);
+        assert_eq!(active.policy.selected(), 2);
+        assert_eq!(active.policy.uid_ranges, 2);
         assert_no_disk_effective_configs(&daemon.root);
 
         let mut old_client = connect_selected(uid, Duration::from_secs(8))

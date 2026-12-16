@@ -18,12 +18,19 @@ use serde::{Deserialize, Serialize};
 use crate::admission::{uid_ranges, MAX_CIDRS, MAX_UID_RANGES};
 use crate::cidr::{reserved_v4, reserved_v6, CidrError, Ipv4Cidr, Ipv6Cidr};
 use crate::selector::{
-    compose_uid, is_system_app_id, AppSelectionSummary, AppSelector, PackageIndex, ResolvedApps,
-    SelectionWarning, SelectorError, UidRange, UserScope, APP_ID_MAX, APP_ID_MIN, USER_ID_MAX,
+    compose_uid, is_system_app_id, sdk_sandbox_app_id, AppSelectionSummary, AppSelector,
+    PackageIndex, ResolvedApps, SelectionWarning, SelectorError, UidRange, UserScope, APP_ID_MAX,
+    APP_ID_MIN, USER_ID_MAX,
 };
 
 /// Largest accepted `flux.toml` or referenced list file, in bytes.
 pub const MAX_CONFIG_BYTES: usize = 256 * 1024;
+/// Maximum number of SSID entries allowed under `[ssid]`.
+pub const MAX_SSIDS: usize = 1024;
+/// Maximum number of `@file` references expanded across a single `flux.toml`.
+pub const MAX_LIST_FILES: usize = 64;
+/// Maximum cumulative raw bytes read across all `@file` expansions in one `flux.toml`.
+pub const MAX_EXPANDED_LIST_BYTES: usize = 8 * 1024 * 1024;
 
 /// Known GMS and AOSP/LineageOS captive-portal login packages (Decision 2A).
 /// Used to suppress a duplicate `NotInstalled` warning when a user excludes
@@ -164,6 +171,12 @@ pub enum ConfigError {
     TooManyBypassV4(usize),
     /// More IPv6 policy prefixes than [`MAX_CIDRS`].
     TooManyBypassV6(usize),
+    /// More SSID entries than [`MAX_SSIDS`].
+    TooManySsids(usize),
+    /// More `@file` references than [`MAX_LIST_FILES`] across one config.
+    TooManyListFiles(usize),
+    /// Total bytes read across `@file` expansions exceeded [`MAX_EXPANDED_LIST_BYTES`].
+    ListExpansionTooLarge(usize),
     /// The same selector appeared twice after canonicalisation.
     DuplicateApp(String),
     /// The same prefix appeared twice after canonicalisation.
@@ -273,16 +286,34 @@ impl FluxConfig {
         bytes: &[u8],
         mut read_file: impl FnMut(&str) -> Result<Vec<u8>, String>,
     ) -> Result<Self, ConfigError> {
-        let value = parse_document(bytes)?;
-        let table = value.as_table().expect("TOML document is a table");
-        reject_unknown_keys(table, "", TOP_LEVEL_KEYS)?;
+        let table = parse_document(bytes)?;
+        reject_unknown_keys(&table, "", TOP_LEVEL_KEYS)?;
 
-        let (apps_mode, raw_apps) = dimension(table, "apps", ListMode::Blacklist, &mut read_file)?;
-        let (cidr_mode, raw_cidrs) = dimension(table, "cidr", ListMode::Blacklist, &mut read_file)?;
-        let (ssid_mode, raw_ssids) = dimension(table, "ssid", ListMode::Blacklist, &mut read_file)?;
+        let mut list_budget = ExpansionBudget::default();
+        let (apps_mode, raw_apps) = dimension(
+            &table,
+            "apps",
+            ListMode::Blacklist,
+            &mut list_budget,
+            &mut read_file,
+        )?;
+        let (cidr_mode, raw_cidrs) = dimension(
+            &table,
+            "cidr",
+            ListMode::Blacklist,
+            &mut list_budget,
+            &mut read_file,
+        )?;
+        let (ssid_mode, raw_ssids) = dimension(
+            &table,
+            "ssid",
+            ListMode::Blacklist,
+            &mut list_budget,
+            &mut read_file,
+        )?;
         let (bypass_v4, bypass_v6) = parse_cidrs(&raw_cidrs)?;
-        let network = parse_network(table)?;
-        let log = parse_log(table)?;
+        let network = parse_network(&table)?;
+        let log = parse_log(&table)?;
 
         Ok(Self {
             apps_mode,
@@ -291,7 +322,7 @@ impl FluxConfig {
             bypass_v4,
             bypass_v6,
             ssid_mode,
-            ssids: deduplicate_strings(&raw_ssids)?,
+            ssids: deduplicate_ssids(raw_ssids)?,
             network,
             log,
         })
@@ -334,9 +365,9 @@ impl FluxConfig {
             }
         }
 
-        // Default flux.toml excludes both GMS and AOSP captive-portal packages.
-        // Suppress the noisy day-1 missing-package warning for the absent
-        // sibling when the device has the other one installed.
+        // When a user excludes both GMS and AOSP captive-portal packages
+        // (documented in module/flux.toml), suppress the missing-package
+        // warning for the absent sibling if the other is installed.
         let has_installed_captive_sibling = self.apps_mode == ListMode::Blacklist
             && self.apps.iter().any(|selector| {
                 selector.scope() == UserScope::AllActive
@@ -371,6 +402,9 @@ impl FluxConfig {
                 let uid = compose_uid(user_id, app_id)?;
                 representative_uid.get_or_insert(uid);
                 listed_uids.insert(uid);
+                if let Some(sandbox_app_id) = sdk_sandbox_app_id(app_id) {
+                    listed_uids.insert(compose_uid(user_id, sandbox_app_id)?);
+                }
                 if active.contains(&user_id) {
                     touched_active = true;
                 }
@@ -418,12 +452,14 @@ impl FluxConfig {
             ListMode::Blacklist => {
                 // Only subtract from genuinely active users; an explicit
                 // `userId:pkg` naming an inactive user must never fabricate a
-                // phantom `[userId*100000+10000..=userId*100000+19999]` range.
-                let base: Vec<UidRange> = active
-                    .iter()
-                    .copied()
-                    .map(UidRange::user_app_range)
-                    .collect::<Result<Vec<_>, _>>()?;
+                // phantom `[userId*100000+10000..=userId*100000+29999]` range.
+                // App and adjacent SDK Runtime sandbox ranges merge into a
+                // single interval per active user when nothing is subtracted.
+                let mut base = Vec::with_capacity(active.len() * 2);
+                for &user_id in &active {
+                    base.push(UidRange::user_app_range(user_id)?);
+                    base.push(UidRange::user_sdk_sandbox_range(user_id)?);
+                }
                 UidRange::subtract(&base, &listed_uids)
             }
         };
@@ -453,16 +489,23 @@ impl FluxConfig {
         })
     }
 
-    /// The reserved destinations, never proxied (D21).
+    /// The reserved destinations, never proxied.
     pub fn reserved() -> (&'static [Ipv4Cidr], &'static [Ipv6Cidr]) {
         (reserved_v4(), reserved_v6())
     }
+}
+
+#[derive(Default)]
+struct ExpansionBudget {
+    files: usize,
+    bytes: usize,
 }
 
 fn dimension(
     top: &toml::value::Table,
     name: &str,
     default_mode: ListMode,
+    budget: &mut ExpansionBudget,
     read_file: &mut impl FnMut(&str) -> Result<Vec<u8>, String>,
 ) -> Result<(ListMode, Vec<String>), ConfigError> {
     let Some(value) = top.get(name) else {
@@ -503,11 +546,12 @@ fn dimension(
             )))
         }
     };
-    Ok((mode, expand_list(raw, read_file)?))
+    Ok((mode, expand_list(raw, budget, read_file)?))
 }
 
 fn expand_list(
     raw: Vec<String>,
+    budget: &mut ExpansionBudget,
     read_file: &mut impl FnMut(&str) -> Result<Vec<u8>, String>,
 ) -> Result<Vec<String>, ConfigError> {
     let mut expanded = Vec::new();
@@ -517,6 +561,10 @@ fn expand_list(
             continue;
         };
         validate_list_path(path)?;
+        budget.files += 1;
+        if budget.files > MAX_LIST_FILES {
+            return Err(ConfigError::TooManyListFiles(budget.files));
+        }
         let bytes = read_file(path).map_err(|detail| ConfigError::ListFileUnreadable {
             path: path.to_string(),
             detail,
@@ -526,6 +574,10 @@ fn expand_list(
                 path: path.to_string(),
                 size: bytes.len(),
             });
+        }
+        budget.bytes = budget.bytes.saturating_add(bytes.len());
+        if budget.bytes > MAX_EXPANDED_LIST_BYTES {
+            return Err(ConfigError::ListExpansionTooLarge(budget.bytes));
         }
         let text = std::str::from_utf8(&bytes)
             .map_err(|_| ConfigError::ListFileNotUtf8(path.to_string()))?;
@@ -568,9 +620,10 @@ fn parse_apps(raw: &[String]) -> Result<Vec<AppSelector>, ConfigError> {
     for entry in raw {
         let selector = AppSelector::parse(entry)?;
         let canonical = selector.canonical();
-        if !seen.insert(canonical.clone()) {
+        if seen.contains(&canonical) {
             return Err(ConfigError::DuplicateApp(canonical));
         }
+        seen.insert(canonical);
         apps.push(selector);
     }
     Ok(apps)
@@ -579,48 +632,43 @@ fn parse_apps(raw: &[String]) -> Result<Vec<AppSelector>, ConfigError> {
 fn parse_cidrs(raw: &[String]) -> Result<(Vec<Ipv4Cidr>, Vec<Ipv6Cidr>), ConfigError> {
     let mut v4 = Vec::new();
     let mut v6 = Vec::new();
-    let mut seen = BTreeSet::new();
+    let mut seen_v4 = BTreeSet::new();
+    let mut seen_v6 = BTreeSet::new();
     for entry in raw {
-        let address = entry
-            .split_once('/')
-            .map_or(entry.as_str(), |(address, _)| address);
-        match address.parse::<std::net::IpAddr>() {
-            Ok(std::net::IpAddr::V4(_)) => {
-                let cidr = Ipv4Cidr::parse(entry)?;
-                let canonical = cidr.to_string();
-                if !seen.insert(canonical.clone()) {
-                    return Err(ConfigError::DuplicateBypass(canonical));
-                }
-                v4.push(cidr);
+        if entry.contains(':') {
+            let cidr = Ipv6Cidr::parse(entry)?;
+            if !seen_v6.insert(cidr) {
+                return Err(ConfigError::DuplicateBypass(cidr.to_string()));
             }
-            Ok(std::net::IpAddr::V6(_)) => {
-                let cidr = Ipv6Cidr::parse(entry)?;
-                let canonical = cidr.to_string();
-                if !seen.insert(canonical.clone()) {
-                    return Err(ConfigError::DuplicateBypass(canonical));
-                }
-                v6.push(cidr);
+            if v6.len() == MAX_CIDRS as usize {
+                return Err(ConfigError::TooManyBypassV6(v6.len() + 1));
             }
-            Err(_) => return Err(ConfigError::Cidr(CidrError::Malformed(entry.clone()))),
+            v6.push(cidr);
+        } else {
+            let cidr = Ipv4Cidr::parse(entry)?;
+            if !seen_v4.insert(cidr) {
+                return Err(ConfigError::DuplicateBypass(cidr.to_string()));
+            }
+            if v4.len() == MAX_CIDRS as usize {
+                return Err(ConfigError::TooManyBypassV4(v4.len() + 1));
+            }
+            v4.push(cidr);
         }
-    }
-    if v4.len() > MAX_CIDRS as usize {
-        return Err(ConfigError::TooManyBypassV4(v4.len()));
-    }
-    if v6.len() > MAX_CIDRS as usize {
-        return Err(ConfigError::TooManyBypassV6(v6.len()));
     }
     Ok((v4, v6))
 }
 
-fn deduplicate_strings(raw: &[String]) -> Result<Vec<String>, ConfigError> {
+fn deduplicate_ssids(raw: Vec<String>) -> Result<Vec<String>, ConfigError> {
+    if raw.len() > MAX_SSIDS {
+        return Err(ConfigError::TooManySsids(raw.len()));
+    }
     let mut seen = BTreeSet::new();
-    for entry in raw {
-        if !seen.insert(entry.clone()) {
+    for entry in &raw {
+        if !seen.insert(entry.as_str()) {
             return Err(ConfigError::DuplicateSsid(entry.clone()));
         }
     }
-    Ok(raw.to_vec())
+    Ok(raw)
 }
 
 fn parse_network(table: &toml::value::Table) -> Result<NetworkPolicy, ConfigError> {
@@ -635,13 +683,13 @@ fn parse_network(table: &toml::value::Table) -> Result<NetworkPolicy, ConfigErro
 }
 
 /// Parses TOML without returning source lines in syntax errors.
-fn parse_document(bytes: &[u8]) -> Result<toml::Value, ConfigError> {
+fn parse_document(bytes: &[u8]) -> Result<toml::Table, ConfigError> {
     if bytes.len() > MAX_CONFIG_BYTES {
         return Err(ConfigError::TooLarge(bytes.len()));
     }
     let text = std::str::from_utf8(bytes)
         .map_err(|_| ConfigError::Syntax("configuration is not valid UTF-8".to_string()))?;
-    let value: toml::Value = toml::from_str(text).map_err(|error: toml::de::Error| {
+    toml::from_str::<toml::Table>(text).map_err(|error: toml::de::Error| {
         // TOML's Display includes the raw source line, which may hold private
         // SSIDs or other user data. Report only line and column.
         let location = error
@@ -657,8 +705,7 @@ fn parse_document(bytes: &[u8]) -> Result<toml::Value, ConfigError> {
             })
             .unwrap_or_default();
         ConfigError::Syntax(format!("invalid TOML syntax{location}"))
-    })?;
-    Ok(value)
+    })
 }
 
 fn optional_table<'a>(
@@ -958,7 +1005,11 @@ level = "warn"
                 },
                 UidRange {
                     first: 10_179,
-                    last: 19_999
+                    last: 20_177
+                },
+                UidRange {
+                    first: 20_179,
+                    last: 29_999
                 },
                 UidRange {
                     first: 9_510_000,
@@ -966,16 +1017,20 @@ level = "warn"
                 },
                 UidRange {
                     first: 9_510_179,
-                    last: 9_519_999
+                    last: 9_520_177
+                },
+                UidRange {
+                    first: 9_520_179,
+                    last: 9_529_999
                 },
             ]
         );
-        assert_eq!(resolved.selected_uid_count(), 19_998);
+        assert_eq!(resolved.selected_uid_count(), 39_996);
         assert_eq!(
             resolved.summary,
             AppSelectionSummary::Blacklist {
                 excluded_apps: 1,
-                uid_slots: 19_998,
+                uid_slots: 39_996,
             }
         );
         // The absent captive-portal sibling is suppressed because the device
@@ -995,14 +1050,14 @@ level = "warn"
             resolved_u0.summary,
             AppSelectionSummary::Blacklist {
                 excluded_apps: 0,
-                uid_slots: 10_000,
+                uid_slots: 20_000,
             }
         );
         assert_eq!(
             resolved_u0.ranges,
             vec![UidRange {
                 first: 10_000,
-                last: 19_999
+                last: 29_999
             }]
         );
         assert_eq!(
@@ -1059,7 +1114,7 @@ level = "warn"
             wl_res.summary,
             AppSelectionSummary::Whitelist {
                 matched_apps: 2,
-                uid_slots: 4,
+                uid_slots: 8,
             }
         );
 
@@ -1072,7 +1127,7 @@ level = "warn"
             bl_res.summary,
             AppSelectionSummary::Blacklist {
                 excluded_apps: 1,
-                uid_slots: 19_998,
+                uid_slots: 39_996,
             }
         );
     }
@@ -1091,7 +1146,12 @@ level = "warn"
         let resolved = partial.resolve_apps(&packages, &[0, 95]).unwrap();
         assert_eq!(
             resolved.ranges,
-            vec![UidRange::single(10_231), UidRange::single(9_510_231)]
+            vec![
+                UidRange::single(10_231),
+                UidRange::single(20_231),
+                UidRange::single(9_510_231),
+                UidRange::single(9_520_231),
+            ]
         );
         assert_eq!(resolved.warnings.len(), 1);
 
@@ -1206,6 +1266,61 @@ level = "warn"
         assert!(
             !config.bypass_v4.iter().any(|user| v4.contains(user)),
             "the user list must not absorb the reserved prefixes"
+        );
+    }
+
+    #[test]
+    fn system_uid_is_never_mirrored_into_sdk_sandbox_range() {
+        let packages = PackageIndex::parse("android 1000 0 /data/system default none 0\n");
+        let wl =
+            FluxConfig::parse(b"[apps]\nmode = \"whitelist\"\nlist = [\"android\"]\n").unwrap();
+        let res = wl.resolve_apps(&packages, &[0]).unwrap();
+        assert_eq!(res.ranges, vec![UidRange::single(1000)]);
+        assert_eq!(
+            res.summary,
+            AppSelectionSummary::Whitelist {
+                matched_apps: 1,
+                uid_slots: 1,
+            }
+        );
+    }
+
+    #[test]
+    fn list_file_expansion_bomb_and_ssid_cap_are_rejected() {
+        let refs = (0..=MAX_LIST_FILES)
+            .map(|_| "\"@tiny.txt\"")
+            .collect::<Vec<_>>()
+            .join(", ");
+        let toml = format!("[cidr]\nlist = [{refs}]\n");
+        assert_eq!(
+            FluxConfig::parse_with_list_files(toml.as_bytes(), |_| Ok(Vec::new())),
+            Err(ConfigError::TooManyListFiles(MAX_LIST_FILES + 1))
+        );
+
+        let files_needed = (MAX_EXPANDED_LIST_BYTES / MAX_CONFIG_BYTES) + 1;
+        let big_refs = (0..files_needed)
+            .map(|_| "\"@max.txt\"")
+            .collect::<Vec<_>>()
+            .join(", ");
+        let big_toml = format!("[cidr]\nlist = [{big_refs}]\n");
+        assert_eq!(
+            FluxConfig::parse_with_list_files(big_toml.as_bytes(), |_| Ok(vec![
+                b'\n';
+                MAX_CONFIG_BYTES
+            ])),
+            Err(ConfigError::ListExpansionTooLarge(
+                files_needed * MAX_CONFIG_BYTES
+            ))
+        );
+
+        let ssids = (0..=MAX_SSIDS)
+            .map(|i| format!("\"net-{i}\""))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let ssid_toml = format!("[ssid]\nlist = [{ssids}]\n");
+        assert_eq!(
+            FluxConfig::parse(ssid_toml.as_bytes()),
+            Err(ConfigError::TooManySsids(MAX_SSIDS + 1))
         );
     }
 }

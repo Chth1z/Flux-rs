@@ -14,7 +14,9 @@
 //!   for `cmd package query-services --user 0 -a android.net.VpnService`
 //!   (`BIND_VPN_SERVICE` advisory detection, `docs/spec/interaction.md`).
 
+use std::borrow::Cow;
 use std::collections::BTreeSet;
+use std::rc::Rc;
 
 use crate::admission::UidRange;
 use crate::selector::{compose_uid, PackageIndex};
@@ -124,60 +126,85 @@ fn classify_setting_value(
 
 #[derive(Default)]
 struct PrivateDnsFindings {
-    explicit: Option<PrivateDnsMode>,
-    default_mode: Option<PrivateDnsMode>,
+    explicit: Option<SettingCapture>,
+    default_mode: Option<SettingCapture>,
 }
 
 impl PrivateDnsFindings {
     fn resolve(self) -> PrivateDnsMode {
         self.explicit
-            .or(self.default_mode)
+            .as_ref()
+            .and_then(SettingCapture::classify)
+            .or_else(|| {
+                self.default_mode
+                    .as_ref()
+                    .and_then(SettingCapture::classify)
+            })
             .unwrap_or(PrivateDnsMode::DefaultOpportunistic)
+    }
+}
+
+enum Base64Value {
+    Literal(&'static str),
+    Text(Rc<str>),
+}
+
+impl Base64Value {
+    fn as_label(&self) -> Option<&'static str> {
+        match self {
+            Self::Literal(label) => Some(label),
+            Self::Text(raw) => classify_base64_attr(Some(raw)),
+        }
     }
 }
 
 #[derive(Default)]
 struct SettingCapture {
     active: bool,
-    name: Option<String>,
-    value: Option<String>,
-    value_base64: Option<&'static str>,
-    default_value: Option<String>,
-    default_value_base64: Option<&'static str>,
+    name: Option<Rc<str>>,
+    value: Option<Rc<str>>,
+    value_base64: Option<Base64Value>,
+    default_value: Option<Rc<str>>,
+    default_value_base64: Option<Base64Value>,
 }
 
 impl SettingCapture {
     fn reset(&mut self, is_setting: bool) {
-        self.active = is_setting;
-        self.name = None;
-        self.value = None;
-        self.value_base64 = None;
-        self.default_value = None;
-        self.default_value_base64 = None;
+        *self = Self {
+            active: is_setting,
+            ..Self::default()
+        };
+    }
+
+    fn classify(&self) -> Option<PrivateDnsMode> {
+        classify_setting_value(
+            self.value.as_deref(),
+            self.value_base64.as_ref().and_then(Base64Value::as_label),
+            self.default_value.as_deref(),
+            self.default_value_base64
+                .as_ref()
+                .and_then(Base64Value::as_label),
+        )
     }
 
     /// Mirrors AOSP `ConnectivitySettingsUtils.getPrivateDnsMode()`: prefer
     /// `private_dns_mode`, falling back to `private_dns_default_mode` before
     /// assuming Android's `"opportunistic"` default (avoids false positives on
     /// China-domestic ROMs that ship `private_dns_default_mode="off"`).
+    ///
+    /// Classification (and any `trim()` / `String` allocation) is deferred to
+    /// [`PrivateDnsFindings::resolve`] so repeated interned ABX references on
+    /// captured attributes stay strictly `O(1)` per event.
     fn finish(&mut self, found: &mut PrivateDnsFindings) {
         if self.active {
             match self.name.as_deref() {
                 Some("private_dns_mode") => {
-                    found.explicit = classify_setting_value(
-                        self.value.as_deref(),
-                        self.value_base64,
-                        self.default_value.as_deref(),
-                        self.default_value_base64,
-                    );
+                    found.explicit = Some(std::mem::take(self));
+                    return;
                 }
                 Some("private_dns_default_mode") => {
-                    found.default_mode = classify_setting_value(
-                        self.value.as_deref(),
-                        self.value_base64,
-                        self.default_value.as_deref(),
-                        self.default_value_base64,
-                    );
+                    found.default_mode = Some(std::mem::take(self));
+                    return;
                 }
                 _ => {}
             }
@@ -186,37 +213,84 @@ impl SettingCapture {
     }
 
     fn record_attr(&mut self, attr_name: &str, attr_value: Option<String>) {
+        if let Some(field) = self.field_for(attr_name) {
+            self.record_field(field, attr_value.map(Rc::from));
+        }
+    }
+
+    fn record_field(&mut self, field: AttrField, attr_value: Option<Rc<str>>) {
+        match field {
+            AttrField::Name => self.name = attr_value,
+            AttrField::Value => self.value = attr_value,
+            AttrField::ValueBase64 => self.value_base64 = attr_value.map(Base64Value::Text),
+            AttrField::DefaultValue => self.default_value = attr_value,
+            AttrField::DefaultValueBase64 => {
+                self.default_value_base64 = attr_value.map(Base64Value::Text);
+            }
+        }
+    }
+
+    fn field_for(&self, attr_name: &str) -> Option<AttrField> {
         if !self.active {
-            return;
+            return None;
         }
         match attr_name {
-            "name" => self.name = attr_value,
-            "value" => self.value = attr_value,
-            "valueBase64" => self.value_base64 = classify_base64_attr(attr_value.as_deref()),
-            "defaultValue" => self.default_value = attr_value,
-            "defaultValueBase64" => {
-                self.default_value_base64 = classify_base64_attr(attr_value.as_deref());
+            "name" => Some(AttrField::Name),
+            "value" => Some(AttrField::Value),
+            "valueBase64" => Some(AttrField::ValueBase64),
+            "defaultValue" => Some(AttrField::DefaultValue),
+            "defaultValueBase64" => Some(AttrField::DefaultValueBase64),
+            _ => None,
+        }
+    }
+
+    /// Records a raw ABX `TYPE_BYTES_BASE64` / `TYPE_BYTES_HEX` attribute.
+    /// Unlike plain-text XML, ABX carries the already-decoded byte payload, so
+    /// `"off"` is checked directly on the raw bytes for `TYPE_BYTES_BASE64`.
+    fn record_abx_bytes(&mut self, field: AttrField, is_base64: bool, raw: &[u8]) {
+        let label = if raw.is_empty() {
+            None
+        } else if is_base64 {
+            if raw.trim_ascii().eq_ignore_ascii_case(b"off") {
+                Some("off")
+            } else {
+                Some("<base64>")
             }
-            _ => {}
+        } else {
+            Some("<hex>")
+        };
+        match field {
+            AttrField::Name => self.name = label.map(Rc::from),
+            AttrField::Value => self.value = label.map(Rc::from),
+            AttrField::ValueBase64 => self.value_base64 = label.map(Base64Value::Literal),
+            AttrField::DefaultValue => self.default_value = label.map(Rc::from),
+            AttrField::DefaultValueBase64 => {
+                self.default_value_base64 = label.map(Base64Value::Literal);
+            }
         }
     }
 }
 
+#[derive(Clone, Copy)]
+enum AttrField {
+    Name,
+    Value,
+    ValueBase64,
+    DefaultValue,
+    DefaultValueBase64,
+}
+
+/// Classifies a plain-text XML `valueBase64` / `defaultValueBase64` attribute.
+/// Raw text XML contains base64 text rather than decoded bytes, so it is never
+/// compared directly against `"off"`.
 fn classify_base64_attr(attr_value: Option<&str>) -> Option<&'static str> {
-    let trimmed = attr_value?.trim();
-    if trimmed.is_empty() {
-        None
-    } else if trimmed.eq_ignore_ascii_case("off") {
-        Some("off")
-    } else {
-        Some("<base64>")
-    }
+    (!attr_value?.trim().is_empty()).then_some("<base64>")
 }
 
 struct AbxReader<'a> {
     data: &'a [u8],
     pos: usize,
-    interned: Vec<String>,
+    interned: Vec<Rc<str>>,
 }
 
 impl<'a> AbxReader<'a> {
@@ -260,20 +334,25 @@ impl<'a> AbxReader<'a> {
         Some(slice)
     }
 
-    fn read_utf(&mut self) -> Option<String> {
+    fn read_utf(&mut self) -> Option<Cow<'a, str>> {
         let len = usize::from(self.read_u16_be()?);
-        let end = self.pos.checked_add(len)?;
-        let raw = self.data.get(self.pos..end)?;
-        self.pos = end;
+        let raw = self.read_bytes(len)?;
         Some(decode_modified_utf8(raw))
     }
 
-    fn read_interned_utf(&mut self) -> Option<String> {
+    fn skip_utf(&mut self) -> Option<()> {
+        let len = usize::from(self.read_u16_be()?);
+        self.skip(len)
+    }
+
+    /// Reads an interned ABX string as a refcounted handle (`O(1)` on repeated
+    /// refs), avoiding `O(N^2)` `memcpy` amplification even on captured attrs.
+    fn read_interned_utf(&mut self) -> Option<Rc<str>> {
         let index = usize::from(self.read_u16_be()?);
         if index == MAX_UNSIGNED_SHORT {
-            let s = self.read_utf()?;
+            let s: Rc<str> = Rc::from(self.read_utf()?.as_ref());
             if self.interned.len() < MAX_UNSIGNED_SHORT {
-                self.interned.push(s.clone());
+                self.interned.push(Rc::clone(&s));
             }
             Some(s)
         } else {
@@ -284,10 +363,10 @@ impl<'a> AbxReader<'a> {
 
 /// Decodes Java Modified UTF-8 (`FastDataInput.readUTF`) without ever failing
 /// on unrelated settings containing NUL (`0xC0 0x80`) or CESU-8 surrogates.
-fn decode_modified_utf8(raw: &[u8]) -> String {
+fn decode_modified_utf8(raw: &[u8]) -> Cow<'_, str> {
     if !raw.windows(2).any(|w| w == [0xC0, 0x80]) {
         if let Ok(s) = std::str::from_utf8(raw) {
-            return s.to_string();
+            return Cow::Borrowed(s);
         }
     }
     let mut normalized = Vec::with_capacity(raw.len());
@@ -301,7 +380,7 @@ fn decode_modified_utf8(raw: &[u8]) -> String {
             i += 1;
         }
     }
-    String::from_utf8_lossy(&normalized).into_owned()
+    Cow::Owned(String::from_utf8_lossy(&normalized).into_owned())
 }
 
 fn parse_abx_private_dns_mode(bytes: &[u8]) -> Option<PrivateDnsMode> {
@@ -331,13 +410,13 @@ fn parse_abx_private_dns_mode(bytes: &[u8]) -> Option<PrivateDnsMode> {
                 current.finish(&mut found);
                 let tag = match dtype {
                     TYPE_STRING_INTERNED => reader.read_interned_utf()?,
-                    TYPE_STRING => reader.read_utf()?,
+                    TYPE_STRING => Rc::from(reader.read_utf()?.as_ref()),
                     _ => return None,
                 };
                 depth = depth.checked_add(1)?;
                 if depth == 1 {
                     if !saw_settings_root {
-                        if tag != "settings" {
+                        if &*tag != "settings" {
                             return None;
                         }
                         saw_settings_root = true;
@@ -349,55 +428,72 @@ fn parse_abx_private_dns_mode(bytes: &[u8]) -> Option<PrivateDnsMode> {
                         in_settings = false;
                     }
                 }
-                current.reset(in_settings && depth == 2 && tag == "setting");
+                current.reset(in_settings && depth == 2 && &*tag == "setting");
             }
             TOKEN_END_TAG => {
                 current.finish(&mut found);
                 let tag = match dtype {
                     TYPE_STRING_INTERNED => reader.read_interned_utf()?,
-                    TYPE_STRING => reader.read_utf()?,
+                    TYPE_STRING => Rc::from(reader.read_utf()?.as_ref()),
                     _ => return None,
                 };
                 depth = depth.checked_sub(1)?;
                 if depth == 0 {
-                    if in_settings && tag != "settings" {
+                    if in_settings && &*tag != "settings" {
                         return None;
                     }
                     in_settings = false;
                 }
             }
             TOKEN_ATTRIBUTE => {
-                let attr_name = reader.read_interned_utf()?;
-                let attr_val = match dtype {
-                    TYPE_NULL => None,
-                    TYPE_BOOLEAN_TRUE => Some("true".to_string()),
-                    TYPE_BOOLEAN_FALSE => Some("false".to_string()),
-                    TYPE_STRING => Some(reader.read_utf()?),
-                    TYPE_STRING_INTERNED => Some(reader.read_interned_utf()?),
+                let field = {
+                    let attr_name = reader.read_interned_utf()?;
+                    current.field_for(&attr_name)
+                };
+                match dtype {
+                    TYPE_NULL => {
+                        if let Some(f) = field {
+                            current.record_field(f, None);
+                        }
+                    }
+                    TYPE_BOOLEAN_TRUE | TYPE_BOOLEAN_FALSE => {
+                        if let Some(f) = field {
+                            let val = if dtype == TYPE_BOOLEAN_TRUE {
+                                "true"
+                            } else {
+                                "false"
+                            };
+                            current.record_field(f, Some(Rc::from(val)));
+                        }
+                    }
+                    TYPE_STRING => match field {
+                        None => reader.skip_utf()?,
+                        Some(f) => {
+                            let val = Rc::from(reader.read_utf()?.as_ref());
+                            current.record_field(f, Some(val));
+                        }
+                    },
+                    TYPE_STRING_INTERNED => {
+                        let val = reader.read_interned_utf()?;
+                        if let Some(f) = field {
+                            current.record_field(f, Some(val));
+                        }
+                    }
                     TYPE_BYTES_HEX | TYPE_BYTES_BASE64 => {
                         let len = usize::from(reader.read_u16_be()?);
                         let raw = reader.read_bytes(len)?;
-                        if raw.is_empty() {
-                            None
-                        } else if dtype == TYPE_BYTES_BASE64
-                            && raw.trim_ascii().eq_ignore_ascii_case(b"off")
-                        {
-                            Some("off".to_string())
-                        } else {
-                            Some("<base64>".to_string())
+                        if let Some(f) = field {
+                            current.record_abx_bytes(f, dtype == TYPE_BYTES_BASE64, raw);
                         }
                     }
                     TYPE_INT | TYPE_INT_HEX | TYPE_FLOAT => {
                         reader.skip(4)?;
-                        None
                     }
                     TYPE_LONG | TYPE_LONG_HEX | TYPE_DOUBLE => {
                         reader.skip(8)?;
-                        None
                     }
                     _ => return None,
-                };
-                current.record_attr(&attr_name, attr_val);
+                }
             }
             TOKEN_TEXT
             | TOKEN_CDSECT
@@ -409,9 +505,7 @@ fn parse_abx_private_dns_mode(bytes: &[u8]) -> Option<PrivateDnsMode> {
                 current.finish(&mut found);
                 match dtype {
                     TYPE_NULL => {}
-                    TYPE_STRING => {
-                        let _ = reader.read_utf()?;
-                    }
+                    TYPE_STRING => reader.skip_utf()?,
                     TYPE_STRING_INTERNED => {
                         let _ = reader.read_interned_utf()?;
                     }
@@ -1393,6 +1487,46 @@ mod tests {
         assert_eq!(
             parse_private_dns_mode(&build_setting(TYPE_BYTES_BASE64, b"hostname", None)),
             Some(PrivateDnsMode::Active("<base64>".to_string()))
+        );
+        assert_eq!(
+            parse_private_dns_mode(&build_setting(TYPE_BYTES_HEX, b"\xde\xad", None)),
+            Some(PrivateDnsMode::Active("<hex>".to_string()))
+        );
+        // Plain-text XML `valueBase64="off"` is raw base64 text (not decoded bytes).
+        let text_xml =
+            b"<settings><setting name=\"private_dns_mode\" valueBase64=\"off\"/></settings>";
+        assert_eq!(
+            parse_private_dns_mode(text_xml),
+            Some(PrivateDnsMode::Active("<base64>".to_string()))
+        );
+        // Repeated references to large interned ABX strings stay refcounted and linear
+        // (including on captured `value` / `valueBase64` attributes and repeated rows).
+        let mut bomb = AbxBuilder::new();
+        bomb.start_tag("settings");
+        bomb.start_tag("setting");
+        let huge = "x".repeat(32_768);
+        let spaces = " ".repeat(32_768);
+        for _ in 0..4_096 {
+            bomb.attr_interned("ignored_attr", &huge);
+            bomb.attr_interned("value", &huge);
+            bomb.attr_interned("valueBase64", &spaces);
+        }
+        bomb.end_tag("setting");
+        for _ in 0..4_096 {
+            bomb.start_tag("setting");
+            bomb.attr_interned("name", "private_dns_mode");
+            bomb.attr_interned("value", &spaces);
+            bomb.attr_interned("valueBase64", &spaces);
+            bomb.end_tag("setting");
+        }
+        bomb.start_tag("setting");
+        bomb.attr_str("name", "private_dns_mode");
+        bomb.attr_str("value", "off");
+        bomb.end_tag("setting");
+        bomb.end_tag("settings");
+        assert_eq!(
+            parse_private_dns_mode(&bomb.finish()),
+            Some(PrivateDnsMode::Off)
         );
 
         assert_eq!(

@@ -7,8 +7,9 @@
 //! and 16 KiB-aligned Android link flags.
 
 use std::collections::BTreeSet;
+use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 use serde_json::Value;
 
@@ -214,6 +215,7 @@ impl Release {
     pub fn resolve() -> Result<Self, String> {
         let metadata = api_json(&format!("{API}/releases/latest"))?;
         let tag = string(&metadata, "tag_name")?;
+        let _ = validate_tag_version(tag, None)?;
         // The commit endpoint resolves lightweight and annotated tags alike.
         // release.target_commitish can be a moving branch such as "testing".
         let commit = api_json(&format!("{API}/commits/{tag}"))?;
@@ -228,15 +230,10 @@ impl Release {
             return Err("official release tag did not resolve to a commit SHA".into());
         }
         let tag = string(metadata, "tag_name")?;
-        let version = tag
-            .strip_prefix('v')
-            .ok_or("official release tag has no v prefix")?;
-        if version.is_empty() || !version.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
-            return Err("official stable release tag is not a numeric version".into());
-        }
+        let version = validate_tag_version(tag, None)?;
         Ok(Self {
             tag: tag.to_string(),
-            version: version.to_string(),
+            version,
             commit: commit.to_ascii_lowercase(),
             source: None,
         })
@@ -247,6 +244,7 @@ impl Release {
     pub fn from_freeze(engine: &toml::Value) -> Result<Self, String> {
         let tag = freeze_string(engine, "tag")?;
         let version = freeze_string(engine, "version")?;
+        let version = validate_tag_version(tag, Some(version))?;
         let commit = freeze_string(engine, "commit")?.to_ascii_lowercase();
         if commit.len() != 40 || !commit.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Err("freeze engine commit is not a 40-character SHA".into());
@@ -269,7 +267,7 @@ impl Release {
         }
         Ok(Self {
             tag: tag.to_string(),
-            version: version.to_string(),
+            version,
             commit,
             source: Some(SourcePin {
                 size: size as u64,
@@ -312,43 +310,64 @@ impl Release {
     /// archive into an exclusively owned directory.
     pub fn acquire_source(&self, cache: &Path) -> Result<PreparedSource, String> {
         let archive_path = cache.join(format!("{}.tar.gz", self.commit));
-        download(&self.source_url(), &archive_path)?;
-        let bytes = util::read_bytes(&archive_path)?;
-        let archive_size = bytes.len() as u64;
-        let archive_sha256 = sha256::hex(&sha256::digest(&bytes));
-        if let Some(pin) = &self.source {
-            if archive_size != pin.size {
-                return Err(format!(
-                    "{} size ({archive_size}) does not match frozen source_size ({})",
-                    archive_path.display(),
-                    pin.size
-                ));
+        let (bytes, archive_size, archive_sha256) = if archive_path.is_file() {
+            let bytes = util::read_bytes(&archive_path)?;
+            let (size, digest) = verify_archive_bytes(&bytes, &archive_path, self.source.as_ref())?;
+            (bytes, size, digest)
+        } else {
+            let parent = archive_path
+                .parent()
+                .ok_or("download has no parent directory")?;
+            std::fs::create_dir_all(parent)
+                .map_err(|error| format!("create download directory: {error}"))?;
+            let partial = archive_path.with_extension(format!("partial-{}", std::process::id()));
+            download_to(&self.source_url(), &partial)?;
+            let bytes = match util::read_bytes(&partial) {
+                Ok(bytes) => bytes,
+                Err(error) => {
+                    let _ = std::fs::remove_file(&partial);
+                    return Err(error);
+                }
+            };
+            let (size, digest) = match verify_archive_bytes(&bytes, &partial, self.source.as_ref())
+            {
+                Ok(verified) => verified,
+                Err(error) => {
+                    let _ = std::fs::remove_file(&partial);
+                    return Err(error);
+                }
+            };
+            if let Err(error) = std::fs::rename(&partial, &archive_path) {
+                let _ = std::fs::remove_file(&partial);
+                return Err(format!("commit engine download: {error}"));
             }
-            if archive_sha256 != pin.sha256 {
-                return Err(format!(
-                    "{} SHA-256 ({archive_sha256}) does not match frozen source_sha256 ({})",
-                    archive_path.display(),
-                    pin.sha256
-                ));
-            }
-        }
-        let listing = Command::new("tar")
-            .arg("-tzf")
-            .arg(&archive_path)
-            .output()
-            .map_err(|error| format!("inspect sing-box source archive: {error}"))?;
-        if !listing.status.success() {
-            return Err("sing-box source archive is not a readable tar archive".into());
-        }
-        validate_source_members(&String::from_utf8_lossy(&listing.stdout), &self.commit)?;
+            (bytes, size, digest)
+        };
+
+        // Pipe the already-verified in-memory bytes directly to `tar` to avoid
+        // any hash-vs-extract TOCTOU on disk, and verify both member types
+        // (regular files and directories only) and member paths.
+        let verbose = run_tar_with_stdin(&bytes, &["-tvzf", "-"], "inspect sing-box source types")?;
+        validate_source_types(&verbose)?;
+        let listing =
+            run_tar_with_stdin(&bytes, &["-tzf", "-"], "inspect sing-box source archive")?;
+        validate_source_members(&listing, &self.commit)?;
 
         let extract = Extraction(util::work_dir(cache, "source-extract")?);
-        util::run(
-            Command::new("tar")
-                .arg("-xzf")
-                .arg(&archive_path)
-                .arg("-C")
-                .arg(&extract.0),
+        let extract_str = extract
+            .0
+            .to_str()
+            .ok_or("extraction directory path is not UTF-8")?;
+        run_tar_with_stdin(
+            &bytes,
+            &[
+                "--no-same-owner",
+                "--no-same-permissions",
+                "-xzf",
+                "-",
+                "-C",
+                extract_str,
+            ],
             "sing-box source extraction",
         )?;
         let dir = extract.0.join(format!("sing-box-{}", self.commit));
@@ -422,6 +441,7 @@ impl Release {
             .env_remove("GOOS")
             .env_remove("GOARCH")
             .env_remove("GOARM64");
+        sanitize_go_env(&mut cmd);
         println!(
             "engine: building host sing-box {} (tags: {tags_csv})",
             self.version
@@ -505,6 +525,7 @@ impl Release {
             .env("GOTOOLCHAIN", "local")
             .env("GOCACHE", gocache)
             .env("GOMODCACHE", gomodcache);
+        sanitize_go_env(&mut cmd);
         println!(
             "engine: cross-building android-arm64 sing-box {} (tags: {tags_csv})",
             self.version
@@ -599,6 +620,127 @@ fn build_ldflags(version: &str, upstream_ldflags: &str, extldflags: Option<&str>
     flags
 }
 
+fn sanitize_go_env(cmd: &mut Command) {
+    for var in [
+        "GOFLAGS",
+        "GOENV",
+        "CGO_CFLAGS",
+        "CGO_CPPFLAGS",
+        "CGO_CXXFLAGS",
+        "CGO_FFLAGS",
+        "CGO_LDFLAGS",
+    ] {
+        cmd.env_remove(var);
+    }
+}
+
+fn validate_tag_version(tag: &str, expected_version: Option<&str>) -> Result<String, String> {
+    let version = tag
+        .strip_prefix('v')
+        .ok_or("official release tag has no v prefix")?;
+    if version.is_empty()
+        || version.starts_with('.')
+        || version.ends_with('.')
+        || version.contains("..")
+        || !version.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+    {
+        return Err("official stable release tag is not a numeric version".into());
+    }
+    if let Some(expected) = expected_version {
+        if expected != version {
+            return Err(format!(
+                "release version `{expected}` does not match tag `{tag}`"
+            ));
+        }
+    }
+    Ok(version.to_string())
+}
+
+fn verify_archive_bytes(
+    bytes: &[u8],
+    path: &Path,
+    pin: Option<&SourcePin>,
+) -> Result<(u64, String), String> {
+    let archive_size = bytes.len() as u64;
+    let archive_sha256 = sha256::hex(&sha256::digest(bytes));
+    if let Some(pin) = pin {
+        if archive_size != pin.size {
+            return Err(format!(
+                "{} size ({archive_size}) does not match frozen source_size ({})",
+                path.display(),
+                pin.size
+            ));
+        }
+        if archive_sha256 != pin.sha256 {
+            return Err(format!(
+                "{} SHA-256 ({archive_sha256}) does not match frozen source_sha256 ({})",
+                path.display(),
+                pin.sha256
+            ));
+        }
+    }
+    Ok((archive_size, archive_sha256))
+}
+
+fn run_tar_with_stdin(bytes: &[u8], args: &[&str], what: &str) -> Result<String, String> {
+    let mut child = Command::new("tar")
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|error| format!("{what}: {error}"))?;
+    let mut stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| format!("{what}: missing tar stdin pipe"))?;
+    let (write_res, output_res) = std::thread::scope(|scope| {
+        let writer = scope.spawn(move || {
+            let res = stdin.write_all(bytes);
+            drop(stdin);
+            res
+        });
+        let output = child.wait_with_output();
+        (writer.join(), output)
+    });
+    let output = output_res.map_err(|error| format!("{what}: {error}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "{what} failed ({}): {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    match write_res {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) if error.kind() == std::io::ErrorKind::BrokenPipe => {}
+        Ok(Err(error)) => return Err(format!("{what}: write archive to tar stdin: {error}")),
+        Err(_) => return Err(format!("{what}: tar stdin writer panicked")),
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+fn validate_source_types(verbose_listing: &str) -> Result<(), String> {
+    let mut count = 0usize;
+    for line in verbose_listing.lines() {
+        if line.is_empty() {
+            continue;
+        }
+        count += 1;
+        let first = line.as_bytes()[0];
+        if first != b'-' && first != b'd' {
+            return Err(format!(
+                "Corresponding Source archive contains disallowed member type `{}`: {line}",
+                first as char
+            ));
+        }
+    }
+    if count == 0 {
+        return Err("Corresponding Source archive is empty".into());
+    }
+    Ok(())
+}
+
 fn validate_source_members(listing: &str, commit: &str) -> Result<(), String> {
     let prefix = format!("sing-box-{commit}/");
     let members = listing.lines().collect::<Vec<_>>();
@@ -641,25 +783,54 @@ fn string<'a>(value: &'a Value, key: &str) -> Result<&'a str, String> {
 
 fn api_json(url: &str) -> Result<Value, String> {
     let mut command = Command::new("curl");
-    command.args([
-        "-fsSL",
-        "--retry",
-        "3",
-        "-H",
-        "Accept: application/vnd.github+json",
-    ]);
-    if let Some(token) = std::env::var("GH_TOKEN")
+    command
+        .args([
+            "-fsSL",
+            "--proto",
+            "=https",
+            "--tlsv1.2",
+            "--connect-timeout",
+            "30",
+            "--max-time",
+            "60",
+            "--retry",
+            "3",
+            "-H",
+            "Accept: application/vnd.github+json",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let token = std::env::var("GH_TOKEN")
         .ok()
         .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-    {
-        command
-            .arg("-H")
-            .arg(format!("Authorization: Bearer {token}"));
+        .filter(|s| !s.is_empty());
+    if let Some(ref token) = token {
+        if token
+            .bytes()
+            .any(|b| b.is_ascii_control() || b == b'"' || b == b'\\')
+        {
+            return Err("GH_TOKEN contains disallowed characters for curl config".into());
+        }
+        command.args(["-K", "-"]).stdin(Stdio::piped());
+    } else {
+        command.stdin(Stdio::null());
     }
-    let output = command
+    let mut child = command
         .arg(url)
-        .output()
+        .spawn()
+        .map_err(|error| format!("official release API: {error}"))?;
+    let mut write_error = None;
+    if let Some(token) = token {
+        if let Some(mut stdin) = child.stdin.take() {
+            if let Err(error) = writeln!(stdin, "header = \"Authorization: Bearer {token}\"") {
+                write_error = Some(format!("official release API: write curl config: {error}"));
+            }
+        } else {
+            write_error = Some("official release API: missing curl stdin pipe".into());
+        }
+    }
+    let output = child
+        .wait_with_output()
         .map_err(|error| format!("official release API: {error}"))?;
     if !output.status.success() {
         return Err(format!(
@@ -667,30 +838,35 @@ fn api_json(url: &str) -> Result<Value, String> {
             String::from_utf8_lossy(&output.stderr).trim()
         ));
     }
+    if let Some(error) = write_error {
+        return Err(error);
+    }
     serde_json::from_slice(&output.stdout)
         .map_err(|error| format!("official release API JSON: {error}"))
 }
 
-fn download(url: &str, path: &Path) -> Result<(), String> {
-    if path.is_file() {
-        return Ok(());
-    }
-    std::fs::create_dir_all(path.parent().ok_or("download has no parent directory")?)
-        .map_err(|error| format!("create download directory: {error}"))?;
-    let partial = path.with_extension(format!("partial-{}", std::process::id()));
+fn download_to(url: &str, partial: &Path) -> Result<(), String> {
     if let Err(error) = util::run(
         Command::new("curl")
-            .args(["-fsSL", "--retry", "3", "-o"])
-            .arg(&partial)
+            .args([
+                "-fsSL",
+                "--proto",
+                "=https",
+                "--tlsv1.2",
+                "--connect-timeout",
+                "30",
+                "--max-time",
+                "600",
+                "--retry",
+                "3",
+                "-o",
+            ])
+            .arg(partial)
             .arg(url),
         "official engine download",
     ) {
-        let _ = std::fs::remove_file(&partial);
+        let _ = std::fs::remove_file(partial);
         return Err(error);
-    }
-    if let Err(error) = std::fs::rename(&partial, path) {
-        let _ = std::fs::remove_file(&partial);
-        return Err(format!("commit engine download: {error}"));
     }
     Ok(())
 }
@@ -826,6 +1002,20 @@ mod tests {
             validate_source_members(&format!("{listing}sing-box-{commit}/../other\n"), commit)
                 .is_err()
         );
+        validate_source_types(&format!(
+            "drwxr-xr-x root/root 0 2026-01-01 00:00 sing-box-{commit}/\n\
+             -rw-r--r-- root/root 10 2026-01-01 00:00 sing-box-{commit}/LICENSE\n"
+        ))
+        .unwrap();
+        assert!(validate_source_types("").is_err());
+        assert!(validate_source_types(&format!(
+            "lrwxrwxrwx root/root 0 2026-01-01 00:00 sing-box-{commit}/LICENSE -> /etc/passwd\n"
+        ))
+        .is_err());
+        assert!(validate_source_types(&format!(
+            "hrw-r--r-- root/root 0 2026-01-01 00:00 sing-box-{commit}/a link to /etc/passwd\n"
+        ))
+        .is_err());
     }
 
     #[test]
@@ -860,6 +1050,14 @@ mod tests {
         let mut zero_size = engine.clone();
         zero_size["source_size"] = toml::Value::Integer(0);
         assert!(Release::from_freeze(&zero_size).is_err());
+
+        let mut bad_tag = engine.clone();
+        bad_tag["tag"] = toml::Value::String("v../1.0".into());
+        assert!(Release::from_freeze(&bad_tag).is_err());
+
+        let mut mismatch_ver = engine.clone();
+        mismatch_ver["version"] = toml::Value::String("1.14.9' -X 'evil".into());
+        assert!(Release::from_freeze(&mismatch_ver).is_err());
     }
 
     #[test]

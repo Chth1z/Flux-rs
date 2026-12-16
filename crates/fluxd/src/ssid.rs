@@ -38,10 +38,8 @@ pub struct SsidMonitor {
     primary_wifi_ifindex: Option<u32>,
     evaluated: bool,
     status: Option<SsidStatus>,
-    paused: bool,
     wifi_changed: bool,
     retry_needed: bool,
-    event_fd_broken: bool,
     #[cfg(test)]
     simulated_ssids: Option<Vec<Vec<u8>>>,
 }
@@ -54,7 +52,7 @@ impl SsidMonitor {
 
     /// Whether `[ssid]` currently holds Flux paused.
     pub fn is_paused(&self) -> bool {
-        self.paused
+        self.status.is_some_and(|status| status.paused)
     }
 
     /// Last projected privacy-preserving status, or `None` when `[ssid]` is empty.
@@ -90,13 +88,15 @@ impl SsidMonitor {
     /// Whether the `nl80211` event socket failed and was dropped (`event_fd()`
     /// is now `None`; closing the sole fd detaches it from epoll automatically).
     pub fn event_fd_broken(&self) -> bool {
-        self.event_fd_broken
+        self.transport
+            .as_ref()
+            .is_some_and(|transport| transport.events.is_none())
     }
 
-    /// Pins matching to the primary Wi-Fi uplink's interface index when present
-    /// among associated stations, preventing a secondary STA connection (e.g.
-    /// an IoT companion link) from toggling pause state. Returns `true` when
-    /// the stored interface index actually changed.
+    /// Pins matching strictly to the primary Wi-Fi uplink's interface index
+    /// when set, preventing a secondary STA connection (e.g. an IoT companion
+    /// link) from toggling pause state even while the primary link is
+    /// disassociated. Returns `true` when the stored interface index changed.
     pub fn set_primary_wifi_ifindex(&mut self, ifindex: Option<u32>) -> bool {
         if self.primary_wifi_ifindex != ifindex {
             self.primary_wifi_ifindex = ifindex;
@@ -132,7 +132,7 @@ impl SsidMonitor {
         retry_setup
             && normalized.is_some()
             && (self.transport.is_none()
-                || self.event_fd_broken
+                || self.event_fd_broken()
                 || self.retry_needed
                 || self
                     .status
@@ -142,14 +142,12 @@ impl SsidMonitor {
 
     /// Clears the paused flag and closes the `nl80211` multicast socket when
     /// the module switch disables Flux so a disabled daemon wakes zero times
-    /// on Wi-Fi roams (ENG-3).
+    /// on Wi-Fi roams.
     pub fn clear_pause_for_disable(&mut self, poller: &Poller, logger: &mut Logger) {
         self.close_transport(poller, logger);
-        self.paused = false;
         self.evaluated = false;
         self.wifi_changed = false;
         self.retry_needed = false;
-        self.event_fd_broken = false;
         if let Some(status) = self.status.as_mut() {
             status.paused = false;
             status.matched_entry = None;
@@ -182,7 +180,6 @@ impl SsidMonitor {
                     "nl80211 event read failed: {error}; dropping event socket for delayed retry"
                 ));
                 transport.events = None;
-                self.event_fd_broken = true;
                 self.retry_needed = true;
                 return false;
             }
@@ -216,10 +213,8 @@ impl SsidMonitor {
             self.last_policy = None;
             self.evaluated = true;
             self.status = None;
-            self.paused = false;
             self.wifi_changed = false;
             self.retry_needed = false;
-            self.event_fd_broken = false;
             return (false, false);
         };
         self.last_policy = Some(policy.clone());
@@ -233,7 +228,6 @@ impl SsidMonitor {
                 paused: verdict.paused,
                 matched_entry: verdict.matched_entry,
             });
-            self.paused = verdict.paused;
             self.wifi_changed = false;
             return (verdict.paused, false);
         }
@@ -289,7 +283,6 @@ impl SsidMonitor {
                 requests,
                 family,
             });
-            self.event_fd_broken = false;
             self.setup_failure = None;
         } else if retry_setup {
             if let Some(transport) = self.transport.as_mut() {
@@ -299,17 +292,14 @@ impl SsidMonitor {
                             Ok(()) => {
                                 logger.debug("re-opened nl80211 SSID event socket");
                                 transport.events = Some(events);
-                                self.event_fd_broken = false;
                             }
                             Err(error) => {
                                 logger.warn(&format!("cannot re-watch nl80211: {error}"));
-                                self.event_fd_broken = true;
                                 self.retry_needed = true;
                             }
                         },
                         Err(error) => {
                             logger.warn(&format!("cannot re-open nl80211 mlme: {error}"));
-                            self.event_fd_broken = true;
                             self.retry_needed = true;
                         }
                     }
@@ -324,19 +314,19 @@ impl SsidMonitor {
         let interfaces = match transport.requests.dump_interfaces(transport.family.id) {
             Ok(interfaces) => interfaces,
             Err(error) => {
+                let paused = self.is_paused();
                 logger.error(&format!(
-                    "nl80211 interface dump failed: {error}; preserving paused={}",
-                    self.paused
+                    "nl80211 interface dump failed: {error}; preserving paused={paused}"
                 ));
                 let matched_entry = self.status.and_then(|status| status.matched_entry);
                 self.status = Some(SsidStatus {
                     connected: None,
-                    paused: self.paused,
+                    paused,
                     matched_entry,
                 });
                 self.wifi_changed = false;
                 self.retry_needed = true;
-                return (self.paused, false);
+                return (paused, false);
             }
         };
         let follow_up = match transport.events.as_mut() {
@@ -352,7 +342,6 @@ impl SsidMonitor {
                         "nl80211 post-dump drain failed: {error}; dropping event socket for delayed retry"
                     ));
                     transport.events = None;
-                    self.event_fd_broken = true;
                     false
                 }
             },
@@ -372,7 +361,6 @@ impl SsidMonitor {
             paused: verdict.paused,
             matched_entry: verdict.matched_entry,
         });
-        self.paused = verdict.paused;
         self.wifi_changed = follow_up;
         self.retry_needed = events_missing;
 
@@ -409,7 +397,7 @@ impl SsidMonitor {
                     .to_string(),
             );
         }
-        if self.paused {
+        if self.is_paused() {
             out.push(
                 "ssid_paused: the connected Wi-Fi network is excluded by [ssid]; Flux resumes when it changes"
                     .to_string(),
@@ -427,6 +415,7 @@ impl SsidMonitor {
     ) {
         logger.error(&format!("{context}: {error}"));
         self.setup_failure = Some(policy.clone());
+        self.retry_needed = true;
         self.mark_unreadable();
     }
 
@@ -436,13 +425,11 @@ impl SsidMonitor {
             paused: false,
             matched_entry: None,
         });
-        self.paused = false;
         self.wifi_changed = false;
     }
 
     fn close_transport(&mut self, poller: &Poller, logger: &mut Logger) {
         let Some(transport) = self.transport.take() else {
-            self.event_fd_broken = false;
             return;
         };
         if let Some(events) = transport.events {
@@ -450,7 +437,6 @@ impl SsidMonitor {
                 logger.warn(&format!("cannot remove nl80211 from epoll: {error}"));
             }
         }
-        self.event_fd_broken = false;
     }
 }
 
@@ -459,14 +445,11 @@ fn select_station_ssids(
     primary: Option<u32>,
 ) -> Vec<Vec<u8>> {
     if let Some(target) = primary {
-        let matched: Vec<Vec<u8>> = stations
-            .iter()
+        return stations
+            .into_iter()
             .filter(|(ifindex, _)| *ifindex == Some(target))
-            .map(|(_, ssid)| ssid.clone())
+            .map(|(_, ssid)| ssid)
             .collect();
-        if !matched.is_empty() {
-            return matched;
-        }
     }
     stations.into_iter().map(|(_, ssid)| ssid).collect()
 }
@@ -485,10 +468,7 @@ mod tests {
             select_station_ssids(stations.clone(), Some(10)),
             vec![b"Home-WiFi".to_vec()]
         );
-        assert_eq!(
-            select_station_ssids(stations.clone(), Some(99)),
-            vec![b"Home-WiFi".to_vec(), b"IoT-Link".to_vec()]
-        );
+        assert!(select_station_ssids(stations.clone(), Some(99)).is_empty());
         assert_eq!(
             select_station_ssids(stations, None),
             vec![b"Home-WiFi".to_vec(), b"IoT-Link".to_vec()]

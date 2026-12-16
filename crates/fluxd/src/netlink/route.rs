@@ -17,7 +17,7 @@ use flux_core::cidr::{Ipv4Cidr, Ipv6Cidr};
 use super::wire::{
     as_bytes, attr_cstr, attr_iter, attr_u32, read_struct, DrainResult, FibRuleHdr, IfAddrMsg,
     IfInfoMsg, MessageBuilder, NonblockingSocket, RequestSocket, RtMsg, SlabMessage, DUMP_ATTEMPTS,
-    NLM_F_ACK, NLM_F_CREATE, NLM_F_EXCL, NLM_F_REPLACE, NLM_F_REQUEST,
+    NLM_F_ACK, NLM_F_CREATE, NLM_F_EXCL, NLM_F_REPLACE, NLM_F_REQUEST, REQUEST_RCVBUF,
 };
 
 const RTM_NEWLINK: u16 = 16;
@@ -147,10 +147,8 @@ enum ParsedRule {
 }
 
 /// Receive buffer for the rtnetlink multicast event socket (1 MiB requested;
-/// Linux doubles it to 2 MiB up to `rmem_max`).
+/// `SO_RCVBUFFORCE` bypasses `rmem_max` under `CAP_NET_ADMIN`).
 const EVENT_RCVBUF: usize = 1024 * 1024;
-/// Receive buffer for the request socket so 128-op ACK batches never overflow.
-const REQUEST_RCVBUF: usize = 256 * 1024;
 
 /// Subscription to everything that can invalidate a fact read here.
 pub struct EventSocket {
@@ -226,9 +224,10 @@ impl Rtnl {
                 family: af(family),
                 ..FibRuleHdr::default()
             };
-            self.dump_into(
+            self.socket.dump_retry(
                 RTM_GETRULE,
                 as_bytes(&header),
+                DUMP_ATTEMPTS,
                 &mut parsed_rules,
                 |kind, payload, rules| {
                     if kind == RTM_NEWRULE {
@@ -250,9 +249,10 @@ impl Rtnl {
                 protocol: OWNER,
                 ..RtMsg::default()
             };
-            self.dump_into(
+            self.socket.dump_retry(
                 RTM_GETROUTE,
                 as_bytes(&header),
+                DUMP_ATTEMPTS,
                 &mut dump.observed.routes,
                 |kind, payload, routes| {
                     if kind == RTM_NEWROUTE {
@@ -353,12 +353,19 @@ impl Rtnl {
     pub fn egress(&mut self, destination: IpAddr, uid: u32) -> io::Result<Option<Egress>> {
         let reply = match self.query(destination, uid, None) {
             Ok(reply) => reply,
-            // What Android's final `unreachable` rule, a missing default
-            // route or a `prohibit` answers. Each is "no way out".
+            // Android's final `unreachable` rule, missing default route,
+            // `prohibit`, tentative-only IPv6 RA (`EADDRNOTAVAIL`), or link
+            // teardown mid-query (`ENODEV`) all mean "no usable way out".
             Err(error)
                 if matches!(
                     error.raw_os_error(),
-                    Some(libc::ENETUNREACH | libc::EHOSTUNREACH | libc::EACCES)
+                    Some(
+                        libc::ENETUNREACH
+                            | libc::EHOSTUNREACH
+                            | libc::EACCES
+                            | libc::EADDRNOTAVAIL
+                            | libc::ENODEV
+                    )
                 ) =>
             {
                 return Ok(None);
@@ -383,7 +390,7 @@ impl Rtnl {
             }
         }
         Ok(match (ifindex, source) {
-            (Some(ifindex), Some(source)) if !source.is_unspecified() => {
+            (Some(ifindex), Some(source)) if !source.is_unspecified() && !is_link_local(source) => {
                 Some(Egress { ifindex, source })
             }
             _ => None,
@@ -466,9 +473,10 @@ impl Rtnl {
     pub fn addresses(&mut self) -> io::Result<Vec<IpAddr>> {
         let header = IfAddrMsg::default();
         let mut addresses = Vec::new();
-        self.dump_into(
+        self.socket.dump_retry(
             RTM_GETADDR,
             as_bytes(&header),
+            DUMP_ATTEMPTS,
             &mut addresses,
             |kind, payload, out| {
                 if kind != RTM_NEWADDR {
@@ -501,9 +509,10 @@ impl Rtnl {
     pub fn links(&mut self) -> io::Result<Vec<Link>> {
         let header = IfInfoMsg::default();
         let mut links = Vec::new();
-        self.dump_into(
+        self.socket.dump_retry(
             RTM_GETLINK,
             as_bytes(&header),
+            DUMP_ATTEMPTS,
             &mut links,
             |kind, payload, out| {
                 if kind == RTM_NEWLINK {
@@ -513,47 +522,6 @@ impl Rtnl {
             },
         )?;
         Ok(links)
-    }
-
-    /// One complete streaming dump into `out`.
-    ///
-    /// The kernel marks a dump interrupted when the table changed underneath
-    /// it. That is routine exactly when this is called most — a network
-    /// coming up is a burst of address, route and rule changes — so it is
-    /// answered by truncating `out` back to its starting length and reading
-    /// again, not by failing.
-    fn dump_into<T>(
-        &mut self,
-        kind: u16,
-        header: &[u8],
-        out: &mut Vec<T>,
-        mut on_msg: impl FnMut(u16, &[u8], &mut Vec<T>) -> io::Result<()>,
-    ) -> io::Result<()> {
-        let start = out.len();
-        let mut attempts_left = DUMP_ATTEMPTS;
-        loop {
-            let seq = self.socket.next_seq();
-            self.batch_slab.clear();
-            let (offset, len) = SlabMessage::begin(
-                &mut self.batch_slab,
-                kind,
-                NLM_F_REQUEST | super::wire::NLM_F_DUMP,
-                seq,
-                header,
-            )
-            .finish();
-            attempts_left -= 1;
-            match self
-                .socket
-                .dump_with(&self.batch_slab[offset..offset + len], seq, |k, p| {
-                    on_msg(k, p, out)
-                }) {
-                Err(error) if error.kind() == io::ErrorKind::Interrupted && attempts_left > 0 => {
-                    out.truncate(start);
-                }
-                result => return result,
-            }
-        }
     }
 
     /// Test seam: starts a multi-page `RTM_GETROUTE` dump, abandons it after
@@ -601,6 +569,20 @@ fn gone_is_done(result: io::Result<()>) -> io::Result<()> {
         Err(error) if matches!(error.raw_os_error(), Some(libc::ESRCH | libc::ENOENT)) => Ok(()),
         result => result,
     }
+}
+
+fn is_link_local(addr: IpAddr) -> bool {
+    match addr {
+        IpAddr::V4(v4) => v4.is_link_local(),
+        IpAddr::V6(v6) => v6.is_unicast_link_local(),
+    }
+}
+
+fn attr_u8(payload: &[u8]) -> io::Result<u8> {
+    if payload.len() != 1 {
+        return Err(invalid("netlink u8 attribute has the wrong size"));
+    }
+    Ok(payload[0])
 }
 
 fn invalid(message: &'static str) -> io::Error {
@@ -799,15 +781,21 @@ fn parse_rule(payload: &[u8]) -> io::Result<Option<ParsedRule>> {
             FRA_PRIORITY => priority = attr_u32(attr)?,
             FRA_TABLE => table = attr_u32(attr)?,
             FRA_GOTO => goto = Some(attr_u32(attr)?),
-            FRA_PROTOCOL => owner = attr.payload.first().copied(),
-            FRA_IP_PROTO => transport = attr.payload.first().copied(),
-            FRA_UID_RANGE if attr.payload.len() == 8 => {
+            FRA_PROTOCOL => owner = Some(attr_u8(attr.payload)?),
+            FRA_IP_PROTO => transport = Some(attr_u8(attr.payload)?),
+            FRA_UID_RANGE => {
+                if attr.payload.len() != 8 {
+                    return Err(invalid("malformed FRA_UID_RANGE length"));
+                }
                 uids = Some(UidRange {
                     first: u32::from_ne_bytes(attr.payload[..4].try_into().expect("length")),
                     last: u32::from_ne_bytes(attr.payload[4..].try_into().expect("length")),
                 });
             }
-            FRA_DPORT_RANGE if attr.payload.len() == 4 => {
+            FRA_DPORT_RANGE => {
+                if attr.payload.len() != 4 {
+                    return Err(invalid("malformed FRA_DPORT_RANGE length"));
+                }
                 dport = Some(PortRange {
                     first: u16::from_ne_bytes(attr.payload[..2].try_into().expect("length")),
                     last: u16::from_ne_bytes(attr.payload[2..].try_into().expect("length")),
@@ -826,10 +814,17 @@ fn parse_rule(payload: &[u8]) -> io::Result<Option<ParsedRule>> {
                     foreign = true;
                 }
             }
+            // Explicit blocklist covering all `FRA_*` selectors through Linux
+            // 6.18 (`FRA_DSCP_MASK = 30`). Intentionally NOT `_ => foreign = true`:
+            // if Linux 6.19+ adds a benign default readback attribute (cf. 6.12
+            // emitting `FRA_DPORT_MASK = 0xffff`), treating unknown attributes
+            // as foreign would delete and re-add Flux's own `8990` rule on
+            // every reconcile, opening a transient fail-open direct window.
             FRA_DST | FRA_SRC | FRA_IIFNAME | FRA_FWMARK | FRA_FLOW | FRA_TUN_ID
             | FRA_SUPPRESS_IFGROUP | FRA_FWMASK | FRA_OIFNAME | FRA_L3MDEV | FRA_SPORT_RANGE
-            | FRA_DSCP | FRA_FLOWLABEL | FRA_FLOWLABEL_MASK | FRA_SPORT_MASK | FRA_DSCP_MASK
-            | FRA_UID_RANGE | FRA_DPORT_RANGE => foreign = true,
+            | FRA_DSCP | FRA_FLOWLABEL | FRA_FLOWLABEL_MASK | FRA_SPORT_MASK | FRA_DSCP_MASK => {
+                foreign = true;
+            }
             _ => {}
         }
     }
@@ -880,6 +875,9 @@ fn parse_route(payload: &[u8]) -> io::Result<Option<Route>> {
     let mut metric = 0;
     let mut dev = None;
     let mut source = None;
+    // Only root/`CAP_NET_ADMIN` can write `RTPROT_FLUX = 202` routes, so
+    // non-Flux qualifiers (`tos`, `src_len`, `RTA_SRC`, `RTA_GATEWAY`,
+    // `RTA_MULTIPATH`) are not parsed separately.
     for attr in attr_iter(&payload[std::mem::size_of::<RtMsg>()..]) {
         let attr = attr?;
         match attr.kind {
@@ -891,7 +889,10 @@ fn parse_route(payload: &[u8]) -> io::Result<Option<Route>> {
             _ => {}
         }
     }
-    // The default route is dumped without RTA_DST.
+    // Only the default route (`/0`) is dumped without `RTA_DST`.
+    if dst.is_empty() && header.dst_len > 0 {
+        return Err(invalid("non-default route is missing RTA_DST"));
+    }
     let dst = match family {
         Family::V4 => {
             let mut octets = [0u8; 4];
@@ -1336,6 +1337,43 @@ mod tests {
         };
         let bytes = MessageBuilder::new(RTM_NEWROUTE, 0, 1, as_bytes(&header)).finish();
         assert_eq!(parse_route(&bytes[size_of::<NlMsgHdr>()..]).unwrap(), None);
+    }
+
+    #[test]
+    fn malformed_rule_u8_attrs_and_missing_nondefault_dst_are_rejected() {
+        let mut req = MessageBuilder::new(
+            RTM_NEWRULE,
+            0,
+            1,
+            as_bytes(&FibRuleHdr {
+                family: libc::AF_INET as u8,
+                action: FR_ACT_NOP,
+                ..FibRuleHdr::default()
+            }),
+        );
+        req.attr(FRA_PROTOCOL, &[OWNER, 0]);
+        let bytes = req.finish();
+        assert!(parse_rule(&bytes[size_of::<NlMsgHdr>()..]).is_err());
+
+        let mut req = MessageBuilder::new(
+            RTM_NEWROUTE,
+            0,
+            1,
+            as_bytes(&RtMsg {
+                family: libc::AF_INET as u8,
+                dst_len: 24,
+                protocol: OWNER,
+                kind: RTN_THROW,
+                ..RtMsg::default()
+            }),
+        );
+        req.attr_u32(RTA_TABLE, TABLE);
+        let bytes = req.finish();
+        assert!(parse_route(&bytes[size_of::<NlMsgHdr>()..]).is_err());
+
+        assert!(is_link_local(IpAddr::V4(Ipv4Addr::new(169, 254, 1, 1))));
+        assert!(is_link_local(IpAddr::V6("fe80::1".parse().unwrap())));
+        assert!(!is_link_local(IpAddr::V6("2001:db8::1".parse().unwrap())));
     }
 
     #[test]

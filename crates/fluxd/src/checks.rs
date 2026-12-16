@@ -5,9 +5,8 @@
 //! `check` op (quick check — no subprocess, so a control request can never
 //! occupy the reactor for the engine-check deadline).
 //!
-//! Nothing here mutates anything: no files are written except a throwaway
-//! effective config for the engine check, which lands in a fresh temp path
-//! and is removed before returning.
+//! Nothing here mutates anything or writes to disk: the engine check passes
+//! the effective config over a sealed anonymous memfd.
 
 use std::io::{self, Read};
 use std::path::Path;
@@ -48,9 +47,9 @@ impl CheckReport {
 }
 
 /// The full check: everything [`quick_check`] covers plus a real
-/// `sing-box check -c` subprocess run against a throwaway effective config
+/// `sing-box check -c` subprocess run against the in-memory effective config
 /// and the best-effort `BIND_VPN_SERVICE` advisory query.
-/// CLI-only; the daemon must use [`quick_check`].
+/// CLI-only; the daemon must use [`quick_check_cached`].
 pub fn full_check(layout: &Layout, spec: &EngineSpec) -> CheckReport {
     full_check_with_dump(layout, spec).0
 }
@@ -61,9 +60,11 @@ pub fn full_check_with_dump(
     layout: &Layout,
     spec: &EngineSpec,
 ) -> (CheckReport, Option<serde_json::Value>) {
-    let (mut report, flux, generated) = quick_check_inner(layout, spec);
-    let effective = run_engine_check(layout, spec, generated.as_ref(), &mut report);
-    check_vpn_providers(flux.as_ref(), &mut report);
+    let mut packages = crate::packages::PackagesCache::default();
+    let (mut report, flux, effective) =
+        quick_check_inner(layout, spec, None, Some(&mut packages), None);
+    let effective = run_engine_check(spec, effective, &mut report);
+    check_vpn_providers(flux.as_ref(), &mut packages, &mut report);
     (report, effective)
 }
 
@@ -72,48 +73,77 @@ pub fn full_check_with_dump(
 /// (`docs/spec/interaction.md`), Binder-free Private DNS detection, engine
 /// binary presence, and whether this kernel accepts the data plane. No
 /// subprocesses.
+#[allow(dead_code)]
 pub fn quick_check(layout: &Layout, spec: &EngineSpec) -> CheckReport {
-    quick_check_inner(layout, spec).0
+    quick_check_inner(layout, spec, None, None, None).0
+}
+
+/// Like [`quick_check`], reusing the caller's stat-cached `packages.list` and
+/// Private DNS readers, and substituting `cached_probe` warnings instead of
+/// running `Manager::probe()` when `Some`.
+pub fn quick_check_cached(
+    layout: &Layout,
+    spec: &EngineSpec,
+    cached_probe: Option<&[String]>,
+    packages: &mut crate::packages::PackagesCache,
+    private_dns: &mut crate::packages::PrivateDnsCache,
+) -> CheckReport {
+    quick_check_inner(
+        layout,
+        spec,
+        cached_probe,
+        Some(packages),
+        Some(private_dns),
+    )
+    .0
 }
 
 fn quick_check_inner(
     layout: &Layout,
     spec: &EngineSpec,
+    cached_probe: Option<&[String]>,
+    packages: Option<&mut crate::packages::PackagesCache>,
+    private_dns: Option<&mut crate::packages::PrivateDnsCache>,
 ) -> (CheckReport, Option<FluxConfig>, Option<serde_json::Value>) {
     let mut report = CheckReport::default();
-    let flux = check_flux_toml(layout, &mut report);
-    let generated = check_sing_box_json(layout, flux.as_ref(), &mut report);
-    if let (Some(flux), Some(generated)) = (flux.as_ref(), generated.as_ref()) {
-        report
-            .warnings
-            .extend(private_space_warning(flux, generated));
-    }
-    if let Some(warning) = crate::packages::private_dns_warning() {
+    let flux = check_flux_toml(layout, packages, &mut report);
+    let effective = check_sing_box_json(layout, flux.as_ref(), &mut report);
+    let dns_warning = match private_dns {
+        Some(cache) => cache.warning(),
+        None => crate::packages::private_dns_warning(),
+    };
+    if let Some(warning) = dns_warning {
         report.warnings.push(warning);
     }
     if let Err((token, detail)) = check_engine_binary(&spec.binary) {
         report.errors.push(format!("{token}: {detail}"));
     }
-    check_kernel(&mut report);
-    (report, flux, generated)
+    match cached_probe {
+        Some(warnings) => report.warnings.extend(warnings.iter().cloned()),
+        None => check_kernel(&mut report),
+    }
+    (report, flux, effective)
 }
 
 /// Best-effort advisory check for selected packages declaring
 /// `BIND_VPN_SERVICE` (`docs/spec/interaction.md`). Runs at most one bounded
 /// `cmd package` subprocess and degrades silently to nothing on any error.
-fn check_vpn_providers(flux: Option<&FluxConfig>, report: &mut CheckReport) {
+fn check_vpn_providers(
+    flux: Option<&FluxConfig>,
+    packages: &mut crate::packages::PackagesCache,
+    report: &mut CheckReport,
+) {
     let Some(flux) = flux else {
         return;
     };
     if flux.apps_mode == ListMode::Whitelist && flux.apps.is_empty() {
         return;
     }
-    let Ok(packages_text) = crate::packages::read() else {
+    let Ok(index) = packages.index() else {
         return;
     };
     let active_users = crate::packages::active_users();
-    let index = PackageIndex::parse(&packages_text);
-    let Ok(resolved) = flux.resolve_apps(&index, &active_users) else {
+    let Ok(resolved) = flux.resolve_apps(index, &active_users) else {
         return;
     };
     if resolved.ranges.is_empty() {
@@ -127,7 +157,7 @@ fn check_vpn_providers(flux: Option<&FluxConfig>, report: &mut CheckReport) {
         .warnings
         .extend(flux_core::android::vpn_provider_warnings(
             &resolved.ranges,
-            &index,
+            index,
             &vpn_services,
         ));
 }
@@ -167,7 +197,7 @@ pub fn check_engine_binary(binary: &Path) -> Result<(), (String, String)> {
             format!("{}: {error}", binary.display()),
         ));
     }
-    if header.starts_with(b"#!") {
+    if cfg!(debug_assertions) && header.starts_with(b"#!") {
         return Ok(());
     }
     if !header.starts_with(b"\x7fELF") {
@@ -229,7 +259,11 @@ fn check_elf_for_page_size(
     }
 }
 
-fn check_flux_toml(layout: &Layout, report: &mut CheckReport) -> Option<FluxConfig> {
+fn check_flux_toml(
+    layout: &Layout,
+    packages: Option<&mut crate::packages::PackagesCache>,
+    report: &mut CheckReport,
+) -> Option<FluxConfig> {
     let config = match crate::configuration::load(layout) {
         Ok(config) => config,
         Err((token, detail)) => {
@@ -241,11 +275,15 @@ fn check_flux_toml(layout: &Layout, report: &mut CheckReport) -> Option<FluxConf
     };
     if !config.network.wifi && !config.network.cellular {
         report.warnings.push(
-            "capture_all_off: [network] wifi and cellular are both false; selected apps are never proxied"
+            "capture_all_off: [network] wifi and cellular are both false; selected apps bypass Wi-Fi and cellular (other/downstream uplinks remain proxied)"
                 .to_string(),
         );
     }
-    match resolve_app_policy(&config) {
+    let resolution = match packages {
+        Some(cache) => resolve_app_policy_with_cache(&config, cache),
+        None => resolve_app_policy(&config),
+    };
+    match resolution {
         Ok((_ranges, _selection, warnings)) => report.warnings.extend(warnings),
         Err((token, Some(detail))) => report.errors.push(format!("{token}: {detail}")),
         Err((token, None)) => report.errors.push(token),
@@ -365,7 +403,7 @@ fn resolve_app_policy_with_index(
 
 /// Reads and validates `config/sing-box.json`, verifying UTF-8, JSONC,
 /// `cache_file.path` completion, `build_effective` structural invariants, and
-/// `fakeip`/bypass non-overlap (`docs/spec/engine.md`).
+/// `fakeip` capture policy (`docs/spec/engine.md`).
 ///
 /// Shared by both `fluxd check` and `reactor::reconcile` so `ArmGate` and CLI
 /// checks can never disagree on whether a candidate is legal.
@@ -373,6 +411,13 @@ pub(crate) fn compile_engine_candidate(
     layout: &Layout,
     flux: Option<&FluxConfig>,
 ) -> Result<Value, (String, Option<String>)> {
+    compile_engine_pair(layout, flux).map(|(user, _effective)| user)
+}
+
+fn compile_engine_pair(
+    layout: &Layout,
+    flux: Option<&FluxConfig>,
+) -> Result<(Value, Value), (String, Option<String>)> {
     let path = layout.sing_box_json();
     let bytes = match read_capped(&path, MAX_ENGINE_CONFIG_BYTES + 1) {
         Ok(bytes) => bytes,
@@ -426,12 +471,12 @@ pub(crate) fn compile_engine_candidate(
         port_v4: flux_core::engine_config::LISTEN_PORT_MIN,
         port_v6: flux_core::engine_config::LISTEN_PORT_MIN + 1,
     };
-    if let Err(e) = engine_config::build_effective(&user, &dummy_params) {
-        return Err((
+    let effective = engine_config::build_effective(&user, &dummy_params).map_err(|e| {
+        (
             "engine_config_invalid".to_string(),
             Some(engine::describe_config_error(&e)),
-        ));
-    }
+        )
+    })?;
 
     if let Some(flux) = flux {
         if let Err(error) = validate_fakeip_bypass(flux, &user) {
@@ -439,7 +484,7 @@ pub(crate) fn compile_engine_candidate(
         }
     }
 
-    Ok(user)
+    Ok((user, effective))
 }
 
 fn check_sing_box_json(
@@ -447,8 +492,8 @@ fn check_sing_box_json(
     flux: Option<&FluxConfig>,
     report: &mut CheckReport,
 ) -> Option<serde_json::Value> {
-    let user = match compile_engine_candidate(layout, flux) {
-        Ok(user) => user,
+    let (user, effective) = match compile_engine_pair(layout, flux) {
+        Ok(pair) => pair,
         Err((token, detail)) => {
             match detail {
                 Some(detail) if detail.starts_with(&token) => report.errors.push(detail),
@@ -466,7 +511,10 @@ fn check_sing_box_json(
         report.warnings.push(insecure_tls_warning(insecure_count));
     }
     report.warnings.extend(sing_box_warnings(&user));
-    Some(user)
+    if let Some(flux) = flux {
+        report.warnings.extend(private_space_warning(flux, &user));
+    }
+    Some(effective)
 }
 
 /// Warnings required on both `check` and the normal status surface. These are
@@ -494,43 +542,60 @@ pub fn sing_box_warnings(user: &serde_json::Value) -> Vec<String> {
                 .to_string(),
         );
     }
-    if let Some(clash) = user
-        .get("experimental")
-        .and_then(|experimental| experimental.get("clash_api"))
-        .and_then(|clash| clash.as_object())
-    {
-        if clash
-            .get("secret")
-            .and_then(|secret| secret.as_str())
-            .is_none_or(str::is_empty)
-        {
+    let (controller, _, secret) = clash_api_settings(user);
+    if let Some(controller) = controller {
+        if secret.is_none_or(str::is_empty) {
             warnings.push(
                 "clash_api_secret_missing: clash_api secret is empty: any app on this device can reconfigure the proxy. Set experimental.clash_api.secret in config/sing-box.json."
                     .to_string(),
             );
         }
-        if let Some(controller) = clash
-            .get("external_controller")
-            .and_then(|controller| controller.as_str())
-        {
-            let host = controller
-                .rsplit_once(':')
-                .map_or(controller, |(host, _)| host);
-            let host = host.trim_start_matches('[').trim_end_matches(']');
-            let loopback = host
-                .parse::<std::net::IpAddr>()
-                .map(|address| address.is_loopback())
-                .unwrap_or_else(|_| host.eq_ignore_ascii_case("localhost"));
-            if !loopback {
-                warnings.push(format!(
-                    "clash_api_not_loopback: clash_api listens on {controller}, not loopback: \
-                     the control port is reachable from the network. Use 127.0.0.1:<port> \
-                     unless that is what you want."
-                ));
-            }
+        let host = controller
+            .rsplit_once(':')
+            .map_or(controller, |(host, _)| host);
+        let host = host.trim_start_matches('[').trim_end_matches(']');
+        let loopback = host
+            .parse::<std::net::IpAddr>()
+            .map(|address| address.is_loopback())
+            .unwrap_or_else(|_| host.eq_ignore_ascii_case("localhost"));
+        if !loopback {
+            warnings.push(format!(
+                "clash_api_not_loopback: clash_api listens on {controller}, not loopback: \
+                 the control port is reachable from the network. Use 127.0.0.1:<port> \
+                 unless that is what you want."
+            ));
         }
     }
     warnings
+}
+
+/// Reads `experimental.clash_api.{external_controller,external_ui,secret}`
+/// using `sing-box`'s case-insensitive `EqualFold` and Go duplicate-struct
+/// merge semantics (later matching keys override earlier ones).
+pub(crate) fn clash_api_settings(user: &Value) -> (Option<&str>, Option<&str>, Option<&str>) {
+    let (mut controller, mut ui, mut secret) = (None, None, None);
+    let Some(top) = user.as_object() else {
+        return (None, None, None);
+    };
+    for exp in engine_config::iter_field(top, "experimental").filter_map(Value::as_object) {
+        for clash in engine_config::iter_field(exp, "clash_api").filter_map(Value::as_object) {
+            let last_non_null = |key: &'static str| {
+                engine_config::iter_field(clash, key)
+                    .filter(|v| !v.is_null())
+                    .last()
+            };
+            if let Some(v) = last_non_null("external_controller") {
+                controller = v.as_str().map(str::trim).filter(|s| !s.is_empty());
+            }
+            if let Some(v) = last_non_null("external_ui") {
+                ui = v.as_str().map(str::trim).filter(|s| !s.is_empty());
+            }
+            if let Some(v) = last_non_null("secret") {
+                secret = v.as_str();
+            }
+        }
+    }
+    (controller, ui, secret)
 }
 
 /// What becomes of private address space, when the configuration hands it to
@@ -566,24 +631,17 @@ pub fn private_space_warning(flux: &FluxConfig, user: &serde_json::Value) -> Opt
     )
 }
 
-/// Cross-file FakeIP/bypass constraint (`docs/spec/engine.md`). A fakeip address is meaningful only if
-/// Flux captures it; placing its range in the reserved set or a user bypass
-/// silently turns every fakeip connection into a failed direct connection.
+/// Cross-file FakeIP capture constraint (`docs/spec/engine.md`). A fakeip
+/// address is meaningful only if Flux captures it: reserved and blacklisted
+/// prefixes may not overlap it, and a `[cidr]` whitelist must fully cover it.
 pub fn validate_fakeip_bypass(flux: &FluxConfig, user: &serde_json::Value) -> Result<(), String> {
     use flux_core::engine_config::{FakeIpError, FakeIpMode};
 
-    let (reserved_v4, reserved_v6) = FluxConfig::reserved();
-    let mut direct_v4 = reserved_v4.to_vec();
-    let mut direct_v6 = reserved_v6.to_vec();
-    if flux.cidr_mode == flux_core::config::ListMode::Blacklist {
-        direct_v4.extend_from_slice(&flux.bypass_v4);
-        direct_v6.extend_from_slice(&flux.bypass_v6);
-    }
-
-    engine_config::validate_fakeip_no_overlap(
+    engine_config::validate_fakeip_captured(
         user,
-        &direct_v4,
-        &direct_v6,
+        flux.cidr_mode,
+        &flux.bypass_v4,
+        &flux.bypass_v6,
         FakeIpMode::MaskedRuntime,
     )
     .map_err(|err| match err {
@@ -597,8 +655,20 @@ pub fn validate_fakeip_bypass(flux: &FluxConfig, user: &serde_json::Value) -> Re
             format!("fakeip_bypass_overlap:{fake} intersects {direct}")
         }
         FakeIpError::OverlapV6 { fake, direct, .. } => {
-            format!("fakeip_bypass_overlap:{fake} intersects {direct}")
+            let hint = if Ipv6Cidr::parse("fc00::/7").is_ok_and(|ula| ula.contains_prefix(&direct))
+            {
+                " (hint: use a non-ULA range such as 2001:db8:f::/48)"
+            } else {
+                ""
+            };
+            format!("fakeip_bypass_overlap:{fake} intersects {direct}{hint}")
         }
+        FakeIpError::UncoveredV4 { fake, .. } => format!(
+            "fakeip_bypass_overlap:{fake} is not covered by [cidr] whitelist (add {fake} to [cidr] so FakeIP traffic is captured)"
+        ),
+        FakeIpError::UncoveredV6 { fake, .. } => format!(
+            "fakeip_bypass_overlap:{fake} is not covered by [cidr] whitelist (add {fake} to [cidr] so FakeIP traffic is captured)"
+        ),
     })
 }
 
@@ -622,46 +692,30 @@ fn visit_json(
     }
 }
 
-/// The subprocess half of the full check: builds a real effective config with
-/// dummy ports into a private throwaway file under `layout.run_dir()` (0700)
-/// and runs `sing-box check -c` on it, under the engine-check deadline.
+/// The subprocess half of the full check: serializes the pre-built effective
+/// config directly to memory and runs `sing-box check -c` against a sealed
+/// memfd (zero disk writes), under the engine-check deadline.
 /// Skipped when the prior structural checks already failed (running the engine
 /// on known-bad input adds noise, not information).
 fn run_engine_check(
-    layout: &Layout,
     spec: &EngineSpec,
-    user: Option<&serde_json::Value>,
+    effective: Option<serde_json::Value>,
     report: &mut CheckReport,
 ) -> Option<serde_json::Value> {
     if !report.errors.is_empty() || !spec.binary.exists() {
         return None;
     }
-    let user = user?;
-    let params = EngineParams {
-        generation: 0,
-        port_v4: flux_core::engine_config::LISTEN_PORT_MIN,
-        port_v6: flux_core::engine_config::LISTEN_PORT_MIN + 1,
-    };
-    let effective = match engine_config::build_effective(user, &params) {
-        Ok(effective) => effective,
+    let effective = effective?;
+    let bytes = match serde_json::to_vec(&effective) {
+        Ok(bytes) => bytes,
         Err(e) => {
-            report.errors.push(format!("engine config: {e:?}"));
+            report.errors.push(format!(
+                "engine config: cannot serialize effective config: {e}"
+            ));
             return None;
         }
     };
-
-    let tmp = match write_check_config(layout, &effective) {
-        Ok(path) => path,
-        Err(e) => {
-            report.warnings.push(format!(
-                "engine check skipped: cannot write temp config: {e}"
-            ));
-            return Some(effective);
-        }
-    };
-    let result = engine::run_check(spec, &tmp);
-    let _ = std::fs::remove_file(&tmp);
-    if let Err(e) = result {
+    if let Err(e) = engine::run_check_bytes(spec, &bytes) {
         let mut message = format!("engine check: {}", e.token());
         if let Some(detail) = e.detail() {
             message.push_str(&format!(" — {detail}"));
@@ -669,54 +723,6 @@ fn run_engine_check(
         report.errors.push(message);
     }
     Some(effective)
-}
-
-/// Writes a root-safe throwaway config inside `layout.run_dir()` (0700 private
-/// directory, never world-accessible `/data/local/tmp`). Creation uses
-/// `O_CREAT|O_EXCL|O_NOFOLLOW|O_CLOEXEC` with mode 0600, and any leftover
-/// `check-<nonce>.json` from a `SIGKILL`ed check is swept on daemon cold start.
-fn write_check_config(
-    layout: &Layout,
-    effective: &serde_json::Value,
-) -> io::Result<std::path::PathBuf> {
-    use std::io::Write;
-    use std::os::unix::fs::OpenOptionsExt;
-
-    let bytes = serde_json::to_vec_pretty(effective)
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-    let dir = layout.run_dir();
-    for _ in 0..8 {
-        let mut nonce = [0u8; 8];
-        // SAFETY: nonce is writable for its full length.
-        if unsafe { libc::getrandom(nonce.as_mut_ptr().cast(), nonce.len(), 0) }
-            != nonce.len() as isize
-        {
-            return Err(io::Error::last_os_error());
-        }
-        let name = format!("check-{}.json", u64::from_ne_bytes(nonce));
-        let path = dir.join(name);
-        match std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-            .mode(0o600)
-            .open(&path)
-        {
-            Ok(mut file) => {
-                if let Err(e) = file.write_all(&bytes).and_then(|()| file.sync_all()) {
-                    let _ = std::fs::remove_file(&path);
-                    return Err(e);
-                }
-                return Ok(path);
-            }
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
-            Err(e) => return Err(e),
-        }
-    }
-    Err(io::Error::new(
-        io::ErrorKind::AlreadyExists,
-        "could not allocate a unique check config",
-    ))
 }
 
 #[cfg(test)]
@@ -824,6 +830,17 @@ mod tests {
             }}
         });
         assert!(sing_box_warnings(&user).is_empty());
+
+        for disabled in [
+            serde_json::json!({ "experimental": { "clash_api": {} } }),
+            serde_json::json!({ "experimental": { "clash_api": { "external_controller": "" } } }),
+            serde_json::json!({ "experimental": { "clash_api": { "external_controller": "   ", "secret": "" } } }),
+        ] {
+            assert!(
+                sing_box_warnings(&disabled).is_empty(),
+                "disabled clash_api must not warn: {disabled}"
+            );
+        }
     }
 
     #[test]
@@ -923,8 +940,20 @@ mod tests {
         assert!(validate_fakeip_bypass(&flux, &ula).is_ok());
         let shipped = FluxConfig::parse(include_bytes!("../../../module/flux.toml")).unwrap();
         let error = validate_fakeip_bypass(&shipped, &ula).unwrap_err();
-        assert!(error.contains("intersects fc00::/7"));
+        assert!(error.contains("intersects fc00::/7"), "{error}");
+        assert!(error.contains("2001:db8:f::/48"), "{error}");
         assert_eq!(validate_fakeip_bypass(&shipped, &user), Ok(()));
+
+        let wl_missing =
+            FluxConfig::parse(b"[cidr]\nmode = \"whitelist\"\nlist = [\"198.18.0.0/15\"]").unwrap();
+        let error = validate_fakeip_bypass(&wl_missing, &user).unwrap_err();
+        assert!(error.contains("[cidr]"), "{error}");
+
+        let wl_covered = FluxConfig::parse(
+            b"[cidr]\nmode = \"whitelist\"\nlist = [\"198.18.0.0/16\", \"198.19.0.0/16\", \"2001:db8:f::/48\"]",
+        )
+        .unwrap();
+        assert_eq!(validate_fakeip_bypass(&wl_covered, &user), Ok(()));
     }
 
     #[test]
@@ -1082,7 +1111,8 @@ com.example.alpha 10200 0 /data/user/0/com.example.alpha\n\
 com.example.beta 10200 0 /data/user/0/com.example.beta\n";
 
         // Decision 2A blacklist: missing package emits non-fatal warning,
-        // range subtraction covers both user 0 and user 95 minus UID 10178 / 9510178.
+        // range subtraction covers both user 0 and user 95 (10_000..=29_999
+        // including mirrored SDK sandbox UIDs) minus 10178/20178 and 9510178/9520178.
         let bl = FluxConfig::parse(
             b"[apps]\nmode = \"blacklist\"\nlist = [\"com.google.android.captiveportallogin\", \"com.android.captiveportallogin\"]\n",
         )
@@ -1092,7 +1122,7 @@ com.example.beta 10200 0 /data/user/0/com.example.beta\n";
             summary,
             AppSelectionSummary::Blacklist {
                 excluded_apps: 1,
-                uid_slots: 19_998,
+                uid_slots: 39_996,
             }
         );
         assert_eq!(
@@ -1104,7 +1134,11 @@ com.example.beta 10200 0 /data/user/0/com.example.beta\n";
                 },
                 UidRange {
                     first: 10_179,
-                    last: 19_999
+                    last: 20_177
+                },
+                UidRange {
+                    first: 20_179,
+                    last: 29_999
                 },
                 UidRange {
                     first: 9_510_000,
@@ -1112,7 +1146,11 @@ com.example.beta 10200 0 /data/user/0/com.example.beta\n";
                 },
                 UidRange {
                     first: 9_510_179,
-                    last: 9_519_999
+                    last: 9_520_177
+                },
+                UidRange {
+                    first: 9_520_179,
+                    last: 9_529_999
                 },
             ]
         );
@@ -1147,7 +1185,7 @@ com.example.beta 10200 0 /data/user/0/com.example.beta\n";
             summary,
             AppSelectionSummary::Whitelist {
                 matched_apps: 3,
-                uid_slots: 3,
+                uid_slots: 4,
             }
         );
         assert_eq!(
@@ -1156,6 +1194,7 @@ com.example.beta 10200 0 /data/user/0/com.example.beta\n";
                 UidRange::single(1000),
                 UidRange::single(2000),
                 UidRange::single(10_200),
+                UidRange::single(20_200),
             ]
         );
         assert!(warnings.iter().any(|w| w.contains("no internet")));
@@ -1187,6 +1226,55 @@ com.example.beta 10200 0 /data/user/0/com.example.beta\n";
             "{:?}",
             report.warnings
         );
+        std::fs::remove_dir_all(layout.root()).unwrap();
+    }
+
+    #[test]
+    fn quick_check_cached_reuses_probe_warnings_and_full_check_writes_no_files() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let layout = tmp_layout("cached-zero-disk");
+        std::fs::write(
+            layout.flux_toml(),
+            "[apps]\nmode = \"whitelist\"\nlist = []\n[network]\nwifi = false\ncellular = false\n",
+        )
+        .unwrap();
+        std::fs::write(
+            layout.sing_box_json(),
+            r#"{"outbounds":[{"type":"direct","tag":"DIRECT"}]}"#,
+        )
+        .unwrap();
+        let engine = layout.root().join("engine");
+        std::fs::write(&engine, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&engine, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut packages = crate::packages::PackagesCache::default();
+        let mut private_dns = crate::packages::PrivateDnsCache::default();
+        let cached = vec!["cached_probe_warn".to_string()];
+        let report = quick_check_cached(
+            &layout,
+            &loopback_spec(engine.clone()),
+            Some(&cached),
+            &mut packages,
+            &mut private_dns,
+        );
+        assert!(report.ok(), "{:?}", report.errors);
+        assert!(report.warnings.iter().any(|w| w == "cached_probe_warn"));
+        assert!(!report
+            .warnings
+            .iter()
+            .any(|w| w.starts_with("kernel_unchecked")));
+        assert!(report
+            .warnings
+            .iter()
+            .any(|w| w.contains("other/downstream")));
+
+        // Remove `run/` to prove `full_check_with_dump` works without writing to disk.
+        std::fs::remove_dir_all(layout.run_dir()).unwrap();
+        let (full, effective) = full_check_with_dump(&layout, &loopback_spec(engine));
+        assert!(full.ok(), "{:?}", full.errors);
+        assert!(effective.is_some());
+        assert!(!layout.run_dir().exists());
         std::fs::remove_dir_all(layout.root()).unwrap();
     }
 }

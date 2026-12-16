@@ -54,30 +54,27 @@ const IN_MASK_ADD: u32 = 0x2000_0000;
 
 /// The watched object itself went away or was replaced.
 const SELF_GONE: u32 = IN_MOVE_SELF | IN_DELETE_SELF | IN_IGNORED;
-/// Events that indicate `settings_global.xml` was written or replaced.
-const SETTINGS_EVENT_MASK: u32 = IN_CLOSE_WRITE | IN_MOVED_TO | IN_CREATE;
+/// Events on a parent directory indicating a watched file arrived.
+const FILE_ARRIVAL_MASK: u32 = IN_CREATE | IN_MOVED_TO;
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
 const MODULE_MASK: u32 = IN_CREATE | IN_DELETE | IN_MOVED_TO | IN_MOVED_FROM | SELF_GONE;
 #[cfg(any(target_os = "linux", target_os = "android"))]
 const CONFIG_MASK: u32 = IN_CLOSE_WRITE | MODULE_MASK;
-/// On the file: written in place, or replaced. A file renamed over this one
-/// changes this one's link count at once (`IN_ATTRIB`), and removes it
-/// (`IN_DELETE_SELF`) as soon as nobody holds it open.
+/// On a watched foreign file (`packages.list`, `settings_global.xml`): written
+/// in place, or replaced. A file renamed over this one changes its link count
+/// at once (`IN_ATTRIB`), and removes it (`IN_DELETE_SELF`) once nobody holds
+/// it open.
 #[cfg(any(target_os = "linux", target_os = "android"))]
-const PACKAGES_FILE_MASK: u32 = IN_CLOSE_WRITE | IN_ATTRIB | SELF_GONE;
-/// On the parent, while the file is absent: only its arrival matters.
+const FILE_WATCH_MASK: u32 = IN_CLOSE_WRITE | IN_ATTRIB | SELF_GONE;
+/// On the parent while a watched foreign file is absent: only its arrival matters.
 #[cfg(any(target_os = "linux", target_os = "android"))]
-const PACKAGES_PARENT_MASK: u32 = IN_CREATE | IN_MOVED_TO | SELF_GONE;
+const FILE_PARENT_MASK: u32 = FILE_ARRIVAL_MASK | SELF_GONE;
 /// On `/data/user_de` and `/data/user`: only top-level user directory creation,
 /// removal or rename matters (subdirectories are not watched, so idle wakeup
 /// rate is zero).
 #[cfg(any(target_os = "linux", target_os = "android"))]
 const USERS_DIR_MASK: u32 = IN_CREATE | IN_DELETE | IN_MOVED_TO | IN_MOVED_FROM | SELF_GONE;
-/// On `/data/system/users/0` (when present): watch for `settings_global.xml`
-/// updates to keep the Private DNS warning fresh without reloading policy.
-#[cfg(any(target_os = "linux", target_os = "android"))]
-const SETTINGS_PARENT_MASK: u32 = SETTINGS_EVENT_MASK | SELF_GONE;
 
 /// One parsed `inotify_event`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -144,9 +141,10 @@ impl WatchEvents {
     }
 }
 
-/// What `packages.list` is currently watched through.
+/// What a watched foreign file (`packages.list` or `settings_global.xml`) is
+/// currently watched through.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PackagesWatch {
+pub enum FileWatch {
     /// The file itself: nothing but a change to it wakes the daemon.
     File(i32),
     /// Its directory, because the file does not exist. Everything else
@@ -156,8 +154,11 @@ pub enum PackagesWatch {
     Absent,
 }
 
+#[cfg(test)]
+pub type PackagesWatch = FileWatch;
+
 #[cfg(any(target_os = "linux", target_os = "android"))]
-impl PackagesWatch {
+impl FileWatch {
     fn wd(self) -> Option<i32> {
         match self {
             Self::File(wd) | Self::Parent(wd) => Some(wd),
@@ -212,7 +213,7 @@ pub fn classify_with_users(
         packages,
         packages_name,
         user_wds,
-        -1,
+        FileWatch::Absent,
         "",
         -1,
     )
@@ -227,10 +228,10 @@ fn classify_all(
     module_wd: i32,
     root_wd: i32,
     config_wd: i32,
-    packages: PackagesWatch,
+    packages: FileWatch,
     packages_name: &str,
     user_wds: &[i32],
-    settings_wd: i32,
+    settings: FileWatch,
     settings_name: &str,
     system_users_wd: i32,
 ) -> Option<WatchAction> {
@@ -240,24 +241,28 @@ fn classify_all(
     match packages {
         // Written, replaced, moved away or removed: each means "read it
         // again", from wherever the path now leads.
-        PackagesWatch::File(wd) if event.wd == wd => return Some(WatchAction::Policy),
-        PackagesWatch::Parent(wd)
+        FileWatch::File(wd) if event.wd == wd => return Some(WatchAction::Policy),
+        FileWatch::Parent(wd)
             if event.wd == wd && (event.name == packages_name || event.mask & SELF_GONE != 0) =>
         {
             return Some(WatchAction::Policy);
         }
         _ => {}
     }
-    if settings_wd >= 0 && event.wd == settings_wd {
-        if event.mask & SELF_GONE != 0 {
-            return Some(WatchAction::Rebuild);
+    match settings {
+        FileWatch::File(wd) if event.wd == wd => return Some(WatchAction::PrivateDns),
+        FileWatch::Parent(wd) if event.wd == wd => {
+            if event.mask & SELF_GONE != 0 {
+                return Some(WatchAction::Rebuild);
+            }
+            if !settings_name.is_empty()
+                && event.name == settings_name
+                && event.mask & FILE_ARRIVAL_MASK != 0
+            {
+                return Some(WatchAction::PrivateDns);
+            }
         }
-        if !settings_name.is_empty()
-            && event.name == settings_name
-            && event.mask & SETTINGS_EVENT_MASK != 0
-        {
-            return Some(WatchAction::PrivateDns);
-        }
+        _ => {}
     }
     if module_parent_wd >= 0 && event.wd == module_parent_wd {
         if event.mask & SELF_GONE != 0 {
@@ -316,12 +321,12 @@ pub struct WatchSet {
     /// The last component of `packages_path`, as an event on its parent
     /// spells it.
     packages_name: String,
-    packages: PackagesWatch,
+    packages: FileWatch,
     user_dirs: Vec<PathBuf>,
     user_wds: Vec<i32>,
     settings_path: PathBuf,
     settings_name: String,
-    settings_wd: i32,
+    settings: FileWatch,
     system_users_dir: PathBuf,
     system_users_wd: i32,
 }
@@ -392,12 +397,12 @@ impl WatchSet {
             config_wd: -1,
             packages_path: packages_path.to_path_buf(),
             packages_name: file_name_string(packages_path),
-            packages: PackagesWatch::Absent,
+            packages: FileWatch::Absent,
             user_dirs,
             user_wds: Vec::new(),
             settings_path: settings_path.to_path_buf(),
             settings_name: file_name_string(settings_path),
-            settings_wd: -1,
+            settings: FileWatch::Absent,
             system_users_dir: system_users_dir.to_path_buf(),
             system_users_wd: -1,
         };
@@ -424,10 +429,12 @@ impl WatchSet {
             self.module_wd,
             self.root_wd,
             self.config_wd,
-            self.settings_wd,
             self.system_users_wd,
         ];
         if let Some(wd) = self.packages.wd() {
+            old_wds.push(wd);
+        }
+        if let Some(wd) = self.settings.wd() {
             old_wds.push(wd);
         }
         old_wds.extend_from_slice(&self.user_wds);
@@ -519,7 +526,7 @@ impl WatchSet {
             || wd == self.module_wd
             || wd == self.root_wd
             || wd == self.config_wd
-            || wd == self.settings_wd
+            || self.settings.wd() == Some(wd)
             || wd == self.system_users_wd
             || self.packages.wd() == Some(wd)
             || self.user_wds.contains(&wd)
@@ -541,19 +548,7 @@ impl WatchSet {
     }
 
     fn arm_settings(&mut self) {
-        let fd = self.fd.as_raw_fd();
-        let next = self
-            .settings_path
-            .parent()
-            .filter(|parent| parent.is_dir())
-            .and_then(|parent| add_watch(fd, parent, SETTINGS_PARENT_MASK | IN_MASK_ADD).ok())
-            .unwrap_or(-1);
-        let old = self.settings_wd;
-        self.settings_wd = next;
-        if old >= 0 && old != next && !self.wd_in_use(old) {
-            // SAFETY: removing a watch of this inotify instance; EINVAL is harmless.
-            unsafe { libc::inotify_rm_watch(fd, old as _) };
-        }
+        self.arm_file(true);
     }
 
     fn arm_user_dirs(&mut self) {
@@ -580,17 +575,46 @@ impl WatchSet {
     /// Called before the file is read again, so a replacement that lands
     /// between the two is seen by the new watch rather than lost.
     fn arm_packages(&mut self) {
+        self.arm_file(false);
+    }
+
+    /// Race-free watch arming for a foreign file (`packages.list` or
+    /// `settings_global.xml`): watches the file itself when present, otherwise
+    /// installs a watch on its parent and retries the file once so a creation
+    /// landing in the gap is never missed.
+    fn arm_file(&mut self, is_settings: bool) {
         let fd = self.fd.as_raw_fd();
-        let next = match add_watch(fd, &self.packages_path, PACKAGES_FILE_MASK | IN_MASK_ADD) {
-            Ok(wd) => PackagesWatch::File(wd),
-            Err(_) => self
-                .packages_path
-                .parent()
-                .and_then(|parent| add_watch(fd, parent, PACKAGES_PARENT_MASK | IN_MASK_ADD).ok())
-                .map_or(PackagesWatch::Absent, PackagesWatch::Parent),
+        let path = if is_settings {
+            self.settings_path.as_path()
+        } else {
+            self.packages_path.as_path()
         };
-        let old = self.packages.wd();
-        self.packages = next;
+        let next = match add_watch(fd, path, FILE_WATCH_MASK | IN_MASK_ADD) {
+            Ok(wd) => FileWatch::File(wd),
+            Err(_) => match path
+                .parent()
+                .and_then(|parent| add_watch(fd, parent, FILE_PARENT_MASK | IN_MASK_ADD).ok())
+            {
+                Some(parent_wd) => match add_watch(fd, path, FILE_WATCH_MASK | IN_MASK_ADD) {
+                    Ok(file_wd) => {
+                        if file_wd != parent_wd && !self.wd_in_use(parent_wd) {
+                            // SAFETY: removing a parent watch newly added during the race retry; EINVAL is harmless.
+                            unsafe { libc::inotify_rm_watch(fd, parent_wd as _) };
+                        }
+                        FileWatch::File(file_wd)
+                    }
+                    Err(_) => FileWatch::Parent(parent_wd),
+                },
+                None => FileWatch::Absent,
+            },
+        };
+        let slot = if is_settings {
+            &mut self.settings
+        } else {
+            &mut self.packages
+        };
+        let old = slot.wd();
+        *slot = next;
         if let Some(old) = old.filter(|old| Some(*old) != next.wd() && !self.wd_in_use(*old)) {
             // SAFETY: removing a watch of this inotify instance. The kernel
             // has usually dropped it already, which is the EINVAL ignored
@@ -621,6 +645,7 @@ impl WatchSet {
                 break;
             }
             let mut packages_changed = false;
+            let mut settings_changed = false;
             for event in parse_inotify(&buf[..n as usize]) {
                 let action = classify_all(
                     &event,
@@ -632,18 +657,23 @@ impl WatchSet {
                     self.packages,
                     &self.packages_name,
                     &self.user_wds,
-                    self.settings_wd,
+                    self.settings,
                     &self.settings_name,
                     self.system_users_wd,
                 );
-                let is_packages_event = self.packages.wd() == Some(event.wd);
-                packages_changed |= is_packages_event && action == Some(WatchAction::Policy);
+                packages_changed |=
+                    self.packages.wd() == Some(event.wd) && action == Some(WatchAction::Policy);
+                settings_changed |=
+                    self.settings.wd() == Some(event.wd) && action == Some(WatchAction::PrivateDns);
                 actions.extend(action);
             }
             // Before the caller reads the file: a replacement landing in
             // between is then the new watch's to report.
             if packages_changed {
                 self.arm_packages();
+            }
+            if settings_changed {
+                self.arm_settings();
             }
         }
         Ok(actions)
@@ -657,8 +687,13 @@ impl WatchSet {
     }
 
     #[cfg(test)]
-    fn packages(&self) -> PackagesWatch {
+    fn packages(&self) -> FileWatch {
         self.packages
+    }
+
+    #[cfg(test)]
+    fn settings(&self) -> FileWatch {
+        self.settings
     }
 }
 
@@ -685,12 +720,27 @@ fn parse_inotify(buf: &[u8]) -> Vec<WatchEvent> {
     let mut events = Vec::new();
     let mut offset = 0usize;
     const EVENT_HEAD: usize = 16; // sizeof(inotify_event) without name, on 64-bit
-    while offset + EVENT_HEAD <= buf.len() {
-        let wd = i32::from_ne_bytes(buf[offset..offset + 4].try_into().unwrap());
-        let mask = u32::from_ne_bytes(buf[offset + 4..offset + 8].try_into().unwrap());
-        let name_len =
-            u32::from_ne_bytes(buf[offset + 12..offset + 16].try_into().unwrap()) as usize;
-        let name_end = (offset + EVENT_HEAD + name_len).min(buf.len());
+    while buf.len().saturating_sub(offset) >= EVENT_HEAD {
+        let wd = i32::from_ne_bytes([
+            buf[offset],
+            buf[offset + 1],
+            buf[offset + 2],
+            buf[offset + 3],
+        ]);
+        let mask = u32::from_ne_bytes([
+            buf[offset + 4],
+            buf[offset + 5],
+            buf[offset + 6],
+            buf[offset + 7],
+        ]);
+        let name_len = u32::from_ne_bytes([
+            buf[offset + 12],
+            buf[offset + 13],
+            buf[offset + 14],
+            buf[offset + 15],
+        ]) as usize;
+        let next = offset.saturating_add(EVENT_HEAD).saturating_add(name_len);
+        let name_end = next.min(buf.len());
         let name_bytes = &buf[offset + EVENT_HEAD..name_end];
         let name = name_bytes
             .split(|b| *b == 0)
@@ -698,7 +748,10 @@ fn parse_inotify(buf: &[u8]) -> Vec<WatchEvent> {
             .map(|s| String::from_utf8_lossy(s).into_owned())
             .unwrap_or_default();
         events.push(WatchEvent { wd, mask, name });
-        offset += EVENT_HEAD + name_len;
+        if next <= offset {
+            break;
+        }
+        offset = next;
     }
     events
 }
@@ -1150,6 +1203,15 @@ mod tests {
             let events = set.drain_events().expect("drain");
             assert!(events.private_dns);
             assert!(!events.config && !events.policy && !events.switch);
+            assert!(matches!(set.settings(), FileWatch::File(_)));
+
+            // Once `settings_global.xml` exists, unrelated sibling writes must
+            // not even wake the inotify descriptor.
+            fs::write(settings_dir.join("other2.xml"), b"y").expect("other2");
+            assert!(
+                poll_readable(set.as_raw_fd(), 150).is_none(),
+                "neighbor write woke inotify while settings_global.xml exists"
+            );
         }
 
         #[test]

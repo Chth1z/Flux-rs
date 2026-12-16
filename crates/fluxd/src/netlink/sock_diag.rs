@@ -16,9 +16,7 @@ use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::time::{Duration, Instant};
 
-use super::wire::{
-    MessageBuilder, RequestSocket, SlabMessage, NLM_F_ACK, NLM_F_DUMP, NLM_F_REQUEST,
-};
+use super::wire::{RequestSocket, SlabMessage, NLM_F_ACK, NLM_F_REQUEST, REQUEST_RCVBUF};
 
 const SOCK_DIAG_BY_FAMILY: u16 = 20;
 const SOCK_DESTROY: u16 = 21;
@@ -93,143 +91,163 @@ pub struct DestroyOutcome {
     pub dump_error: Option<io::Error>,
 }
 
-/// Resets every live TCP and connected UDP flow for which
-/// `leaving(uid, protocol, destination, port)` holds.
-///
-/// * When `require_tcp_uid0_mirror` is `true` (used on the post-apply sweep
-///   after `DelRule`), TCP targets are only destroyed if a local `uid == 0`
-///   accepted mirror socket `(dst, dport) -> (src, sport)` exists in the same
-///   dump — closing the pre-`DelRule` race window without killing brand-new
-///   Direct TCP reconnects opened after `DelRule`.
-/// * If one `(protocol, family)` dump fails, already-collected targets from
-///   healthy families are still destroyed and the error is returned in
-///   [`DestroyOutcome::dump_error`].
-/// * Per-socket errors increment [`DestroyReport::failed`] instead of aborting
-///   the remaining targets; caps above [`SOCK_DESTROY_MAX`] are surfaced in
-///   [`DestroyReport::truncated`].
-pub fn destroy_flows_where(
-    leaving: impl Fn(u32, u8, IpAddr, u16) -> bool,
-    require_tcp_uid0_mirror: bool,
-) -> io::Result<DestroyOutcome> {
-    let mut socket = RequestSocket::open_nonblocking(libc::NETLINK_SOCK_DIAG)?;
-    let mut tcp_targets = Vec::new();
-    let mut udp_targets = Vec::new();
-    let mut uid0_tcp_mirrors: HashSet<(IpAddr, u16, IpAddr, u16)> = HashSet::new();
-    let mut dump_error: Option<io::Error> = None;
+/// Reusable `NETLINK_SOCK_DIAG` session shared across pre-apply, post-apply,
+/// and vanished-source UDP sweeps within one reconciliation.
+pub struct Session {
+    socket: RequestSocket,
+}
 
-    for (protocol, states_mask) in [
-        (libc::IPPROTO_TCP as u8, LIVE_TCP_STATES_MASK),
-        (libc::IPPROTO_UDP as u8, CONNECTED_UDP_STATES_MASK),
-    ] {
+impl Session {
+    /// Opens a non-blocking `NETLINK_SOCK_DIAG` socket sized with
+    /// `REQUEST_RCVBUF` so 128-op `SOCK_DESTROY` batches do not overflow.
+    pub fn open() -> io::Result<Self> {
+        let mut socket = RequestSocket::open_nonblocking(libc::NETLINK_SOCK_DIAG)?;
+        socket.set_rcvbuf(REQUEST_RCVBUF);
+        Ok(Self { socket })
+    }
+
+    /// Resets every live TCP and connected UDP flow for which
+    /// `leaving(uid, protocol, destination, port)` holds.
+    ///
+    /// * When `require_tcp_uid0_mirror` is `true` (post-apply sweep after
+    ///   `DelRule`), TCP targets are only destroyed if a local `uid == 0`
+    ///   accepted mirror socket `(dst, dport) -> (src, sport)` exists in the
+    ///   same dump — closing the pre-`DelRule` race window without killing
+    ///   brand-new Direct TCP reconnects.
+    /// * If one `(protocol, family)` dump fails, already-collected targets from
+    ///   healthy families are still destroyed and the error is returned in
+    ///   [`DestroyOutcome::dump_error`].
+    /// * Per-socket errors increment [`DestroyReport::failed`] instead of
+    ///   aborting remaining targets; caps above [`SOCK_DESTROY_MAX`] are
+    ///   surfaced in [`DestroyReport::truncated`].
+    pub fn destroy_flows_where(
+        &mut self,
+        mut leaving: impl FnMut(u32, u8, IpAddr, u16) -> bool,
+        require_tcp_uid0_mirror: bool,
+    ) -> io::Result<DestroyOutcome> {
+        let mut tcp_targets = Vec::new();
+        let mut udp_targets = Vec::new();
+        let mut uid0_tcp_mirrors: HashSet<(IpAddr, u16, IpAddr, u16)> = HashSet::new();
+        let mut dump_error: Option<io::Error> = None;
+
+        for (protocol, states_mask) in [
+            (libc::IPPROTO_TCP as u8, LIVE_TCP_STATES_MASK),
+            (libc::IPPROTO_UDP as u8, CONNECTED_UDP_STATES_MASK),
+        ] {
+            for family in [libc::AF_INET as u8, libc::AF_INET6 as u8] {
+                let items = match dump_flow_family(&mut self.socket, family, protocol, states_mask)
+                {
+                    Ok(items) => items,
+                    Err(error)
+                        if error.raw_os_error() == Some(libc::ENOENT)
+                            || (protocol == libc::IPPROTO_UDP as u8
+                                && error.raw_os_error() == Some(libc::EOPNOTSUPP)) =>
+                    {
+                        continue;
+                    }
+                    Err(error) => {
+                        let _ = self.socket.reopen();
+                        dump_error.get_or_insert(error);
+                        continue;
+                    }
+                };
+                for diag in items {
+                    if require_tcp_uid0_mirror
+                        && protocol == libc::IPPROTO_TCP as u8
+                        && diag.uid == 0
+                        && tcp_is_live_client(diag.state)
+                    {
+                        if let (Some(src), Some(dst)) = (diag.source(), diag.destination()) {
+                            uid0_tcp_mirrors.insert((
+                                src,
+                                diag.source_port(),
+                                dst,
+                                diag.destination_port(),
+                            ));
+                        }
+                        continue;
+                    }
+                    if !diag.is_resettable_client() {
+                        continue;
+                    }
+                    let dport = diag.destination_port();
+                    if diag.destination().is_some_and(|destination| {
+                        !destination.is_unspecified()
+                            && leaving(diag.uid, protocol, destination, dport)
+                    }) {
+                        if protocol == libc::IPPROTO_TCP as u8 {
+                            tcp_targets.push(diag);
+                        } else {
+                            udp_targets.push(diag);
+                        }
+                    }
+                }
+            }
+        }
+
+        if require_tcp_uid0_mirror {
+            filter_tcp_by_uid0_mirrors(&mut tcp_targets, &uid0_tcp_mirrors);
+        }
+
+        let mut targets = tcp_targets;
+        targets.extend(udp_targets);
+        let report = destroy_targets(&mut self.socket, &targets);
+        Ok(DestroyOutcome { report, dump_error })
+    }
+
+    /// Resets selected non-root connected UDP sockets whose local source
+    /// address matches any address in `vanished_sources` (used before pruning
+    /// vanished uplink IPs from `self4`/`self6` so in-flight connected
+    /// UDP/QUIC datagrams cannot hit `SK_PASS` after handover or SLAAC expiry).
+    pub fn destroy_connected_udp_from(
+        &mut self,
+        vanished_sources: &[IpAddr],
+        selected_uid: impl Fn(u32) -> bool,
+    ) -> io::Result<DestroyOutcome> {
+        if vanished_sources.is_empty() {
+            return Ok(DestroyOutcome::default());
+        }
+        let vanished_set: Option<HashSet<IpAddr>> =
+            (vanished_sources.len() > 8).then(|| vanished_sources.iter().copied().collect());
+        let is_vanished = |src: IpAddr| match &vanished_set {
+            Some(set) => set.contains(&src),
+            None => vanished_sources.contains(&src),
+        };
+        let mut targets = Vec::new();
+        let mut dump_error: Option<io::Error> = None;
+
         for family in [libc::AF_INET as u8, libc::AF_INET6 as u8] {
-            let items = match dump_flow_family(&mut socket, family, protocol, states_mask) {
+            let items = match dump_flow_family(
+                &mut self.socket,
+                family,
+                libc::IPPROTO_UDP as u8,
+                CONNECTED_UDP_STATES_MASK,
+            ) {
                 Ok(items) => items,
                 Err(error)
-                    if error.raw_os_error() == Some(libc::ENOENT)
-                        || (protocol == libc::IPPROTO_UDP as u8
-                            && error.raw_os_error() == Some(libc::EOPNOTSUPP)) =>
+                    if matches!(error.raw_os_error(), Some(libc::ENOENT | libc::EOPNOTSUPP)) =>
                 {
                     continue;
                 }
                 Err(error) => {
-                    let _ = socket.reopen();
+                    let _ = self.socket.reopen();
                     dump_error.get_or_insert(error);
                     continue;
                 }
             };
             for diag in items {
-                if require_tcp_uid0_mirror
-                    && protocol == libc::IPPROTO_TCP as u8
-                    && diag.uid == 0
-                    && tcp_is_live_client(diag.state)
-                {
-                    if let (Some(src), Some(dst)) = (diag.source(), diag.destination()) {
-                        uid0_tcp_mirrors.insert((
-                            src,
-                            diag.source_port(),
-                            dst,
-                            diag.destination_port(),
-                        ));
-                    }
+                if !diag.is_resettable_client() || !selected_uid(diag.uid) {
                     continue;
                 }
-                if !diag.is_resettable_client() {
-                    continue;
-                }
-                let dport = diag.destination_port();
-                if diag.destination().is_some_and(|destination| {
-                    !destination.is_unspecified() && leaving(diag.uid, protocol, destination, dport)
-                }) {
-                    if protocol == libc::IPPROTO_TCP as u8 {
-                        tcp_targets.push(diag);
-                    } else {
-                        udp_targets.push(diag);
-                    }
+                if diag.source().is_some_and(is_vanished) {
+                    targets.push(diag);
                 }
             }
         }
+
+        let report = destroy_targets(&mut self.socket, &targets);
+        Ok(DestroyOutcome { report, dump_error })
     }
-
-    if require_tcp_uid0_mirror {
-        filter_tcp_by_uid0_mirrors(&mut tcp_targets, &uid0_tcp_mirrors);
-    }
-
-    let mut targets = tcp_targets;
-    targets.extend(udp_targets);
-    let report = destroy_targets(&mut socket, &targets);
-    Ok(DestroyOutcome { report, dump_error })
-}
-
-/// Resets selected non-root connected UDP sockets whose local source address
-/// matches any address in `vanished_sources` (used before pruning vanished
-/// uplink IPs from `self4`/`self6` so in-flight connected UDP/QUIC datagrams
-/// cannot hit `SK_PASS` after handover or SLAAC expiry).
-///
-/// Only UIDs for which `selected_uid(uid)` returns `true` are targeted, so
-/// unselected apps' UDP sockets are never disturbed.
-pub fn destroy_connected_udp_from(
-    vanished_sources: &[IpAddr],
-    selected_uid: impl Fn(u32) -> bool,
-) -> io::Result<DestroyOutcome> {
-    if vanished_sources.is_empty() {
-        return Ok(DestroyOutcome::default());
-    }
-    let mut socket = RequestSocket::open_nonblocking(libc::NETLINK_SOCK_DIAG)?;
-    let mut targets = Vec::new();
-    let mut dump_error: Option<io::Error> = None;
-
-    for family in [libc::AF_INET as u8, libc::AF_INET6 as u8] {
-        let items = match dump_flow_family(
-            &mut socket,
-            family,
-            libc::IPPROTO_UDP as u8,
-            CONNECTED_UDP_STATES_MASK,
-        ) {
-            Ok(items) => items,
-            Err(error) if matches!(error.raw_os_error(), Some(libc::ENOENT | libc::EOPNOTSUPP)) => {
-                continue;
-            }
-            Err(error) => {
-                let _ = socket.reopen();
-                dump_error.get_or_insert(error);
-                continue;
-            }
-        };
-        for diag in items {
-            if !diag.is_resettable_client() || !selected_uid(diag.uid) {
-                continue;
-            }
-            if diag
-                .source()
-                .is_some_and(|src| vanished_sources.contains(&src))
-            {
-                targets.push(diag);
-            }
-        }
-    }
-
-    let report = destroy_targets(&mut socket, &targets);
-    Ok(DestroyOutcome { report, dump_error })
 }
 
 fn filter_tcp_by_uid0_mirrors(
@@ -376,14 +394,6 @@ pub(crate) fn dump_retryable(error: &io::Error) -> bool {
     )
 }
 
-fn dump_flow_request(family: u8, protocol: u8, states_mask: u32, seq: u32) -> Vec<u8> {
-    let mut req = [0u8; INET_DIAG_REQ_V2_LEN];
-    req[0] = family;
-    req[1] = protocol;
-    req[4..8].copy_from_slice(&states_mask.to_ne_bytes());
-    MessageBuilder::new(SOCK_DIAG_BY_FAMILY, NLM_F_REQUEST | NLM_F_DUMP, seq, &req).finish()
-}
-
 fn destroy_request_into(slab: &mut Vec<u8>, diag: &DiagFlow, seq: u32) -> (usize, usize) {
     let mut req = [0u8; INET_DIAG_REQ_V2_LEN];
     req[0] = diag.family;
@@ -392,43 +402,32 @@ fn destroy_request_into(slab: &mut Vec<u8>, diag: &DiagFlow, seq: u32) -> (usize
     SlabMessage::begin(slab, SOCK_DESTROY, NLM_F_REQUEST | NLM_F_ACK, seq, &req).finish()
 }
 
-#[cfg(test)]
-fn destroy_request(family: u8, protocol: u8, sockid: &[u8; 48], seq: u32) -> Vec<u8> {
-    let mut req = [0u8; INET_DIAG_REQ_V2_LEN];
-    req[0] = family;
-    req[1] = protocol;
-    req[8..56].copy_from_slice(sockid);
-    MessageBuilder::new(SOCK_DESTROY, NLM_F_REQUEST | NLM_F_ACK, seq, &req).finish()
-}
-
 fn dump_flow_family(
     socket: &mut RequestSocket,
     family: u8,
     protocol: u8,
     states_mask: u32,
 ) -> io::Result<Vec<DiagFlow>> {
+    let mut req = [0u8; INET_DIAG_REQ_V2_LEN];
+    req[0] = family;
+    req[1] = protocol;
+    req[4..8].copy_from_slice(&states_mask.to_ne_bytes());
     let mut flows = Vec::new();
-    let mut attempts_left = DIAG_DUMP_ATTEMPTS;
-    loop {
-        let seq = socket.next_seq();
-        let request = dump_flow_request(family, protocol, states_mask, seq);
-        attempts_left -= 1;
-        flows.clear();
-        match socket.dump_with(&request, seq, |kind, payload| {
+    socket.dump_retry(
+        SOCK_DIAG_BY_FAMILY,
+        &req,
+        DIAG_DUMP_ATTEMPTS,
+        &mut flows,
+        |kind, payload, out| {
             if kind == SOCK_DIAG_BY_FAMILY {
                 if let Some(diag) = parse_diag_flow(payload, protocol) {
-                    flows.push(diag);
+                    out.push(diag);
                 }
             }
             Ok(())
-        }) {
-            Err(error) if error.kind() == io::ErrorKind::Interrupted && attempts_left > 0 => {}
-            result => {
-                result?;
-                return Ok(flows);
-            }
-        }
-    }
+        },
+    )?;
+    Ok(flows)
 }
 
 #[derive(Clone, Copy)]
@@ -586,7 +585,9 @@ mod tests {
 
     #[test]
     fn a_predicate_that_names_nothing_destroys_nothing() {
-        match destroy_flows_where(|_, _, _, _| false, false) {
+        let res =
+            Session::open().and_then(|mut s| s.destroy_flows_where(|_, _, _, _| false, false));
+        match res {
             Ok(outcome) => assert_eq!(outcome.report, DestroyReport::default()),
             Err(error) => assert!(dump_retryable(&error) || error.raw_os_error().is_some()),
         }
@@ -680,10 +681,9 @@ mod tests {
         let seq = socket.next_seq();
         // SAFETY: geteuid has no preconditions.
         let is_root = unsafe { libc::geteuid() } == 0;
-        match socket.ack(
-            &destroy_request(diag.family, diag.protocol, &diag.sockid, seq),
-            seq,
-        ) {
+        let mut slab = Vec::new();
+        let (offset, len) = destroy_request_into(&mut slab, &diag, seq);
+        match socket.ack(&slab[offset..offset + len], seq) {
             Ok(()) => {}
             Err(error) if error.raw_os_error() == Some(libc::EOPNOTSUPP) => {
                 return;

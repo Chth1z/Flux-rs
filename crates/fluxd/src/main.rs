@@ -295,6 +295,17 @@ fn dispatch(command: &str, rest: &[String]) -> ExitCode {
     }
 
     let layout = Layout::product();
+    fn expect_no_args(command: &str, rest: &[String]) -> Option<ExitCode> {
+        if rest.iter().any(|arg| arg == "-h" || arg == "--help") {
+            print!("{}", usage());
+            return Some(ExitCode::SUCCESS);
+        }
+        if let Some(first) = rest.first() {
+            eprintln!("fluxd {command}: unexpected argument `{first}`");
+            return Some(ExitCode::from(2));
+        }
+        None
+    }
     match command {
         "install" => {
             let mut root = None;
@@ -359,6 +370,9 @@ fn dispatch(command: &str, rest: &[String]) -> ExitCode {
 
         // Foreground daemon mode — service.sh owns backgrounding (`docs/spec/control.md`).
         "daemon" => {
+            if let Some(code) = expect_no_args("daemon", rest) {
+                return code;
+            }
             if std::env::var_os("FLUX_SUPERVISOR").is_some() {
                 ExitCode::from(reactor::run_daemon())
             } else {
@@ -367,7 +381,22 @@ fn dispatch(command: &str, rest: &[String]) -> ExitCode {
         }
 
         "status" => {
-            let json = rest.iter().any(|a| a == "--json");
+            let mut json = false;
+            for arg in rest {
+                match arg.as_str() {
+                    "--json" if !json => json = true,
+                    "-h" | "--help" => {
+                        print!("{}", usage());
+                        return ExitCode::SUCCESS;
+                    }
+                    other => {
+                        eprintln!(
+                            "fluxd status: unexpected argument `{other}` (expected [--json])"
+                        );
+                        return ExitCode::from(2);
+                    }
+                }
+            }
             match ask(&layout, Request::Status) {
                 Ok(response) => {
                     if json {
@@ -385,7 +414,9 @@ fn dispatch(command: &str, rest: &[String]) -> ExitCode {
                 }
                 Err(message) => {
                     eprintln!("{message}");
-                    eprintln!("(is the daemon running? start it with `fluxd daemon`)");
+                    eprintln!(
+                        "(is the daemon running? reboot once after install/upgrade, or start it via service.sh)"
+                    );
                     ExitCode::FAILURE
                 }
             }
@@ -438,44 +469,50 @@ fn dispatch(command: &str, rest: &[String]) -> ExitCode {
         }
 
         "ui-url" => {
-            if !rest.is_empty() {
-                eprintln!("fluxd ui-url: unexpected argument `{}`", rest[0]);
-                return ExitCode::from(2);
+            if let Some(code) = expect_no_args("ui-url", rest) {
+                return code;
             }
             run_ui_url(&layout)
         }
 
         "open-ui" => {
-            if !rest.is_empty() {
-                eprintln!("fluxd open-ui: unexpected argument `{}`", rest[0]);
-                return ExitCode::from(2);
+            if let Some(code) = expect_no_args("open-ui", rest) {
+                return code;
             }
             run_open_ui(&layout)
         }
 
-        "reload" => match ask(&layout, Request::Reload) {
-            Ok(response) => {
-                print_status(&response);
-                if response.ok {
-                    ExitCode::SUCCESS
-                } else {
+        "reload" => {
+            if let Some(code) = expect_no_args("reload", rest) {
+                return code;
+            }
+            match ask(&layout, Request::Reload) {
+                Ok(response) => {
+                    print_status(&response);
+                    if response.ok {
+                        ExitCode::SUCCESS
+                    } else {
+                        ExitCode::FAILURE
+                    }
+                }
+                Err(message) => {
+                    eprintln!("{message}");
                     ExitCode::FAILURE
                 }
             }
-            Err(message) => {
-                eprintln!("{message}");
-                ExitCode::FAILURE
-            }
-        },
+        }
 
         "stop" => {
+            if let Some(code) = expect_no_args("stop", rest) {
+                return code;
+            }
             // Align lock-wait budget with `supervisor::STOP_GRACE` (10s) + margin.
             let stop_wait = supervisor::STOP_GRACE + Duration::from_secs(2);
             match ask(&layout, Request::Stop) {
                 Ok(response) => {
                     let locks_released = layout.wait_locks_released(stop_wait);
                     if response.ok && response.traffic == Traffic::Direct && locks_released {
-                        println!("fluxd: daemon stopping");
+                        println!("fluxd: daemon stopped");
                         return ExitCode::SUCCESS;
                     }
                     if !locks_released {
@@ -488,11 +525,19 @@ fn dispatch(command: &str, rest: &[String]) -> ExitCode {
                             response.ok, response.traffic
                         );
                         ExitCode::FAILURE
-                    } else if sweep_leftovers() {
-                        println!("fluxd: daemon stopping");
-                        ExitCode::SUCCESS
                     } else {
-                        ExitCode::FAILURE
+                        let swept = sweep_leftovers();
+                        if response.last_error.as_deref() == Some("engine_stop_failed") {
+                            eprintln!(
+                                "fluxd: daemon stopped, but engine exit was not confirmed (engine_stop_failed)"
+                            );
+                            ExitCode::FAILURE
+                        } else if swept {
+                            println!("fluxd: daemon stopped");
+                            ExitCode::SUCCESS
+                        } else {
+                            ExitCode::FAILURE
+                        }
                     }
                 }
                 Err(message) => {
@@ -518,6 +563,9 @@ fn dispatch(command: &str, rest: &[String]) -> ExitCode {
         // when it is running we also ask over the socket for synchronous
         // feedback, but the file operation alone is already complete.
         "enable" => {
+            if let Some(code) = expect_no_args("enable", rest) {
+                return code;
+            }
             if let Err(e) = layout.ensure() {
                 eprintln!("fluxd: {e}");
                 return ExitCode::FAILURE;
@@ -554,6 +602,9 @@ fn dispatch(command: &str, rest: &[String]) -> ExitCode {
         }
 
         "disable" => {
+            if let Some(code) = expect_no_args("disable", rest) {
+                return code;
+            }
             if let Err(e) = layout.ensure() {
                 eprintln!("fluxd: {e}");
                 return ExitCode::FAILURE;
@@ -584,12 +635,11 @@ fn dispatch(command: &str, rest: &[String]) -> ExitCode {
                 Err(_) => match layout.set_disabled() {
                     Ok(()) => {
                         println!("fluxd: disabled (switch persisted; daemon did not reply)");
-                        // A live daemon acts on the file. Without one, off
-                        // still has to mean off.
-                        if !layout.supervisor_lock_held()
-                            && !layout.instance_lock_held()
-                            && !sweep_leftovers()
-                        {
+                        // A live reactor acts on the file. If only the
+                        // supervisor is alive in restart backoff (no reactor
+                        // lock held), sweep now so apps do not stay Held until
+                        // the backoff timer expires.
+                        if !layout.instance_lock_held() && !sweep_leftovers() {
                             return ExitCode::FAILURE;
                         }
                         ExitCode::SUCCESS
@@ -621,6 +671,12 @@ fn dispatch(command: &str, rest: &[String]) -> ExitCode {
                         return ExitCode::from(2);
                     }
                 }
+            }
+            if options.raw {
+                eprintln!(
+                    "fluxd: warning: --raw disables redaction; the archive may contain \
+                     credentials, SSIDs, and IP addresses"
+                );
             }
             if options.with_logcat {
                 eprintln!(
@@ -703,34 +759,23 @@ fn resolve_ui_url(layout: &layout::Layout) -> Result<String, ExitCode> {
             return Err(ExitCode::FAILURE);
         }
     };
-    let clash = value.pointer("/experimental/clash_api");
-    let Some(raw) = clash
-        .and_then(|c| c.get("external_controller"))
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    else {
+    let (controller, external_ui, _) = checks::clash_api_settings(&value);
+    let Some(raw) = controller else {
         eprintln!("no Clash control panel configured");
         return Err(ExitCode::from(3));
     };
     let Some((host, port)) = parse_controller(raw) else {
-        eprintln!("invalid external_controller: {raw}");
+        eprintln!("invalid external_controller");
         return Err(ExitCode::from(4));
     };
-    let has_ui = clash
-        .and_then(|c| c.get("external_ui"))
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .is_some_and(|s| !s.is_empty());
-    if !has_ui {
-        eprintln!("controller={raw} (no external_ui configured)");
+    if external_ui.is_none() {
+        eprintln!("no external_ui configured");
         return Err(ExitCode::from(5));
     }
-    let secret = clash
-        .and_then(|c| c.get("secret"))
-        .and_then(|v| v.as_str())
-        .unwrap_or("");
-    Ok(format_ui_url(&host, port, secret))
+    if !is_loopback_controller(&host) {
+        eprintln!("fluxd: warning: external_controller binds a non-loopback address");
+    }
+    Ok(format_ui_url(&host, port))
 }
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -810,25 +855,24 @@ fn parse_controller(raw: &str) -> Option<(String, u16)> {
     }
     if let Some(rest) = raw.strip_prefix('[') {
         let (host, port_str) = rest.split_once("]:")?;
-        if host.is_empty()
-            || !host.contains(':')
-            || host
-                .bytes()
-                .any(|b| b.is_ascii_whitespace() || b == b'[' || b == b']')
-        {
-            return None;
-        }
-        return Some((host.to_string(), parse_port(port_str)?));
+        let addr: std::net::Ipv6Addr = host.parse().ok()?;
+        return Some((addr.to_string(), parse_port(port_str)?));
     }
     let (host, port_str) = raw.rsplit_once(':')?;
-    if host.is_empty()
-        || host
-            .bytes()
-            .any(|b| b.is_ascii_whitespace() || matches!(b, b':' | b'/' | b'?' | b'#' | b'@'))
-    {
-        return None;
+    let port = parse_port(port_str)?;
+    if host.eq_ignore_ascii_case("localhost") {
+        return Some(("localhost".to_string(), port));
     }
-    Some((host.to_string(), parse_port(port_str)?))
+    let addr: std::net::Ipv4Addr = host.parse().ok()?;
+    Some((addr.to_string(), port))
+}
+
+#[cfg(any(target_os = "linux", target_os = "android", test))]
+fn is_loopback_controller(host: &str) -> bool {
+    host.eq_ignore_ascii_case("localhost")
+        || host
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|addr| addr.is_loopback())
 }
 
 #[cfg(any(target_os = "linux", target_os = "android", test))]
@@ -846,11 +890,11 @@ fn percent_encode(input: &str) -> String {
 }
 
 #[cfg(any(target_os = "linux", target_os = "android", test))]
-fn format_ui_url(host: &str, port: u16, secret: &str) -> String {
-    let mapped = if host == "0.0.0.0" || host == "::" {
-        "127.0.0.1"
-    } else {
-        host
+fn format_ui_url(host: &str, port: u16) -> String {
+    let mapped = match host {
+        "0.0.0.0" => "127.0.0.1",
+        "::" => "::1",
+        other => other,
     };
     let authority = if mapped.contains(':') {
         format!("[{mapped}]")
@@ -858,10 +902,7 @@ fn format_ui_url(host: &str, port: u16, secret: &str) -> String {
         mapped.to_string()
     };
     let h = percent_encode(mapped);
-    let p = percent_encode(&port.to_string());
-    let s = percent_encode(secret);
-    let query = format!("hostname={h}&port={p}&secret={s}");
-    format!("http://{authority}:{port}/ui/?{query}#/setup?{query}")
+    format!("http://{authority}:{port}/ui/#/setup?hostname={h}&port={port}")
 }
 
 #[cfg(test)]
@@ -892,25 +933,46 @@ mod tests {
         assert_eq!(parse_controller("[::]:9090"), Some(("::".into(), 9090)));
         assert_eq!(parse_controller("[::1]:8080"), Some(("::1".into(), 8080)));
         assert_eq!(parse_controller("[::1]:9090"), Some(("::1".into(), 9090)));
-        for bad in ["", ":", ":0", "9090", "::1:9090", "[::1]", "bad host:9090"] {
+        assert_eq!(
+            parse_controller("localhost:9090"),
+            Some(("localhost".into(), 9090))
+        );
+        for bad in [
+            "",
+            ":",
+            ":0",
+            "9090",
+            "::1:9090",
+            "[::1]",
+            "[127.0.0.1]:9090",
+            "bad host:9090",
+            "example.com:9090",
+            "127.0.0.1\n:9090",
+        ] {
             assert_eq!(parse_controller(bad), None, "accepted {bad:?}");
         }
+        assert!(is_loopback_controller("127.0.0.1"));
+        assert!(is_loopback_controller("::1"));
+        assert!(is_loopback_controller("localhost"));
+        assert!(!is_loopback_controller("0.0.0.0"));
+        assert!(!is_loopback_controller("::"));
+        assert!(!is_loopback_controller("192.168.1.2"));
         assert_eq!(
-            format_ui_url("0.0.0.0", 9090, "a+b/c= ?#&~-._"),
-            "http://127.0.0.1:9090/ui/?hostname=127.0.0.1&port=9090&secret=a%2Bb%2Fc%3D%20%3F%23%26~-._#/setup?hostname=127.0.0.1&port=9090&secret=a%2Bb%2Fc%3D%20%3F%23%26~-._"
+            format_ui_url("0.0.0.0", 9090),
+            "http://127.0.0.1:9090/ui/#/setup?hostname=127.0.0.1&port=9090"
         );
         assert_eq!(
-            format_ui_url("::1", 8080, ""),
-            "http://[::1]:8080/ui/?hostname=%3A%3A1&port=8080&secret=#/setup?hostname=%3A%3A1&port=8080&secret="
+            format_ui_url("::1", 8080),
+            "http://[::1]:8080/ui/#/setup?hostname=%3A%3A1&port=8080"
         );
         let (v6_host, v6_port) = parse_controller("[::1]:9090").unwrap();
         assert_eq!(
-            format_ui_url(&v6_host, v6_port, "s"),
-            "http://[::1]:9090/ui/?hostname=%3A%3A1&port=9090&secret=s#/setup?hostname=%3A%3A1&port=9090&secret=s"
+            format_ui_url(&v6_host, v6_port),
+            "http://[::1]:9090/ui/#/setup?hostname=%3A%3A1&port=9090"
         );
         assert_eq!(
-            format_ui_url("::", 9090, "s"),
-            "http://127.0.0.1:9090/ui/?hostname=127.0.0.1&port=9090&secret=s#/setup?hostname=127.0.0.1&port=9090&secret=s"
+            format_ui_url("::", 9090),
+            "http://[::1]:9090/ui/#/setup?hostname=%3A%3A1&port=9090"
         );
     }
 

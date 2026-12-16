@@ -13,7 +13,7 @@ use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, TcpListener, UdpSocket};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use flux_core::engine_config::{
@@ -21,9 +21,7 @@ use flux_core::engine_config::{
 };
 
 use crate::layout::Layout;
-#[cfg(test)]
-use crate::limits::ENGINE_KILL_WAIT;
-use crate::limits::{ENGINE_POLL_INTERVAL, ENGINE_REAP_POLL};
+use crate::limits::{ENGINE_KILL_WAIT, ENGINE_POLL_INTERVAL, ENGINE_REAP_POLL};
 use crate::listeners::SocketExpectation;
 
 /// Grace period between `SIGTERM` and `SIGKILL` on a normal stop (`docs/spec/engine.md`).
@@ -32,10 +30,9 @@ pub const TERMINATE_GRACE: Duration = Duration::from_secs(3);
 /// Total readiness deadline for the four listener sockets (`docs/spec/engine.md`).
 pub const READY_DEADLINE: Duration = Duration::from_secs(5);
 
-/// Cold-start readiness deadline when a config declares remote rule sets and
-/// the engine cache database (`sing-box.db`) has not been populated yet.
-/// Gives `sing-box` enough time to download initial `.srs` rule sets and bind
-/// its four tproxy listeners without triggering a 5-second kill loop.
+/// Readiness deadline when a config declares remote rule sets.
+/// Gives `sing-box` enough time to download initial or newly added `.srs` rule
+/// sets and bind its four tproxy listeners without triggering a 5-second kill loop.
 pub const COLD_RULE_SET_READY_DEADLINE: Duration = Duration::from_secs(30);
 
 /// Deadline for one `sing-box check -c` run. The check is a short-lived local
@@ -71,10 +68,13 @@ impl EngineCheck {
         self.output.as_raw_fd()
     }
 
-    /// Drains currently available output without waiting.
-    /// Saving stops at [`OUTPUT_CAP`]; reading stops at a bounded number of
-    /// `read`s so a flooding child cannot occupy the reactor (rc.3 R08).
-    pub fn drain_output(&mut self) {
+    /// Drains currently available output without waiting, retaining the latest
+    /// [`OUTPUT_CAP`] bytes. Reading stops at a bounded number of `read`s so a
+    /// flooding child cannot occupy the reactor.
+    ///
+    /// Returns `true` on EOF (`read() == 0`) or a non-`EINTR`/non-`WouldBlock`
+    /// error so the caller can remove the descriptor from epoll.
+    pub fn drain_output(&mut self) -> bool {
         let mut chunk = [0u8; 4096];
         for _ in 0..OUTPUT_READ_BUDGET {
             // SAFETY: `output` is a valid non-blocking fd and `chunk` is a
@@ -87,18 +87,19 @@ impl EngineCheck {
                 )
             };
             if n > 0 {
-                if self.captured.len() < OUTPUT_CAP {
-                    let n = n as usize;
-                    let keep = n.min(OUTPUT_CAP - self.captured.len());
-                    self.captured.extend_from_slice(&chunk[..keep]);
-                }
+                append_bounded_tail(&mut self.captured, &chunk[..n as usize], OUTPUT_CAP);
                 continue;
             }
-            if n < 0 && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
-                continue;
+            if n == 0 {
+                return true;
             }
-            break;
+            match io::Error::last_os_error().kind() {
+                io::ErrorKind::Interrupted => continue,
+                io::ErrorKind::WouldBlock => return false,
+                _ => return true,
+            }
         }
+        false
     }
 
     /// Returns `None` while the process is live, otherwise reaps it and
@@ -127,13 +128,13 @@ impl EngineCheck {
             }
             return Err(EngineError::Io(e));
         };
-        self.drain_output();
+        let _ = self.drain_output();
         if libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0 {
             Ok(Some(Ok(())))
         } else {
             Ok(Some(Err(EngineError::CheckFailed {
                 exit: format_wait_status(status),
-                output_head: head_lines(&self.captured, 8),
+                output_head: tail_lines(&self.captured, 8),
             })))
         }
     }
@@ -146,9 +147,9 @@ impl EngineCheck {
 
     /// Builds the stable timeout result from output captured so far.
     pub fn timeout_error(&mut self) -> EngineError {
-        self.drain_output();
+        let _ = self.drain_output();
         EngineError::CheckTimedOut {
-            output_head: head_lines(&self.captured, 8),
+            output_head: tail_lines(&self.captured, 8),
         }
     }
 }
@@ -163,7 +164,11 @@ pub(crate) struct LineBuffer {
 }
 
 impl LineBuffer {
-    pub(crate) fn drain_child(&mut self, child: &EngineChild, log: &mut dyn FnMut(&str)) {
+    /// Drains currently available lines from `child.output`.
+    ///
+    /// Returns `true` on EOF (`read() == 0`) or a non-`EINTR`/non-`WouldBlock`
+    /// error so the caller can remove the descriptor from epoll.
+    pub(crate) fn drain_child(&mut self, child: &EngineChild, log: &mut dyn FnMut(&str)) -> bool {
         let mut chunk = [0u8; 4096];
         for _ in 0..OUTPUT_READ_BUDGET {
             // SAFETY: valid non-blocking pipe fd and buffer.
@@ -174,22 +179,28 @@ impl LineBuffer {
                     chunk.len(),
                 )
             };
-            if n < 0 && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+            if n > 0 {
+                for byte in &chunk[..n as usize] {
+                    if *byte == b'\n' {
+                        let line = String::from_utf8_lossy(&self.buf).into_owned();
+                        log(&format!("engine[{}]: {line}", child.pid));
+                        self.buf.clear();
+                    } else if self.buf.len() < ENGINE_LINE_CAP {
+                        self.buf.push(*byte);
+                    }
+                }
                 continue;
             }
-            if n <= 0 {
-                break;
+            if n == 0 {
+                return true;
             }
-            for byte in &chunk[..n as usize] {
-                if *byte == b'\n' {
-                    let line = String::from_utf8_lossy(&self.buf).into_owned();
-                    log(&format!("engine[{}]: {line}", child.pid));
-                    self.buf.clear();
-                } else if self.buf.len() < ENGINE_LINE_CAP {
-                    self.buf.push(*byte);
-                }
+            match io::Error::last_os_error().kind() {
+                io::ErrorKind::Interrupted => continue,
+                io::ErrorKind::WouldBlock => return false,
+                _ => return true,
             }
         }
+        false
     }
 
     pub(crate) fn flush(&mut self, pid: i32, log: &mut dyn FnMut(&str)) {
@@ -203,38 +214,12 @@ impl LineBuffer {
 }
 
 /// Returns [`COLD_RULE_SET_READY_DEADLINE`] when `user` declares remote rule
-/// sets and its cache database is not yet populated on disk, otherwise the
-/// tight warm [`READY_DEADLINE`].
-///
-/// Matches official `sing-box` (`option.CacheFileOptions.Path`): when
-/// `experimental.cache_file.enabled == true` and `path` is omitted, `null`, or
-/// `""`, resolves `"cache.db"` relative to `spec.workdir`.
-pub(crate) fn ready_deadline_for(user: &serde_json::Value, spec: &EngineSpec) -> Duration {
-    if !flux_core::engine_config::has_remote_rule_set(user) {
-        return READY_DEADLINE;
-    }
-    let cache_warm = user
-        .pointer("/experimental/cache_file")
-        .and_then(serde_json::Value::as_object)
-        .filter(|cache| cache.get("enabled").and_then(serde_json::Value::as_bool) == Some(true))
-        .and_then(|cache| match cache.get("path") {
-            None | Some(serde_json::Value::Null) => Some("cache.db"),
-            Some(serde_json::Value::String(path)) if path.is_empty() => Some("cache.db"),
-            Some(serde_json::Value::String(path)) => Some(path.as_str()),
-            Some(_) => None,
-        })
-        .is_some_and(|path| {
-            let resolved = if PathBuf::from(path).is_absolute() {
-                PathBuf::from(path)
-            } else {
-                spec.workdir.join(path)
-            };
-            fs::metadata(resolved).is_ok_and(|meta| meta.is_file() && meta.len() > 0)
-        });
-    if cache_warm {
-        READY_DEADLINE
-    } else {
+/// sets, otherwise the tight [`READY_DEADLINE`].
+pub(crate) fn ready_deadline_for(user: &serde_json::Value) -> Duration {
+    if flux_core::engine_config::has_remote_rule_set(user) {
         COLD_RULE_SET_READY_DEADLINE
+    } else {
+        READY_DEADLINE
     }
 }
 
@@ -356,6 +341,8 @@ pub struct EngineChild {
     /// Non-blocking read end of the child's merged stdout+stderr (the reactor
     /// drains it into the daemon log).
     pub output: OwnedFd,
+    /// Whether `output` reached EOF or a fatal read error and was detached from epoll.
+    pub output_closed: bool,
     /// When the child was spawned; used only for the crash-backoff reset.
     pub spawned_at: Instant,
     /// How many of the four sockets the last readiness pass verified.
@@ -656,23 +643,14 @@ pub fn run_check_bytes(spec: &EngineSpec, config_bytes: &[u8]) -> Result<(), Eng
         if Instant::now() >= deadline {
             let timeout = check.timeout_error();
             check.kill().map_err(EngineError::Io)?;
-            while check.finish()?.is_none() {
+            let kill_deadline = Instant::now() + ENGINE_KILL_WAIT;
+            while check.finish()?.is_none() && Instant::now() < kill_deadline {
                 std::thread::sleep(Duration::from_millis(1));
             }
             return Err(timeout);
         }
         std::thread::sleep(ENGINE_REAP_POLL);
     }
-}
-
-/// Runs a check to completion for CLI/tests by reading `config` into a sealed
-/// memfd. The daemon uses [`spawn_check`] directly.
-pub fn run_check(spec: &EngineSpec, config: &Path) -> Result<(), EngineError> {
-    if !spec.binary.exists() {
-        return Err(EngineError::BinaryMissing(spec.binary.clone()));
-    }
-    let bytes = fs::read(config).map_err(EngineError::Io)?;
-    run_check_bytes(spec, &bytes)
 }
 
 fn format_wait_status(status: libc::c_int) -> String {
@@ -685,12 +663,30 @@ fn format_wait_status(status: libc::c_int) -> String {
     }
 }
 
-fn head_lines(bytes: &[u8], n: usize) -> String {
-    String::from_utf8_lossy(bytes)
-        .lines()
-        .take(n)
-        .collect::<Vec<_>>()
-        .join("\n")
+/// Appends `data` to `buf`, discarding the oldest prefix bytes so `buf.len()`
+/// stays within `cap`.
+fn append_bounded_tail(buf: &mut Vec<u8>, data: &[u8], cap: usize) {
+    if cap == 0 {
+        buf.clear();
+        return;
+    }
+    if data.len() >= cap {
+        buf.clear();
+        buf.extend_from_slice(&data[data.len() - cap..]);
+        return;
+    }
+    let overflow = buf.len().saturating_add(data.len()).saturating_sub(cap);
+    if overflow > 0 {
+        buf.drain(..overflow);
+    }
+    buf.extend_from_slice(data);
+}
+
+fn tail_lines(bytes: &[u8], n: usize) -> String {
+    let text = String::from_utf8_lossy(bytes);
+    let mut lines: Vec<&str> = text.lines().rev().take(n).collect();
+    lines.reverse();
+    lines.join("\n")
 }
 
 fn set_nonblocking(fd: RawFd) {
@@ -908,6 +904,7 @@ pub fn spawn(
         identity_verified: false,
         params,
         output: out_read,
+        output_closed: false,
         spawned_at: Instant::now(),
         sockets_verified: 0,
         listeners: None,
@@ -1089,15 +1086,16 @@ fn drain_fd_head(fd: RawFd) -> String {
     for _ in 0..OUTPUT_READ_BUDGET {
         // SAFETY: valid fd and buffer; the fd is non-blocking.
         let n = unsafe { libc::read(fd, chunk.as_mut_ptr().cast(), chunk.len()) };
+        if n > 0 {
+            append_bounded_tail(&mut buf, &chunk[..n as usize], OUTPUT_CAP);
+            continue;
+        }
         if n < 0 && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
             continue;
         }
-        if n <= 0 || buf.len() >= OUTPUT_CAP {
-            break;
-        }
-        buf.extend_from_slice(&chunk[..n as usize]);
+        break;
     }
-    head_lines(&buf, 8)
+    tail_lines(&buf, 8)
 }
 
 /// Non-blocking reap of an already-exited child (`waitpid(WNOHANG)` with
@@ -1191,6 +1189,26 @@ pub(crate) fn generated_bytes_equal(left: &serde_json::Value, right: &serde_json
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::Path;
+    use std::process::{Command, Stdio};
+
+    const TEST_CHILD_HELPER_ENV: &str = "FLUX_TEST_CHILD_HELPER";
+
+    fn run_isolated_test_helper(test_name: &str, dir: &Path) {
+        let exe = std::env::current_exe().expect("current_exe");
+        let status = Command::new(exe)
+            .args(["--exact", test_name, "--test-threads=1", "--nocapture"])
+            .env(TEST_CHILD_HELPER_ENV, dir)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .expect("spawn isolated test helper");
+        assert!(
+            status.success(),
+            "isolated test helper {test_name} exited with {status}"
+        );
+    }
 
     #[test]
     fn ports_are_in_range_and_distinct() {
@@ -1257,7 +1275,7 @@ mod tests {
 
         let missing = dir.join("no-such-engine");
         let missing_spec = EngineSpec::for_binary(missing.clone(), dir.clone());
-        match run_check(&missing_spec, Path::new("/dev/null")) {
+        match run_check_bytes(&missing_spec, b"") {
             Err(EngineError::BinaryMissing(p)) => assert_eq!(p, missing),
             other => panic!("expected BinaryMissing, got {other:?}"),
         }
@@ -1269,7 +1287,7 @@ mod tests {
         perm.set_mode(0o755);
         fs::set_permissions(&fake, perm.clone()).unwrap();
         let fake_spec = EngineSpec::for_binary(fake, dir.clone());
-        match run_check(&fake_spec, Path::new("/dev/null")) {
+        match run_check_bytes(&fake_spec, b"") {
             Err(EngineError::CheckFailed { exit, output_head }) => {
                 assert_eq!(exit, "code=1");
                 assert!(output_head.contains("bad config"));
@@ -1302,6 +1320,38 @@ mod tests {
 
     #[test]
     fn spawn_with_closed_stdio_preserves_stdout_and_stderr() {
+        if let Some(dir) = std::env::var_os(TEST_CHILD_HELPER_ENV) {
+            let dir = PathBuf::from(dir);
+            let script = dir.join("print-stdio.sh");
+            let out_file = dir.join("captured.txt");
+            // SAFETY: isolated single-test child process closes fds 0, 1, 2 to
+            // exercise descriptor relocation without disturbing the runner.
+            unsafe {
+                libc::close(0);
+                libc::close(1);
+                libc::close(2);
+            }
+            let spec = EngineSpec::for_binary(script, dir);
+            let params = EngineParams {
+                generation: 1,
+                port_v4: 50011,
+                port_v6: 50012,
+            };
+            let result = match spawn(&spec, br#"{"ok":true}"#, params) {
+                Ok(mut child) => {
+                    let _ = poll_readable(child.pidfd.as_raw_fd(), Duration::from_secs(5));
+                    let tail = drain_output_head(&mut child);
+                    let _ = terminate(&child, Duration::from_secs(1));
+                    tail
+                }
+                Err(EngineError::Exited { output_head, .. }) => output_head,
+                Err(err) => format!("SPAWN_ERR:{err:?}"),
+            };
+            let _ = fs::write(&out_file, result.as_bytes());
+            // SAFETY: exit immediately without returning to libtest after closing stdio.
+            unsafe { libc::_exit(0) };
+        }
+
         use std::os::unix::fs::PermissionsExt;
         let mut dir = std::env::temp_dir();
         // SAFETY: getpid has no preconditions and cannot fail.
@@ -1320,41 +1370,10 @@ mod tests {
         fs::set_permissions(&script, perm).unwrap();
         let out_file = dir.join("captured.txt");
 
-        // Fork an isolated helper so we can close fds 0, 1, 2 without
-        // disturbing the test runner's own stdio descriptors.
-        // SAFETY: single-purpose child writes captured output to `out_file` and exits.
-        let pid = unsafe { libc::fork() };
-        assert!(pid >= 0, "fork failed");
-        if pid == 0 {
-            // SAFETY: closing fds 0, 1, 2 in the isolated child process.
-            unsafe {
-                libc::close(0);
-                libc::close(1);
-                libc::close(2);
-            }
-            let spec = EngineSpec::for_binary(script.clone(), dir.clone());
-            let params = EngineParams {
-                generation: 1,
-                port_v4: 50011,
-                port_v6: 50012,
-            };
-            let result = match spawn(&spec, br#"{"ok":true}"#, params) {
-                Ok(mut child) => {
-                    let _ = poll_readable(child.pidfd.as_raw_fd(), Duration::from_secs(5));
-                    let head = drain_output_head(&mut child);
-                    let _ = terminate(&child, Duration::from_secs(1));
-                    head
-                }
-                Err(EngineError::Exited { output_head, .. }) => output_head,
-                Err(err) => format!("SPAWN_ERR:{err:?}"),
-            };
-            let _ = fs::write(&out_file, result.as_bytes());
-            // SAFETY: immediate exit without running parent destructors.
-            unsafe { libc::_exit(0) };
-        }
-        let mut status = 0;
-        // SAFETY: waitpid on our own child.
-        assert_eq!(unsafe { libc::waitpid(pid, &mut status, 0) }, pid);
+        run_isolated_test_helper(
+            "engine_process::tests::spawn_with_closed_stdio_preserves_stdout_and_stderr",
+            &dir,
+        );
 
         let captured = fs::read_to_string(&out_file).expect("captured output file");
         let _ = fs::remove_dir_all(&dir);
@@ -1367,124 +1386,54 @@ mod tests {
     }
 
     #[test]
-    fn ready_deadline_for_matches_sing_box_default_cache_db_and_explicit_paths() {
-        let mut dir = std::env::temp_dir();
-        // SAFETY: getpid has no preconditions and cannot fail.
-        dir.push(format!("flux-engine-ready-deadline-{}", unsafe {
-            libc::getpid()
-        }));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(dir.join("sub")).unwrap();
-        let spec = EngineSpec::for_binary(dir.join("sing-box"), dir.clone());
-
-        let with_remote = |cache_file: serde_json::Value| {
-            serde_json::json!({
-                "route": {
-                    "rule_set": [{
-                        "type": "remote",
-                        "tag": "geosite-cn",
-                        "format": "binary",
-                        "url": "https://example.invalid/geosite-cn.srs"
-                    }]
-                },
-                "experimental": {
-                    "cache_file": cache_file
-                }
-            })
-        };
-
-        // 1. No remote rule set -> always tight warm deadline.
+    fn ready_deadline_for_uses_cold_budget_for_remote_rule_sets() {
         let no_remote = serde_json::json!({
             "experimental": { "cache_file": { "enabled": true } }
         });
-        assert_eq!(ready_deadline_for(&no_remote, &spec), READY_DEADLINE);
+        assert_eq!(ready_deadline_for(&no_remote), READY_DEADLINE);
 
-        // 2. Remote rule set + cache_file disabled -> cold deadline even if cache.db exists.
-        let default_db = dir.join("cache.db");
-        fs::write(&default_db, b"bbolt-bytes").unwrap();
+        let remote_with_cache = serde_json::json!({
+            "route": {
+                "rule_set": [{
+                    "type": "remote",
+                    "tag": "geosite-cn",
+                    "format": "binary",
+                    "url": "https://example.invalid/geosite-cn.srs"
+                }]
+            },
+            "experimental": {
+                "cache_file": { "enabled": true, "path": "cache.db" }
+            }
+        });
         assert_eq!(
-            ready_deadline_for(&with_remote(serde_json::json!({ "enabled": false })), &spec),
+            ready_deadline_for(&remote_with_cache),
             COLD_RULE_SET_READY_DEADLINE
         );
-        fs::remove_file(&default_db).unwrap();
+    }
 
-        // 3. enabled: true with omitted path -> resolves `spec.workdir/cache.db`.
-        let omitted = with_remote(serde_json::json!({ "enabled": true }));
+    #[test]
+    fn append_bounded_tail_and_tail_lines_keep_latest_lines() {
+        let mut buf = Vec::new();
+        for i in 1..=12 {
+            append_bounded_tail(&mut buf, format!("line-{i:02}\n").as_bytes(), 80);
+        }
+        assert!(buf.len() <= 80);
         assert_eq!(
-            ready_deadline_for(&omitted, &spec),
-            COLD_RULE_SET_READY_DEADLINE,
-            "missing cache.db must use cold deadline"
+            tail_lines(&buf, 8),
+            "line-05\nline-06\nline-07\nline-08\nline-09\nline-10\nline-11\nline-12"
         );
-        fs::write(&default_db, b"").unwrap();
-        assert_eq!(
-            ready_deadline_for(&omitted, &spec),
-            COLD_RULE_SET_READY_DEADLINE,
-            "0-byte cache.db must use cold deadline"
-        );
-        fs::write(&default_db, b"non-empty-cache").unwrap();
-        assert_eq!(
-            ready_deadline_for(&omitted, &spec),
-            READY_DEADLINE,
-            "non-empty default cache.db must use warm deadline"
-        );
-
-        // 4. enabled: true with empty path "" -> also resolves `spec.workdir/cache.db`.
-        let empty_path = with_remote(serde_json::json!({ "enabled": true, "path": "" }));
-        assert_eq!(ready_deadline_for(&empty_path, &spec), READY_DEADLINE);
-        fs::remove_file(&default_db).unwrap();
-        assert_eq!(
-            ready_deadline_for(&empty_path, &spec),
-            COLD_RULE_SET_READY_DEADLINE
-        );
-
-        // 5. Explicit relative path -> resolved relative to `spec.workdir`.
-        let rel = with_remote(serde_json::json!({ "enabled": true, "path": "sub/custom.db" }));
-        assert_eq!(
-            ready_deadline_for(&rel, &spec),
-            COLD_RULE_SET_READY_DEADLINE
-        );
-        fs::write(dir.join("sub/custom.db"), b"warm-rel").unwrap();
-        assert_eq!(ready_deadline_for(&rel, &spec), READY_DEADLINE);
-
-        // 6. Explicit absolute path -> checked directly.
-        let abs_path = dir.join("abs.db");
-        let abs = with_remote(serde_json::json!({
-            "enabled": true,
-            "path": abs_path.to_str().unwrap()
-        }));
-        assert_eq!(
-            ready_deadline_for(&abs, &spec),
-            COLD_RULE_SET_READY_DEADLINE
-        );
-        fs::write(&abs_path, b"warm-abs").unwrap();
-        assert_eq!(ready_deadline_for(&abs, &spec), READY_DEADLINE);
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn leaked_non_cloexec_high_fd_is_not_inherited_by_spawned_or_checked_children() {
-        use std::os::unix::fs::PermissionsExt;
-
-        let mut dir = std::env::temp_dir();
-        // SAFETY: getpid has no preconditions and cannot fail.
-        dir.push(format!("flux-engine-highfd-{}", unsafe { libc::getpid() }));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-
-        let out_file = dir.join("result.txt");
-
-        // Isolate the leaked non-CLOEXEC pipe inside a helper child so parallel
-        // tests in this process never observe our extra descriptor.
-        // SAFETY: single-purpose helper creates a non-CLOEXEC pipe, exercises
-        // `spawn`, `run_check_bytes`, and `close_inherited_high_fds`, writes results, and exits.
-        let pid = unsafe { libc::fork() };
-        assert!(pid >= 0, "fork failed");
-        if pid == 0 {
+        if let Some(dir) = std::env::var_os(TEST_CHILD_HELPER_ENV) {
+            use std::os::unix::fs::PermissionsExt;
+            let dir = PathBuf::from(dir);
+            let out_file = dir.join("result.txt");
             let mut pipe_fds = [0i32; 2];
             // SAFETY: valid 2-element array; `pipe(2)` deliberately omits O_CLOEXEC.
             if unsafe { libc::pipe(pipe_fds.as_mut_ptr()) } != 0 {
-                // SAFETY: immediate exit in child.
+                // SAFETY: immediate exit in isolated helper process.
                 unsafe { libc::_exit(2) };
             }
             let leak_fd = pipe_fds[0].max(pipe_fds[1]);
@@ -1499,7 +1448,7 @@ mod tests {
                 perm.set_mode(0o755);
                 let _ = fs::set_permissions(&script, perm);
             }
-            let spec = EngineSpec::for_binary(script, dir.clone());
+            let spec = EngineSpec::for_binary(script, dir);
             let params = EngineParams {
                 generation: 1,
                 port_v4: 50021,
@@ -1509,9 +1458,9 @@ mod tests {
             let spawn_res = match spawn(&spec, b"{}", params) {
                 Ok(mut child) => {
                     let _ = poll_readable(child.pidfd.as_raw_fd(), Duration::from_secs(5));
-                    let head = drain_output_head(&mut child);
+                    let tail = drain_output_head(&mut child);
                     let _ = terminate(&child, Duration::from_secs(1));
-                    head
+                    tail
                 }
                 Err(EngineError::Exited { output_head, .. }) => output_head,
                 Err(err) => format!("SPAWN_ERR:{err:?}"),
@@ -1529,12 +1478,21 @@ mod tests {
                 "spawn={spawn_res}|check_ok={check_ok}|before={before_close}|after={after_close}"
             );
             let _ = fs::write(&out_file, summary.as_bytes());
-            // SAFETY: immediate exit without running parent destructors.
+            // SAFETY: exit immediately without returning to libtest after closing high fds.
             unsafe { libc::_exit(0) };
         }
-        let mut status = 0;
-        // SAFETY: waitpid on our own child.
-        assert_eq!(unsafe { libc::waitpid(pid, &mut status, 0) }, pid);
+
+        let mut dir = std::env::temp_dir();
+        // SAFETY: getpid has no preconditions and cannot fail.
+        dir.push(format!("flux-engine-highfd-{}", unsafe { libc::getpid() }));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let out_file = dir.join("result.txt");
+        run_isolated_test_helper(
+            "engine_process::tests::leaked_non_cloexec_high_fd_is_not_inherited_by_spawned_or_checked_children",
+            &dir,
+        );
 
         let summary = fs::read_to_string(&out_file).expect("helper output");
         let _ = fs::remove_dir_all(&dir);

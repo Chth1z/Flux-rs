@@ -17,30 +17,22 @@ use crate::bpf;
 
 use super::DataplaneError;
 
-/// Failure mode when updating the four `SOCKMAP` listener slots.
-pub(super) enum RegisterError {
-    /// Updating `slot` failed, and earlier slots were cleanly rolled back
-    /// (deleted on cold start, or restored to `fallback` on hot switch).
-    Failed { slot: Slot, error: io::Error },
-    /// Updating `slot` failed AND restoring `rollback_slot` from `fallback`
-    /// also failed, leaving `SOCKMAP` slots inconsistent so the caller must
-    /// trigger recovery instead of staying `Active` over empty slots.
-    RollbackFailed {
-        slot: Slot,
-        error: io::Error,
-        rollback_slot: Slot,
-        rollback_error: io::Error,
-    },
+/// Failure when updating one of the four `SOCKMAP` listener slots. Earlier
+/// slots updated in the same call have already been deleted.
+pub(super) struct RegisterError {
+    pub(super) slot: Slot,
+    pub(super) error: io::Error,
 }
 
 /// The loaded steering program with its maps and its attachment.
 pub(super) struct Steer {
+    // Declared before `_program` and the maps so the netns link detaches first.
+    _link: Option<OwnedFd>,
+    _program: OwnedFd,
     self4: bpf::Map,
     self6: bpf::Map,
     listeners: bpf::Map,
     counters: bpf::Map,
-    _program: OwnedFd,
-    _link: Option<OwnedFd>,
     cpus: usize,
     known: BTreeSet<IpAddr>,
 }
@@ -80,17 +72,22 @@ impl Steer {
         // anchor-reload coupling; unsolicited inbound misses cost one hash
         // lookup after established sockets already bypassed `sk_lookup`.
         let program = steer::program(maps);
-        let program = bpf::load_sk_lookup(steer::PROGRAM_NAME, &program)
-            .map_err(|error| DataplaneError::new("steer_load", error.to_string()))?;
-        let cpus =
-            bpf::possible_cpus().map_err(|error| DataplaneError::io("possible_cpus", error))?;
+        let program = bpf::load_sk_lookup(steer::PROGRAM_NAME, &program).map_err(|error| {
+            let code = match error.error.raw_os_error() {
+                Some(errno) => format!("steer_load:{}", super::errno_name(errno)),
+                None => "steer_load".to_string(),
+            };
+            DataplaneError::new(code, error.to_string())
+        })?;
+        debug_assert_eq!(counters.lookup_len() % 8, 0);
+        let cpus = counters.lookup_len() / 8;
         Ok(Self {
+            _link: None,
+            _program: program,
             self4,
             self6,
             listeners,
             counters,
-            _program: program,
-            _link: None,
             cpus,
             known: BTreeSet::new(),
         })
@@ -147,8 +144,8 @@ impl Steer {
     }
 
     /// Addresses currently in `self4` / `self6` that are absent from both
-    /// `addresses` and `protected` — the exact set [`Self::prune_addresses`]
-    /// will remove.
+    /// `addresses` and `protected` — passed to [`Self::prune_known`] once any
+    /// affected UDP flows have been reset.
     pub(super) fn stale_addresses(
         &self,
         addresses: &[IpAddr],
@@ -170,22 +167,6 @@ impl Steer {
         Ok(())
     }
 
-    /// Removes addresses that are absent from both `addresses` and `protected`
-    /// from `self4` / `self6`.
-    ///
-    /// `protected` holds any source IP still referenced by live `RTN_LOCAL`
-    /// routes (such as `self.network`), ensuring a transient route/network
-    /// hiccup can never prune an active `RTA_PREFSRC` out from under the BPF
-    /// steering program.
-    pub(super) fn prune_addresses(
-        &mut self,
-        addresses: &[IpAddr],
-        protected: &[IpAddr],
-    ) -> io::Result<()> {
-        let stale = stale_addresses(&self.known, addresses, protected);
-        self.prune_known(&stale)
-    }
-
     /// Puts `socket` in `slot`, replacing what was there in one step.
     fn register(&self, slot: Slot, socket: &OwnedFd) -> io::Result<()> {
         self.listeners.update(
@@ -195,44 +176,15 @@ impl Steer {
     }
 
     /// Registers all four pre-verified listener descriptors in slot order.
-    ///
-    /// * On cold start (`fallback == None`), partial failure deletes earlier
-    ///   slots so half-registered state is never exposed.
-    /// * On hot switch (`fallback == Some(prev)`), partial failure restores
-    ///   earlier slots from `prev` instead of deleting them, keeping the still-
-    ///   running previous generation serving traffic. If restoring a previous
-    ///   slot fails as well, returns [`RegisterError::RollbackFailed`].
-    pub(super) fn register_all(
-        &self,
-        sockets: &[OwnedFd; 4],
-        fallback: Option<&[OwnedFd; 4]>,
-    ) -> Result<(), RegisterError> {
+    /// Partial failure deletes earlier slots so half-registered state is never
+    /// exposed.
+    pub(super) fn register_all(&self, sockets: &[OwnedFd; 4]) -> Result<(), RegisterError> {
         for (idx, (slot, socket)) in Slot::ALL.into_iter().zip(sockets.iter()).enumerate() {
             if let Err(error) = self.register(slot, socket) {
-                match fallback {
-                    Some(previous) => {
-                        let mut first_rollback_failure: Option<(Slot, io::Error)> = None;
-                        for (rb_idx, &rb_slot) in Slot::ALL[..idx].iter().enumerate() {
-                            if let Err(rollback_error) = self.register(rb_slot, &previous[rb_idx]) {
-                                first_rollback_failure.get_or_insert((rb_slot, rollback_error));
-                            }
-                        }
-                        if let Some((rollback_slot, rollback_error)) = first_rollback_failure {
-                            return Err(RegisterError::RollbackFailed {
-                                slot,
-                                error,
-                                rollback_slot,
-                                rollback_error,
-                            });
-                        }
-                    }
-                    None => {
-                        for &rollback in &Slot::ALL[..idx] {
-                            let _ = self.listeners.delete(&(rollback as u32).to_ne_bytes());
-                        }
-                    }
+                for &rollback in &Slot::ALL[..idx] {
+                    let _ = self.listeners.delete(&(rollback as u32).to_ne_bytes());
                 }
-                return Err(RegisterError::Failed { slot, error });
+                return Err(RegisterError { slot, error });
             }
         }
         Ok(())

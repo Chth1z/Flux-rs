@@ -109,11 +109,11 @@ mod tests {
             .expect("read run dir")
             .flatten()
             .map(|e| e.file_name().to_string_lossy().into_owned())
-            .filter(|name| name.starts_with("sing-box."))
+            .filter(|name| name.starts_with("sing-box.") || name.starts_with("check-"))
             .collect();
         assert!(
             leftovers.is_empty(),
-            "memfd engine delivery must write zero sing-box.* files to run/: {leftovers:?}"
+            "memfd engine delivery must write zero sing-box.*/check-* files to run/: {leftovers:?}"
         );
     }
 
@@ -443,6 +443,7 @@ mod tests {
             ),
             "check stdout missing user 95 BIND_VPN_SERVICE warning: {stdout}"
         );
+        assert_no_disk_effective_configs(&env.root);
 
         // Turning Private DNS explicitly off clears the warning immediately.
         std::fs::write(
@@ -686,27 +687,27 @@ mod tests {
         let flux_path = env.root.join("config/flux.toml");
         let prev_flux = std::fs::read(&flux_path).expect("flux.toml");
 
-        // Whitelist with 1 bare package across users 0 and 95 -> 1 app, 2 UIDs, 2 ranges.
+        // Whitelist with 1 bare package across users 0 and 95 -> 1 app, 4 UIDs (incl. SDK sandboxes), 4 ranges.
         let wl = env.status();
         assert_eq!(
             wl.policy.selected(),
-            2,
-            "bare pkg covers user 0 and user 95"
+            4,
+            "bare pkg covers user 0 and user 95 (plus mirrored SDK sandboxes)"
         );
         assert_eq!(
             wl.policy.selection,
             AppSelectionSummary::Whitelist {
                 matched_apps: 1,
-                uid_slots: 2,
+                uid_slots: 4,
             }
         );
         assert_eq!(
-            wl.policy.uid_ranges, 2,
-            "two single-UID ranges across users 0 and 95"
+            wl.policy.uid_ranges, 4,
+            "four single-UID ranges across users 0 and 95 (app + SDK sandbox)"
         );
         wait_prop(env, "whitelist (1 app)");
 
-        // Dual-user whitelist with 2 distinct bare packages -> 2 matched apps, 4 UID slots.
+        // Dual-user whitelist with 2 distinct bare packages -> 2 matched apps, 8 UID slots.
         std::fs::write(
             &flux_path,
             format!(
@@ -717,19 +718,19 @@ mod tests {
         let (code, stdout, stderr) = env.run(&["reload"]);
         assert_eq!(code, 0, "2-app whitelist reload: {stdout} {stderr}");
         let wl2 = wait_status(env, Duration::from_secs(10), |response| {
-            response.policy.selected() == 4
+            response.policy.selected() == 8
         });
         assert_eq!(
             wl2.policy.selection,
             AppSelectionSummary::Whitelist {
                 matched_apps: 2,
-                uid_slots: 4,
+                uid_slots: 8,
             }
         );
         let wl2_prop = wait_prop(env, "whitelist (2 apps)");
         assert!(
-            !wl2_prop.contains("4 apps"),
-            "dual-user whitelist must report 2 matched apps, not 4 UID slots: {wl2_prop}"
+            !wl2_prop.contains("8 apps"),
+            "dual-user whitelist must report 2 matched apps, not 8 UID slots: {wl2_prop}"
         );
 
         // Blacklist excluding SELECTED_PACKAGE plus a non-existent package.
@@ -745,15 +746,19 @@ mod tests {
         assert_eq!(code, 0, "blacklist reload: {stdout} {stderr}");
 
         let bl = wait_status(env, Duration::from_secs(10), |response| {
-            response.policy.uid_ranges == 4
+            response.policy.uid_ranges == 6
         });
         assert_eq!(bl.state, State::Active);
-        assert_eq!(bl.policy.selected(), 19_998, "(10000 - 1) * 2 active users");
+        assert_eq!(
+            bl.policy.selected(),
+            39_996,
+            "(20000 - 2) * 2 active users (incl. SDK sandboxes)"
+        );
         assert_eq!(
             bl.policy.selection,
             AppSelectionSummary::Blacklist {
                 excluded_apps: 1,
-                uid_slots: 19_998,
+                uid_slots: 39_996,
             }
         );
         assert_eq!(bl.last_error, None);
@@ -766,8 +771,8 @@ mod tests {
         );
         let bl_prop = wait_prop(env, "blacklist (1 excluded)");
         assert!(
-            !bl_prop.contains("19998"),
-            "blacklist module.prop must report excluded count, not 19998 UID slots: {bl_prop}"
+            !bl_prop.contains("39996"),
+            "blacklist module.prop must report excluded count, not 39996 UID slots: {bl_prop}"
         );
 
         // Blacklist with empty exclusion list -> all apps across both active users.
@@ -779,13 +784,13 @@ mod tests {
         let (code, stdout, stderr) = env.run(&["reload"]);
         assert_eq!(code, 0, "all-apps blacklist reload: {stdout} {stderr}");
         let bl_all = wait_status(env, Duration::from_secs(10), |response| {
-            response.policy.selected() == 20_000
+            response.policy.selected() == 40_000
         });
         assert_eq!(
             bl_all.policy.selection,
             AppSelectionSummary::Blacklist {
                 excluded_apps: 0,
-                uid_slots: 20_000,
+                uid_slots: 40_000,
             }
         );
         wait_prop(env, "blacklist (all apps)");
@@ -794,7 +799,7 @@ mod tests {
         let (code, stdout, stderr) = env.run(&["reload"]);
         assert_eq!(code, 0, "restore reload: {stdout} {stderr}");
         println!(
-            "PASS multi-user whitelist/blacklist app counts (2 apps vs 4 UIDs, 1 excluded vs 19998 UIDs, all apps)"
+            "PASS multi-user whitelist/blacklist app counts (2 apps vs 8 UIDs, 1 excluded vs 39996 UIDs, all apps)"
         );
     }
 
@@ -1161,7 +1166,7 @@ mod tests {
 
         // Edit @apps.txt and @cidrs.txt directly WITHOUT touching flux.toml or calling reload.
         std::fs::write(&apps_file, format!("{SELECTED_PACKAGE}\n")).unwrap();
-        wait_status(env, Duration::from_secs(10), |s| s.policy.selected() == 2);
+        wait_status(env, Duration::from_secs(10), |s| s.policy.selected() == 4);
 
         std::fs::write(&cidrs_file, "203.0.113.0/24\n").unwrap();
         let after_cidr = wait_status(env, Duration::from_secs(10), |s| {
@@ -1233,6 +1238,10 @@ mod tests {
         let (code, _, stderr) = run_ui(&["ui-url"]);
         assert_eq!(code, 4, "invalid controller must exit 4: {stderr}");
         assert!(stderr.contains("invalid external_controller"), "{stderr}");
+        assert!(
+            !stderr.contains("not-a-host-port"),
+            "exit 4 stderr must not echo raw controller: {stderr}"
+        );
 
         // Exit 5: controller present, external_ui absent.
         std::fs::write(
@@ -1243,8 +1252,13 @@ mod tests {
         let (code, _, stderr) = run_ui(&["ui-url"]);
         assert_eq!(code, 5, "missing external_ui must exit 5: {stderr}");
         assert!(stderr.contains("no external_ui configured"), "{stderr}");
+        assert!(
+            !stderr.contains("127.0.0.1:9090"),
+            "exit 5 stderr must not echo raw controller: {stderr}"
+        );
 
-        // Exit 0: `:9090` wildcard maps to 127.0.0.1, and `open-ui` never leaks secret.
+        // Exit 0: `:9090` wildcard maps to 127.0.0.1, warns on non-loopback, and
+        // both `ui-url` and `open-ui` omit the Clash secret.
         const UI_SECRET: &str = "ui-secret-canary-8891";
         std::fs::write(
             &tpl,
@@ -1262,19 +1276,22 @@ mod tests {
         .unwrap();
         let (code, stdout, stderr) = run_ui(&["ui-url"]);
         assert_eq!(code, 0, "wildcard controller must exit 0: {stderr}");
+        assert!(
+            stderr.contains("non-loopback"),
+            "wildcard controller must warn about non-loopback binding: {stderr}"
+        );
         assert_eq!(
             stdout.trim(),
-            format!(
-                "http://127.0.0.1:9090/ui/?hostname=127.0.0.1&port=9090&secret={UI_SECRET}#/setup?hostname=127.0.0.1&port=9090&secret={UI_SECRET}"
-            )
+            "http://127.0.0.1:9090/ui/#/setup?hostname=127.0.0.1&port=9090"
         );
+        assert!(!stdout.contains(UI_SECRET) && !stderr.contains(UI_SECRET));
         let (_, open_stdout, open_stderr) = run_ui(&["open-ui"]);
         assert!(
             !open_stdout.contains(UI_SECRET) && !open_stderr.contains(UI_SECRET),
             "`fluxd open-ui` must never leak the Clash secret on stdout/stderr"
         );
 
-        // Exit 0 on IPv6 `[::1]:9090`: bracketed authority + `hostname=%3A%3A1`.
+        // Exit 0 on IPv6 `[::1]:9090`: bracketed authority + `hostname=%3A%3A1`, no warning.
         std::fs::write(
             &tpl,
             r#"{"experimental":{"clash_api":{"external_controller":"[::1]:9090","external_ui":"ui","secret":"v6-sec"}}}"#,
@@ -1282,9 +1299,13 @@ mod tests {
         .unwrap();
         let (code, stdout, stderr) = run_ui(&["ui-url"]);
         assert_eq!(code, 0, "IPv6 controller must exit 0: {stderr}");
+        assert!(
+            stderr.is_empty(),
+            "loopback controller must not warn: {stderr}"
+        );
         assert_eq!(
             stdout.trim(),
-            "http://[::1]:9090/ui/?hostname=%3A%3A1&port=9090&secret=v6-sec#/setup?hostname=%3A%3A1&port=9090&secret=v6-sec"
+            "http://[::1]:9090/ui/#/setup?hostname=%3A%3A1&port=9090"
         );
 
         let _ = std::fs::remove_dir_all(&ui_root);
@@ -1353,7 +1374,7 @@ mod tests {
     fn scenario_stop(env: &Env, daemon: &mut Child, root: &Path) {
         let (code, stdout, _) = env.run(&["stop"]);
         assert_eq!(code, 0);
-        assert!(stdout.contains("stopping"), "{stdout}");
+        assert!(stdout.contains("stopped"), "{stdout}");
 
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {

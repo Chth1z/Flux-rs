@@ -5,7 +5,7 @@
 //! it is fully testable on any host.
 //!
 //! The CLI is currently the only real adapter. The JSON shape stays stable to
-//! avoid gratuitous breakage, but 0.9.1 does not pretend that an independent
+//! avoid gratuitous breakage, without pretending that an independent
 //! wire-version or migration framework already exists.
 
 use serde::{Deserialize, Serialize};
@@ -125,7 +125,7 @@ pub struct PolicyCounts {
     pub selection: AppSelectionSummary,
     /// Destination CIDR list direction currently in force.
     pub cidr_mode: ListMode,
-    /// Number of canonical kernel UID ranges (`uidrange` rules per transport/question).
+    /// Number of canonical kernel UID ranges (`uidrange` rules per family).
     pub uid_ranges: u32,
     /// The user's IPv4 prefixes. The reserved set is not counted.
     pub cidrs_v4: u32,
@@ -231,9 +231,17 @@ pub struct SlotCounts {
 }
 
 impl SlotCounts {
-    /// Sum over the four slots.
+    /// Sum over the four slots, saturating at `u64::MAX`.
     pub const fn total(self) -> u64 {
-        self.tcp4 + self.udp4 + self.tcp6 + self.udp6
+        self.tcp4
+            .saturating_add(self.udp4)
+            .saturating_add(self.tcp6)
+            .saturating_add(self.udp6)
+    }
+
+    /// Whether any of the four slots is non-zero.
+    const fn any(self) -> bool {
+        (self.tcp4 | self.udp4 | self.tcp6 | self.udp6) != 0
     }
 
     /// Component-wise saturating subtraction (`self - rhs`).
@@ -292,7 +300,7 @@ impl Counters {
 
     /// Whether any admitted flow has reached socket lookup.
     pub const fn observed(self) -> bool {
-        self.steered.total() + self.miss.total() + self.error.total() > 0
+        self.steered.any() || self.miss.any() || self.error.any()
     }
 
     /// Component-wise saturating subtraction (`self - rhs`).
@@ -335,7 +343,7 @@ pub fn counter_hints(traffic: Traffic, counters: &Counters) -> Vec<String> {
 pub struct Response {
     /// Whether the request succeeded.
     pub ok: bool,
-    /// Product version, e.g. `0.9.0`.
+    /// Product version derived from the workspace manifest.
     pub version: String,
     /// Top-level state.
     pub state: State,
@@ -690,5 +698,23 @@ mod tests {
         let hints = counter_hints(Traffic::Proxied, &refused);
         assert_eq!(hints.len(), 1);
         assert!(hints[0].contains("refused"));
+    }
+
+    #[test]
+    fn slot_counts_total_saturates_and_observed_never_overflows() {
+        let max = SlotCounts {
+            tcp4: u64::MAX,
+            udp4: 1,
+            tcp6: 0,
+            udp6: 0,
+        };
+        assert_eq!(max.total(), u64::MAX);
+        let counters = Counters {
+            steered: max,
+            miss: max,
+            error: max,
+        };
+        assert!(counters.observed());
+        assert!(!Counters::default().observed());
     }
 }

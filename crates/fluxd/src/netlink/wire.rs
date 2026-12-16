@@ -10,6 +10,16 @@ use std::time::{Duration, Instant};
 
 /// Shared retry ceiling for interrupted netlink dumps (`NLM_F_DUMP_INTR`).
 pub(super) const DUMP_ATTEMPTS: usize = 16;
+/// Receive buffer for request sockets so 128-op ACK batches never overflow.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub(super) const REQUEST_RCVBUF: usize = 256 * 1024;
+/// Maximum messages packed into a single `sendto` netlink slab datagram.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+const MAX_SLAB_OPS: usize = 128;
+/// Maximum bytes packed into a single `sendto` netlink slab datagram (stays
+/// well under order-4 64 KiB `kmalloc` on 4 KiB-page Android under fragmentation).
+#[cfg(any(target_os = "linux", target_os = "android"))]
+const MAX_SLAB_BYTES: usize = 16 * 1024;
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
 const SOL_NETLINK: libc::c_int = 270;
@@ -113,6 +123,25 @@ pub(crate) struct FibRuleHdr {
     pub flags: u32,
 }
 
+/// Plain `#[repr(C)]` kernel UAPI header with zero implicit padding bytes.
+///
+/// # Safety
+/// Implementors must be `#[repr(C)]`, `Copy`, and contain no uninitialized
+/// padding bytes or references, so reading their raw object representation is
+/// sound.
+pub(super) unsafe trait WireBytes: Copy {}
+
+// SAFETY: `NlMsgHdr` is `u32 + u16 + u16 + u32 + u32` (16 bytes, no padding).
+unsafe impl WireBytes for NlMsgHdr {}
+// SAFETY: `IfInfoMsg` is `u8 + u8 + u16 + i32 + u32 + u32` (16 bytes, no padding).
+unsafe impl WireBytes for IfInfoMsg {}
+// SAFETY: `IfAddrMsg` is `4 * u8 + u32` (8 bytes, no padding).
+unsafe impl WireBytes for IfAddrMsg {}
+// SAFETY: `RtMsg` is `8 * u8 + u32` (12 bytes, no padding).
+unsafe impl WireBytes for RtMsg {}
+// SAFETY: `FibRuleHdr` is `8 * u8 + u32` (12 bytes, no padding).
+unsafe impl WireBytes for FibRuleHdr {}
+
 #[derive(Debug, Clone)]
 pub(crate) struct RawMessage {
     pub kind: u16,
@@ -134,23 +163,52 @@ pub(crate) fn align4(len: usize) -> usize {
     (len + 3) & !3
 }
 
-pub(crate) fn as_bytes<T>(value: &T) -> &[u8] {
-    // SAFETY: `value` is alive for the returned slice lifetime and the slice
-    // spans exactly its object representation. Kernel UAPI structs used here
-    // contain no references.
+pub(crate) fn as_bytes<T: WireBytes>(value: &T) -> &[u8] {
+    // SAFETY: `WireBytes` guarantees `value` has no uninitialized padding bytes
+    // or references, and `value` stays alive for the returned slice lifetime.
     unsafe { std::slice::from_raw_parts((value as *const T).cast(), size_of::<T>()) }
 }
 
-pub(crate) fn read_struct<T: Copy>(bytes: &[u8]) -> io::Result<T> {
+pub(crate) fn read_struct<T: WireBytes>(bytes: &[u8]) -> io::Result<T> {
     if bytes.len() < size_of::<T>() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "short netlink payload",
         ));
     }
-    // SAFETY: the length was checked and read_unaligned accepts arbitrary
-    // alignment. All callers request plain kernel UAPI structs.
+    // SAFETY: length was checked, `read_unaligned` accepts arbitrary alignment,
+    // and `WireBytes` guarantees a plain initialized kernel UAPI struct.
     Ok(unsafe { std::ptr::read_unaligned(bytes.as_ptr().cast::<T>()) })
+}
+
+fn push_nl_header(buf: &mut Vec<u8>, kind: u16, flags: u16, seq: u32, payload: &[u8]) -> usize {
+    let start = buf.len();
+    let header = NlMsgHdr {
+        len: 0,
+        kind,
+        flags,
+        seq,
+        pid: 0,
+    };
+    buf.extend_from_slice(as_bytes(&header));
+    buf.extend_from_slice(payload);
+    start
+}
+
+fn push_attr(buf: &mut Vec<u8>, kind: u16, payload: &[u8]) {
+    let len = 4usize + payload.len();
+    debug_assert!(len <= u16::MAX as usize, "netlink attribute exceeds u16");
+    buf.extend_from_slice(&(len as u16).to_ne_bytes());
+    buf.extend_from_slice(&kind.to_ne_bytes());
+    buf.extend_from_slice(payload);
+    buf.resize(align4(buf.len()), 0);
+}
+
+fn finish_nl_header(buf: &mut Vec<u8>, start: usize) -> (usize, usize) {
+    let len = buf.len() - start;
+    buf[start..start + 4].copy_from_slice(&(len as u32).to_ne_bytes());
+    buf.resize(start + align4(len), 0);
+    (start, len)
 }
 
 pub(crate) struct MessageBuilder {
@@ -161,16 +219,8 @@ pub(crate) struct MessageBuilder {
 
 impl MessageBuilder {
     pub fn new(kind: u16, flags: u16, seq: u32, payload: &[u8]) -> Self {
-        let header = NlMsgHdr {
-            len: 0,
-            kind,
-            flags,
-            seq,
-            pid: 0,
-        };
         let mut bytes = Vec::with_capacity(size_of::<NlMsgHdr>() + payload.len() + 128);
-        bytes.extend_from_slice(as_bytes(&header));
-        bytes.extend_from_slice(payload);
+        push_nl_header(&mut bytes, kind, flags, seq, payload);
         Self {
             bytes,
             #[cfg(test)]
@@ -179,11 +229,7 @@ impl MessageBuilder {
     }
 
     pub fn attr(&mut self, kind: u16, payload: &[u8]) {
-        let len = 4usize + payload.len();
-        self.bytes.extend_from_slice(&(len as u16).to_ne_bytes());
-        self.bytes.extend_from_slice(&kind.to_ne_bytes());
-        self.bytes.extend_from_slice(payload);
-        self.bytes.resize(align4(self.bytes.len()), 0);
+        push_attr(&mut self.bytes, kind, payload);
     }
 
     pub fn attr_u32(&mut self, kind: u16, value: u32) {
@@ -210,6 +256,7 @@ impl MessageBuilder {
     pub fn end_nested(&mut self) {
         let start = self.nested.pop().expect("balanced nested attributes");
         let len = self.bytes.len() - start;
+        debug_assert!(len <= u16::MAX as usize, "nested attribute exceeds u16");
         self.bytes[start..start + 2].copy_from_slice(&(len as u16).to_ne_bytes());
         self.bytes.resize(align4(self.bytes.len()), 0);
     }
@@ -217,52 +264,104 @@ impl MessageBuilder {
     pub fn finish(mut self) -> Vec<u8> {
         #[cfg(test)]
         assert!(self.nested.is_empty(), "unclosed nested netlink attribute");
-        let len = self.bytes.len() as u32;
-        self.bytes[0..4].copy_from_slice(&len.to_ne_bytes());
+        finish_nl_header(&mut self.bytes, 0);
         self.bytes
     }
 }
 
 /// Appends one netlink message directly into a caller-owned reusable byte
 /// slab, avoiding per-message `Vec<u8>` allocations during batched RTNL writes.
-#[cfg(any(target_os = "linux", target_os = "android"))]
 pub(crate) struct SlabMessage<'a> {
     buf: &'a mut Vec<u8>,
     start: usize,
 }
 
-#[cfg(any(target_os = "linux", target_os = "android"))]
 impl<'a> SlabMessage<'a> {
     pub fn begin(buf: &'a mut Vec<u8>, kind: u16, flags: u16, seq: u32, payload: &[u8]) -> Self {
-        let start = buf.len();
-        let header = NlMsgHdr {
-            len: 0,
-            kind,
-            flags,
-            seq,
-            pid: 0,
-        };
-        buf.extend_from_slice(as_bytes(&header));
-        buf.extend_from_slice(payload);
+        let start = push_nl_header(buf, kind, flags, seq, payload);
         Self { buf, start }
     }
 
     pub fn attr(&mut self, kind: u16, payload: &[u8]) {
-        let len = 4usize + payload.len();
-        self.buf.extend_from_slice(&(len as u16).to_ne_bytes());
-        self.buf.extend_from_slice(&kind.to_ne_bytes());
-        self.buf.extend_from_slice(payload);
-        self.buf.resize(align4(self.buf.len()), 0);
+        push_attr(self.buf, kind, payload);
     }
 
     pub fn attr_u32(&mut self, kind: u16, value: u32) {
         self.attr(kind, &value.to_ne_bytes());
     }
 
+    /// Patches `nlmsg_len` and pads `buf` to a 4-byte boundary so packed
+    /// slab messages satisfy `NLMSG_NEXT` alignment for single-`sendto` writes.
     pub fn finish(self) -> (usize, usize) {
-        let len = self.buf.len() - self.start;
-        self.buf[self.start..self.start + 4].copy_from_slice(&(len as u32).to_ne_bytes());
-        (self.start, len)
+        finish_nl_header(self.buf, self.start)
+    }
+}
+
+/// One framed netlink message borrowing its payload directly from a buffer.
+#[derive(Clone, Copy)]
+struct NlMsg<'a> {
+    header: NlMsgHdr,
+    payload: &'a [u8],
+}
+
+/// Zero-allocation iterator over `nlmsghdr`-framed messages in a datagram slice.
+struct NlMsgIter<'a> {
+    bytes: &'a [u8],
+}
+
+impl<'a> NlMsgIter<'a> {
+    fn new(bytes: &'a [u8]) -> Self {
+        Self { bytes }
+    }
+}
+
+impl<'a> Iterator for NlMsgIter<'a> {
+    type Item = io::Result<NlMsg<'a>>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.bytes.is_empty() {
+            return None;
+        }
+        if self.bytes.len() < size_of::<NlMsgHdr>() {
+            self.bytes = &[];
+            return Some(Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "truncated netlink message header",
+            )));
+        }
+        let header: NlMsgHdr = match read_struct(self.bytes) {
+            Ok(h) => h,
+            Err(err) => {
+                self.bytes = &[];
+                return Some(Err(err));
+            }
+        };
+        let len = header.len as usize;
+        if len < size_of::<NlMsgHdr>() || len > self.bytes.len() {
+            self.bytes = &[];
+            return Some(Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid netlink message length",
+            )));
+        }
+        let msg = NlMsg {
+            header,
+            payload: &self.bytes[size_of::<NlMsgHdr>()..len],
+        };
+        let advance = align4(len);
+        if advance > self.bytes.len() {
+            if len == self.bytes.len() {
+                self.bytes = &[];
+                return Some(Ok(msg));
+            }
+            self.bytes = &[];
+            return Some(Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "truncated netlink message padding",
+            )));
+        }
+        self.bytes = &self.bytes[advance..];
+        Some(Ok(msg))
     }
 }
 
@@ -427,16 +526,15 @@ fn open_socket(
 }
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
-fn set_socket_rcvbuf(fd: RawFd, bytes: usize) -> io::Result<()> {
-    let val = libc::c_int::try_from(bytes).unwrap_or(libc::c_int::MAX);
-    // SAFETY: `val` is a live c_int of the stated size.
+fn setsockopt_val<T>(fd: RawFd, level: libc::c_int, opt: libc::c_int, val: &T) -> io::Result<()> {
+    // SAFETY: `val` is a live initialized value of `size_of::<T>()` bytes matching `opt`.
     let rc = unsafe {
         libc::setsockopt(
             fd,
-            libc::SOL_SOCKET,
-            libc::SO_RCVBUF,
-            (&val as *const libc::c_int).cast(),
-            size_of::<libc::c_int>() as libc::socklen_t,
+            level,
+            opt,
+            (val as *const T).cast(),
+            size_of::<T>() as libc::socklen_t,
         )
     };
     if rc == 0 {
@@ -447,38 +545,25 @@ fn set_socket_rcvbuf(fd: RawFd, bytes: usize) -> io::Result<()> {
 }
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
+fn set_socket_rcvbuf(fd: RawFd, bytes: usize) -> io::Result<()> {
+    // Identical across x86_64 and aarch64 Linux (`asm-generic/socket.h`).
+    const SO_RCVBUFFORCE: libc::c_int = 33;
+    let val = libc::c_int::try_from(bytes).unwrap_or(libc::c_int::MAX);
+    // Prefer `SO_RCVBUFFORCE` (honored under `CAP_NET_ADMIN` above `rmem_max`)
+    // and fall back to capped `SO_RCVBUF` when unprivileged or refused.
+    setsockopt_val(fd, libc::SOL_SOCKET, SO_RCVBUFFORCE, &val)
+        .or_else(|_| setsockopt_val(fd, libc::SOL_SOCKET, libc::SO_RCVBUF, &val))
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
 fn set_strict_chk_fd(fd: RawFd) -> io::Result<()> {
-    let on: libc::c_int = 1;
-    // SAFETY: `on` is a live c_int of the stated size.
-    let rc = unsafe {
-        libc::setsockopt(
-            fd,
-            SOL_NETLINK,
-            NETLINK_GET_STRICT_CHK,
-            (&on as *const libc::c_int).cast(),
-            size_of::<libc::c_int>() as libc::socklen_t,
-        )
-    };
-    if rc != 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(())
+    setsockopt_val(fd, SOL_NETLINK, NETLINK_GET_STRICT_CHK, &(1 as libc::c_int))
 }
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
 fn set_cap_ack_fd(fd: RawFd) {
-    let on: libc::c_int = 1;
-    // SAFETY: `on` is a live c_int of the stated size. Best-effort so
-    // `NLMSG_ERROR` ACKs stay 36 bytes without echoing request payloads.
-    let _ = unsafe {
-        libc::setsockopt(
-            fd,
-            SOL_NETLINK,
-            NETLINK_CAP_ACK,
-            (&on as *const libc::c_int).cast(),
-            size_of::<libc::c_int>() as libc::socklen_t,
-        )
-    };
+    // Best-effort so `NLMSG_ERROR` ACKs stay 36 bytes without echoing request payloads.
+    let _ = setsockopt_val(fd, SOL_NETLINK, NETLINK_CAP_ACK, &(1 as libc::c_int));
 }
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -496,19 +581,7 @@ fn open_configured_request_fd(
             tv_usec: 0,
         };
         for option in [libc::SO_RCVTIMEO, libc::SO_SNDTIMEO] {
-            // SAFETY: timeout points to a timeval of the stated size.
-            let rc = unsafe {
-                libc::setsockopt(
-                    fd.as_raw_fd(),
-                    libc::SOL_SOCKET,
-                    option,
-                    (&timeout as *const libc::timeval).cast(),
-                    size_of::<libc::timeval>() as libc::socklen_t,
-                )
-            };
-            if rc != 0 {
-                return Err(io::Error::last_os_error());
-            }
+            setsockopt_val(fd.as_raw_fd(), libc::SOL_SOCKET, option, &timeout)?;
         }
     }
     if strict_chk {
@@ -613,40 +686,50 @@ impl RequestSocket {
         self.seq
     }
 
-    pub fn ack(&mut self, request: &[u8], seq: u32) -> io::Result<()> {
+    fn exchange<T>(
+        &mut self,
+        request: &[u8],
+        seq: u32,
+        mut handle: impl FnMut(RawMessage) -> io::Result<Option<T>>,
+    ) -> io::Result<T> {
         if self.dump_active {
             self.reopen()?;
         }
         self.send(request)?;
         loop {
-            let messages = match self.recv(seq) {
-                Ok(messages) => messages,
-                Err(err) => {
-                    let _ = self.reopen();
-                    return Err(err);
-                }
-            };
+            let messages = self.recv(seq).inspect_err(|_| {
+                let _ = self.reopen();
+            })?;
             for message in messages {
-                match message.kind {
-                    NLMSG_ERROR => return parse_ack(&message.payload),
-                    NLMSG_OVERRUN => {
-                        let _ = self.reopen();
-                        return Err(overrun());
-                    }
-                    NLMSG_NOOP => {}
-                    _ => {}
+                if message.kind == NLMSG_OVERRUN {
+                    let _ = self.reopen();
+                    return Err(overrun());
+                }
+                if message.kind == NLMSG_NOOP {
+                    continue;
+                }
+                if let Some(done) = handle(message)? {
+                    return Ok(done);
                 }
             }
         }
     }
 
+    pub fn ack(&mut self, request: &[u8], seq: u32) -> io::Result<()> {
+        self.exchange(request, seq, |message| match message.kind {
+            NLMSG_ERROR => parse_ack(&message.payload).map(Some),
+            _ => Ok(None),
+        })
+    }
+
     /// Sends a bounded batch of `NLM_F_ACK` requests packed contiguously inside
-    /// `slab` (indexed by `(offset, len, seq)` in `entries`) via `sendmmsg` and
-    /// drains all of their acknowledgements via `recvmmsg`, returning each
-    /// request's result in input order with zero per-op heap allocations.
+    /// `slab` (indexed by `(offset, len, seq)` in `entries`) as 4-byte-aligned
+    /// single-`sendto` datagrams (`<= 128` ops and `<= 16 KiB` per datagram)
+    /// and drains all per-op acknowledgements via `recvmmsg`, returning each
+    /// request's result in input order.
     ///
-    /// On transport error mid-drain the socket is reopened so stray ACKs can
-    /// never desynchronize later calls.
+    /// On transport or framing error mid-drain the socket is reopened so stray
+    /// ACKs can never desynchronize later calls.
     pub fn ack_batch_slab(
         &mut self,
         slab: &[u8],
@@ -669,142 +752,100 @@ impl RequestSocket {
         if self.dump_active {
             self.reopen()?;
         }
-        let n = entries.len();
-        let mut kernel = netlink_address(0, 0);
-        // Derive raw pointers once so later entries never re-borrow `kernel` or
-        // `slab` and invalidate earlier pointers.
-        let kernel_ptr: *mut libc::c_void = std::ptr::addr_of_mut!(kernel).cast();
-        let slab_ptr = slab.as_ptr();
-        let mut send_iovs: Vec<libc::iovec> = entries
-            .iter()
-            .map(|&(offset, len, _)| {
-                assert!(
-                    offset.checked_add(len).is_some_and(|end| end <= slab.len()),
-                    "ack_batch_slab slice out of bounds: offset={offset} len={len} slab={}",
-                    slab.len()
-                );
-                libc::iovec {
-                    // SAFETY: `offset + len <= slab.len()`, and `slab` stays
-                    // immutable and live through the `sendmmsg` loop below.
-                    iov_base: unsafe { slab_ptr.add(offset) } as *mut libc::c_void,
-                    iov_len: len,
-                }
-            })
-            .collect();
-        let mut send_msgs: Vec<libc::mmsghdr> = send_iovs
-            .iter_mut()
-            .map(|iov| {
-                // SAFETY: all-zero `mmsghdr` is valid before populating `msg_hdr`.
-                let mut m: libc::mmsghdr = unsafe { std::mem::zeroed() };
-                m.msg_hdr.msg_name = kernel_ptr;
-                m.msg_hdr.msg_namelen = size_of::<libc::sockaddr_nl>() as libc::socklen_t;
-                m.msg_hdr.msg_iov = iov;
-                m.msg_hdr.msg_iovlen = 1;
-                m
-            })
-            .collect();
-
-        let fd = self.fd.as_raw_fd();
-        let nonblocking = self.nonblocking;
-
-        let mut sent = 0usize;
-        let mut send_err: Option<io::Error> = None;
-        let mut send_wait_deadline: Option<Instant> = None;
-        while sent < n {
-            if let Some(dl) = deadline {
-                if Instant::now() >= dl {
-                    send_err = Some(timed_out());
+        let mut out: Vec<io::Result<()>> = Vec::with_capacity(entries.len());
+        let mut cursor = 0usize;
+        while cursor < entries.len() {
+            let (chunk_start, first_len, _) = entries[cursor];
+            let mut end = cursor + 1;
+            let mut chunk_end = chunk_start + align4(first_len);
+            while end < entries.len() && end - cursor < MAX_SLAB_OPS {
+                let (offset, len, _) = entries[end];
+                let next_end = offset + align4(len);
+                if offset != chunk_end || next_end - chunk_start > MAX_SLAB_BYTES {
                     break;
                 }
+                chunk_end = next_end;
+                end += 1;
             }
-            // SAFETY: `send_msgs[sent..]` and their pointed-to iovecs/buffers
-            // are live for the duration of `sendmmsg`.
-            let rc = unsafe {
-                libc::sendmmsg(
-                    fd,
-                    send_msgs[sent..].as_mut_ptr(),
-                    (n - sent) as libc::c_uint,
-                    0,
-                )
-            };
-            if rc > 0 {
-                sent += rc as usize;
-                send_wait_deadline = None;
-            } else {
-                let err = io::Error::last_os_error();
-                if err.kind() == io::ErrorKind::Interrupted {
-                    continue;
-                }
-                if nonblocking && err.kind() == io::ErrorKind::WouldBlock {
-                    let dl = match deadline {
-                        Some(d) => d,
-                        None => *send_wait_deadline
-                            .get_or_insert_with(|| Instant::now() + REQUEST_TIMEOUT),
-                    };
-                    if let Err(wait_err) = wait_fd_until(fd, libc::POLLOUT, dl) {
-                        send_err = Some(wait_err);
-                        break;
-                    }
-                    continue;
-                }
-                send_err = Some(err);
-                break;
-            }
+            let chunk = &entries[cursor..end];
+            let last = chunk[chunk.len() - 1];
+            let raw_end = last
+                .0
+                .checked_add(last.1)
+                .filter(|&e| e <= slab.len())
+                .expect("ack_batch_slab slice out of bounds");
+            let wire_end = chunk_end.min(slab.len()).max(raw_end);
+            self.send_ack_chunk(&slab[chunk_start..wire_end], chunk, deadline, &mut out)?;
+            cursor = end;
         }
+        Ok(out)
+    }
 
-        // Each NLMSG_ERROR ACK is 36 bytes on success and <= 256 bytes on
-        // error (header + echoed request header); carve fixed slices out of
-        // `self.recv_buf` (already >= 64 KiB, fitting 128 x 512B slots with
-        // zero reallocation).
-        // Derive a single base pointer `recv_base` and read every slot through
-        // it so no later `&self.recv_buf[..]` borrow invalidates `recv_iovs`
-        // across `recvmmsg` loop iterations.
+    fn send_ack_chunk(
+        &mut self,
+        datagram: &[u8],
+        chunk: &[(usize, usize, u32)],
+        deadline: Option<Instant>,
+        out: &mut Vec<io::Result<()>>,
+    ) -> io::Result<()> {
+        self.send_with_deadline(datagram, deadline)?;
+        self.recv_ack_chunk(chunk, deadline, out).inspect_err(|_| {
+            let _ = self.reopen();
+        })
+    }
+
+    fn recv_ack_chunk(
+        &mut self,
+        chunk: &[(usize, usize, u32)],
+        deadline: Option<Instant>,
+        out: &mut Vec<io::Result<()>>,
+    ) -> io::Result<()> {
         const ACK_SLOT_BYTES: usize = 512;
-        let needed = sent.saturating_mul(ACK_SLOT_BYTES);
+        let count = chunk.len();
+        let needed = count * ACK_SLOT_BYTES;
         if self.recv_buf.len() < needed {
             self.recv_buf.resize(needed, 0);
         }
         let recv_base = self.recv_buf.as_mut_ptr();
-        let mut recv_iovs: Vec<libc::iovec> = (0..sent)
-            .map(|i| libc::iovec {
-                // SAFETY: `i * ACK_SLOT_BYTES < needed <= self.recv_buf.len()`.
-                iov_base: unsafe { recv_base.add(i * ACK_SLOT_BYTES) }.cast(),
-                iov_len: ACK_SLOT_BYTES,
-            })
-            .collect();
-        let mut recv_msgs: Vec<libc::mmsghdr> = recv_iovs
-            .iter_mut()
-            .map(|iov| {
-                // SAFETY: all-zero `mmsghdr` is valid before setting `msg_iov`.
-                let mut m: libc::mmsghdr = unsafe { std::mem::zeroed() };
-                m.msg_hdr.msg_iov = iov;
-                m.msg_hdr.msg_iovlen = 1;
-                m
-            })
-            .collect();
+        let mut recv_iovs: [libc::iovec; MAX_SLAB_OPS] = std::array::from_fn(|i| libc::iovec {
+            iov_base: if i < count {
+                // SAFETY: `i < count`, so `i * ACK_SLOT_BYTES + ACK_SLOT_BYTES`
+                // stays within `needed <= self.recv_buf.len()`.
+                unsafe { recv_base.add(i * ACK_SLOT_BYTES) }.cast()
+            } else {
+                std::ptr::null_mut()
+            },
+            iov_len: if i < count { ACK_SLOT_BYTES } else { 0 },
+        });
+        let iovs_ptr = recv_iovs.as_mut_ptr();
+        let mut recv_msgs: [libc::mmsghdr; MAX_SLAB_OPS] = std::array::from_fn(|i| {
+            // SAFETY: all-zero `mmsghdr` is valid before setting `msg_iov`.
+            let mut m: libc::mmsghdr = unsafe { std::mem::zeroed() };
+            // SAFETY: derived once from `iovs_ptr` with `i < MAX_SLAB_OPS`.
+            m.msg_hdr.msg_iov = unsafe { iovs_ptr.add(i) };
+            m.msg_hdr.msg_iovlen = 1;
+            m
+        });
 
-        let mut results: Vec<Option<io::Result<()>>> = (0..sent).map(|_| None).collect();
-        let mut remaining = sent;
-        let mut recv_wait_deadline: Option<Instant> = None;
+        let base_idx = out.len();
+        out.resize_with(base_idx + count, || Ok(()));
+        let mut seen = [false; MAX_SLAB_OPS];
+        let mut remaining = count;
+        let first_seq = chunk[0].2;
+        let fd = self.fd.as_raw_fd();
+        let port_id = self.port_id;
+        let nonblocking = self.nonblocking;
+        let mut wait_deadline: Option<Instant> = None;
+
         while remaining > 0 {
-            if nonblocking {
-                let dl = match deadline {
-                    Some(d) => d,
-                    None => {
-                        *recv_wait_deadline.get_or_insert_with(|| Instant::now() + REQUEST_TIMEOUT)
-                    }
-                };
-                if let Err(err) = wait_fd_until(fd, libc::POLLIN, dl) {
-                    let _ = self.reopen();
-                    return Err(err);
-                }
-            } else if deadline.is_some_and(|dl| Instant::now() >= dl) {
-                let _ = self.reopen();
+            if deadline.is_some_and(|dl| Instant::now() >= dl) {
                 return Err(timed_out());
             }
             // SAFETY: `recv_msgs[..remaining]` and backing `recv_base..+needed`
-            // are live, and `self.recv_buf` is not borrowed directly until this
-            // loop completes.
+            // are live, and `self.recv_buf` is not borrowed directly here.
+            // Try `recvmmsg` before polling: `netlink_rcv_skb` queues ACKs
+            // synchronously inside `sendto`, so nonblocking sockets usually
+            // avoid an extra `poll(2)` syscall.
             let got = unsafe {
                 libc::recvmmsg(
                     fd,
@@ -816,119 +857,99 @@ impl RequestSocket {
             };
             if got < 0 {
                 let err = io::Error::last_os_error();
-                if err.kind() == io::ErrorKind::Interrupted
-                    || (nonblocking && err.kind() == io::ErrorKind::WouldBlock)
-                {
+                if err.kind() == io::ErrorKind::Interrupted {
                     continue;
                 }
-                let _ = self.reopen();
+                if nonblocking && err.kind() == io::ErrorKind::WouldBlock {
+                    let dl = deadline.unwrap_or_else(|| {
+                        *wait_deadline.get_or_insert_with(|| Instant::now() + REQUEST_TIMEOUT)
+                    });
+                    wait_fd_until(fd, libc::POLLIN, dl)?;
+                    continue;
+                }
                 return Err(err);
             }
-            recv_wait_deadline = None;
+            wait_deadline = None;
             if got == 0 {
-                let _ = self.reopen();
                 return Err(io::Error::new(
                     io::ErrorKind::UnexpectedEof,
                     "netlink recvmmsg returned zero messages",
                 ));
             }
             for (i, msg) in recv_msgs.iter().enumerate().take(got as usize) {
-                if msg.msg_hdr.msg_flags & libc::MSG_TRUNC != 0 {
-                    let _ = self.reopen();
+                if msg.msg_hdr.msg_flags & libc::MSG_TRUNC != 0
+                    || msg.msg_len as usize > ACK_SLOT_BYTES
+                {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
                         "netlink ack truncated",
                     ));
                 }
-                let len = (msg.msg_len as usize).min(ACK_SLOT_BYTES);
-                let mut offset = 0usize;
-                let base = i * ACK_SLOT_BYTES;
-                // SAFETY: `base + len <= needed <= self.recv_buf.len()`,
-                // derived from the same `recv_base` pointer handed to
-                // `recvmmsg`, with no aliasing mutable borrow active.
-                let slot = unsafe { std::slice::from_raw_parts(recv_base.add(base), len) };
-                while offset + size_of::<NlMsgHdr>() <= slot.len() {
-                    let header: NlMsgHdr = match read_struct(&slot[offset..]) {
-                        Ok(h) => h,
-                        Err(err) => {
-                            let _ = self.reopen();
-                            return Err(err);
-                        }
-                    };
-                    let msg_len = header.len as usize;
-                    if msg_len < size_of::<NlMsgHdr>() {
-                        let _ = self.reopen();
-                        return Err(io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            "invalid netlink ack length",
-                        ));
+                let len = msg.msg_len as usize;
+                // SAFETY: `i * ACK_SLOT_BYTES + len <= needed <= self.recv_buf.len()`,
+                // read through `recv_base` with no aliasing mutable borrow.
+                let slot =
+                    unsafe { std::slice::from_raw_parts(recv_base.add(i * ACK_SLOT_BYTES), len) };
+                for frame in NlMsgIter::new(slot) {
+                    let frame = frame?;
+                    if frame.header.pid != 0 && frame.header.pid != port_id {
+                        return Err(unexpected_port());
                     }
-                    let payload_end = (offset + msg_len).min(slot.len());
-                    let payload = &slot[offset + size_of::<NlMsgHdr>()..payload_end];
-                    match header.kind {
+                    match frame.header.kind {
                         NLMSG_ERROR => {
-                            if let Some(pos) = entries[..sent]
-                                .iter()
-                                .position(|&(_, _, seq)| seq == header.seq)
-                            {
-                                if results[pos].is_none() {
-                                    results[pos] = Some(parse_ack(payload));
+                            let pos = seq_index(first_seq, frame.header.seq, count)
+                                .filter(|&p| chunk[p].2 == frame.header.seq);
+                            if let Some(pos) = pos {
+                                if !seen[pos] {
+                                    seen[pos] = true;
+                                    out[base_idx + pos] = parse_ack(frame.payload);
                                     remaining -= 1;
                                 }
                             }
                         }
-                        NLMSG_OVERRUN => {
-                            let _ = self.reopen();
-                            return Err(overrun());
-                        }
+                        NLMSG_OVERRUN => return Err(overrun()),
                         _ => {}
                     }
-                    let advance = align4(msg_len);
-                    if offset + advance >= slot.len() {
-                        break;
-                    }
-                    offset += advance;
                 }
             }
         }
-        if let Some(err) = send_err {
-            return Err(err);
-        }
-        Ok(results
-            .into_iter()
-            .map(|slot| slot.expect("every sent request received an ack"))
-            .collect())
+        Ok(())
     }
 
     pub fn request(&mut self, request: Vec<u8>, seq: u32) -> io::Result<RawMessage> {
-        if self.dump_active {
-            self.reopen()?;
-        }
-        self.send(&request)?;
+        self.exchange(&request, seq, |message| match message.kind {
+            NLMSG_ERROR => parse_ack(&message.payload).map(|()| None),
+            NLMSG_DONE => Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "netlink request completed without a response",
+            )),
+            _ => Ok(Some(message)),
+        })
+    }
+
+    /// Streams a complete netlink dump directly out of `self.recv_buf`,
+    /// retrying up to `attempts` times on `NLM_F_DUMP_INTR` (`Interrupted`)
+    /// and truncating `out` back to its starting length before each retry.
+    pub fn dump_retry<T>(
+        &mut self,
+        kind: u16,
+        header: &[u8],
+        attempts: usize,
+        out: &mut Vec<T>,
+        mut on_msg: impl FnMut(u16, &[u8], &mut Vec<T>) -> io::Result<()>,
+    ) -> io::Result<()> {
+        let start = out.len();
+        let mut attempts_left = attempts.max(1);
         loop {
-            let messages = match self.recv(seq) {
-                Ok(messages) => messages,
-                Err(err) => {
-                    let _ = self.reopen();
-                    return Err(err);
+            let seq = self.next_seq();
+            let request =
+                MessageBuilder::new(kind, NLM_F_REQUEST | NLM_F_DUMP, seq, header).finish();
+            attempts_left -= 1;
+            match self.dump_with(&request, seq, |k, p| on_msg(k, p, out)) {
+                Err(err) if err.kind() == io::ErrorKind::Interrupted && attempts_left > 0 => {
+                    out.truncate(start);
                 }
-            };
-            for message in messages {
-                match message.kind {
-                    NLMSG_ERROR => parse_ack(&message.payload)?,
-                    NLMSG_OVERRUN => {
-                        let _ = self.reopen();
-                        return Err(overrun());
-                    }
-                    NLMSG_NOOP => {}
-                    NLMSG_DONE => {
-                        return Err(io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            "netlink request completed without a response",
-                        ));
-                    }
-                    _ => return Ok(message),
-                }
+                result => return result,
             }
         }
     }
@@ -937,11 +958,10 @@ impl RequestSocket {
     /// invoking `on_msg(kind, payload)` for each matching non-control record
     /// with zero per-message heap allocations.
     ///
-    /// Preserves all dump safety invariants: reopens first on `dump_active`,
-    /// drains until `NLMSG_DONE` on `NLM_F_DUMP_INTR` before returning
-    /// `ErrorKind::Interrupted` (callers must discard partial items on `Err`),
-    /// and reopens on transport/framing/callback errors so `nlk->cb_running`
-    /// never wedges on `-EBUSY`.
+    /// Reopens first on `dump_active`, drains until `NLMSG_DONE` on
+    /// `NLM_F_DUMP_INTR` before returning `ErrorKind::Interrupted` (callers
+    /// must discard partial items on `Err`), and reopens on transport/framing/
+    /// callback errors so `nlk->cb_running` never wedges on `-EBUSY`.
     pub fn dump_with(
         &mut self,
         request: &[u8],
@@ -953,165 +973,113 @@ impl RequestSocket {
         }
         self.send(request)?;
         self.dump_active = true;
-        let mut interrupted = false;
+        let mut state = DumpState::default();
         loop {
-            let (read, truncated) = if self.nonblocking {
-                let deadline = Instant::now() + REQUEST_TIMEOUT;
-                loop {
-                    if let Err(err) = wait_fd_until(self.fd.as_raw_fd(), libc::POLLIN, deadline) {
-                        let _ = self.reopen();
-                        return Err(err);
-                    }
-                    match recv_datagram_into(self.fd.as_raw_fd(), &mut self.recv_buf) {
-                        Ok(pair) => break pair,
-                        Err(err) if err.kind() == io::ErrorKind::WouldBlock => continue,
-                        Err(err) => {
-                            let _ = self.reopen();
-                            return Err(err);
-                        }
-                    }
-                }
-            } else {
-                match recv_datagram_into(self.fd.as_raw_fd(), &mut self.recv_buf) {
-                    Ok(pair) => pair,
-                    Err(err) => {
-                        let _ = self.reopen();
-                        return Err(err);
-                    }
+            let (read, truncated) = match self.recv_raw_datagram() {
+                Ok(pair) => pair,
+                Err(err) => {
+                    let _ = self.reopen();
+                    return Err(err);
                 }
             };
-            if truncated {
-                let _ = self.reopen();
-                return Err(dump_truncated());
-            }
             let port_id = self.port_id;
-            let mut offset = 0usize;
-            while offset < read {
-                if read - offset < size_of::<NlMsgHdr>() {
-                    let _ = self.reopen();
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "truncated netlink message header",
-                    ));
+            match state.feed(&self.recv_buf[..read], truncated, seq, port_id, &mut on_msg) {
+                Ok(DumpStep::Continue) => {}
+                Ok(DumpStep::Complete) => {
+                    self.dump_active = false;
+                    return Ok(());
                 }
-                let header: NlMsgHdr = match read_struct(&self.recv_buf[offset..read]) {
-                    Ok(h) => h,
-                    Err(err) => {
+                Err(DumpError { io, callback_ended }) => {
+                    if callback_ended {
+                        self.dump_active = false;
+                    } else {
                         let _ = self.reopen();
-                        return Err(err);
                     }
-                };
-                let len = header.len as usize;
-                if len < size_of::<NlMsgHdr>() || offset + len > read {
-                    let _ = self.reopen();
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "invalid netlink message length",
-                    ));
+                    return Err(io);
                 }
-                let payload = &self.recv_buf[offset + size_of::<NlMsgHdr>()..offset + len];
-                if header.seq == seq {
-                    if header.pid != 0 && header.pid != port_id {
-                        let _ = self.reopen();
-                        return Err(io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            "netlink response came from an unexpected port",
-                        ));
-                    }
-                    match header.kind {
-                        NLMSG_DONE => {
-                            self.dump_active = false;
-                            let done_interrupted =
-                                interrupted || (header.flags & NLM_F_DUMP_INTR != 0);
-                            let done_status = parse_done_status(payload);
-                            return validate_dump_completion(done_interrupted, false, done_status);
-                        }
-                        NLMSG_ERROR => {
-                            if let Err(err) = parse_ack(payload) {
-                                self.dump_active = false;
-                                return Err(err);
-                            }
-                        }
-                        NLMSG_OVERRUN => {
-                            let _ = self.reopen();
-                            return Err(overrun());
-                        }
-                        NLMSG_NOOP => {}
-                        kind => {
-                            if header.flags & NLM_F_DUMP_INTR != 0 {
-                                interrupted = true;
-                            } else if !interrupted {
-                                if let Err(err) = on_msg(kind, payload) {
-                                    let _ = self.reopen();
-                                    return Err(err);
-                                }
-                            }
-                        }
-                    }
-                }
-                let advance = align4(len);
-                if offset + advance > read {
-                    if offset + len == read {
-                        break;
-                    }
-                    let _ = self.reopen();
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "truncated netlink message padding",
-                    ));
-                }
-                offset += advance;
             }
         }
     }
 
-    pub(crate) fn send(&self, request: &[u8]) -> io::Result<()> {
-        let kernel = netlink_address(0, 0);
-        // SAFETY: buffers and destination sockaddr are valid for this call.
-        let sent = unsafe {
-            libc::sendto(
-                self.fd.as_raw_fd(),
-                request.as_ptr().cast(),
-                request.len(),
-                0,
-                (&kernel as *const libc::sockaddr_nl).cast(),
-                size_of::<libc::sockaddr_nl>() as libc::socklen_t,
-            )
-        };
-        if sent < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        if sent as usize != request.len() {
-            return Err(io::Error::new(
-                io::ErrorKind::WriteZero,
-                "short netlink send",
-            ));
-        }
-        Ok(())
-    }
-
-    fn recv(&mut self, seq: u32) -> io::Result<Vec<RawMessage>> {
+    fn recv_raw_datagram(&mut self) -> io::Result<(usize, bool)> {
         if !self.nonblocking {
-            return self.recv_matching(seq);
+            return recv_datagram_into(self.fd.as_raw_fd(), &mut self.recv_buf);
         }
         let deadline = Instant::now() + REQUEST_TIMEOUT;
         loop {
             wait_fd_until(self.fd.as_raw_fd(), libc::POLLIN, deadline)?;
-            match self.recv_matching(seq) {
+            match recv_datagram_into(self.fd.as_raw_fd(), &mut self.recv_buf) {
                 Err(err) if err.kind() == io::ErrorKind::WouldBlock => continue,
                 other => return other,
             }
         }
     }
 
+    pub(crate) fn send(&self, request: &[u8]) -> io::Result<()> {
+        self.send_with_deadline(request, None)
+    }
+
+    fn send_with_deadline(&self, request: &[u8], deadline: Option<Instant>) -> io::Result<()> {
+        let kernel = netlink_address(0, 0);
+        let fd = self.fd.as_raw_fd();
+        let mut wait_deadline: Option<Instant> = None;
+        loop {
+            if deadline.is_some_and(|dl| Instant::now() >= dl) {
+                return Err(timed_out());
+            }
+            // SAFETY: buffers and destination sockaddr are valid for this call.
+            let sent = unsafe {
+                libc::sendto(
+                    fd,
+                    request.as_ptr().cast(),
+                    request.len(),
+                    0,
+                    (&kernel as *const libc::sockaddr_nl).cast(),
+                    size_of::<libc::sockaddr_nl>() as libc::socklen_t,
+                )
+            };
+            if sent >= 0 {
+                if sent as usize != request.len() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::WriteZero,
+                        "short netlink send",
+                    ));
+                }
+                return Ok(());
+            }
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            if self.nonblocking && err.kind() == io::ErrorKind::WouldBlock {
+                let dl = deadline.unwrap_or_else(|| {
+                    *wait_deadline.get_or_insert_with(|| Instant::now() + REQUEST_TIMEOUT)
+                });
+                wait_fd_until(fd, libc::POLLOUT, dl)?;
+                continue;
+            }
+            return Err(err);
+        }
+    }
+
+    fn recv(&mut self, seq: u32) -> io::Result<Vec<RawMessage>> {
+        let (read, truncated) = self.recv_raw_datagram()?;
+        self.filter_matching(read, truncated, seq)
+    }
+
     /// One datagram, no `poll`. Used by `route.rs` mid-dump abort test.
     #[cfg(test)]
     pub(crate) fn try_recv(&mut self, seq: u32) -> io::Result<Vec<RawMessage>> {
-        self.recv_matching(seq)
+        let (read, truncated) = recv_datagram_into(self.fd.as_raw_fd(), &mut self.recv_buf)?;
+        self.filter_matching(read, truncated, seq)
     }
 
-    fn recv_matching(&mut self, seq: u32) -> io::Result<Vec<RawMessage>> {
-        let (read, truncated) = recv_datagram_into(self.fd.as_raw_fd(), &mut self.recv_buf)?;
+    fn filter_matching(
+        &self,
+        read: usize,
+        truncated: bool,
+        seq: u32,
+    ) -> io::Result<Vec<RawMessage>> {
         if truncated {
             return Err(dump_truncated());
         }
@@ -1121,10 +1089,7 @@ impl RequestSocket {
                 continue;
             }
             if message.pid != 0 && message.pid != self.port_id {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "netlink response came from an unexpected port",
-                ));
+                return Err(unexpected_port());
             }
             matching.push(message);
         }
@@ -1164,21 +1129,12 @@ impl NonblockingSocket {
                 "netlink multicast group id exceeds c_int",
             )
         })?;
-        // SAFETY: `group` points to one initialized c_int of the stated size.
-        let rc = unsafe {
-            libc::setsockopt(
-                self.fd.as_raw_fd(),
-                libc::SOL_NETLINK,
-                libc::NETLINK_ADD_MEMBERSHIP,
-                (&group as *const libc::c_int).cast(),
-                size_of::<libc::c_int>() as libc::socklen_t,
-            )
-        };
-        if rc == 0 {
-            Ok(())
-        } else {
-            Err(io::Error::last_os_error())
-        }
+        setsockopt_val(
+            self.fd.as_raw_fd(),
+            libc::SOL_NETLINK,
+            libc::NETLINK_ADD_MEMBERSHIP,
+            &group,
+        )
     }
 
     /// Empties the queue using batched 256-byte `recvmmsg(MSG_TRUNC)` prefix
@@ -1281,6 +1237,7 @@ impl NonblockingSocket {
             self.recv_buf.resize(8192, 0);
         }
         let mut result = DrainResult::Quiet;
+        let mut first_error: Option<io::Error> = None;
         let mut discard = [0u8; 16];
         for _ in 0..EVENT_DRAIN_LIMIT {
             if result == DrainResult::Resync {
@@ -1299,9 +1256,9 @@ impl NonblockingSocket {
                 }
                 let error = io::Error::last_os_error();
                 match error.raw_os_error() {
-                    Some(libc::EAGAIN) => return Ok(DrainResult::Resync),
+                    Some(libc::EAGAIN) => return first_error.map_or(Ok(DrainResult::Resync), Err),
                     Some(libc::ENOBUFS | libc::EINTR) => continue,
-                    _ => return Err(error),
+                    _ => return Err(first_error.unwrap_or(error)),
                 }
             }
             match recv_datagram_into(self.fd.as_raw_fd(), &mut self.recv_buf) {
@@ -1310,33 +1267,46 @@ impl NonblockingSocket {
                         result = DrainResult::Resync;
                         continue;
                     }
-                    for message in parse_datagram(&self.recv_buf[..read])? {
+                    let messages = match parse_datagram(&self.recv_buf[..read]) {
+                        Ok(messages) => messages,
+                        Err(err) => {
+                            first_error.get_or_insert(err);
+                            result = DrainResult::Resync;
+                            continue;
+                        }
+                    };
+                    for message in messages {
                         if message.kind == NLMSG_OVERRUN {
                             result = DrainResult::Resync;
                             break;
                         }
-                        match on_message(&message)? {
-                            DrainResult::Resync => {
+                        match on_message(&message) {
+                            Ok(DrainResult::Resync) => {
                                 result = DrainResult::Resync;
                                 break;
                             }
-                            DrainResult::Changed => {
+                            Ok(DrainResult::Changed) => {
                                 if result == DrainResult::Quiet {
                                     result = DrainResult::Changed;
                                 }
                             }
-                            DrainResult::Quiet => {}
+                            Ok(DrainResult::Quiet) => {}
+                            Err(err) => {
+                                first_error.get_or_insert(err);
+                                result = DrainResult::Resync;
+                                break;
+                            }
                         }
                     }
                 }
                 Err(error) => match error.raw_os_error() {
-                    Some(libc::EAGAIN) => return Ok(result),
+                    Some(libc::EAGAIN) => return first_error.map_or(Ok(result), Err),
                     Some(libc::ENOBUFS) => result = DrainResult::Resync,
-                    _ => return Err(error),
+                    _ => return Err(first_error.unwrap_or(error)),
                 },
             }
         }
-        Ok(DrainResult::Resync)
+        first_error.map_or(Ok(DrainResult::Resync), Err)
     }
 }
 
@@ -1435,11 +1405,13 @@ pub(crate) fn header_is_ignorable(
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
 fn timed_out() -> io::Error {
-    io::Error::new(io::ErrorKind::TimedOut, "netlink response timed out")
+    io::Error::new(io::ErrorKind::TimedOut, "timed out waiting for descriptor")
 }
 
+/// Blocks in `poll(2)` until `fd` satisfies `events` or `deadline` elapses,
+/// retrying `EINTR` internally.
 #[cfg(any(target_os = "linux", target_os = "android"))]
-fn wait_fd_until(fd: RawFd, events: libc::c_short, deadline: Instant) -> io::Result<()> {
+pub(crate) fn wait_fd_until(fd: RawFd, events: libc::c_short, deadline: Instant) -> io::Result<()> {
     let mut poll_fd = libc::pollfd {
         fd,
         events,
@@ -1514,41 +1486,16 @@ fn recv_datagram(fd: RawFd, bytes: &mut [u8]) -> io::Result<(usize, bool)> {
 
 fn parse_datagram(bytes: &[u8]) -> io::Result<Vec<RawMessage>> {
     let mut out = Vec::new();
-    let mut offset = 0usize;
-    while offset < bytes.len() {
-        if bytes.len() - offset < size_of::<NlMsgHdr>() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "truncated netlink message header",
-            ));
-        }
-        let header: NlMsgHdr = read_struct(&bytes[offset..])?;
-        let len = header.len as usize;
-        if len < size_of::<NlMsgHdr>() || offset + len > bytes.len() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "invalid netlink message length",
-            ));
-        }
+    for frame in NlMsgIter::new(bytes) {
+        let frame = frame?;
         out.push(RawMessage {
-            kind: header.kind,
+            kind: frame.header.kind,
             #[cfg(test)]
-            flags: header.flags,
-            seq: header.seq,
-            pid: header.pid,
-            payload: bytes[offset + size_of::<NlMsgHdr>()..offset + len].to_vec(),
+            flags: frame.header.flags,
+            seq: frame.header.seq,
+            pid: frame.header.pid,
+            payload: frame.payload.to_vec(),
         });
-        let advance = align4(len);
-        if offset + advance > bytes.len() {
-            if offset + len == bytes.len() {
-                break;
-            }
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "truncated netlink message padding",
-            ));
-        }
-        offset += advance;
     }
     Ok(out)
 }
@@ -1576,123 +1523,132 @@ fn parse_done_status(payload: &[u8]) -> i32 {
     }
 }
 
-/// Accumulator for one incremental netlink dump.
+/// Wraparound-safe `O(1)` index of `seq` inside a contiguous run of `count`
+/// sequence numbers starting at `first_seq` (`next_seq` skips `0`, wrapping
+/// `u32::MAX -> 1`).
+fn seq_index(first_seq: u32, seq: u32, count: usize) -> Option<usize> {
+    if seq == 0 {
+        return None;
+    }
+    let dist = if seq >= first_seq {
+        (seq - first_seq) as usize
+    } else {
+        (u32::MAX - first_seq) as usize + seq as usize
+    };
+    (dist < count).then_some(dist)
+}
+
+/// Incremental state machine for one streaming netlink dump.
 ///
 /// When the kernel sets `NLM_F_DUMP_INTR` mid-dump, `nlk->cb_running` stays
 /// true until `NLMSG_DONE` is read; returning early would wedge subsequent
-/// dumps on the same socket with `-EBUSY`. We instead record `interrupted`,
-/// discard tainted items, and keep draining until `NLMSG_DONE` finishes the
-/// kernel callback before surfacing `ErrorKind::Interrupted`.
-#[cfg(test)]
+/// dumps on the same socket with `-EBUSY`. We record `interrupted`, stop
+/// forwarding records, and keep draining until `NLMSG_DONE` finishes the
+/// kernel callback before returning `ErrorKind::Interrupted`.
 #[derive(Debug, Default)]
-pub(crate) struct DumpAcc {
-    pub items: Vec<RawMessage>,
-    pub interrupted: bool,
+struct DumpState {
+    interrupted: bool,
 }
 
-/// Incremental dump assembly. A datagram without `NLMSG_DONE` is not a
-/// successful empty dump: "not seen" is not "absent" (`docs/spec/dataplane.md`).
-#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DumpStep {
+    Continue,
+    Complete,
+}
+
 #[derive(Debug)]
-pub(crate) enum DumpFeed {
-    NeedMore(DumpAcc),
-    Complete(Vec<RawMessage>),
+struct DumpError {
+    io: io::Error,
+    callback_ended: bool,
 }
 
-#[cfg(test)]
-pub(crate) fn feed_dump(
-    mut acc: DumpAcc,
-    messages: &[RawMessage],
-    truncated: bool,
-) -> io::Result<DumpFeed> {
-    if truncated {
-        return Err(dump_truncated());
+impl DumpError {
+    fn abort(io: io::Error) -> Self {
+        Self {
+            io,
+            callback_ended: false,
+        }
     }
-    for message in messages {
-        match message.kind {
-            NLMSG_DONE => {
-                return finish_dump(acc.items, message, acc.interrupted, false)
-                    .map(DumpFeed::Complete);
+
+    fn ended(io: io::Error) -> Self {
+        Self {
+            io,
+            callback_ended: true,
+        }
+    }
+}
+
+impl DumpState {
+    fn feed(
+        &mut self,
+        bytes: &[u8],
+        truncated: bool,
+        seq: u32,
+        port_id: u32,
+        mut on_msg: impl FnMut(u16, &[u8]) -> io::Result<()>,
+    ) -> Result<DumpStep, DumpError> {
+        if truncated {
+            return Err(DumpError::abort(dump_truncated()));
+        }
+        for frame in NlMsgIter::new(bytes) {
+            let frame = frame.map_err(DumpError::abort)?;
+            if frame.header.seq != seq {
+                continue;
             }
-            NLMSG_ERROR => parse_ack(&message.payload)?,
-            NLMSG_OVERRUN => return Err(overrun()),
-            NLMSG_NOOP => {}
-            _ => {
-                if message.flags & NLM_F_DUMP_INTR != 0 {
-                    acc.interrupted = true;
-                    acc.items.clear();
-                } else if !acc.interrupted {
-                    acc.items.push(message.clone());
+            if frame.header.pid != 0 && frame.header.pid != port_id {
+                return Err(DumpError::abort(unexpected_port()));
+            }
+            match frame.header.kind {
+                NLMSG_DONE => {
+                    let done_interrupted =
+                        self.interrupted || (frame.header.flags & NLM_F_DUMP_INTR != 0);
+                    let done_status = parse_done_status(frame.payload);
+                    validate_dump_completion(done_interrupted, done_status)
+                        .map_err(DumpError::ended)?;
+                    return Ok(DumpStep::Complete);
+                }
+                NLMSG_ERROR => {
+                    if let Err(err) = parse_ack(frame.payload) {
+                        return Err(DumpError::ended(err));
+                    }
+                }
+                NLMSG_OVERRUN => return Err(DumpError::abort(overrun())),
+                NLMSG_NOOP => {}
+                kind => {
+                    if frame.header.flags & NLM_F_DUMP_INTR != 0 {
+                        self.interrupted = true;
+                    } else if !self.interrupted {
+                        on_msg(kind, frame.payload).map_err(DumpError::abort)?;
+                    }
                 }
             }
         }
+        Ok(DumpStep::Continue)
     }
-    Ok(DumpFeed::NeedMore(acc))
 }
 
-#[cfg(any(target_os = "linux", target_os = "android"))]
-fn validate_dump_completion(
-    interrupted: bool,
-    truncated: bool,
-    done_status: i32,
-) -> io::Result<()> {
-    flux_core::snapshot::TrustedSnapshot::try_from_parts(
-        (),
-        interrupted,
-        truncated,
-        false,
-        done_status,
-    )
-    .map(|_| ())
-    .map_err(|incomplete| {
-        let kind = if incomplete.interrupted
-            && !incomplete.truncated
-            && !incomplete.overrun
-            && incomplete.done_status == 0
-        {
-            io::ErrorKind::Interrupted
-        } else {
-            io::ErrorKind::InvalidData
-        };
-        io::Error::new(kind, incomplete.to_string())
-    })
+fn validate_dump_completion(interrupted: bool, done_status: i32) -> io::Result<()> {
+    flux_core::snapshot::TrustedSnapshot::try_from_parts((), interrupted, false, false, done_status)
+        .map(|_| ())
+        .map_err(|incomplete| {
+            let kind = if incomplete.interrupted
+                && !incomplete.truncated
+                && !incomplete.overrun
+                && incomplete.done_status == 0
+            {
+                io::ErrorKind::Interrupted
+            } else {
+                io::ErrorKind::InvalidData
+            };
+            io::Error::new(kind, incomplete.to_string())
+        })
 }
 
-#[cfg(test)]
-fn finish_dump(
-    items: Vec<RawMessage>,
-    done: &RawMessage,
-    prior_interrupted: bool,
-    truncated: bool,
-) -> io::Result<Vec<RawMessage>> {
-    let interrupted = prior_interrupted
-        || done.flags & NLM_F_DUMP_INTR != 0
-        || items.iter().any(|m| m.flags & NLM_F_DUMP_INTR != 0);
-    let done_status = parse_done_status(&done.payload);
-    flux_core::snapshot::TrustedSnapshot::try_from_parts(
-        items,
-        interrupted,
-        truncated,
-        false,
-        done_status,
+fn unexpected_port() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        "netlink response came from an unexpected port",
     )
-    .map(flux_core::snapshot::TrustedSnapshot::into_inner)
-    .map_err(|incomplete| {
-        // A dump that was only interrupted is the kernel saying "the table
-        // changed while you were reading it". That is an invitation to read
-        // again, and it is told apart from a dump that cannot be trusted at
-        // all.
-        let kind = if incomplete.interrupted
-            && !incomplete.truncated
-            && !incomplete.overrun
-            && incomplete.done_status == 0
-        {
-            io::ErrorKind::Interrupted
-        } else {
-            io::ErrorKind::InvalidData
-        };
-        io::Error::new(kind, incomplete.to_string())
-    })
 }
 
 fn overrun() -> io::Error {
@@ -1741,14 +1697,14 @@ mod tests {
         assert_eq!(error.raw_os_error(), Some(LINUX_EEXIST));
     }
 
-    fn done_message(flags: u16, status: i32) -> RawMessage {
-        RawMessage {
-            kind: NLMSG_DONE,
-            flags,
-            seq: 1,
-            pid: 0,
-            payload: status.to_ne_bytes().to_vec(),
-        }
+    fn frame_bytes(kind: u16, flags: u16, seq: u32, pid: u32, payload: &[u8]) -> Vec<u8> {
+        let mut bytes = MessageBuilder::new(kind, flags, seq, payload).finish();
+        bytes[12..16].copy_from_slice(&pid.to_ne_bytes());
+        bytes
+    }
+
+    fn done_bytes(flags: u16, status: i32) -> Vec<u8> {
+        frame_bytes(NLMSG_DONE, flags, 1, 0, &status.to_ne_bytes())
     }
 
     #[test]
@@ -1761,119 +1717,132 @@ mod tests {
     }
 
     #[test]
-    fn dump_done_zero_is_complete() {
-        let out = finish_dump(Vec::new(), &done_message(0, 0), false, false).unwrap();
-        assert!(out.is_empty());
+    fn seq_index_handles_u32_max_wraparound_skipping_zero() {
+        assert_eq!(seq_index(10, 10, 3), Some(0));
+        assert_eq!(seq_index(10, 12, 3), Some(2));
+        assert_eq!(seq_index(10, 13, 3), None);
+        assert_eq!(seq_index(10, 9, 3), None);
+        assert_eq!(seq_index(10, 0, 3), None);
+
+        let start = u32::MAX - 1;
+        assert_eq!(seq_index(start, u32::MAX - 1, 4), Some(0));
+        assert_eq!(seq_index(start, u32::MAX, 4), Some(1));
+        assert_eq!(seq_index(start, 1, 4), Some(2));
+        assert_eq!(seq_index(start, 2, 4), Some(3));
+        assert_eq!(seq_index(start, 3, 4), None);
+        assert_eq!(seq_index(start, 0, 4), None);
     }
 
     #[test]
-    fn dump_done_negative_is_incomplete() {
-        let error = finish_dump(Vec::new(), &done_message(0, -2), false, false).unwrap_err();
-        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
-        assert!(error.to_string().contains("done_status=-2"));
+    fn dump_state_done_and_status_validation() {
+        let mut state = DumpState::default();
+        assert_eq!(
+            state
+                .feed(&done_bytes(0, 0), false, 1, 0, |_, _| Ok(()))
+                .unwrap(),
+            DumpStep::Complete
+        );
+
+        let mut state = DumpState::default();
+        let err = state
+            .feed(&done_bytes(0, -2), false, 1, 0, |_, _| Ok(()))
+            .unwrap_err();
+        assert!(err.callback_ended);
+        assert_eq!(err.io.kind(), io::ErrorKind::InvalidData);
+        assert!(err.io.to_string().contains("done_status=-2"));
+
+        let mut state = DumpState::default();
+        let err = state
+            .feed(&done_bytes(NLM_F_DUMP_INTR, 0), false, 1, 0, |_, _| Ok(()))
+            .unwrap_err();
+        assert!(err.callback_ended);
+        assert_eq!(err.io.kind(), io::ErrorKind::Interrupted);
+
+        let mut state = DumpState::default();
+        let err = state
+            .feed(&done_bytes(NLM_F_DUMP_INTR, -2), false, 1, 0, |_, _| Ok(()))
+            .unwrap_err();
+        assert!(err.callback_ended);
+        assert_eq!(err.io.kind(), io::ErrorKind::InvalidData);
+
+        let mut state = DumpState::default();
+        let err = state
+            .feed(&done_bytes(0, 0), true, 1, 0, |_, _| Ok(()))
+            .unwrap_err();
+        assert!(!err.callback_ended);
+        assert_eq!(err.io.kind(), io::ErrorKind::UnexpectedEof);
+
+        let mut state = DumpState::default();
+        let wrong_port = frame_bytes(16, 0, 1, 9999, &[]);
+        let err = state
+            .feed(&wrong_port, false, 1, 42, |_, _| Ok(()))
+            .unwrap_err();
+        assert!(!err.callback_ended);
+        assert_eq!(err.io.kind(), io::ErrorKind::InvalidData);
     }
 
     #[test]
-    fn dump_intr_flag_is_incomplete() {
-        let error =
-            finish_dump(Vec::new(), &done_message(NLM_F_DUMP_INTR, 0), false, false).unwrap_err();
-        assert!(error.to_string().contains("interrupted=true"));
-        // Interrupted and nothing else: worth reading again.
-        assert_eq!(error.kind(), io::ErrorKind::Interrupted);
-        // Interrupted and failed: not.
-        let error =
-            finish_dump(Vec::new(), &done_message(NLM_F_DUMP_INTR, -2), false, false).unwrap_err();
-        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    fn dump_state_requires_done_and_drains_after_mid_stream_intr() {
+        let mut state = DumpState::default();
+        let mut seen = Vec::new();
+        assert_eq!(
+            state
+                .feed(&[], false, 1, 0, |k, _| {
+                    seen.push(k);
+                    Ok(())
+                })
+                .unwrap(),
+            DumpStep::Continue
+        );
+        let first = frame_bytes(16, 0, 1, 0, &[]);
+        assert_eq!(
+            state
+                .feed(&first, false, 1, 0, |k, _| {
+                    seen.push(k);
+                    Ok(())
+                })
+                .unwrap(),
+            DumpStep::Continue
+        );
+        assert_eq!(seen, vec![16]);
+
+        let mut tainted = frame_bytes(17, NLM_F_DUMP_INTR, 1, 0, &[]);
+        tainted.extend_from_slice(&frame_bytes(18, 0, 1, 0, &[]));
+        assert_eq!(
+            state
+                .feed(&tainted, false, 1, 0, |k, _| {
+                    seen.push(k);
+                    Ok(())
+                })
+                .unwrap(),
+            DumpStep::Continue
+        );
+        // Once interrupted, trailing frames are drained without invoking callback.
+        assert_eq!(seen, vec![16]);
+
+        let err = state
+            .feed(&done_bytes(0, 0), false, 1, 0, |_, _| Ok(()))
+            .unwrap_err();
+        assert!(err.callback_ended);
+        assert_eq!(err.io.kind(), io::ErrorKind::Interrupted);
     }
 
     #[test]
-    fn dump_intr_on_a_data_message_is_incomplete() {
-        let item = RawMessage {
-            kind: 16,
-            flags: NLM_F_DUMP_INTR,
-            seq: 1,
-            pid: 0,
-            payload: Vec::new(),
-        };
-        let error = finish_dump(vec![item], &done_message(0, 0), false, false).unwrap_err();
-        assert!(error.to_string().contains("interrupted=true"));
-    }
+    fn nlmsg_iter_rejects_oversize_frame_and_slab_pads_to_align4() {
+        let mut bad = frame_bytes(NLMSG_ERROR, 0, 1, 0, &0i32.to_ne_bytes());
+        bad[0..4].copy_from_slice(&999u32.to_ne_bytes());
+        assert!(NlMsgIter::new(&bad).next().unwrap().is_err());
 
-    #[test]
-    fn dump_truncation_is_incomplete() {
-        let error = finish_dump(Vec::new(), &done_message(0, 0), false, true).unwrap_err();
-        assert!(error.to_string().contains("truncated=true"));
-    }
-
-    fn data_message(kind: u16) -> RawMessage {
-        RawMessage {
-            kind,
-            flags: 0,
-            seq: 1,
-            pid: 0,
-            payload: Vec::new(),
-        }
-    }
-
-    #[test]
-    fn dump_without_done_is_need_more_not_complete() {
-        let item = data_message(16);
-        match feed_dump(DumpAcc::default(), &[item], false).unwrap() {
-            DumpFeed::NeedMore(acc) => {
-                assert_eq!(acc.items.len(), 1);
-                assert!(!acc.interrupted);
-            }
-            DumpFeed::Complete(_) => panic!("a dump without NLMSG_DONE is not complete"),
-        }
-    }
-
-    #[test]
-    fn empty_datagram_is_need_more_not_absence() {
-        match feed_dump(DumpAcc::default(), &[], false).unwrap() {
-            DumpFeed::NeedMore(acc) => {
-                assert!(acc.items.is_empty());
-                assert!(!acc.interrupted);
-            }
-            DumpFeed::Complete(_) => panic!("silence is not a complete dump"),
-        }
-    }
-
-    #[test]
-    fn dump_done_after_items_is_complete() {
-        let item = data_message(16);
-        let acc = DumpAcc {
-            items: vec![item],
-            interrupted: false,
-        };
-        match feed_dump(acc, &[done_message(0, 0)], false).unwrap() {
-            DumpFeed::Complete(items) => assert_eq!(items.len(), 1),
-            DumpFeed::NeedMore(_) => panic!("NLMSG_DONE must complete a clean dump"),
-        }
-    }
-
-    #[test]
-    fn dump_intr_mid_stream_drains_until_done_before_returning_interrupted() {
-        let first = data_message(16);
-        let mut tainted = data_message(16);
-        tainted.flags = NLM_F_DUMP_INTR;
-        let trailing = data_message(16);
-
-        let acc = match feed_dump(DumpAcc::default(), &[first], false).unwrap() {
-            DumpFeed::NeedMore(acc) => acc,
-            DumpFeed::Complete(_) => panic!("not done yet"),
-        };
-        // Seeing NLM_F_DUMP_INTR mid-dump must NOT abort before NLMSG_DONE;
-        // it clears buffered items and keeps draining so the kernel clears cb_running.
-        let acc = match feed_dump(acc, &[tainted, trailing], false).unwrap() {
-            DumpFeed::NeedMore(acc) => acc,
-            DumpFeed::Complete(_) => panic!("still awaiting NLMSG_DONE"),
-        };
-        assert!(acc.interrupted);
-        assert!(acc.items.is_empty());
-
-        let err = feed_dump(acc, &[done_message(0, 0)], false).unwrap_err();
-        assert_eq!(err.kind(), io::ErrorKind::Interrupted);
-        assert!(err.to_string().contains("interrupted=true"));
+        let mut slab = Vec::new();
+        let (o1, l1) = SlabMessage::begin(&mut slab, 16, 0, 1, &[1, 2, 3]).finish();
+        let (o2, l2) = SlabMessage::begin(&mut slab, 16, 0, 2, &[4, 5]).finish();
+        assert_eq!((o1, l1), (0, 19));
+        assert_eq!((o2, l2), (20, 18));
+        assert_eq!(slab.len(), 40);
+        let kinds: Vec<u16> = NlMsgIter::new(&slab)
+            .map(|r| r.unwrap().header.kind)
+            .collect();
+        assert_eq!(kinds, vec![16, 16]);
     }
 
     #[test]

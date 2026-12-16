@@ -157,9 +157,16 @@ fn open_readonly_nofollow(path: &Path) -> io::Result<std::fs::File> {
     #[cfg(any(target_os = "linux", target_os = "android"))]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK);
     }
-    options.open(path)
+    let file = options.open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "path is not a regular file",
+        ));
+    }
+    Ok(file)
 }
 
 pub(crate) fn read_from(path: &Path) -> io::Result<String> {
@@ -237,48 +244,35 @@ impl<T> StatCache<T> {
         };
         let stamp = file_stamp(path, &meta);
         if self.stamp.as_ref() != Some(&stamp) || self.value.is_none() {
-            let mut file = match open_readonly_nofollow(path) {
-                Ok(file) => file,
-                Err(err) => {
-                    self.clear();
-                    return Err(err);
+            self.clear();
+        }
+        match self.value {
+            Some(ref value) => Ok(value),
+            None => {
+                let mut file = open_readonly_nofollow(path)?;
+                let mut bytes = Vec::new();
+                file.by_ref()
+                    .take((max_bytes + 1) as u64)
+                    .read_to_end(&mut bytes)?;
+                if bytes.len() > max_bytes {
+                    return Err(io::Error::new(io::ErrorKind::InvalidData, too_large_msg));
                 }
-            };
-            let mut bytes = Vec::new();
-            if let Err(err) = file
-                .by_ref()
-                .take((max_bytes + 1) as u64)
-                .read_to_end(&mut bytes)
-            {
-                self.clear();
-                return Err(err);
-            }
-            if bytes.len() > max_bytes {
-                self.clear();
-                return Err(io::Error::new(io::ErrorKind::InvalidData, too_large_msg));
-            }
-            let read_len = bytes.len() as u64;
-            let fmeta = file.metadata().ok();
-            let parsed = match parse(bytes) {
-                Ok(parsed) => parsed,
-                Err(err) => {
-                    self.clear();
-                    return Err(err);
+                let read_len = bytes.len() as u64;
+                let fmeta = file.metadata().ok();
+                let parsed = parse(bytes)?;
+                // Pin the exact `fstat` stamp only when it matches the byte length
+                // we actually parsed; if the file mutated mid-read, leave `stamp`
+                // unset so the next call re-reads cleanly.
+                self.stamp = fmeta
+                    .filter(|m| m.len() == read_len)
+                    .map(|m| file_stamp(path, &m));
+                #[cfg(test)]
+                {
+                    self.reads += 1;
                 }
-            };
-            // Pin the exact `fstat` stamp only when it matches the byte length
-            // we actually parsed; if the file mutated mid-read, leave `stamp`
-            // unset so the next call re-reads cleanly.
-            self.stamp = fmeta
-                .filter(|m| m.len() == read_len)
-                .map(|m| file_stamp(path, &m));
-            self.value = Some(parsed);
-            #[cfg(test)]
-            {
-                self.reads += 1;
+                Ok(self.value.insert(parsed))
             }
         }
-        Ok(self.value.as_ref().expect("populated above"))
     }
 
     fn clear(&mut self) {
@@ -508,6 +502,7 @@ pub(crate) fn query_vpn_service_packages_with(
     let mut out = Vec::new();
     let mut buf = [0u8; 4096];
     let mut eof = false;
+    let mut truncated = false;
     let until = Instant::now() + deadline;
 
     let status = loop {
@@ -520,6 +515,9 @@ pub(crate) fn query_vpn_service_packages_with(
                     }
                     Ok(n) => {
                         let room = MAX_VPN_QUERY_BYTES.saturating_sub(out.len());
+                        if n > room {
+                            truncated = true;
+                        }
                         if room > 0 {
                             out.extend_from_slice(&buf[..n.min(room)]);
                         }
@@ -541,6 +539,9 @@ pub(crate) fn query_vpn_service_packages_with(
                             Ok(0) => break,
                             Ok(n) => {
                                 let room = MAX_VPN_QUERY_BYTES.saturating_sub(out.len());
+                                if n > room {
+                                    truncated = true;
+                                }
                                 if room > 0 {
                                     out.extend_from_slice(&buf[..n.min(room)]);
                                 }
@@ -558,7 +559,12 @@ pub(crate) fn query_vpn_service_packages_with(
                     let _ = child.wait();
                     break None;
                 }
-                std::thread::sleep(crate::limits::VPN_QUERY_POLL_INTERVAL);
+                if eof {
+                    std::thread::sleep(crate::limits::VPN_QUERY_POLL_INTERVAL);
+                } else {
+                    let slice = until.min(Instant::now() + crate::limits::VPN_QUERY_POLL_INTERVAL);
+                    let _ = crate::netlink::wait_fd_until(stdout.as_raw_fd(), libc::POLLIN, slice);
+                }
             }
             Err(_) => {
                 let _ = child.kill();
@@ -574,7 +580,16 @@ pub(crate) fn query_vpn_service_packages_with(
     if !status.success() {
         return BTreeSet::new();
     }
-    let text = String::from_utf8_lossy(&out);
+    // If output exceeded `MAX_VPN_QUERY_BYTES`, drop the trailing incomplete
+    // line so a cut-off package name or UTF-8 sequence is never parsed.
+    let bytes = if truncated {
+        out.iter()
+            .rposition(|&b| b == b'\n')
+            .map_or(&[][..], |idx| &out[..=idx])
+    } else {
+        &out[..]
+    };
+    let text = String::from_utf8_lossy(bytes);
     flux_core::android::parse_vpn_service_packages(&text)
 }
 

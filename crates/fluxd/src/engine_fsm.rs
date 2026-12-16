@@ -19,7 +19,6 @@ use crate::engine_process::{
     TERMINATE_GRACE,
 };
 use crate::epoll::{Poller, Timer};
-use crate::layout::Layout;
 use crate::limits::{ENGINE_KILL_WAIT, ENGINE_POLL_INTERVAL};
 use crate::listeners::find_verified_listeners;
 
@@ -33,6 +32,10 @@ struct CandidatePlan {
     /// True on a cold-start (not yet armed) candidate so the reactor arms
     /// the data plane after `sing-box check -c` succeeds and before `run` spawns.
     needs_arm_before_spawn: bool,
+    /// True when this candidate is itself a post-start rollback so committing
+    /// it clears `previous_user` instead of saving the failed generation back
+    /// and ping-ponging `U2 <-> U1`.
+    suppress_post_start_rollback: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -100,7 +103,6 @@ enum EngineState {
         disposition: CheckDisposition,
     },
     AwaitingArm {
-        active: Option<EngineChild>,
         plan: CandidatePlan,
     },
     Stopping {
@@ -108,6 +110,7 @@ enum EngineState {
         next: StopNext,
         deadline: Instant,
         kill_sent: bool,
+        overdue: bool,
     },
     Starting {
         child: EngineChild,
@@ -157,14 +160,16 @@ pub(crate) enum EngineEvent {
         recovery_error: Option<EngineError>,
         retryable: bool,
         /// True when an active engine died while a replacement `check` was in
-        /// flight and the check then failed, leaving the FSM `Idle` under C15.
+        /// flight and the check then failed, leaving the FSM `Idle`.
         active_lost: bool,
     },
-    /// The old engine survived SIGKILL confirmation; supervision is retained.
+    /// The old engine survived SIGKILL confirmation; waiting for exit without serving traffic.
     StopConfirmationFailed,
     /// All engine work was cancelled and stopped cleanly into [`EngineState::Idle`].
     Stopped,
 }
+
+const POST_START_ROLLBACK_WINDOW: Duration = Duration::from_secs(3);
 
 /// Owns the algebraic [`EngineState`] FSM, generation numbering, and child
 /// output line buffering.
@@ -174,6 +179,8 @@ pub(crate) struct EngineSupervisor {
     line_buf: LineBuffer,
     pub generations: Generations,
     current_user: Option<serde_json::Value>,
+    previous_user: Option<serde_json::Value>,
+    committed_at: Option<Instant>,
     tokens: EngineTokens,
 }
 
@@ -185,6 +192,8 @@ impl EngineSupervisor {
             line_buf: LineBuffer::default(),
             generations: Generations::new(),
             current_user: None,
+            previous_user: None,
+            committed_at: None,
             tokens,
         })
     }
@@ -198,10 +207,11 @@ impl EngineSupervisor {
             EngineState::Running { child } | EngineState::AwaitingRegister { child, .. } => {
                 Some(child)
             }
-            EngineState::Checking { active, .. } | EngineState::AwaitingArm { active, .. } => {
-                active.as_ref()
-            }
-            EngineState::Idle | EngineState::Stopping { .. } | EngineState::Starting { .. } => None,
+            EngineState::Checking { active, .. } => active.as_ref(),
+            EngineState::Idle
+            | EngineState::AwaitingArm { .. }
+            | EngineState::Stopping { .. }
+            | EngineState::Starting { .. } => None,
         }
     }
 
@@ -240,6 +250,57 @@ impl EngineSupervisor {
         self.current_user.as_ref()
     }
 
+    /// Returns the in-flight candidate user config (if any) across `Checking`,
+    /// `AwaitingArm`, `Stopping` (into `StartCandidate`), `Starting`, and
+    /// `AwaitingRegister`, so the reactor can guard policy edits against
+    /// FakeIP overlaps before the candidate commits.
+    pub fn pending_user(&self) -> Option<&serde_json::Value> {
+        match &self.state {
+            EngineState::Checking { plan, .. } | EngineState::AwaitingArm { plan } => {
+                Some(&plan.user)
+            }
+            EngineState::Stopping {
+                next: StopNext::StartCandidate(plan),
+                ..
+            } => Some(&plan.user),
+            EngineState::Starting {
+                role: StartRole::Candidate(plan),
+                ..
+            }
+            | EngineState::AwaitingRegister {
+                role: StartRole::Candidate(plan),
+                ..
+            } => Some(&plan.user),
+            EngineState::Idle
+            | EngineState::Running { .. }
+            | EngineState::Stopping { .. }
+            | EngineState::Starting { .. }
+            | EngineState::AwaitingRegister { .. } => None,
+        }
+    }
+
+    /// Consumes the one-shot post-start rollback config if the newly committed
+    /// engine exits within 3 seconds of commit for a reason other than
+    /// `SIGKILL` (`signal=9`) or `SIGTERM` (`signal=15`).
+    pub fn take_post_start_rollback(&mut self, exit: &str) -> Option<serde_json::Value> {
+        let previous = self.previous_user.take();
+        let committed_at = self.committed_at.take();
+        let within_window = committed_at.is_some_and(|t| {
+            Instant::now().saturating_duration_since(t) < POST_START_ROLLBACK_WINDOW
+        });
+        let externally_stopped = matches!(exit, "signal=9" | "signal=15");
+        if within_window && !externally_stopped {
+            previous
+        } else {
+            None
+        }
+    }
+
+    fn clear_post_start_rollback(&mut self) {
+        self.previous_user = None;
+        self.committed_at = None;
+    }
+
     pub fn needs_switch(&self, candidate: &serde_json::Value) -> bool {
         self.has_child()
             && self
@@ -253,35 +314,30 @@ impl EngineSupervisor {
             EngineState::Running { child } | EngineState::AwaitingRegister { child, .. } => {
                 child.listeners.take()
             }
-            EngineState::Checking { active, .. } | EngineState::AwaitingArm { active, .. } => {
+            EngineState::Checking { active, .. } => {
                 active.as_mut().and_then(|child| child.listeners.take())
             }
-            EngineState::Idle | EngineState::Stopping { .. } | EngineState::Starting { .. } => None,
+            EngineState::Idle
+            | EngineState::AwaitingArm { .. }
+            | EngineState::Stopping { .. }
+            | EngineState::Starting { .. } => None,
         }
     }
 
     pub fn mark_registered(&mut self) {
-        self.set_registered(true);
-    }
-
-    /// Clears `registered` on the active child (for example after a
-    /// `listener_rollback_failed` error) so `Phase::observe` never stays
-    /// `Active` with broken `SOCKMAP` slots.
-    pub fn mark_unregistered(&mut self) {
-        self.set_registered(false);
-    }
-
-    fn set_registered(&mut self, registered: bool) {
         match &mut self.state {
             EngineState::Running { child } | EngineState::AwaitingRegister { child, .. } => {
-                child.registered = registered
+                child.registered = true
             }
-            EngineState::Checking { active, .. } | EngineState::AwaitingArm { active, .. } => {
+            EngineState::Checking { active, .. } => {
                 if let Some(child) = active.as_mut() {
-                    child.registered = registered;
+                    child.registered = true;
                 }
             }
-            EngineState::Idle | EngineState::Stopping { .. } | EngineState::Starting { .. } => {}
+            EngineState::Idle
+            | EngineState::AwaitingArm { .. }
+            | EngineState::Stopping { .. }
+            | EngineState::Starting { .. } => {}
         }
     }
 
@@ -295,16 +351,33 @@ impl EngineSupervisor {
         match std::mem::replace(&mut self.state, EngineState::Idle) {
             EngineState::AwaitingRegister { child, role } => {
                 let generation = child.params.generation;
-                self.generations.commit(generation);
+                if !self.generations.commit(generation) {
+                    log(&format!(
+                        "generation {generation}: commit ignored (unallocated or stale)"
+                    ));
+                }
                 let recovered_error = match role {
                     StartRole::Candidate(plan) => {
-                        self.current_user = Some(plan.user);
+                        let suppress = plan.suppress_post_start_rollback;
+                        match self.current_user.replace(plan.user) {
+                            Some(old_user)
+                                if !suppress
+                                    && self.current_user.as_ref().is_some_and(|new_user| {
+                                        !generated_bytes_equal(&old_user, new_user)
+                                    }) =>
+                            {
+                                self.previous_user = Some(old_user);
+                                self.committed_at = Some(Instant::now());
+                            }
+                            _ => self.clear_post_start_rollback(),
+                        }
                         log(&format!(
                             "generation {generation}: 4/4 listeners registered; selected flows are proxied"
                         ));
                         None
                     }
                     StartRole::Recovery { candidate_error } => {
+                        self.clear_post_start_rollback();
                         log(&format!(
                             "generation {generation}: old generation recovered; selected flows are proxied"
                         ));
@@ -316,7 +389,12 @@ impl EngineSupervisor {
             }
             EngineState::Running { child } => {
                 let generation = child.params.generation;
-                self.generations.commit(generation);
+                if !self.generations.commit(generation) {
+                    log(&format!(
+                        "generation {generation}: commit ignored (unallocated or stale)"
+                    ));
+                }
+                self.clear_post_start_rollback();
                 log(&format!(
                     "generation {generation}: listeners registered again"
                 ));
@@ -353,12 +431,41 @@ impl EngineSupervisor {
     #[allow(clippy::too_many_arguments)]
     pub fn start_generation(
         &mut self,
-        _layout: &Layout,
         spec: &EngineSpec,
         poller: &Poller,
         user: serde_json::Value,
         generation: u64,
-        needs_arm_before_spawn: bool,
+        arm_after_check: bool,
+        log: &mut dyn FnMut(&str),
+    ) -> EngineEvent {
+        self.start_generation_inner(spec, poller, user, generation, arm_after_check, false, log)
+    }
+
+    /// Starts a one-shot post-start rollback to the previously committed user
+    /// config. Committing this generation clears the rollback slot instead of
+    /// saving the failing config back (preventing `U2 <-> U1` ping-pong).
+    #[allow(clippy::too_many_arguments)]
+    pub fn start_rollback_generation(
+        &mut self,
+        spec: &EngineSpec,
+        poller: &Poller,
+        user: serde_json::Value,
+        generation: u64,
+        arm_after_check: bool,
+        log: &mut dyn FnMut(&str),
+    ) -> EngineEvent {
+        self.start_generation_inner(spec, poller, user, generation, arm_after_check, true, log)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn start_generation_inner(
+        &mut self,
+        spec: &EngineSpec,
+        poller: &Poller,
+        user: serde_json::Value,
+        generation: u64,
+        arm_after_check: bool,
+        suppress_post_start_rollback: bool,
         log: &mut dyn FnMut(&str),
     ) -> EngineEvent {
         let active = match std::mem::replace(&mut self.state, EngineState::Idle) {
@@ -369,6 +476,7 @@ impl EngineSupervisor {
                 return EngineEvent::None;
             }
         };
+        self.clear_post_start_rollback();
 
         let (port_v4, port_v6) = match draw_ports() {
             Ok(ports) => ports,
@@ -420,6 +528,13 @@ impl EngineSupervisor {
             }
         };
         let normal = disposition == CheckDisposition::Normal;
+        let deadline = Instant::now()
+            + if normal {
+                CHECK_DEADLINE
+            } else {
+                ENGINE_KILL_WAIT
+            };
+        let old = active.as_ref().map(|c| c.params);
         self.state = EngineState::Checking {
             active,
             active_lost: false,
@@ -430,10 +545,11 @@ impl EngineSupervisor {
                 params,
                 config_bytes,
                 user,
-                old: None,
-                needs_arm_before_spawn,
+                old,
+                needs_arm_before_spawn: arm_after_check,
+                suppress_post_start_rollback,
             },
-            deadline: Instant::now() + CHECK_DEADLINE,
+            deadline,
             disposition,
         };
         self.timer.arm(if normal {
@@ -452,30 +568,23 @@ impl EngineSupervisor {
         log: &mut dyn FnMut(&str),
     ) -> EngineEvent {
         let state = std::mem::replace(&mut self.state, EngineState::Idle);
-        let EngineState::AwaitingArm { active, mut plan } = state else {
+        let EngineState::AwaitingArm { mut plan } = state else {
             self.state = state;
             return EngineEvent::None;
         };
         plan.needs_arm_before_spawn = false;
-        if let Some(child) = active {
-            plan.old = Some(child.params);
-            self.begin_stop(child, StopNext::StartCandidate(plan), poller, log);
-            EngineEvent::None
-        } else {
-            self.start_candidate(plan, spec, poller, log)
-        }
+        self.start_candidate(plan, spec, poller, log)
     }
 
     /// Cleans up a checked cold-start candidate when arming failed or the daemon
     /// became disabled/paused before spawning.
     pub fn abort_checked(&mut self) {
         let state = std::mem::replace(&mut self.state, EngineState::Idle);
-        let EngineState::AwaitingArm { active, plan: _ } = state else {
+        let EngineState::AwaitingArm { plan: _ } = state else {
             self.state = state;
             return;
         };
-        // `plan.config_bytes` is dropped automatically here.
-        self.restore_active(active);
+        // `plan.config_bytes` is dropped automatically here; state is already `Idle`.
     }
 
     pub fn on_check_exit(
@@ -513,9 +622,11 @@ impl EngineSupervisor {
         )
     }
 
-    pub fn on_check_output(&mut self) {
+    pub fn on_check_output(&mut self, poller: &Poller) {
         if let EngineState::Checking { check, .. } = &mut self.state {
-            check.drain_output();
+            if check.drain_output() {
+                let _ = poller.del(check.output_fd());
+            }
         }
     }
 
@@ -560,9 +671,19 @@ impl EngineSupervisor {
                 next,
                 deadline,
                 kill_sent,
+                overdue,
             } => {
                 if has_exited(&child.pidfd) {
                     self.complete_stopped(child, next, spec, poller, log)
+                } else if overdue {
+                    self.state = EngineState::Stopping {
+                        child,
+                        next,
+                        deadline,
+                        kill_sent,
+                        overdue,
+                    };
+                    EngineEvent::None
                 } else if Instant::now() < deadline {
                     let remaining = deadline.saturating_duration_since(Instant::now());
                     self.state = EngineState::Stopping {
@@ -570,6 +691,7 @@ impl EngineSupervisor {
                         next,
                         deadline,
                         kill_sent,
+                        overdue,
                     };
                     self.timer.arm(remaining);
                     EngineEvent::None
@@ -583,11 +705,12 @@ impl EngineSupervisor {
                         next,
                         deadline,
                         kill_sent: true,
+                        overdue: false,
                     };
                     self.timer.arm(ENGINE_KILL_WAIT);
                     EngineEvent::None
                 } else {
-                    self.stop_confirmation_failed(child, next, poller, log)
+                    self.stop_confirmation_failed(child, next, deadline, poller, log)
                 }
             }
             other => {
@@ -616,6 +739,7 @@ impl EngineSupervisor {
                 next,
                 deadline,
                 kill_sent,
+                overdue,
             } => {
                 if !has_exited(&child.pidfd) {
                     self.state = EngineState::Stopping {
@@ -623,6 +747,7 @@ impl EngineSupervisor {
                         next,
                         deadline,
                         kill_sent,
+                        overdue,
                     };
                     return EngineEvent::None;
                 }
@@ -635,11 +760,11 @@ impl EngineSupervisor {
         }
     }
 
-    pub fn on_transaction_output(&mut self, log: &mut dyn FnMut(&str)) {
-        let state = std::mem::replace(&mut self.state, EngineState::Idle);
-        match &state {
+    pub fn on_transaction_output(&mut self, poller: &Poller, log: &mut dyn FnMut(&str)) {
+        let mut state = std::mem::replace(&mut self.state, EngineState::Idle);
+        match &mut state {
             EngineState::Starting { child, .. } | EngineState::Stopping { child, .. } => {
-                self.drain_child_output(child, log);
+                self.drain_child_output(child, poller, log);
             }
             _ => {}
         }
@@ -657,10 +782,6 @@ impl EngineSupervisor {
             EngineState::Running { child }
             | EngineState::AwaitingRegister { child, .. }
             | EngineState::Checking {
-                active: Some(child),
-                ..
-            }
-            | EngineState::AwaitingArm {
                 active: Some(child),
                 ..
             } => !has_exited(&child.pidfd),
@@ -730,19 +851,6 @@ impl EngineSupervisor {
                     }
                 }
             }
-            EngineState::AwaitingArm {
-                active: Some(child),
-                plan,
-            } => {
-                let (ran_for, exit, output_head) = self.reap_unexpected_exit(child, log);
-                self.state = EngineState::AwaitingArm { active: None, plan };
-                EngineEvent::ActiveExited {
-                    during_check: true,
-                    ran_for,
-                    exit,
-                    output_head,
-                }
-            }
             EngineState::AwaitingRegister { child, role } => {
                 let (_, exit, output_head) = self.reap_unexpected_exit(child, log);
                 let activation_error = EngineError::Exited { exit, output_head };
@@ -764,21 +872,16 @@ impl EngineSupervisor {
         }
     }
 
-    pub fn on_active_output(&mut self, log: &mut dyn FnMut(&str)) {
-        let state = std::mem::replace(&mut self.state, EngineState::Idle);
-        match &state {
-            EngineState::Running { child } | EngineState::AwaitingRegister { child, .. } => {
-                self.drain_child_output(child, log);
-            }
-            EngineState::Checking {
-                active: Some(child),
-                ..
-            }
-            | EngineState::AwaitingArm {
+    pub fn on_active_output(&mut self, poller: &Poller, log: &mut dyn FnMut(&str)) {
+        let mut state = std::mem::replace(&mut self.state, EngineState::Idle);
+        match &mut state {
+            EngineState::Running { child }
+            | EngineState::AwaitingRegister { child, .. }
+            | EngineState::Checking {
                 active: Some(child),
                 ..
             } => {
-                self.drain_child_output(child, log);
+                self.drain_child_output(child, poller, log);
             }
             _ => {}
         }
@@ -793,6 +896,7 @@ impl EngineSupervisor {
     /// candidate files — it **never** resets the `SIGTERM -> SIGKILL` deadline
     /// or re-sends `SIGTERM`.
     pub fn cancel_work(&mut self, poller: &Poller, log: &mut dyn FnMut(&str)) {
+        self.clear_post_start_rollback();
         let state = std::mem::replace(&mut self.state, EngineState::Idle);
         match state {
             EngineState::Idle => {}
@@ -833,22 +937,20 @@ impl EngineSupervisor {
                     disposition: CheckDisposition::Cancelled,
                 };
             }
-            EngineState::AwaitingArm { active, plan: _ } => {
-                if let Some(child) = active {
-                    self.begin_stop(child, StopNext::Idle, poller, log);
-                }
-            }
+            EngineState::AwaitingArm { plan: _ } => {}
             EngineState::Stopping {
                 child,
                 next: _,
                 deadline,
                 kill_sent,
+                overdue,
             } => {
                 self.state = EngineState::Stopping {
                     child,
                     next: StopNext::Idle,
                     deadline,
                     kill_sent,
+                    overdue,
                 };
             }
             EngineState::Starting { child, .. }
@@ -1035,8 +1137,8 @@ impl EngineSupervisor {
                         "generation {}: candidate checked (ports {}/{})",
                         plan.generation, plan.params.port_v4, plan.params.port_v6
                     ));
-                    if plan.needs_arm_before_spawn {
-                        self.state = EngineState::AwaitingArm { active, plan };
+                    if plan.needs_arm_before_spawn && active.is_none() {
+                        self.state = EngineState::AwaitingArm { plan };
                         EngineEvent::CheckPassedNeedsArm
                     } else if let Some(child) = active {
                         plan.old = Some(child.params);
@@ -1061,7 +1163,7 @@ impl EngineSupervisor {
             Err(error) => self.begin_candidate_failure(plan, error, spec, poller, log),
             Ok(child) => match self.register_tx_child(&child, poller) {
                 Ok(()) => {
-                    let ready_budget = ready_deadline_for(&plan.user, spec);
+                    let ready_budget = ready_deadline_for(&plan.user);
                     self.enter_starting(child, StartRole::Candidate(plan), ready_budget);
                     EngineEvent::None
                 }
@@ -1194,6 +1296,12 @@ impl EngineSupervisor {
         self.line_buf.flush(child.pid, log);
         let output_head = drain_output_head(&mut child);
         let exit = reap_exited(&child.pidfd, child.pid).unwrap_or_else(|| "unknown".to_string());
+        if !output_head.is_empty() {
+            log(&format!(
+                "engine[{}] final output: {output_head}",
+                child.pid
+            ));
+        }
         let error = EngineError::Exited { exit, output_head };
         match role {
             StartRole::Candidate(plan) => {
@@ -1254,7 +1362,7 @@ impl EngineSupervisor {
         };
         let (port_v4, port_v6) = draw_ports().unwrap_or((old_params.port_v4, old_params.port_v6));
         let recovery_params = EngineParams {
-            generation: old_params.generation,
+            generation: self.generations.allocate(),
             port_v4,
             port_v6,
         };
@@ -1290,7 +1398,7 @@ impl EngineSupervisor {
                     let ready_budget = self
                         .current_user
                         .as_ref()
-                        .map_or(READY_DEADLINE, |user| ready_deadline_for(user, spec));
+                        .map_or(READY_DEADLINE, ready_deadline_for);
                     self.enter_starting(
                         child,
                         StartRole::Recovery {
@@ -1337,6 +1445,7 @@ impl EngineSupervisor {
         // Release any duplicated listener descriptors immediately so `fluxd`
         // never keeps sockets/ports alive while the engine is shutting down.
         child.listeners = None;
+        child.registered = false;
         if let Err(e) = self.retag_child(&child, self.tokens.tx_pidfd, self.tokens.tx_out, poller) {
             log(&format!("cannot retag engine supervision fds: {e}"));
         }
@@ -1369,6 +1478,7 @@ impl EngineSupervisor {
             next,
             deadline,
             kill_sent,
+            overdue: false,
         };
         self.timer.arm(wait);
     }
@@ -1408,19 +1518,25 @@ impl EngineSupervisor {
 
     fn stop_confirmation_failed(
         &mut self,
-        child: EngineChild,
-        _next: StopNext,
+        mut child: EngineChild,
+        next: StopNext,
+        deadline: Instant,
         poller: &Poller,
         log: &mut dyn FnMut(&str),
     ) -> EngineEvent {
-        log("engine survived SIGKILL confirmation window; retaining supervision");
-        if let Err(e) = self.retag_child(&child, self.tokens.pidfd, self.tokens.out, poller) {
-            log(&format!("cannot restore engine supervision tags: {e}"));
+        log("engine survived SIGKILL confirmation window; awaiting exit without serving traffic");
+        child.registered = false;
+        child.listeners = None;
+        if let Err(e) = self.retag_child(&child, self.tokens.tx_pidfd, self.tokens.tx_out, poller) {
+            log(&format!("cannot keep engine supervision tags: {e}"));
         }
-        if child.registered {
-            self.generations.commit(child.params.generation);
-        }
-        self.state = EngineState::Running { child };
+        self.state = EngineState::Stopping {
+            child,
+            next,
+            deadline,
+            kill_sent: true,
+            overdue: true,
+        };
         self.timer.disarm();
         EngineEvent::StopConfirmationFailed
     }
@@ -1475,6 +1591,12 @@ impl EngineSupervisor {
         let ran_for = child.spawned_at.elapsed();
         let generation = child.params.generation;
         let exit = reap_exited(&child.pidfd, child.pid).unwrap_or_else(|| "unknown".to_string());
+        if !output_head.is_empty() {
+            log(&format!(
+                "engine[{}] final output: {output_head}",
+                child.pid
+            ));
+        }
         log(&format!(
             "engine (generation {generation}) exited unexpectedly ({exit}) after {}s",
             ran_for.as_secs()
@@ -1484,6 +1606,9 @@ impl EngineSupervisor {
 
     fn register_tx_child(&self, child: &EngineChild, poller: &Poller) -> io::Result<()> {
         poller.add(child.pidfd.as_raw_fd(), self.tokens.tx_pidfd)?;
+        if child.output_closed {
+            return Ok(());
+        }
         poller.add(child.output.as_raw_fd(), self.tokens.tx_out)
     }
 
@@ -1495,11 +1620,22 @@ impl EngineSupervisor {
         poller: &Poller,
     ) -> io::Result<()> {
         poller.retag(child.pidfd.as_raw_fd(), pidfd_token, libc::EPOLLIN as u32)?;
+        if child.output_closed {
+            return Ok(());
+        }
         poller.retag(child.output.as_raw_fd(), output_token, libc::EPOLLIN as u32)
     }
 
-    fn drain_child_output(&mut self, child: &EngineChild, log: &mut dyn FnMut(&str)) {
-        self.line_buf.drain_child(child, log);
+    fn drain_child_output(
+        &mut self,
+        child: &mut EngineChild,
+        poller: &Poller,
+        log: &mut dyn FnMut(&str),
+    ) {
+        if self.line_buf.drain_child(child, log) {
+            child.output_closed = true;
+            let _ = poller.del(child.output.as_raw_fd());
+        }
     }
 }
 
@@ -1507,6 +1643,7 @@ impl EngineSupervisor {
 mod tests {
     use super::*;
     use crate::engine_process::terminate;
+    use crate::layout::Layout;
     use std::fs;
     use std::os::unix::fs::PermissionsExt;
 
@@ -1568,9 +1705,11 @@ mod tests {
                 user: serde_json::json!({}),
                 old: None,
                 needs_arm_before_spawn: false,
+                suppress_post_start_rollback: false,
             }),
             deadline: original_deadline,
             kill_sent: true,
+            overdue: false,
         };
 
         // Spurious transaction pidfd wakeup while child is alive must be ignored.
@@ -1584,7 +1723,8 @@ mod tests {
         fsm.cancel_work(&poller, &mut |m| logs.push(m.to_string()));
 
         assert!(
-            !layout.effective_path(1).exists() && !layout.effective_path(2).exists(),
+            !layout.run_dir().join("sing-box.1.json").exists()
+                && !layout.run_dir().join("sing-box.2.json").exists(),
             "memfd-backed engine must not create sing-box.*.json files on disk"
         );
         match &fsm.state {
@@ -1593,6 +1733,7 @@ mod tests {
                 deadline,
                 kill_sent,
                 child,
+                ..
             } => {
                 assert_eq!(*deadline, original_deadline, "deadline must never be reset");
                 assert!(*kill_sent, "kill_sent must never be reset");
@@ -1621,7 +1762,6 @@ mod tests {
 
         let generation = fsm.generations.allocate();
         let ev = fsm.start_generation(
-            &layout,
             &spec,
             &poller,
             serde_json::json!({ "outbounds": [{ "type": "direct", "tag": "DIRECT" }] }),
@@ -1652,7 +1792,10 @@ mod tests {
         assert!(failed, "check failure must emit TransactionFailed");
         assert!(fsm.is_idle(), "FSM must return to Idle cleanly");
         assert!(
-            !layout.effective_path(generation).exists(),
+            !layout
+                .run_dir()
+                .join(format!("sing-box.{generation}.json"))
+                .exists(),
             "failed candidate effective file must be removed"
         );
         fs::remove_dir_all(&root).unwrap();
@@ -1702,11 +1845,12 @@ mod tests {
                 user: user_v1,
                 old: None,
                 needs_arm_before_spawn: false,
+                suppress_post_start_rollback: false,
             }),
         };
         assert!(fsm.commit_activation(&mut |_| {}).is_none());
         assert!(
-            !layout.effective_path(1).exists(),
+            !layout.run_dir().join("sing-box.1.json").exists(),
             "memfd-backed engine must not create sing-box.1.json"
         );
         // Spurious active pidfd wakeup while child is alive must be ignored.
@@ -1733,6 +1877,7 @@ mod tests {
             user: serde_json::json!({ "outbounds": [{ "type": "direct", "tag": "DIRECT" }] }),
             old: Some(params_v1),
             needs_arm_before_spawn: false,
+            suppress_post_start_rollback: false,
         };
         let ev = fsm.begin_candidate_failure(
             plan_v2,
@@ -1742,8 +1887,8 @@ mod tests {
             &mut |_| {},
         );
         assert!(matches!(ev, EngineEvent::None));
-        assert!(!layout.effective_path(1).exists());
-        assert!(!layout.effective_path(2).exists());
+        assert!(!layout.run_dir().join("sing-box.1.json").exists());
+        assert!(!layout.run_dir().join("sing-box.2.json").exists());
         let deadline = Instant::now() + Duration::from_secs(5);
         while Instant::now() < deadline && !seen.exists() {
             std::thread::sleep(Duration::from_millis(10));
@@ -1787,7 +1932,6 @@ mod tests {
         let gen1 = fsm.generations.allocate();
         assert!(matches!(
             fsm.start_generation(
-                &layout,
                 &spec,
                 &poller,
                 serde_json::json!({ "outbounds": [{ "type": "direct", "tag": "DIRECT" }] }),
@@ -1849,7 +1993,6 @@ mod tests {
         fsm.state = EngineState::Running { child: active };
         let gen2 = fsm.generations.allocate();
         let _ = fsm.start_generation(
-            &layout,
             &slow_spec,
             &poller,
             serde_json::json!({ "outbounds": [{ "type": "direct", "tag": "DIRECT" }] }),
@@ -1914,7 +2057,6 @@ mod tests {
         let gen1 = fsm.generations.allocate();
         assert!(matches!(
             fsm.start_generation(
-                &layout,
                 &spec,
                 &poller,
                 serde_json::json!({ "outbounds": [{ "type": "direct", "tag": "DIRECT" }] }),
@@ -1973,5 +2115,307 @@ mod tests {
         }
         assert!(saw_stopped && fsm.is_idle());
         fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn stop_confirmation_failed_stays_stopping_and_completes_on_exit() {
+        let mut root = std::env::temp_dir();
+        // SAFETY: getpid has no preconditions and cannot fail.
+        root.push(format!("flux-fsm-stop-overdue-{}", unsafe {
+            libc::getpid()
+        }));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+
+        let script = root.join("ignore-term.sh");
+        write_script(&script, "#!/bin/sh\ntrap '' TERM\nexec sleep 30\n");
+        let spec = EngineSpec::for_binary(script, root.clone());
+        let params = EngineParams {
+            generation: 1,
+            port_v4: 61_300,
+            port_v6: 61_301,
+        };
+        let mut child = spawn(&spec, b"{}", params).unwrap();
+        child.registered = true;
+        let poller = Poller::new().unwrap();
+        let mut fsm = EngineSupervisor::new(test_tokens()).unwrap();
+        let _ = fsm.generations.allocate();
+        let past = Instant::now()
+            .checked_sub(Duration::from_secs(1))
+            .unwrap_or_else(Instant::now);
+        fsm.state = EngineState::Stopping {
+            child,
+            next: StopNext::Idle,
+            deadline: past,
+            kill_sent: true,
+            overdue: false,
+        };
+
+        assert!(matches!(
+            fsm.on_timer(&spec, &poller, &mut |_| {}),
+            EngineEvent::StopConfirmationFailed
+        ));
+        assert!(!fsm.has_child());
+        assert!(!fsm.is_idle());
+        assert!(fsm.is_busy());
+        assert!(fsm.is_stopping_to_idle());
+        assert_eq!(fsm.generations.committed(), 0);
+        // Subsequent spurious timer wakeup stays quiet without re-emitting.
+        assert!(matches!(
+            fsm.on_timer(&spec, &poller, &mut |_| {}),
+            EngineEvent::None
+        ));
+
+        match &fsm.state {
+            EngineState::Stopping {
+                child,
+                next: StopNext::Idle,
+                overdue: true,
+                ..
+            } => {
+                assert!(!child.registered);
+                signal(child, libc::SIGKILL).unwrap();
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while !has_exited(&child.pidfd) && Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                assert!(has_exited(&child.pidfd));
+            }
+            other => panic!("expected overdue Stopping(Idle), got {other:?}"),
+        }
+
+        assert!(matches!(
+            fsm.on_transaction_pidfd(&spec, &poller, &mut |_| {}),
+            EngineEvent::Stopped
+        ));
+        assert!(fsm.is_idle());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn post_start_rollback_is_one_shot_and_ignores_term_or_kill() {
+        let mut root = std::env::temp_dir();
+        // SAFETY: getpid has no preconditions and cannot fail.
+        root.push(format!("flux-fsm-post-start-{}", unsafe { libc::getpid() }));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+
+        let script = root.join("sleep.sh");
+        write_script(&script, "#!/bin/sh\nexec sleep 30\n");
+        let spec = EngineSpec::for_binary(script, root.clone());
+        let params = EngineParams {
+            generation: 1,
+            port_v4: 61_310,
+            port_v6: 61_311,
+        };
+        let child = spawn(&spec, b"{}", params).unwrap();
+        let poller = Poller::new().unwrap();
+        let mut fsm = EngineSupervisor::new(test_tokens()).unwrap();
+
+        let u1 = serde_json::json!({ "outbounds": [{ "type": "direct", "tag": "u1" }] });
+        let u2 = serde_json::json!({ "outbounds": [{ "type": "direct", "tag": "u2" }] });
+        let make_candidate = |user: &serde_json::Value| {
+            StartRole::Candidate(CandidatePlan {
+                generation: 1,
+                params,
+                config_bytes: b"{}".to_vec(),
+                user: user.clone(),
+                old: None,
+                needs_arm_before_spawn: false,
+                suppress_post_start_rollback: false,
+            })
+        };
+        let take_running =
+            |fsm: &mut EngineSupervisor| match std::mem::replace(&mut fsm.state, EngineState::Idle)
+            {
+                EngineState::Running { child } => child,
+                other => panic!("expected Running, got {other:?}"),
+            };
+
+        // Cold start: no previous committed user.
+        fsm.state = EngineState::AwaitingRegister {
+            child,
+            role: make_candidate(&u1),
+        };
+        assert!(fsm.commit_activation(&mut |_| {}).is_none());
+        assert!(fsm.take_post_start_rollback("code=1").is_none());
+
+        // Distinct replacement: triggers once on code=1 within 3s, then clears.
+        let child = take_running(&mut fsm);
+        fsm.state = EngineState::AwaitingRegister {
+            child,
+            role: make_candidate(&u2),
+        };
+        assert!(fsm.commit_activation(&mut |_| {}).is_none());
+        assert_eq!(fsm.take_post_start_rollback("code=1"), Some(u1.clone()));
+        assert!(fsm.take_post_start_rollback("code=1").is_none());
+
+        // Committing a rollback candidate (suppress_post_start_rollback = true)
+        // must clear `previous_user` instead of saving `u2` back (no ping-pong).
+        let child = take_running(&mut fsm);
+        fsm.state = EngineState::AwaitingRegister {
+            child,
+            role: StartRole::Candidate(CandidatePlan {
+                generation: 2,
+                params,
+                config_bytes: b"{}".to_vec(),
+                user: u1.clone(),
+                old: None,
+                needs_arm_before_spawn: false,
+                suppress_post_start_rollback: true,
+            }),
+        };
+        assert_eq!(fsm.pending_user(), Some(&u1));
+        assert!(fsm.commit_activation(&mut |_| {}).is_none());
+        assert!(fsm.pending_user().is_none());
+        assert!(fsm.previous_user.is_none() && fsm.committed_at.is_none());
+        assert!(fsm.take_post_start_rollback("code=1").is_none());
+
+        // SIGKILL and SIGTERM are ignored and still clear the slot.
+        let child = take_running(&mut fsm);
+        fsm.state = EngineState::AwaitingRegister {
+            child,
+            role: make_candidate(&u1),
+        };
+        assert!(fsm.commit_activation(&mut |_| {}).is_none());
+        assert!(fsm.take_post_start_rollback("signal=9").is_none());
+        assert!(fsm.take_post_start_rollback("code=1").is_none());
+
+        let child = take_running(&mut fsm);
+        fsm.state = EngineState::AwaitingRegister {
+            child,
+            role: make_candidate(&u2),
+        };
+        assert!(fsm.commit_activation(&mut |_| {}).is_none());
+        assert!(fsm.take_post_start_rollback("signal=15").is_none());
+        assert!(fsm.take_post_start_rollback("code=1").is_none());
+
+        // Same user and recovery commits clear any pending rollback target.
+        let child = take_running(&mut fsm);
+        fsm.state = EngineState::AwaitingRegister {
+            child,
+            role: make_candidate(&u1),
+        };
+        assert!(fsm.commit_activation(&mut |_| {}).is_none());
+        let child = take_running(&mut fsm);
+        fsm.state = EngineState::AwaitingRegister {
+            child,
+            role: make_candidate(&u1),
+        };
+        assert!(fsm.commit_activation(&mut |_| {}).is_none());
+        assert!(fsm.take_post_start_rollback("code=1").is_none());
+
+        let child = take_running(&mut fsm);
+        fsm.state = EngineState::AwaitingRegister {
+            child,
+            role: make_candidate(&u2),
+        };
+        assert!(fsm.commit_activation(&mut |_| {}).is_none());
+        let child = take_running(&mut fsm);
+        fsm.state = EngineState::AwaitingRegister {
+            child,
+            role: StartRole::Recovery {
+                candidate_error: EngineError::NotReady { verified: 0 },
+            },
+        };
+        assert!(fsm.commit_activation(&mut |_| {}).is_some());
+        assert!(fsm.take_post_start_rollback("code=1").is_none());
+
+        // Expired window (>= 3s) returns None and clears.
+        let child = take_running(&mut fsm);
+        fsm.state = EngineState::AwaitingRegister {
+            child,
+            role: make_candidate(&u1),
+        };
+        assert!(fsm.commit_activation(&mut |_| {}).is_none());
+        if let Some(past) = Instant::now().checked_sub(Duration::from_secs(4)) {
+            fsm.committed_at = Some(past);
+            assert!(fsm.take_post_start_rollback("code=1").is_none());
+            assert!(fsm.previous_user.is_none() && fsm.committed_at.is_none());
+        } else {
+            let _ = fsm.take_post_start_rollback("code=1");
+        }
+
+        // cancel_work clears the slot.
+        let child = take_running(&mut fsm);
+        fsm.state = EngineState::AwaitingRegister {
+            child,
+            role: make_candidate(&u2),
+        };
+        assert!(fsm.commit_activation(&mut |_| {}).is_none());
+        fsm.cancel_work(&poller, &mut |_| {});
+        assert!(fsm.previous_user.is_none() && fsm.committed_at.is_none());
+
+        if let EngineState::Stopping { child, .. } =
+            std::mem::replace(&mut fsm.state, EngineState::Idle)
+        {
+            let _ = signal(&child, libc::SIGKILL);
+            let _ = terminate(&child, Duration::from_secs(1));
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn eof_on_output_pipe_detaches_fd_from_poller() {
+        let mut root = std::env::temp_dir();
+        // SAFETY: getpid has no preconditions and cannot fail.
+        root.push(format!("flux-fsm-eof-{}", unsafe { libc::getpid() }));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+
+        let script = root.join("close-stdio.sh");
+        write_script(
+            &script,
+            "#!/bin/sh\necho hi\nexec >/dev/null 2>&1\nexec sleep 30\n",
+        );
+        let spec = EngineSpec::for_binary(script, root.clone());
+        let params = EngineParams {
+            generation: 1,
+            port_v4: 61_320,
+            port_v6: 61_321,
+        };
+        let child = spawn(&spec, b"{}", params).unwrap();
+        let out_fd = child.output.as_raw_fd();
+        let pid_fd = child.pidfd.as_raw_fd();
+        let tokens = test_tokens();
+        let poller = Poller::new().unwrap();
+        poller.add(pid_fd, tokens.pidfd).unwrap();
+        poller.add(out_fd, tokens.out).unwrap();
+
+        let mut fsm = EngineSupervisor::new(tokens).unwrap();
+        fsm.state = EngineState::Running { child };
+        let mut logs = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !fsm.child().is_some_and(|c| c.output_closed) && Instant::now() < deadline {
+            fsm.on_active_output(&poller, &mut |m| logs.push(m.to_string()));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(fsm.child().is_some_and(|c| c.output_closed));
+        assert!(logs.iter().any(|l| l.contains("hi")));
+        assert_eq!(
+            poller.del(out_fd).unwrap_err().raw_os_error(),
+            Some(libc::ENOENT),
+            "closed output fd must be removed from epoll"
+        );
+        // Retagging must not re-add the closed output fd.
+        fsm.retag_child(
+            fsm.child().unwrap(),
+            tokens.tx_pidfd,
+            tokens.tx_out,
+            &poller,
+        )
+        .unwrap();
+        assert_eq!(
+            poller.del(out_fd).unwrap_err().raw_os_error(),
+            Some(libc::ENOENT),
+            "retag_child must not re-add a closed output fd"
+        );
+
+        if let EngineState::Running { child } = std::mem::replace(&mut fsm.state, EngineState::Idle)
+        {
+            let _ = signal(&child, libc::SIGKILL);
+            let _ = terminate(&child, Duration::from_secs(1));
+        }
+        let _ = fs::remove_dir_all(&root);
     }
 }

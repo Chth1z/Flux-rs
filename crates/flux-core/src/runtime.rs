@@ -114,27 +114,17 @@ impl Phase {
     /// withdrawal has not finished (even if re-enabled in the meantime).
     pub fn observe(o: Observation) -> Self {
         let mode = DesiredMode::of(o.shutdown, o.disable_present, o.ssid_paused);
+        let teardown_active = o.engine_present
+            || o.convergence_busy
+            || o.awaiting_commit
+            || o.stopping
+            || o.withdraw_pending;
         match mode {
-            DesiredMode::Shutdown => {
-                if o.engine_present || o.convergence_busy || o.stopping || o.withdraw_pending {
-                    Phase::Stopping
-                } else {
-                    Phase::Shutdown
-                }
-            }
-            DesiredMode::Disabled => {
-                if o.engine_present || o.convergence_busy || o.stopping || o.withdraw_pending {
-                    Phase::Stopping
-                } else {
-                    Phase::Disabled
-                }
-            }
-            DesiredMode::SsidPaused => {
-                if o.engine_present || o.convergence_busy || o.stopping || o.withdraw_pending {
-                    Phase::Stopping
-                } else {
-                    Phase::Paused
-                }
+            DesiredMode::Shutdown if !teardown_active => Phase::Shutdown,
+            DesiredMode::Disabled if !teardown_active => Phase::Disabled,
+            DesiredMode::SsidPaused if !teardown_active => Phase::Paused,
+            DesiredMode::Shutdown | DesiredMode::Disabled | DesiredMode::SsidPaused => {
+                Phase::Stopping
             }
             DesiredMode::Run => {
                 if o.stopping || o.withdraw_pending {
@@ -257,8 +247,16 @@ impl Generations {
     }
 
     /// Record the generation whose listeners were registered.
-    pub fn commit(&mut self, id: u64) {
+    ///
+    /// Returns `false` without updating if `id` is `0`, was not allocated
+    /// (`id >= next`), or regresses below `committed`.
+    #[must_use]
+    pub fn commit(&mut self, id: u64) -> bool {
+        if id == 0 || id >= self.next || id < self.committed {
+            return false;
+        }
         self.committed = id;
+        true
     }
 
     /// The last committed generation, or 0.
@@ -267,14 +265,14 @@ impl Generations {
     }
 }
 
-/// Decision 1A arming boundary: distinguishes bootstrap / capability-gate
-/// failures (fail-loud Direct) from armed runtime failures (C15 fail-closed).
+/// Arming boundary: distinguishes bootstrap / capability-gate failures
+/// (fail-loud Direct) from armed runtime failures (fail-closed).
 ///
 /// Before the data plane has entered force for the current enabled session
 /// (`ever_armed == false`), every prerequisite must pass before writing any
-/// policy rule into the kernel. Once armed (`ever_armed == true`), C15 holds
-/// across engine crashes and bad reloads until `disable`, `stop` or `[ssid]`
-/// pause withdraws the policy and resets `ever_armed`.
+/// policy rule into the kernel. Once armed (`ever_armed == true`), fail-closed
+/// holds across engine crashes and bad reloads until `disable`, `stop` or
+/// `[ssid]` pause withdraws the policy and resets `ever_armed`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ArmGate {
     /// Whether the data plane has already entered force in this enabled session.
@@ -296,7 +294,7 @@ pub struct ArmGate {
 pub enum ArmDecision {
     /// Enforce (or update) the resolved policy in the kernel data plane.
     EnforcePolicy,
-    /// Hold the already-enforced C15 policy unchanged; do not withdraw.
+    /// Hold the already-enforced policy unchanged; do not withdraw.
     HoldExistingPolicy,
     /// Leave the kernel untouched (Direct) until all bootstrap prerequisites pass.
     StayDirect,
@@ -304,7 +302,7 @@ pub enum ArmDecision {
 
 impl ArmGate {
     /// Evaluates whether the daemon should enforce a new policy, hold the
-    /// already-armed C15 floor, or stay Direct.
+    /// already-armed floor, or stay Direct.
     pub const fn decide(self) -> ArmDecision {
         if self.ever_armed {
             if self.in_init_netns && self.policy_valid {
@@ -548,10 +546,32 @@ mod tests {
     fn generations_are_a_single_owner() {
         let mut gens = Generations::new();
         assert_eq!(gens.committed(), 0);
+        assert!(!gens.commit(0));
+        assert!(!gens.commit(1));
         assert_eq!(gens.allocate(), 1);
         assert_eq!(gens.allocate(), 2);
-        gens.commit(2);
+        assert!(!gens.commit(3));
+        assert!(gens.commit(2));
+        assert!(!gens.commit(1));
         assert_eq!(gens.committed(), 2);
+
+        // `awaiting_commit` alone keeps withdrawing modes in `Stopping`.
+        for mode_flags in [
+            (true, false, false),
+            (false, true, false),
+            (false, false, true),
+        ] {
+            assert_eq!(
+                Phase::observe(Observation {
+                    disable_present: mode_flags.0,
+                    shutdown: mode_flags.1,
+                    ssid_paused: mode_flags.2,
+                    awaiting_commit: true,
+                    ..inactive()
+                }),
+                Phase::Stopping
+            );
+        }
     }
 
     #[test]
@@ -788,7 +808,7 @@ mod tests {
                     assert!(in_force && steering && engine_present && !awaiting_commit);
                     assert_eq!(traffic, Traffic::Proxied);
                 }
-                // Invariant 3: Armed C15 without Active engine is Held, never silently Direct.
+                // Invariant 3: Armed without Active engine is Held, never silently Direct.
                 if ever_armed && !mode.withdraws_policy() && phase != Phase::Active {
                     assert_eq!(
                         traffic,

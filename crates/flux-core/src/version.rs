@@ -71,7 +71,7 @@ impl Version {
     }
 }
 
-fn canonical_number(text: &str) -> Option<u32> {
+pub(crate) fn canonical_number(text: &str) -> Option<u32> {
     if text.is_empty()
         || (text.len() > 1 && text.starts_with('0'))
         || !text.bytes().all(|b| b.is_ascii_digit())
@@ -111,12 +111,12 @@ pub fn parse_triple(text: &str) -> Option<(u32, u32, u32)> {
         .then_some((version.major, version.minor, version.patch))
 }
 
-/// The git-tag form of a version, e.g. `v0.9.0`.
+/// The git-tag form of a version, e.g. `v1.2.3`.
 pub fn version_tag(version: &str) -> String {
     format!("v{version}")
 }
 
-/// The release artifact name, e.g. `flux-rs-v0.9.0-arm64.zip`.
+/// The release artifact name, e.g. `flux-rs-v1.2.3-arm64.zip`.
 pub fn artifact_name(version: &str) -> String {
     format!("{MODULE_ID}-{}-arm64.zip", version_tag(version))
 }
@@ -194,7 +194,8 @@ pub fn module_prop_with_status(prop: &str, status: &str) -> String {
     } else {
         base
     };
-    let rendered = format!("description={base}{DESCRIPTION_BREAK}{status}");
+    let clean_status = status.replace(['\r', '\n'], " ");
+    let rendered = format!("description={base}{DESCRIPTION_BREAK}{clean_status}");
 
     let mut out = String::with_capacity(prop.len() + status.len() + 16);
     let mut replaced = false;
@@ -402,5 +403,22 @@ mod tests {
         assert_eq!(description_base("description=A B\\n[Active]"), Some("A B"));
         assert_eq!(description_base("description=  A B  "), Some("A B"));
         assert_eq!(description_base("name=x\n"), None);
+    }
+
+    #[test]
+    fn status_rewrite_replaces_embedded_newlines_to_preserve_single_line() {
+        let prop = module_prop("1.2.3").expect("valid version");
+        let out = module_prop_with_status(&prop, "[ERROR] line1\r\nline2\nid=evil");
+        let desc_lines: Vec<&str> = out
+            .lines()
+            .filter(|line| line.starts_with("description="))
+            .collect();
+        assert_eq!(desc_lines.len(), 1);
+        assert!(desc_lines[0].ends_with("\\n[ERROR] line1  line2 id=evil"));
+        assert_eq!(
+            out.lines().filter(|l| l.starts_with("id=")).count(),
+            1,
+            "must not inject a second id= key"
+        );
     }
 }

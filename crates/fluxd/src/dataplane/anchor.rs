@@ -3,7 +3,7 @@
 //! Because the device is non-persistent, its lifetime is bound strictly to the
 //! file descriptor held by [`Anchor`]: when `fluxd` dies, the kernel removes
 //! `flux0` and flushes every `RTN_LOCAL dev flux0` capture route automatically,
-//! leaving the C15 `RTN_UNREACHABLE` floor in force.
+//! leaving the `RTN_UNREACHABLE` floor in force.
 
 use std::fs;
 use std::io;
@@ -13,6 +13,7 @@ use flux_core::admission::ANCHOR;
 
 const IFF_TAP: u16 = 0x0002;
 const IFF_NO_PI: u16 = 0x1000;
+const IFF_TUN_EXCL: u16 = 0x8000;
 const TUNSETIFF: u32 = 0x4004_54ca;
 const SIOCGIFFLAGS: u32 = 0x8913;
 const SIOCSIFFLAGS: u32 = 0x8914;
@@ -66,20 +67,12 @@ impl Anchor {
         // Not persistent: the netdev is unregistered when this descriptor
         // closes, whoever closes it.
         let mut request = IfReq::named(ANCHOR);
-        request.data[..2].copy_from_slice(&(IFF_TAP | IFF_NO_PI).to_ne_bytes());
+        request.data[..2].copy_from_slice(&(IFF_TAP | IFF_NO_PI | IFF_TUN_EXCL).to_ne_bytes());
         ioctl(device.as_raw_fd(), TUNSETIFF, &mut request)?;
 
         // No link-local address, so the kernel never has a reason to send
-        // anything on a device nobody reads. A kernel without IPv6 has no
-        // such file.
-        match fs::write(
-            format!("/proc/sys/net/ipv6/conf/{ANCHOR}/addr_gen_mode"),
-            "1",
-        ) {
-            Ok(()) => {}
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error),
-        }
+        // anything on a device nobody reads.
+        disable_ipv6_addr_gen()?;
 
         // SAFETY: plain socket(2); the descriptor is owned at once.
         let raw = unsafe { libc::socket(libc::AF_INET, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0) };
@@ -108,7 +101,14 @@ impl Anchor {
         }
         match flags_of_anchor(&self.control) {
             Ok(flags) if (flags & libc::IFF_UP as i16) != 0 => AnchorHealth::Up,
-            Ok(_) if set_anchor_up(&self.control).is_ok() => AnchorHealth::ReUpped,
+            Ok(_) => {
+                let _ = disable_ipv6_addr_gen();
+                if set_anchor_up(&self.control).is_ok() {
+                    AnchorHealth::ReUpped
+                } else {
+                    AnchorHealth::Gone
+                }
+            }
             _ => AnchorHealth::Gone,
         }
     }
@@ -135,15 +135,33 @@ fn index_of_anchor(control: &OwnedFd) -> io::Result<u32> {
     u32::try_from(ifindex).map_err(|_| io::Error::other("anchor has no interface index"))
 }
 
-fn ioctl(fd: RawFd, request: u32, argument: &mut IfReq) -> io::Result<()> {
-    // SAFETY: `argument` is a live `struct ifreq`; each request used here
-    // reads or writes at most that many bytes. The request type differs
-    // between libcs, hence the inferred cast.
-    let rc = unsafe { libc::ioctl(fd, request as _, argument as *mut IfReq) };
-    if rc < 0 {
-        return Err(io::Error::last_os_error());
+/// Sets `addr_gen_mode = IN6_ADDR_GEN_MODE_NONE` (1) on `flux0`. A kernel
+/// without IPv6 has no such sysctl file.
+fn disable_ipv6_addr_gen() -> io::Result<()> {
+    match fs::write(
+        format!("/proc/sys/net/ipv6/conf/{ANCHOR}/addr_gen_mode"),
+        "1",
+    ) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
     }
-    Ok(())
+}
+
+fn ioctl(fd: RawFd, request: u32, argument: &mut IfReq) -> io::Result<()> {
+    loop {
+        // SAFETY: `argument` is a live `struct ifreq`; each request used here
+        // reads or writes at most that many bytes. The request type differs
+        // between libcs, hence the inferred cast.
+        let rc = unsafe { libc::ioctl(fd, request as _, argument as *mut IfReq) };
+        if rc >= 0 {
+            return Ok(());
+        }
+        let error = io::Error::last_os_error();
+        if error.kind() != io::ErrorKind::Interrupted {
+            return Err(error);
+        }
+    }
 }
 
 #[cfg(test)]

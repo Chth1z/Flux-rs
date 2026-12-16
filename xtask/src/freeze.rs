@@ -14,7 +14,7 @@ const REQUIRED_ACTIONS: [&str; 4] = [
     "actions/checkout",
     "Swatinem/rust-cache",
     "actions/upload-artifact",
-    "EmbarkStudios/cargo-deny-action",
+    "taiki-e/install-action",
 ];
 
 #[derive(Debug)]
@@ -102,52 +102,81 @@ impl FreezeList {
 pub fn run() -> Result<(), String> {
     let root = util::repo_root();
     let dest = dir(&root);
-    if dest.exists() {
-        std::fs::remove_dir_all(&dest)
-            .map_err(|error| format!("clear {}: {error}", dest.display()))?;
+    let staging = util::work_dir(&root.join("dist"), "freeze-staging")?;
+
+    let build = (|| -> Result<(), String> {
+        let source_commit = util::git_head(&root)?;
+        generate_lockfile(&root)?;
+        std::fs::copy(root.join("Cargo.lock"), staging.join("Cargo.lock"))
+            .map_err(|error| format!("copy Cargo.lock into freeze list: {error}"))?;
+
+        let rustc_verbose = util::command_text(Path::new("rustc"), &["-vV"])?;
+        util::write_bytes(
+            staging.join("rustc-vv.txt").as_path(),
+            rustc_verbose.as_bytes(),
+        )?;
+
+        let release = engine_release::Release::resolve()?;
+        let source_cache = util::target_dir(&root)?.join("xtask/engine");
+        let source = release.acquire_source(&source_cache)?;
+        let go_version = source.go_version.clone();
+        let ndk = probe_ndk()?;
+        let clang = probe_clang(&ndk.path)?;
+        let actions = collect_action_pins(&root)?;
+        require_actions(&actions)?;
+
+        util::write_bytes(
+            staging.join("ndk-revision").as_path(),
+            ndk.revision.as_bytes(),
+        )?;
+        util::write_bytes(staging.join("go-version").as_path(), go_version.as_bytes())?;
+        util::write_bytes(
+            staging.join("source-commit").as_path(),
+            source_commit.as_bytes(),
+        )?;
+
+        let manifest = build_manifest(
+            &source_commit,
+            release.freeze_table(&source),
+            &rustc_verbose,
+            &go_version,
+            &ndk.revision,
+            &clang.android_version,
+            &actions,
+        );
+        let rendered = toml::to_string_pretty(&manifest)
+            .map_err(|error| format!("serialize freeze manifest: {error}"))?;
+        util::write_bytes(staging.join("manifest.toml").as_path(), rendered.as_bytes())
+    })();
+
+    if let Err(error) = build {
+        let _ = std::fs::remove_dir_all(&staging);
+        return Err(error);
     }
-    std::fs::create_dir_all(&dest)
-        .map_err(|error| format!("create {}: {error}", dest.display()))?;
 
-    let source_commit = git_head(&root)?;
-    generate_lockfile(&root)?;
-    std::fs::copy(root.join("Cargo.lock"), dest.join("Cargo.lock"))
-        .map_err(|error| format!("copy Cargo.lock into freeze list: {error}"))?;
-
-    let rustc_verbose = command_text("rustc", &["-vV"])?;
-    util::write_bytes(
-        dest.join("rustc-vv.txt").as_path(),
-        rustc_verbose.as_bytes(),
-    )?;
-
-    let release = engine_release::Release::resolve()?;
-    let source_cache = util::target_dir(&root)?.join("xtask/engine");
-    let source = release.acquire_source(&source_cache)?;
-    let go_version = source.go_version.clone();
-    let ndk = probe_ndk()?;
-    let clang = probe_clang(&ndk.path)?;
-    let actions = collect_action_pins(&root)?;
-    require_actions(&actions)?;
-
-    util::write_bytes(dest.join("ndk-revision").as_path(), ndk.revision.as_bytes())?;
-    util::write_bytes(dest.join("go-version").as_path(), go_version.as_bytes())?;
-    util::write_bytes(
-        dest.join("source-commit").as_path(),
-        source_commit.as_bytes(),
-    )?;
-
-    let manifest = build_manifest(
-        &source_commit,
-        release.freeze_table(&source),
-        &rustc_verbose,
-        &go_version,
-        &ndk.revision,
-        &clang.android_version,
-        &actions,
-    );
-    let rendered = toml::to_string_pretty(&manifest)
-        .map_err(|error| format!("serialize freeze manifest: {error}"))?;
-    util::write_bytes(dest.join("manifest.toml").as_path(), rendered.as_bytes())?;
+    // Preserve any existing freeze list until the newly built staging directory
+    // is completely written and swapped into place.
+    let backup = dest.with_file_name(format!("freeze-old-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&backup);
+    let had_prev = if dest.exists() {
+        std::fs::rename(&dest, &backup).map_err(|error| {
+            let _ = std::fs::remove_dir_all(&staging);
+            format!("move prior {}: {error}", dest.display())
+        })?;
+        true
+    } else {
+        false
+    };
+    if let Err(error) = std::fs::rename(&staging, &dest) {
+        if had_prev {
+            let _ = std::fs::rename(&backup, &dest);
+        }
+        let _ = std::fs::remove_dir_all(&staging);
+        return Err(format!("commit {}: {error}", dest.display()));
+    }
+    if had_prev {
+        let _ = std::fs::remove_dir_all(&backup);
+    }
     println!("freeze: wrote {}", dest.display());
     Ok(())
 }
@@ -294,25 +323,6 @@ fn actions_table(pins: &BTreeMap<String, String>) -> toml::Value {
     )
 }
 
-fn git_head(root: &Path) -> Result<String, String> {
-    let output = Command::new("git")
-        .current_dir(root)
-        .args(["rev-parse", "HEAD"])
-        .output()
-        .map_err(|error| format!("git rev-parse HEAD: {error}"))?;
-    if !output.status.success() {
-        return Err("git rev-parse HEAD failed".into());
-    }
-    let commit = String::from_utf8(output.stdout)
-        .map_err(|_| "git commit is not UTF-8".to_string())?
-        .trim()
-        .to_string();
-    if commit.len() != 40 || !commit.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return Err(format!("git HEAD `{commit}` is not a 40-character SHA"));
-    }
-    Ok(commit)
-}
-
 fn generate_lockfile(root: &Path) -> Result<(), String> {
     util::run(
         Command::new(util::cargo())
@@ -320,25 +330,6 @@ fn generate_lockfile(root: &Path) -> Result<(), String> {
             .args(["generate-lockfile"]),
         "cargo generate-lockfile",
     )
-}
-
-fn command_text(program: &str, args: &[&str]) -> Result<String, String> {
-    let output = Command::new(program)
-        .args(args)
-        .output()
-        .map_err(|error| format!("run `{program}`: {error}"))?;
-    if !output.status.success() {
-        return Err(format!(
-            "`{program}` {} failed: {}",
-            args.join(" "),
-            String::from_utf8_lossy(&output.stderr).trim()
-        ));
-    }
-    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
-}
-
-fn first_line(text: &str) -> String {
-    text.lines().next().unwrap_or_default().trim().to_string()
 }
 
 struct Ndk {
@@ -349,17 +340,7 @@ struct Ndk {
 fn probe_ndk() -> Result<Ndk, String> {
     let path =
         PathBuf::from(std::env::var("ANDROID_NDK_HOME").map_err(|_| "ANDROID_NDK_HOME is unset")?);
-    let properties = util::read_text(&path.join("source.properties"))?;
-    let revision = properties
-        .lines()
-        .find_map(|line| {
-            line.strip_prefix("Pkg.Revision")
-                .and_then(|rest| rest.trim().strip_prefix('='))
-        })
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .ok_or("NDK source.properties has no Pkg.Revision")?
-        .to_string();
+    let revision = util::ndk_revision(&path)?;
     Ok(Ndk { revision, path })
 }
 
@@ -371,21 +352,9 @@ struct Clang {
 }
 
 fn probe_clang(ndk: &Path) -> Result<Clang, String> {
-    let android = ndk
-        .join("toolchains/llvm/prebuilt")
-        .read_dir()
-        .ok()
-        .and_then(|entries| {
-            entries
-                .flatten()
-                .map(|entry| entry.path().join("bin/aarch64-linux-android31-clang"))
-                .find(|path| path.is_file())
-        })
-        .ok_or("NDK has no aarch64-linux-android31-clang")?;
-    let android_version = first_line(&command_text(
-        android.to_str().ok_or("android clang path is not UTF-8")?,
-        &["--version"],
-    )?);
+    let android =
+        util::find_android_clang_in(ndk).ok_or("NDK has no aarch64-linux-android31-clang")?;
+    let android_version = util::first_line(&util::command_text(&android, &["--version"])?);
     Ok(Clang { android_version })
 }
 
