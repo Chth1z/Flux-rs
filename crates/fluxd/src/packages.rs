@@ -125,7 +125,15 @@ pub const MAX_PACKAGES_BYTES: usize = 8 * 1024 * 1024;
 
 /// Reads the package database without ever allocating past its contract cap.
 pub fn read() -> io::Result<String> {
-    let file = std::fs::File::open(path())?;
+    read_from(&path())
+}
+
+pub(crate) fn read_from(path: &Path) -> io::Result<String> {
+    let file = std::fs::File::open(path)?;
+    read_file_capped(file)
+}
+
+fn read_file_capped(file: std::fs::File) -> io::Result<String> {
     let mut bytes = Vec::new();
     file.take((MAX_PACKAGES_BYTES + 1) as u64)
         .read_to_end(&mut bytes)?;
@@ -137,6 +145,109 @@ pub fn read() -> io::Result<String> {
     }
     String::from_utf8(bytes)
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "packages.list is not UTF-8"))
+}
+
+/// Stat-cached reader for `/data/system/packages.list` so non-package policy
+/// reloads on the reactor thread pay a single `stat(2)` instead of reading and
+/// parsing up to 8 MiB on every `flux.toml` edit or reload.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+#[derive(Debug, Default)]
+pub struct PackagesCache {
+    stamp: Option<(PathBuf, u64, u64, i64, i64, u64)>,
+    index: Option<flux_core::selector::PackageIndex>,
+    #[cfg(test)]
+    reads: usize,
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+impl PackagesCache {
+    pub fn index(&mut self) -> io::Result<&flux_core::selector::PackageIndex> {
+        let path = path();
+        self.index_from(&path)
+    }
+
+    pub(crate) fn index_from(
+        &mut self,
+        path: &Path,
+    ) -> io::Result<&flux_core::selector::PackageIndex> {
+        use std::os::unix::fs::MetadataExt;
+        let meta = match std::fs::metadata(path) {
+            Ok(meta) => meta,
+            Err(err) => {
+                self.clear();
+                return Err(err);
+            }
+        };
+        let stamp = (
+            path.to_path_buf(),
+            meta.dev(),
+            meta.ino(),
+            meta.mtime(),
+            meta.mtime_nsec(),
+            meta.len(),
+        );
+        if self.stamp.as_ref() != Some(&stamp) || self.index.is_none() {
+            let mut file = match std::fs::File::open(path) {
+                Ok(file) => file,
+                Err(err) => {
+                    self.clear();
+                    return Err(err);
+                }
+            };
+            let mut bytes = Vec::new();
+            if let Err(err) = file
+                .by_ref()
+                .take((MAX_PACKAGES_BYTES + 1) as u64)
+                .read_to_end(&mut bytes)
+            {
+                self.clear();
+                return Err(err);
+            }
+            if bytes.len() > MAX_PACKAGES_BYTES {
+                self.clear();
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "packages.list exceeds the 8 MiB limit",
+                ));
+            }
+            let fmeta = file.metadata().ok();
+            let text = match String::from_utf8(bytes) {
+                Ok(text) => text,
+                Err(_) => {
+                    self.clear();
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "packages.list is not UTF-8",
+                    ));
+                }
+            };
+            let parsed = flux_core::selector::PackageIndex::parse(&text);
+            // Pin the exact `fstat` stamp only when it matches the byte length
+            // we actually parsed; if the file mutated mid-read, leave `stamp`
+            // unset so the next call re-reads cleanly.
+            self.stamp = fmeta.filter(|m| m.len() == text.len() as u64).map(|m| {
+                (
+                    path.to_path_buf(),
+                    m.dev(),
+                    m.ino(),
+                    m.mtime(),
+                    m.mtime_nsec(),
+                    m.len(),
+                )
+            });
+            self.index = Some(parsed);
+            #[cfg(test)]
+            {
+                self.reads += 1;
+            }
+        }
+        Ok(self.index.as_ref().expect("populated above"))
+    }
+
+    pub fn clear(&mut self) {
+        self.stamp = None;
+        self.index = None;
+    }
 }
 
 /// Where Android's global settings XML/ABX file is read from.
@@ -516,5 +627,91 @@ printf '1 services found:\n  Service #0:\n    ServiceInfo:\n      packageName=co
             Duration::from_millis(80)
         )
         .is_empty());
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[test]
+    fn packages_cache_hits_on_unchanged_stat_invalidates_on_rename_or_update_and_clears_on_error() {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let root = std::env::temp_dir().join(format!(
+            "flux-pkg-cache-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let pkg_path = root.join("packages.list");
+
+        fs::write(
+            &pkg_path,
+            "com.example.one 10100 0 /data/user/0/com.example.one default 3003 0 0 1 @null\n",
+        )
+        .unwrap();
+
+        let mut cache = PackagesCache::default();
+        // 1. Cold miss reads and parses once.
+        let idx = cache.index_from(&pkg_path).expect("initial load");
+        assert_eq!(idx.app_id("com.example.one"), Some(10100));
+        assert_eq!(idx.app_id("com.example.two"), None);
+        assert_eq!(cache.reads, 1);
+
+        // 2. Unchanged file stat hits cache without re-reading.
+        let idx = cache.index_from(&pkg_path).expect("cache hit");
+        assert_eq!(idx.app_id("com.example.one"), Some(10100));
+        assert_eq!(cache.reads, 1);
+
+        // 3. Atomic rename (new inode, even with identical byte length) invalidates and reloads.
+        let tmp_path = root.join("packages.list.new");
+        fs::write(
+            &tmp_path,
+            "com.example.two 10101 0 /data/user/0/com.example.two default 3003 0 0 1 @null\n",
+        )
+        .unwrap();
+        fs::rename(&tmp_path, &pkg_path).unwrap();
+        let idx = cache.index_from(&pkg_path).expect("reload after rename");
+        assert_eq!(idx.app_id("com.example.one"), None);
+        assert_eq!(idx.app_id("com.example.two"), Some(10101));
+        assert_eq!(cache.reads, 2);
+
+        // 4. Content update (length change) invalidates and reloads cleanly.
+        fs::write(
+            &pkg_path,
+            "com.example.one 10100 0 /data/user/0/com.example.one default 3003 0 0 1 @null\n\
+             com.example.two 10101 0 /data/user/0/com.example.two default 3003 0 0 1 @null\n",
+        )
+        .unwrap();
+        let idx = cache.index_from(&pkg_path).expect("reload after update");
+        assert_eq!(idx.app_id("com.example.one"), Some(10100));
+        assert_eq!(idx.app_id("com.example.two"), Some(10101));
+        assert_eq!(cache.reads, 3);
+
+        // 5. Invalid UTF-8 clears cached stamp and index so subsequent calls retry cleanly.
+        fs::write(&pkg_path, [0xffu8, 0xfe, 0xfd]).unwrap();
+        let err = cache
+            .index_from(&pkg_path)
+            .expect_err("invalid UTF-8 must fail");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(cache.stamp.is_none());
+        assert!(cache.index.is_none());
+
+        // 6. Removal clears cache cleanly; recreating reloads cleanly.
+        fs::remove_file(&pkg_path).unwrap();
+        let err = cache
+            .index_from(&pkg_path)
+            .expect_err("removed file must fail");
+        assert_eq!(err.kind(), io::ErrorKind::NotFound);
+        assert!(cache.stamp.is_none());
+        assert!(cache.index.is_none());
+
+        fs::write(
+            &pkg_path,
+            "com.example.three 10102 0 /data/user/0/com.example.three default 3003 0 0 1 @null\n",
+        )
+        .unwrap();
+        let idx = cache.index_from(&pkg_path).expect("reload after recreate");
+        assert_eq!(idx.app_id("com.example.three"), Some(10102));
+        assert_eq!(cache.reads, 4);
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

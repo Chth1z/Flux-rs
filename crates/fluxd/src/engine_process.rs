@@ -192,6 +192,10 @@ impl LineBuffer {
 /// Returns [`COLD_RULE_SET_READY_DEADLINE`] when `user` declares remote rule
 /// sets and its cache database is not yet populated on disk, otherwise the
 /// tight warm [`READY_DEADLINE`].
+///
+/// Matches official `sing-box` (`option.CacheFileOptions.Path`): when
+/// `experimental.cache_file.enabled == true` and `path` is omitted, `null`, or
+/// `""`, resolves `"cache.db"` relative to `spec.workdir`.
 pub(crate) fn ready_deadline_for(user: &serde_json::Value, spec: &EngineSpec) -> Duration {
     if !flux_core::engine_config::has_remote_rule_set(user) {
         return READY_DEADLINE;
@@ -200,8 +204,12 @@ pub(crate) fn ready_deadline_for(user: &serde_json::Value, spec: &EngineSpec) ->
         .pointer("/experimental/cache_file")
         .and_then(serde_json::Value::as_object)
         .filter(|cache| cache.get("enabled").and_then(serde_json::Value::as_bool) == Some(true))
-        .and_then(|cache| cache.get("path").and_then(serde_json::Value::as_str))
-        .filter(|path| !path.is_empty())
+        .and_then(|cache| match cache.get("path") {
+            None | Some(serde_json::Value::Null) => Some("cache.db"),
+            Some(serde_json::Value::String(path)) if path.is_empty() => Some("cache.db"),
+            Some(serde_json::Value::String(path)) => Some(path.as_str()),
+            Some(_) => None,
+        })
         .is_some_and(|path| {
             let resolved = if PathBuf::from(path).is_absolute() {
                 PathBuf::from(path)
@@ -1241,5 +1249,101 @@ mod tests {
             captured.contains("STDOUT_OK") && captured.contains("STDERR_OK"),
             "child spawned with closed stdio must keep both stdout and stderr open across exec; got: {captured:?}"
         );
+    }
+
+    #[test]
+    fn ready_deadline_for_matches_sing_box_default_cache_db_and_explicit_paths() {
+        let mut dir = std::env::temp_dir();
+        // SAFETY: getpid has no preconditions and cannot fail.
+        dir.push(format!("flux-engine-ready-deadline-{}", unsafe {
+            libc::getpid()
+        }));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("sub")).unwrap();
+        let spec = EngineSpec::for_binary(dir.join("sing-box"), dir.clone());
+
+        let with_remote = |cache_file: serde_json::Value| {
+            serde_json::json!({
+                "route": {
+                    "rule_set": [{
+                        "type": "remote",
+                        "tag": "geosite-cn",
+                        "format": "binary",
+                        "url": "https://example.invalid/geosite-cn.srs"
+                    }]
+                },
+                "experimental": {
+                    "cache_file": cache_file
+                }
+            })
+        };
+
+        // 1. No remote rule set -> always tight warm deadline.
+        let no_remote = serde_json::json!({
+            "experimental": { "cache_file": { "enabled": true } }
+        });
+        assert_eq!(ready_deadline_for(&no_remote, &spec), READY_DEADLINE);
+
+        // 2. Remote rule set + cache_file disabled -> cold deadline even if cache.db exists.
+        let default_db = dir.join("cache.db");
+        fs::write(&default_db, b"bbolt-bytes").unwrap();
+        assert_eq!(
+            ready_deadline_for(&with_remote(serde_json::json!({ "enabled": false })), &spec),
+            COLD_RULE_SET_READY_DEADLINE
+        );
+        fs::remove_file(&default_db).unwrap();
+
+        // 3. enabled: true with omitted path -> resolves `spec.workdir/cache.db`.
+        let omitted = with_remote(serde_json::json!({ "enabled": true }));
+        assert_eq!(
+            ready_deadline_for(&omitted, &spec),
+            COLD_RULE_SET_READY_DEADLINE,
+            "missing cache.db must use cold deadline"
+        );
+        fs::write(&default_db, b"").unwrap();
+        assert_eq!(
+            ready_deadline_for(&omitted, &spec),
+            COLD_RULE_SET_READY_DEADLINE,
+            "0-byte cache.db must use cold deadline"
+        );
+        fs::write(&default_db, b"non-empty-cache").unwrap();
+        assert_eq!(
+            ready_deadline_for(&omitted, &spec),
+            READY_DEADLINE,
+            "non-empty default cache.db must use warm deadline"
+        );
+
+        // 4. enabled: true with empty path "" -> also resolves `spec.workdir/cache.db`.
+        let empty_path = with_remote(serde_json::json!({ "enabled": true, "path": "" }));
+        assert_eq!(ready_deadline_for(&empty_path, &spec), READY_DEADLINE);
+        fs::remove_file(&default_db).unwrap();
+        assert_eq!(
+            ready_deadline_for(&empty_path, &spec),
+            COLD_RULE_SET_READY_DEADLINE
+        );
+
+        // 5. Explicit relative path -> resolved relative to `spec.workdir`.
+        let rel = with_remote(serde_json::json!({ "enabled": true, "path": "sub/custom.db" }));
+        assert_eq!(
+            ready_deadline_for(&rel, &spec),
+            COLD_RULE_SET_READY_DEADLINE
+        );
+        fs::write(dir.join("sub/custom.db"), b"warm-rel").unwrap();
+        assert_eq!(ready_deadline_for(&rel, &spec), READY_DEADLINE);
+
+        // 6. Explicit absolute path -> checked directly.
+        let abs_path = dir.join("abs.db");
+        let abs = with_remote(serde_json::json!({
+            "enabled": true,
+            "path": abs_path.to_str().unwrap()
+        }));
+        assert_eq!(
+            ready_deadline_for(&abs, &spec),
+            COLD_RULE_SET_READY_DEADLINE
+        );
+        fs::write(&abs_path, b"warm-abs").unwrap();
+        assert_eq!(ready_deadline_for(&abs, &spec), READY_DEADLINE);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

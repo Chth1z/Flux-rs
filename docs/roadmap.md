@@ -15,7 +15,20 @@
 | **Stage C · 24 小时真实体验、订阅安全与诊断** | **已完成** | 消灭开箱黑洞、首启死锁、明文降级与诊断自残 | ① 默认模板增加 `AUTO`（`urltest`）置顶 `PROXY` 并由 `route_target_only_blocks` 兜底 fail-closed；针对配置了远端 rule set 且 `sing-box.db` 尚未落盘的冷启动采用 30s `COLD_RULE_SET_READY_DEADLINE`（热启动维持 5s）；② 订阅解析与传输安全修复：`security=` 大小写规范化拒未知值防明文降级、`https_only(true)`、`ureq` `.limit(cap)` 非重试 `too_large`、单批墙钟上限、多块 PEM + ASN.1 DER TLV 用户 CA、国旗与原始名归类（尊重 `[nodes.groups]` 覆盖）与按行容错，并支持显式 opt-in `[nodes.fetch] proxy = "auto"`；③ 统一 `checks.rs` 与 `reactor.rs` 候选编译管线 `compile_engine_candidate`（保留失败时的 `source_warnings`），将临时配置迁入 `0700` `run/`；④ 合并 `bugreport.rs` 与 `xtask` ZIP 至 `flux_core::zip`，结构化脱敏 `status.json` + UTF-8 安全日志尾 + 补齐密文/JSON 键/IPv6 `::` 脱敏；⑤ `android.rs` 兼容国行 ROM `private_dns_default_mode="off"` 与多用户 `VpnService`；移除新装预写 `disable` 与首日认证门户缺包假告警；`webroot/index.html` 无 `clash_api` 时渲染只读状态卡片并修 IPv6 `[::1]` URL |
 | **Stage D · 历史化石清零与 CI 接缝闭合** | **已完成** | 删尽历代残留负资产并锁进托管 CI | ① 删除 `tools/phase0/route-admit-prove.c`、`tether-forward-*.sh`、`tools/phase0/netns/`、`xtask/src/{sha256,elf,zip}.rs` 转发薄壳，净化 `freeze.rs` 去除本机 NDK/clang 路径泄漏，修复 `daemon_device.rs` 陈旧日志路径（`run/fluxd.log`）；② 在 `.github/workflows/verify.yml` 补齐 `daemon_netns` 真实集成测试与 Android `fluxd --all-targets` clippy 门禁；③ 全量宿主 + Linux 6.18 root `netns` + Android NDK 交叉 `clippy`/`verify-package` + `shellcheck` 验收 |
 
-## 2. 正式 `1.0.0` 发布前剩余硬件与实网门（§20）
+## 2. 深度硬化与基础架构优化（Waves 1–3 与 Phase 2）
+
+在 Stage A–D 之后，围绕第一性原理红队审计与实测归因完成了三轮硬化（Waves 1–3）与 Phase 2 通用架构优化，均经独立对抗复核与多端门禁验证：
+
+| 批次 | 状态 | 核心收益与关键落地项 |
+|---|---|---|
+| **Wave 1 · 数据面、Netlink 与描述符边界** | **已完成** | `EventSocket` 批写中途自排空防溢出丢事件（保留 `pending_foreign_event`）、`SOCK_DESTROY` 活跃态掩码与变更清扫、`dataplane/` 拆分为 `{mod,anchor,probe,steer}.rs`、3 步 `self_addr` 同步与 `replace_listeners` 失败回滚标记 |
+| **Wave 2 · 状态机、控制面与监督进程硬化** | **已完成** | `SsidPaused` 先采纳有效策略再撤出且 `Disable` 关闭 `nl80211`（空闲零唤醒）；`ShutdownPhase::Draining` + `SHUTDOWN_INCOMPLETE_EXIT_CODE = 4` 防监督进程把超时停止误判崩溃重启；`engine_process` 修复闭 stdio `F_DUPFD_CLOEXEC`、原始 `SYS_setgroups` 与 `spawn_check` `pre_exec`；`control.rs` 保留 `SHUT_WR` 半关闭客户端与等待池配额防饥饿；`supervisor` 以 `execveat(AT_EMPTY_PATH)` + `/proc/self/exe` 回退抗原地升级并设 `prctl(PR_SET_NAME, "fluxd")`；`reactor.rs` 拆出 `converge.rs` 与 `status_view.rs` |
+| **Wave 3 · 订阅安全、`AID_INET` 回退与 $O(N)$ 脱敏** | **已完成** | 拒绝 HTML/Clash YAML/无认证远端 HTTP 并严防 VMess/HTTP/Trojan 明文降级；`flux-sub-proxy` 先 `SYS_setresgid(3003)` 再选未安装 UID 并为 `proxy = "auto"` 预留回退预算；FakeIP 兼查旧式 `dns.fakeip` 与 host-bit 掩码；单遍 $O(N)$ `bugreport` 脱敏（含 Go JSON `\u0026` 与前缀粘连防漏）；$O(K \log K)$ 标签去重；C15 严防省略/空 `route.final` 滑落 `DIRECT`；WS `?ed=<N>`、gRPC `path=`、XML 深度与数字实体修复 |
+| **Phase 2 / Wave A · 零分配数据面与最小前缀覆盖** | **已完成** | `cidr::aggregate_v4/v6` $O(N\log N)$ 精确最小前缀覆盖（50k 连续前缀收敛至 39 条内核路由）；排序 `Vec<Route>` 双指针归并 diff + 流式 Netlink dump + slab 批写 + `flux0` 启动回显过滤（50k 非邻接 no-op 分配 283,432 → 142、峰值堆 -65%、`VmHWM` -37%、消灭冷启动 2× 重跑）；`has_possible_withdrawal` 跳过扩容无撤出场景；BPF `sk_lookup` 内联 `::`/`::1`/`fe80::/10` 快通 |
+| **Phase 2 / Wave B · 去 `url`/`icu4x`、11× 精修与确定性模糊测试** | **已完成** | 删除 `url` 与 25 个 `idna`/`icu4x` 传递依赖（arm64 stripped `fluxd` 减小 174.5 KiB，`.rodata` -104 KiB），拆分 `flux-core/src/subscription/{mod,uri,refine}.rs`（零依赖 RFC 3986 解析器 + 单遍零 NFA 地区匹配，5,000 节点精修提速 11.3×）；FakeIP 校验统一至 `flux-core::engine_config` 并按聚合前缀消除 `private_space_warning` 误报；拆分并零分配改造 `fluxd/src/bugreport/{mod,redact}.rs`（分配 -96%、提速 2.2×），以确定性步数界替代脆弱墙钟断言（§15.3）；新增 ABX/XML、订阅 URI/精修与脱敏金丝雀三套确定性模糊/性质测试 |
+| **Phase 2 / Wave C · 缓存、状态机性质测试与真实引擎 `netns` E2E** | **已完成** | `PackagesCache` 按 stat 缓存 `packages.list`、`ready_deadline_for` 对齐官方默认 `cache.db`、1,000 组确定性事件交错状态机性质测试（捕获并修复 `reactor.rs` 撤出未完成时过早清 `ever_armed` 的隐性缺陷）、全量文档同步，以及零外网真实官方 `sing-box` Linux `netns` 7 场景端到端套件（`singbox_netns`，接入 `verify.yml` CI） |
+
+## 3. 正式 `1.0.0` 发布前剩余硬件与实网门（§20）
 
 | 项目 | 现状 | 退出条件 |
 |---|---|---|
@@ -24,7 +37,7 @@
 | 纯私网 v4 DNS & CLAT 实网（§20 第 12 条 / §3.4） | 5.15 已测公网 DNS 与表 `20261` 私网 UDP `:53` 捕获；CLAT 已由宿主单测覆盖 | 遇到无 `fe80::` RDNSS 的纯私网 v4 Wi-Fi 与 CLAT 运营商网络时补测 |
 | 候选冻结与签署（§13.5 / §20） | 未签署 | 所有者审核后提升至 `1.0.0`、`cargo xtask freeze`、两次干净可复现打包并打签名 `v1.0.0` tag |
 
-## 3. 外部重评触发器
+## 4. 外部重评触发器
 
 - **Android 18（`27Q2`）`loopback_permission_enabled_map`**：`android17-qpr2-release/bpf/progs/netd.c:642-653, 806-807, 1023-1028` 已合入逻辑（Android 16 默认 `false`）。若未来正式启用拦截 SDK-`27Q2+` 或跨用户 `lo` 流量，将触发全部 `lo` TProxy 方案的数据面重评。
 - **官方 `sing-box` 16 KiB ELF**：已通过 `flux_core::elf` 动态校验 `PT_LOAD` 页对齐与同余；一旦上游官方发布满足 16 KiB，Flux 自动生效无需改代码。

@@ -32,7 +32,7 @@ use crate::engine_process::{EngineError, EngineSpec};
 use crate::epoll::{Poller, SignalFd, Timer, MAX_EVENTS};
 use crate::layout::{InstanceLock, Layout, LockError};
 use crate::logger::Logger;
-use crate::packages::PrivateDnsCache;
+use crate::packages::{PackagesCache, PrivateDnsCache};
 use crate::ssid::SsidMonitor;
 use crate::status_view::{self, StatusInputs};
 use crate::subscription::{FetchCompletion, SubscriptionManager};
@@ -83,6 +83,7 @@ struct Reactor {
     subscription: SubscriptionManager,
     ssid: SsidMonitor,
     dataplane: crate::dataplane::Manager,
+    packages: PackagesCache,
     private_dns: PrivateDnsCache,
     diag: DomainDiagnostics,
     current_policy: Option<PolicyCandidate>,
@@ -248,6 +249,7 @@ impl Reactor {
             subscription,
             ssid: SsidMonitor::default(),
             dataplane,
+            packages: PackagesCache::default(),
             private_dns: PrivateDnsCache::default(),
             diag: DomainDiagnostics::default(),
             current_policy: None,
@@ -483,6 +485,7 @@ impl Reactor {
             Ok(()) => {
                 self.diag.dataplane_error = None;
                 self.disable_swept = true;
+                self.ever_armed = false;
             }
             Err(error) => {
                 self.record_dataplane_error(context, error);
@@ -503,7 +506,9 @@ impl Reactor {
         if self.dataplane.status().in_force || self.withdraw_pending() || !self.disable_swept {
             self.withdraw_policy("data-plane teardown");
         }
-        self.ever_armed = false;
+        if !self.withdraw_pending() {
+            self.ever_armed = false;
+        }
         self.ssid
             .clear_pause_for_disable(&self.poller, &mut self.logger);
         self.complete_waiting_controls_with_error(
@@ -525,7 +530,9 @@ impl Reactor {
         if self.dataplane.status().in_force || self.withdraw_pending() {
             self.withdraw_policy("data-plane teardown");
         }
-        self.ever_armed = false;
+        if !self.withdraw_pending() {
+            self.ever_armed = false;
+        }
         self.subscription.state.fetch_queued = false;
         self.engine
             .cancel_work(&self.poller, &mut |m| self.logger.log(m));
@@ -541,7 +548,9 @@ impl Reactor {
         if self.dataplane.status().in_force || self.withdraw_pending() {
             self.withdraw_policy("cannot take the policy out of the kernel during shutdown");
         }
-        self.ever_armed = false;
+        if !self.withdraw_pending() {
+            self.ever_armed = false;
+        }
         self.cancel_backoff();
         self.engine
             .cancel_work(&self.poller, &mut |m| self.logger.log(m));
@@ -705,6 +714,7 @@ impl Reactor {
             Ok(true) if was_withdraw_pending && !self.withdraw_pending() => {
                 self.diag.dataplane_error = None;
                 self.disable_swept = true;
+                self.ever_armed = false;
                 if self.layout.disabled() && self.engine.is_idle() {
                     self.diag.clear_on_disable(false);
                 }
@@ -1328,7 +1338,7 @@ impl Reactor {
 
         // Gate 3: policy config + multi-user app range resolution (Decisions 2A & 4A).
         let mut candidate_policy = if want_policy {
-            match converge::read_policy_config(&self.layout) {
+            match converge::read_policy_config(&self.layout, &mut self.packages) {
                 Ok(candidate) => Some(candidate),
                 Err((token, detail)) => {
                     self.logger
@@ -1381,7 +1391,7 @@ impl Reactor {
         }
         if was_ssid_paused && !self.ssid.is_paused() && candidate_policy.is_none() {
             // Resumed from `[ssid]` pause: refresh packages/policy before arming.
-            match converge::read_policy_config(&self.layout) {
+            match converge::read_policy_config(&self.layout, &mut self.packages) {
                 Ok(candidate) => candidate_policy = Some(candidate),
                 Err((token, detail)) => {
                     self.logger
@@ -1508,7 +1518,9 @@ impl Reactor {
             if self.dataplane.status().in_force || self.withdraw_pending() {
                 self.withdraw_policy("data-plane teardown");
             }
-            self.ever_armed = false;
+            if !self.withdraw_pending() {
+                self.ever_armed = false;
+            }
             self.dirty.clear_engine_triggers();
             return;
         };

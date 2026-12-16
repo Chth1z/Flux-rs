@@ -9,7 +9,7 @@
 | 层 | 能跑 | 跑不了 |
 |---|---|---|
 | Windows 主机 | `cargo fmt`、`flux-core` 与 `xtask` 的全部单测、`fluxd --bin` 的宿主安全子集、`cargo xtask doc-check` | 任何 `fluxd` 的 Linux 代码、集成测试、aarch64 类型检查（`ring` 要交叉编译器） |
-| WSL / Linux | 上面全部，加 `cargo clippy --workspace -D warnings`、`cargo test --workspace`（含两套 fake-engine 集成套件）、**以 root 在网络命名空间里跑真实数据面**（`plane` 套件）、aarch64 clippy、`template-check`、`verify-package`、shellcheck、模块生命周期测试 | 5.15 的 verifier、Android 的 netd 与 SELinux、nl80211 路径（WSL 内核没有 cfg80211） |
+| WSL / Linux | 上面全部，加 `cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`（含无特权 `daemon_e2e` 集成套件）、**以 root 在网络命名空间里跑真实数据面与守护进程**（`plane`、`daemon_netns` 及真实官方引擎 `singbox_netns`）、aarch64 clippy、`template-check`、`verify-package`、shellcheck、模块生命周期测试 | 5.15 的 verifier、Android 的 netd 与 SELinux、nl80211 路径（WSL 内核没有 cfg80211） |
 | 真机（adb + root） | `plane` 与 `daemon_device` 两个设备套件，官方 sing-box | — |
 
 **Windows 的绿色不能替代 Linux CI，两者都不能替代真机**（§15.1）。数据面尤其如此：导向程序在 6.x 内核上通过 verifier，不代表它在 5.15 上通过（§7.5.1 第 9 条）。
@@ -68,14 +68,17 @@ CARGO_TARGET_DIR=/tmp/flux-linux   sh tools/phase8/module_lifecycle_test.sh
 
 `cargo test --workspace` 里 `daemon_e2e` 会真的起一个 `fluxd daemon`（测试二进制自己冒充 sing-box），跑完应无残留：`pgrep -a fluxd` 为空。这套不需要 root，也不碰内核里的数据面。`plane`、`daemon_netns` 与 `daemon_device` 在没设对应环境变量时只打印 `skipped`。
 
-**数据面，在自己造的网络命名空间里**（需要 root 和 `/dev/net/tun`）：
+**数据面与真实守护进程，在自己造的网络命名空间里**（需要 root 和 `/dev/net/tun`）：
 
 ```sh
-CARGO_TARGET_DIR=/tmp/flux-linux cargo test -p fluxd --test plane --no-run
+CARGO_TARGET_DIR=/tmp/flux-linux cargo test -p fluxd --test plane --test daemon_netns --test singbox_netns --no-run
 sudo env FLUX_PLANE_TEST=netns /tmp/flux-linux/debug/deps/plane-<hash>
+sudo env FLUX_PLANE_TEST=netns /tmp/flux-linux/debug/deps/daemon_netns-<hash>
+# 可选：复用 template-check 缓存的官方 linux-amd64 sing-box 跑零外网全链路端到端套件
+# sudo env FLUX_PLANE_TEST=netns FLUX_SING_BOX_BIN=/path/to/sing-box /tmp/flux-linux/debug/deps/singbox_netns-<hash>
 ```
 
-套件先 `unshare` 进一个新的网络命名空间，在里面造一条假上行，然后做产品做的每一件事：加载并挂上导向程序、写规则与路由、建锚，再用真实的 socket 断言内核把谁交给了谁。命名空间之外什么都不碰，进程退出后什么都不剩。最后一行是 `PLANE_OK`。CI 的 `verify.yml` 跑的是同一个二进制。
+套件先 `unshare` 进一个新的网络命名空间，在里面造一条假上行，然后做产品做的每一件事：加载并挂上导向程序、写规则与路由、建锚，再用真实的 socket 断言内核把谁交给了谁。命名空间之外什么都不碰，进程退出后什么都不剩。通过时分别输出 `PLANE_OK` 与 `DAEMON_NETNS_OK`（真实引擎套件输出 `SINGBOX_NETNS_OK`）。CI 的 `verify.yml` 跑的是同一批二进制。
 
 其余任务：
 

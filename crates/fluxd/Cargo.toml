@@ -29,6 +29,10 @@ harness = false
 name = "daemon_device"
 harness = false
 
+[[test]]
+name = "singbox_netns"
+harness = false
+
 [dependencies]
 flux-core = { workspace = true }
 serde = { workspace = true }

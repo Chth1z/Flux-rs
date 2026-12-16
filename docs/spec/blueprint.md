@@ -1376,7 +1376,7 @@ Flux-rs/
 │   │       ├── engine_config.rs   # template validation, empty-region prune/block, assembly
 │   │       ├── control_wire.rs    # control protocol request/response types
 │   │       ├── runtime.rs         # §26 DesiredMode / Phase::observe / ArmGate / CommittedView
-│   │       ├── subscription.rs    # URI/JSON parse, refine, assemble_nodes
+│   │       ├── subscription/      # zero-dep RFC 3986 URI/JSON parse, single-pass refine, assemble_nodes
 │   │       ├── migration.rs       # install-time TOML reshape (folds legacy advanced.toml)
 │   │       ├── ssid.rs            # [ssid] verdict, no SSID bytes on the wire
 │   │       └── version.rs         # SemVer to versionCode and artifact name
@@ -1388,23 +1388,26 @@ Flux-rs/
 │       │   ├── ssid.rs            # nl80211 SSID cache, 1-shot timer, pause verdict
 │       │   ├── control.rs         # SOCK_SEQPACKET server, client, session FSM
 │   │       ├── reactor.rs         # level-triggered epoll reconciler over DesiredMode
+│   │       ├── converge.rs        # pure policy/engine planning, diagnostics, DirtyFlags, ShutdownPhase
+│   │       ├── status_view.rs     # read-only JSON status & module.prop projection
 │   │       ├── watch.rs           # inotify WatchSet: runtime root, config/, packages.list, /data/user_de/
-│   │       ├── packages.rs        # reads packages.list, /data/user_de/, stat-cached settings_global.xml & check-only VPN query
+│   │       ├── packages.rs        # stat-cached PackagesCache & PrivateDnsCache, /data/user_de/, check-only VPN query
 │   │       ├── netlink/           # rtnetlink, SOCK_DIAG, generic netlink; framing lives here only
 │   │       ├── bpf.rs             # raw bpf(2): maps, program load, netns link; nowhere else
-│   │       ├── dataplane.rs       # isolated probe, anchor, steering objects, 3-step self_addr & reconcile
+│   │       ├── dataplane/         # isolated probe, anchor, steering objects, 3-step self_addr & reconcile
 │   │       ├── engine_process.rs  # config write-out, port draw, check, fork/exec, pidfd signalling & identity
 │   │       ├── engine_fsm.rs      # algebraic §9.4 EngineState FSM with ownership-moved PendingSubBytes
 │   │       ├── subscription.rs    # fetch worker + schedule/staging coordinator
 │   │       ├── configuration.rs   # path I/O over flux-core parsers
 │   │       ├── install.rs         # one-shot upgrade migration
-│   │       ├── supervisor.rs      # fork/restart policy holding run/supervisor.lock; no Flux state
+│   │       ├── supervisor.rs      # fork/execveat/restart policy holding run/supervisor.lock; no Flux state
 │   │       ├── logger.rs          # write-time log retention with unlinked-inode recovery
-│   │       ├── bugreport.rs       # the diagnostic archive and the shared redactor
+│   │       ├── bugreport/         # the diagnostic archive and the shared zero-alloc redactor
 │   │       └── checks.rs          # shared binary/policy/capability checks without mutating runtime
 │   │   └── tests/
 │   │       ├── plane.rs           # the data plane against a real kernel (netns or device)
 │   │       ├── daemon_netns.rs    # real daemon + real BPF/flux0/TPROXY data plane in root netns
+│   │       ├── singbox_netns.rs   # zero-internet 2-netns veth E2E with real official sing-box
 │   │       ├── daemon_device.rs   # the daemon with the official engine, on a device
 │   │       └── daemon_e2e.rs      # reactor and engine transactions, unprivileged
 ├── module/                        # the Magisk/KernelSU/APatch envelope
@@ -2614,13 +2617,13 @@ a field there must not leave a contradictory pseudo-definition here (`../enginee
 | `flux-core/config.rs`, `selector.rs`, `cidr.rs` | User configuration and package text become validated selections and prefix sets | Pure computation; root appId is excluded; the configured modes, shared UIDs and hard capacities retain the semantics of §1.4 and §11.2 |
 | `flux-core/admission.rs` | A policy, the kernel's network facts and the anchor become the rules and routes that should exist; two sets of objects become an ordered list of writes | Pure computation; one answer per destination and metric; a floor under everything sent to the proxy; no write gives any flow an outcome that is neither its old nor its new one (§10.5) |
 | `flux-core/steer.rs`, `bpf.rs` | Four map descriptors become the steering program | Pure computation; a flow that is not Flux's passes untouched (§7) |
-| `flux-core/subscription.rs`, `engine_config.rs` | Typed node sources and available provider responses form one ordered pool, then combine with the user template | No I/O; provider cleanup never rewrites manual names; generation changes only permitted fields (§28.2); runtime completion owns the two listener tuples and default cache path (§9.1, §9.6) |
+| `flux-core/subscription/`, `engine_config.rs` | Typed node sources and available provider responses form one ordered pool, then combine with the user template | No I/O; provider cleanup never rewrites manual names; generation changes only permitted fields (§28.2); runtime completion owns the two listener tuples and default cache path (§9.1, §9.6) |
 | `fluxd/bpf.rs` | Owns every `bpf(2)` call | Objects live exactly as long as the descriptors returned; nothing is pinned (§12) |
-| `fluxd/dataplane.rs` | Owns the anchor, the steering objects, the policy in force, pending withdrawals and the last-read network facts | One writer of kernel state (§8.7); a policy stays in force from `enforce` until kernel observation confirms `withdraw` removed all Flux-tagged objects; a failure or incomplete `self_addr` sync costs capture routes and never the floor; live TCP and connected UDP flows are reset when losing capture (§7.6) |
+| `fluxd/dataplane/` | Owns the anchor, the steering objects, the policy in force, pending withdrawals and the last-read network facts | One writer of kernel state (§8.7); a policy stays in force from `enforce` until kernel observation confirms `withdraw` removed all Flux-tagged objects; a failure or incomplete `self_addr` sync costs capture routes and never the floor; live TCP and connected UDP flows are reset when losing capture (§7.6) |
 | `fluxd/listeners.rs` | Inspects `/proc/<pid>/fd` via `pidfd_getfd(2)` and kernel socket options | Verifies exact `(domain, protocol, addr, port)`, `SO_ACCEPTCONN == 1` for TCP, and `IP_TRANSPARENT`/`IPV6_TRANSPARENT == 1` in production before atomic 4-slot `SOCKMAP` registration (§9.5) |
 | `fluxd/engine_process.rs`, `engine_fsm.rs` | Owns immutable candidate files, process primitives and a single algebraic `EngineState` FSM with ownership-moved pending subscription bytes | Check the exact file that will run, from the same working directory `run` uses; readiness inspects the candidate's own descriptors directly with bounded backoff; child exit is confirmed before a replacement starts; repeated cancellations never reset the `SIGTERM → SIGKILL` grace deadline (§9.4, §9.5) |
 | `fluxd/subscription.rs` | One immutable fetch batch/result and staging of validated remote responses | At most one blocking worker; it cannot mutate reactor state, cache files or a generation. Pending bytes move by ownership into `EngineSupervisor` when a candidate opens and are dropped automatically on failure or cancellation (§28.6) |
-| `fluxd/reactor.rs` | Single-threaded level-triggered reconciler over `DesiredMode` | Converges policy and engine toward `DesiredMode` (`Shutdown > Disabled > SsidPaused > Run`); the network is not a lifecycle mode (§10.4, §26) |
+| `fluxd/reactor.rs`, `converge.rs`, `status_view.rs` | Single-threaded level-triggered reconciler over `DesiredMode`, pure convergence planning, and read-only status projection | Converges policy and engine toward `DesiredMode` (`Shutdown > Disabled > SsidPaused > Run`); the network is not a lifecycle mode (§10.4, §26) |
 | `fluxd/time.rs` | A timestamp supplied by the caller | Pure formatting shared by logs and diagnostics; neither consumer depends on the reactor to format dates |
 | `fluxd/netlink/route.rs` | Typed writes, tagged dumps and route queries | A delete names every selector; an interrupted dump drains to `NLMSG_DONE` before retrying; an incomplete one is an error, never "absent" (§8.9) |
 | `fluxd/netlink/sock_diag.rs` | Active-TCP and connected-UDP dumps become the flows to reset via `SOCK_DESTROY` | Incomplete dumps destroy nothing; state masks filter inactive sockets in the kernel (§9.5, §7.6) |

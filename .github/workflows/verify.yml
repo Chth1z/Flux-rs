@@ -80,7 +80,21 @@ jobs:
       - name: Official sing-box template check
         env:
           GH_TOKEN: ${{ github.token }}
-        run: cargo xtask template-check
+        run: |
+          set -euo pipefail
+          cargo xtask template-check | tee template_check.log
+
+      - name: Real official sing-box in 2-namespace veth
+        run: |
+          set -euo pipefail
+          singbox=$(sed -n 's/^template-check: host-binary=//p' template_check.log | tail -n 1)
+          test -x "$singbox"
+          bin=$(cargo test -p fluxd --test singbox_netns --no-run --message-format=json \
+            | jq -r 'select(.reason == "compiler-artifact" and .target.name == "singbox_netns") | .executable // empty' \
+            | tail -n 1)
+          test -x "$bin"
+          sudo env FLUX_PLANE_TEST=netns FLUX_SING_BOX_BIN="$singbox" RUST_BACKTRACE=1 "$bin" | tee singbox_netns.log
+          grep -qx SINGBOX_NETNS_OK singbox_netns.log
 
   # The host-safe half of the §15.1 gate matrix. flux-core is contractually
   # pure logic: no I/O, no unsafe,

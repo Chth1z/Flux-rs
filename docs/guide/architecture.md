@@ -64,8 +64,8 @@
 
 | crate | 内容 | 约束 |
 |---|---|---|
-| `flux-core` | 统一配置解析、多用户范围减法 selector、CIDR 与保留集、**准入规划（`admission`）、导向程序与它的宿主解释器（`steer`、`bpf`）、动态 ELF 页校验（`elf`）、Android 诊断解析（`android`）**、出口分类、wire 类型、版本算术、节点解析与空组修剪/`block` 组装、订阅精修、SSID 判定、§26 目标模式/相位投影与冷启动门控（`runtime::DesiredMode`、`Phase::observe`、`ArmGate`） | 无 `libc`、无系统调用、`unsafe` 禁止。测试在任何主机上跑 |
-| `fluxd` | 水平触发对账 reactor + `epoll`/`ssid` 模块、netlink、`bpf(2)`、`pidfd_getfd` 监听核验（`listeners`）、跨进程隔离探针与数据面唯一写入者（`dataplane::Manager`，含三步 `self_addr` 同步）、拆分的进程原语与代数引擎状态机（`engine_process`/`engine_fsm`）、持 `supervisor.lock` 的监督进程 | 唯一碰内核的 crate |
+| `flux-core` | 统一配置解析、多用户范围减法 selector、CIDR 最小前缀覆盖与保留集、**准入规划与排序双指针归并 diff（`admission`）、导向程序与它的宿主解释器（`steer`、`bpf`）、动态 ELF 页校验（`elf`）、Android 诊断解析（`android`）**、出口分类、wire 类型、版本算术、零依赖 RFC 3986 订阅解析与单遍地区精修（`subscription/{mod,uri,refine}`）、模板填充/统一 FakeIP 校验/空组修剪（`engine_config`）、SSID 判定、§26 目标模式/相位投影与冷启动门控（`runtime::DesiredMode`、`Phase::observe`、`ArmGate`） | 无 `libc`、无系统调用、`unsafe` 禁止。测试在任何主机上跑 |
+| `fluxd` | 水平触发对账 reactor + `converge`/`status_view`/`epoll`/`ssid` 模块、流式零分配 netlink、`bpf(2)`、`pidfd_getfd` 监听核验（`listeners`）、stat 缓存的 `PackagesCache`/`PrivateDnsCache`、分模块的跨进程隔离探针与数据面唯一写入者（`dataplane/{mod,anchor,probe,steer}`，含 3 步 `self_addr` 同步）、拆分的进程原语与代数引擎状态机（`engine_process`/`engine_fsm`）、零分配诊断打包与脱敏（`bugreport/{mod,redact}`）、持 `supervisor.lock` 的监督进程 | 唯一碰内核的 crate |
 | `xtask` | 构建、打包、冻结清单、发布、文档机检 | 只在开发主机上跑，不发布 |
 
 `fluxd → flux-core`，`xtask → flux-core`，永不反向。构建里没有一行 C。没有 platform、testkit、backend-registry 这类 crate，也没有为单一实现准备的 trait 抽象层。
@@ -103,7 +103,7 @@ CLI 退出码把三件事拆开（`docs/spec/interaction.md` §27.3.4）：请�
 
 ## 两个进程
 
-`service.sh` 只启动一个进程就退场。那个进程是**监督进程**：它全程持有 `run/supervisor.lock`（覆盖退避睡眠窗口，确保 `fluxd stop`/升级/卸载绝不与退避复活竞态），把自己的二进制（`/proc/self/exe`）重新执行一遍作为 **reactor**，然后只做两件事——等它退出、转发信号。reactor 才是蓝图其余部分描述的那个守护进程：持 `run/daemon.lock`、开控制 socket、拥有全部内核对象、跑水平触发对账循环。reactor 崩了，监督进程按 1/2/4/8/30 s 退避重启它；reactor 以 0 退出（`fluxd stop`），监督进程跟着退出；reactor 以 3 退出（锁已被别的实例持有），监督进程不重启。杀掉监督进程不影响代理——reactor 拥有一切，它就是那个实例（§13.2.2）。reactor 不在的那段时间，选中的应用面对的是它留下的地板，所以退避的第一档是一秒这件事对用户有意义。
+`service.sh` 只启动一个进程就退场。那个进程是**监督进程**：它全程持有 `run/supervisor.lock`（覆盖退避睡眠窗口，确保 `fluxd stop`/升级/卸载绝不与退避复活竞态），在启动时打开自身二进制 inode（`O_RDONLY | O_CLOEXEC`）并通过 `execveat(AT_EMPTY_PATH)`（若被 OEM SELinux/seccomp 拒绝则回退 `execve("/proc/self/exe")`）重新执行为 **reactor**（原地升级替换二进制后仍可正常崩溃恢复），然后只做两件事——等它退出、转发信号。reactor 启动时调用 `prctl(PR_SET_NAME, "fluxd")` 保持 `/proc/<pid>/comm` 一致，持 `run/daemon.lock`、开控制 socket、拥有全部内核对象、跑水平触发对账循环。reactor 崩了，监督进程按 1/2/4/8/30 s 退避重启它；reactor 以 `0` 退出（`fluxd stop` 干净完成），监督进程跟着退出 `0`；reactor 以 `3` 退出（锁已被别的实例持有）或以 `4` 退出（`SHUTDOWN_INCOMPLETE_EXIT_CODE`，显式停止排空超时仍留待撤出策略），监督进程均**不重启**（后者以 `1` 退出并释放 `supervisor.lock`）。杀掉监督进程不影响代理——reactor 拥有一切，它就是那个实例（§13.2.2）。reactor 不在的那段时间，选中的应用面对的是它留下的地板，所以退避的第一档是一秒这件事对用户有意义。
 
 ## 失败语义
 
@@ -125,7 +125,7 @@ CLI 退出码把三件事拆开（`docs/spec/interaction.md` §27.3.4）：请�
 - **daemon 被杀，捕获跟着消失，地板留下。** 锚随 fd 一起被内核收走，挂在它上面的 `local` 路由一并消失；每条 `local` 下面那条 metric 更差的 `unreachable` 不挂在任何设备上，于是轮到它作答。配置说直连的仍然直连，配置说走代理的无路由。监督进程重启 reactor 后，同一次收敛把捕获路由写回去。
 - **引擎的生死不碰内核里的任何对象。** 引擎的监听 socket 只是 map 里的四个条目，关闭时自己离开；规则、路由、锚都不动。所以换代期间发起的连接被留住，由下一代接住，而不是趁机直连。
 - **任何一次写入之后，每条流要么是旧结局要么是新结局。** 转移顺序是先收窄规则、再改表（放 `throw`、放 `local`、放地板；删地板、删 `local`、删 `throw`）、最后放宽规则（§10.5）。直觉上的「先加后删」或把地板当成 `throw` 排都会在中间制造第三种结局，两次都是性质测试找出来的。
-- **一条流不会中途换路。** 任何会把捕获从活着的 TCP 连接脚下撤走的写入之前，先用 `SOCK_DESTROY` 重置这些连接，让应用立刻重连，而不是挂在一条半截的路径上（§7.6）。
+- **一条流不会中途换路。** 任何会把捕获从活着的 TCP 或已连接 UDP（QUIC）连接脚下撤走的写入之前，先用 `SOCK_DESTROY` 重置这些连接，让应用立刻重连，而不是挂在一条半截的路径上（§7.6）。
 
 ## 状态
 

@@ -553,4 +553,185 @@ mod tests {
             ArmDecision::HoldExistingPolicy
         );
     }
+
+    #[test]
+    fn seeded_lifecycle_projection_and_arm_gate_invariants_hold_across_1000_traces() {
+        use crate::control_wire::{Traffic, UplinkStatus};
+
+        struct Rng(u64);
+        impl Rng {
+            fn next_u64(&mut self) -> u64 {
+                let mut x = self.0;
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                self.0 = x;
+                x
+            }
+            fn coin(&mut self) -> bool {
+                (self.next_u64() & 1) == 1
+            }
+            fn range(&mut self, upper: usize) -> usize {
+                (self.next_u64() as usize) % upper
+            }
+        }
+
+        let uplink_on = [UplinkStatus {
+            family: "ipv4".into(),
+            ifindex: 2,
+            name: "wlan0".into(),
+            class: "wifi".into(),
+            admitted: true,
+        }];
+        let mut rng = Rng(0xF10C_5AFE_2026_1216);
+
+        for trace in 0..1_000 {
+            let mut disabled = rng.coin();
+            let mut ssid_paused = rng.coin();
+            let mut shutdown = false;
+            let mut ever_armed = false;
+            let mut in_force = false;
+            let mut withdraw_pending = false;
+            let mut engine_present = false;
+            let mut steering = false;
+            let mut awaiting_commit = false;
+            let mut stopping = false;
+            let mut convergence_busy = false;
+            let mut policy_valid = rng.coin();
+            let mut engine_candidate_ready = rng.coin();
+            let mut dataplane_capable = true;
+
+            for step in 0..32 {
+                match rng.range(10) {
+                    0 => disabled = false,
+                    1 => disabled = true,
+                    2 => ssid_paused = true,
+                    3 => ssid_paused = false,
+                    4 => {
+                        policy_valid = rng.coin();
+                        engine_candidate_ready = rng.coin();
+                        dataplane_capable = rng.coin() || ever_armed;
+                    }
+                    5 => {
+                        if engine_present && !stopping {
+                            engine_present = false;
+                            steering = false;
+                            awaiting_commit = false;
+                            convergence_busy = false;
+                        }
+                    }
+                    6 => {
+                        if convergence_busy && !stopping && !shutdown && !disabled && !ssid_paused {
+                            engine_present = true;
+                            awaiting_commit = false;
+                            steering = in_force;
+                            convergence_busy = false;
+                        }
+                    }
+                    7 => {
+                        if stopping {
+                            stopping = false;
+                            engine_present = false;
+                            steering = false;
+                            awaiting_commit = false;
+                            convergence_busy = false;
+                        }
+                    }
+                    8 => {
+                        if withdraw_pending && rng.coin() {
+                            withdraw_pending = false;
+                            in_force = false;
+                            ever_armed = false;
+                        }
+                    }
+                    _ => shutdown = true,
+                }
+
+                let mode = DesiredMode::of(shutdown, disabled, ssid_paused);
+                if mode.withdraws_policy() {
+                    if in_force || withdraw_pending {
+                        if rng.coin() {
+                            in_force = false;
+                            withdraw_pending = false;
+                        } else {
+                            in_force = true;
+                            withdraw_pending = true;
+                        }
+                    }
+                    if !withdraw_pending {
+                        ever_armed = false;
+                    }
+                    steering = false;
+                    if engine_present || convergence_busy {
+                        stopping = true;
+                    }
+                } else if !stopping {
+                    let gate = ArmGate {
+                        ever_armed,
+                        in_init_netns: true,
+                        policy_valid,
+                        engine_binary_ready: true,
+                        engine_candidate_ready,
+                        dataplane_capable,
+                    };
+                    match gate.decide() {
+                        ArmDecision::EnforcePolicy => {
+                            in_force = true;
+                            ever_armed = true;
+                            withdraw_pending = false;
+                            if engine_candidate_ready && !engine_present {
+                                convergence_busy = true;
+                            }
+                        }
+                        ArmDecision::HoldExistingPolicy => {
+                            assert!(ever_armed && in_force);
+                        }
+                        ArmDecision::StayDirect => {
+                            assert!(!ever_armed);
+                            assert!(!in_force);
+                        }
+                    }
+                }
+
+                let obs = Observation {
+                    disable_present: disabled,
+                    shutdown,
+                    ssid_paused,
+                    stopping,
+                    withdraw_pending,
+                    engine_present,
+                    steering,
+                    awaiting_commit,
+                    convergence_busy,
+                };
+                let phase = Phase::observe(obs);
+                let view = project(phase, (!policy_valid).then_some("config_invalid"));
+                let traffic = Traffic::of(view.state, in_force, 10, &uplink_on);
+
+                // Invariant 1: Disabled / Paused never reported while engine or teardown remains.
+                if matches!(phase, Phase::Disabled | Phase::Paused) {
+                    assert!(
+                        !engine_present && !withdraw_pending && !stopping && !convergence_busy,
+                        "trace={trace} step={step}: {phase:?} reported with active engine/teardown"
+                    );
+                    assert_eq!(traffic, Traffic::Direct);
+                }
+                // Invariant 2: Active requires committed steering engine and produces Proxied.
+                if phase == Phase::Active {
+                    assert_eq!(view.state, State::Active);
+                    assert!(view.engine_running);
+                    assert!(in_force && steering && engine_present && !awaiting_commit);
+                    assert_eq!(traffic, Traffic::Proxied);
+                }
+                // Invariant 3: Armed C15 without Active engine is Held, never silently Direct.
+                if ever_armed && !mode.withdraws_policy() && phase != Phase::Active {
+                    assert_eq!(
+                        traffic,
+                        Traffic::Held,
+                        "trace={trace} step={step}: armed non-active mode must stay Held"
+                    );
+                }
+            }
+        }
+    }
 }

@@ -772,7 +772,37 @@ pub fn template_check() -> Result<(), String> {
         .join("xtask/engine")
         .join(&release.tag);
     let host = release.host.acquire(&cache)?;
-    check_template_with_binary(&root, &host.binary, &release.version)
+    check_template_with_binary(&root, &host.binary, &release.version)?;
+    let persisted = persist_verified_host_binary(&cache, &host.binary)?;
+    println!("template-check: host-binary={}", persisted.display());
+    Ok(())
+}
+
+/// Copies the freshly SHA-256-verified host binary out of `Artifact`'s
+/// temporary extraction directory into a stable path under `cache` before
+/// `Artifact::drop` removes the extraction directory, so follow-on steps
+/// (such as `singbox_netns`) can execute the exact verified binary.
+fn persist_verified_host_binary(cache: &Path, verified_binary: &Path) -> Result<PathBuf, String> {
+    let dest = cache.join("sing-box");
+    let tmp = cache.join(format!("sing-box.tmp-{}", std::process::id()));
+    std::fs::copy(verified_binary, &tmp)
+        .map_err(|e| format!("copy verified host binary to {}: {e}", tmp.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Err(e) = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755)) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(format!("chmod {}: {e}", tmp.display()));
+        }
+    }
+    if let Err(e) = std::fs::rename(&tmp, &dest) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!(
+            "install verified host binary {}: {e}",
+            dest.display()
+        ));
+    }
+    Ok(dest)
 }
 
 fn check_template_with_binary(root: &Path, binary: &Path, version: &str) -> Result<(), String> {

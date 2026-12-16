@@ -114,7 +114,7 @@ sources = [{ node = "http://user:password@proxy.example.invalid:8080#HTTP" }]
 
 **自带 `AUTO` 测速组与五个地区组，空地区组绝不静默直连。** 自带模板的 `PROXY` 将 `AUTO`（`urltest` 自动选最快可用节点）置于五个地区组之前，并使用官方 SagerNet `.srs` 规则集。无论多地区机场订阅还是单个欧洲自建 VPS，填入后立刻可用。当个别地区组没有匹配节点时，Flux 会从 `PROXY`/`GLOBAL` 父菜单中自动修剪该空组，若该组仍被直接引用则绑定到内部 `flux-empty-group`（`block` 出站，绝不回落 `DIRECT`），同时在 `status` 里发出 `region_empty:<组名>` 警告。
 
-分享 URI 支持主流协议（含 Hysteria2 `mport` 端口跳跃、纯文本或 base64 订阅列表，以及多行列表中单条不支持协议的告警跳过）；无法安全转换的字段（如未知 `security=`、非 `none` VLESS 加密、Hysteria2 `pinSHA256`）会被拒绝，绝不静默降级为明文。原生 sing-box JSON 则由实际安装的官方引擎校验。
+分享 URI 支持主流协议（含 `vless`/`vmess`/`trojan`/`ss`/`hysteria`/`hysteria2`/`tuic`/`https`/`http`/`socks5`/`socks5h`、Hysteria2 `mport` 端口跳跃、WS 路径内 `?ed=<N>` early-data 提取、gRPC `path=` 回退、纯文本或 base64 订阅列表，以及多行列表中单条不支持协议的告警跳过）；HTML 错误页、Clash YAML、无认证远端 HTTP 及无法安全转换的字段（如未知 `security=`、非 `none` VLESS 加密、VMess 未知 TLS 类型、Hysteria2 `pinSHA256`）会被拒绝，绝不静默降级为明文。原生 sing-box JSON 则由实际安装的官方引擎校验。
 
 ### 常用选择与可选进阶表（全部在 `flux.toml` 内）
 
@@ -165,7 +165,7 @@ interval = 0       # 关闭定时刷新，仍可手动刷新或在网络恢复�
 timeout = 10
 retries = 2
 user_agent = ""    # 空值使用内置 UA
-proxy = "direct"   # direct（默认直连）或 auto（直连失败且代理已就绪时经代理回退一次）
+proxy = "direct"   # direct（默认直连）或 auto（预留回退预算，直连失败且代理已就绪时以 AID_INET + 未安装选中 UID 经代理回退）
 
 [nodes.refine]
 strip_emoji = false

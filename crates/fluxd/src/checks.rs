@@ -288,7 +288,29 @@ pub fn resolve_app_policy_with_fallback(flux: &FluxConfig) -> AppPolicyWithFallb
     let text = crate::packages::read()
         .map_err(|e| ("packages_list_unreadable".to_string(), Some(e.to_string())))?;
     let active_users = crate::packages::active_users();
-    resolve_app_policy_from_with_fallback(flux, &text, &active_users)
+    let index = PackageIndex::parse(&text);
+    resolve_app_policy_with_index(flux, &index, &active_users)
+}
+
+/// Like [`resolve_app_policy_with_fallback`], reusing a stat-cached
+/// [`crate::packages::PackagesCache`] on the reactor thread so non-package
+/// `flux.toml` edits pay one `stat(2)` instead of reparsing `packages.list`.
+pub fn resolve_app_policy_with_cache(
+    flux: &FluxConfig,
+    packages: &mut crate::packages::PackagesCache,
+) -> AppPolicyWithFallback {
+    if flux.apps_mode == ListMode::Whitelist && flux.apps.is_empty() {
+        return Ok((
+            Vec::new(),
+            None,
+            vec!["flux.toml selects no apps: nothing will be proxied".to_string()],
+        ));
+    }
+    let index = packages
+        .index()
+        .map_err(|e| ("packages_list_unreadable".to_string(), Some(e.to_string())))?;
+    let active_users = crate::packages::active_users();
+    resolve_app_policy_with_index(flux, index, &active_users)
 }
 
 #[cfg(test)]
@@ -301,6 +323,7 @@ fn resolve_app_policy_from(
         .map(|(ranges, _, warnings)| (ranges, warnings))
 }
 
+#[cfg(test)]
 fn resolve_app_policy_from_with_fallback(
     flux: &FluxConfig,
     packages_text: &str,
@@ -314,7 +337,22 @@ fn resolve_app_policy_from_with_fallback(
         ));
     }
     let index = PackageIndex::parse(packages_text);
-    let resolved = flux.resolve_apps(&index, active_users).map_err(|error| {
+    resolve_app_policy_with_index(flux, &index, active_users)
+}
+
+fn resolve_app_policy_with_index(
+    flux: &FluxConfig,
+    index: &PackageIndex,
+    active_users: &[u32],
+) -> AppPolicyWithFallback {
+    if flux.apps_mode == ListMode::Whitelist && flux.apps.is_empty() {
+        return Ok((
+            Vec::new(),
+            None,
+            vec!["flux.toml selects no apps: nothing will be proxied".to_string()],
+        ));
+    }
+    let resolved = flux.resolve_apps(index, active_users).map_err(|error| {
         let token = match error {
             ConfigError::NoSelectableApps => "selector_empty_after_resolve",
             ConfigError::Selector(_) => "selector_invalid",
@@ -322,7 +360,7 @@ fn resolve_app_policy_from_with_fallback(
         };
         (token.to_string(), Some(describe_flux_error(&error)))
     })?;
-    let fallback_uid = flux_core::selector::select_fallback_uid(&resolved.ranges, &index);
+    let fallback_uid = flux_core::selector::select_fallback_uid(&resolved.ranges, index);
     let effect = match flux.apps_mode {
         ListMode::Whitelist => "proxied together",
         ListMode::Blacklist => "excluded together",
