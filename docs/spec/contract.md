@@ -7,14 +7,14 @@
 
 - **数据面概述**：准入由内核策略路由完成，交付经内核回环（`lo`）完成，单个 `sk_lookup` eBPF 程序将已准入流交给引擎透明监听器。Flux 不附带内核模块，不挂载 netfilter 或 TC 钩子，在已建立 TCP 流的后续数据包上不执行任何自有代码。
 - **核心产品不变量**：策略生效期间，凡被分配给代理的流，要么经代理出网，要么不能离开设备。直连（Direct）仅来自配置或策略未生效，绝非运行期故障的产物。
-- **引用约定**：未注明版本的内核源码引用均指向 `android13-5.15`（`5.15.202`）；基线真机实测记录位于 [`../../tools/device/results/2026-12-16-sm-s9180-b1plus-c17.txt`](../../tools/device/results/2026-12-16-sm-s9180-b1plus-c17.txt)。
+- **引用约定**：未注明版本的内核源码引用均指向 `android13-5.15`（`5.15.202`）；历史基线真机实测记录位于 [`../../tools/device/results/2026-12-16-sm-s9180-b1plus-c17.txt`](../../tools/device/results/2026-12-16-sm-s9180-b1plus-c17.txt)（记录自重构前提交 `0aa6f3a`/`41e3aff` + 官方 `sing-box 1.14.1`，待本轮真机复测刷新）。
 
 ## 标识与范围
 
 | 项目 | 合同要求 |
 |---|---|
 | 产品 / 模块 ID | `Flux-rs` / `flux-rs`（安装路径 `/data/adb/modules/flux-rs`） |
-| 版本号 | 仅由工作区 `Cargo.toml` 派生（见 [`engine.md`](engine.md)）；规范正文禁止硬编码当前版本号 |
+| 版本号 | 仅由工作区 `Cargo.toml` 派生（见 [`engine.md`](engine.md)）；规范正文**禁止**硬编码当前版本号 |
 | 状态根目录 | `/data/adb/flux-rs`，属主 `root:root`，权限 `0700` |
 | 目标 ABI / API | `arm64-v8a` / `aarch64-linux-android`，API 31（编译目标，非运行期门禁） |
 | 内核基线 | Linux `5.15`（出厂 Android 13 及以上）。运行期准入**必须**实测真实内核调用，**禁止**按版本号字符串放行 |
@@ -88,11 +88,11 @@ Flux **禁止**向 `config/sing-box.json` 自动注入 `route.rules`。但 `etc/
 
 ## 选择身份、目的列表与容量上限
 
-- **UID 映射**：裸 `packageName` 匹配全部活跃 Android 用户（`0`、工作资料 `10`、私密空间 `11+`、应用双开 `95`/`999`，无 Binder 扫描 `/data/user_de/` 并核对 `/data/system/users/<id>.xml`，见 [`control.md`](control.md)）；`userId:packageName` 仅匹配指定用户。内核身份为 `UID = userId * 100000 + appId`。
-- **root 与平台 UID**：`appId` `0` **必须**拒绝。`[10000, 19999]` 之外的其他 UID（如 `android` `1000`、`com.android.shell` `2000`）允许选择，但 `check` 与 `status` **必须**告警并说明影响。
-- **黑名单区间减法**：对每个活跃用户 `u`，`blacklist` 模式从 `[u * 100000 + 10000 ..= u * 100000 + 19999]` 减去被排除 UID。该方式不会卷入平台 UID，且新安装应用无需增改规则即可立即生效。
-- **缺失包（模式不对称）**：缺失包输出告警 `app_not_installed:<pkg>`；在 `blacklist` 模式或 `whitelist` 至少命中一个已安装包时为非致命。非空 `whitelist` 解析后得到零个已安装 UID 时，**必须**拒绝并返回 `selector_empty_after_resolve`。
-- **身份边界**：共享 UID 会捕获该 UID 下全部包，`check` 与 `status` **必须**列出全部共享包名。隔离进程（`90000+`）、SDK 沙箱与临时子 UID 不会自动纳入。系统服务代发流量（`DownloadManager`、`MediaProvider`、跨 Binder 传递的套接字）携带发送方 UID，不被捕获（明文 DNS 是经 `fchown` 的唯一例外）。选中 VPN 应用会捕获其外层套接字，`check` 与 `status` **应**在可检测时告警。
+- **UID 映射**：裸 `packageName` 匹配全部活跃 Android 用户（`0`、工作资料 `10`、私密空间 `11+`、应用双开 `95`/`999`，无 Binder 扫描 `/data/user_de/` 与 `/data/user/` 并核对 `/data/system/users/<id>.xml`，见 [`control.md`](control.md)）；`userId:packageName` 仅匹配指定用户。内核身份为 `UID = userId * 100000 + appId`。
+- **root 与平台 UID**：`appId` `0` **必须**拒绝。`[10000, 19999]` 之外的其他 UID（如 `android` `1000`、`com.android.shell` `2000`）允许选择，但 `check` 与 `status` **必须**告警并说明影响（且**禁止**对其做 SDK Sandbox 镜像）。
+- **SDK Sandbox 镜像与黑名单区间减法**：对第三方应用 `appId ∈ [10000, 19999]`，Flux **必须**同步镜像 Android 13+ SDK Runtime 沙箱 `appId + 10000`（即 `20000..=29999`，AOSP `Vpn.java` / `ConnectivityService` 同语义；去重应用计数 `AppSelectionSummary` 仍仅按基础 `appId` 统计）。对每个活跃用户 `u`，`blacklist` 模式从 `[u * 100000 + 10000 ..= u * 100000 + 29999]` 减去被排除 UID 及其镜像（空列表合并为每用户 1 条区间规则；不卷入 `0..=9999` 平台 UID，且新安装应用无需增改规则即可立即生效）。
+- **缺失包（模式不对称）**：缺失包输出告警 `app_not_installed:<pkg>`（在 `blacklist` 模式下，若标准认证门户两个包 `com.google.android.captiveportallogin` / `com.android.captiveportallogin` 中已安装其一，缺席的兄弟包静默免警）；在 `blacklist` 模式或 `whitelist` 至少命中一个已安装包时为非致命。非空 `whitelist` 解析后得到零个已安装 UID 时，**必须**拒绝并返回 `selector_empty_after_resolve`。
+- **身份边界**：共享 UID 会捕获该 UID 下全部包，`check` 与 `status` **必须**列出全部共享包名。应用 Zygote（`90000..=98999`）、隔离进程（`99000..=99999`，均无 `AID_INET` 联网权限）与临时子 UID 保持排除。注意 `sing-box` 自身的 `package_name` 匹配基于 `uid % 100000`，因此 SDK Sandbox（`20000..=29999`）流量进入引擎后仍按域名/IP/`final` 规则转发，但未必映射回宿主包名。系统服务代发流量（`DownloadManager`、`MediaProvider`、跨 Binder 传递的套接字）携带发送方 UID，不被捕获（明文 DNS 是经 `fchown` 的唯一例外）。选中 VPN 应用会捕获其外层套接字，`fluxd check` **应**在可检测时告警（见 [`control.md`](control.md)）。
 - **目的列表（`[cidr]`）**：以路由形式写入内核 FIB（最长前缀匹配），仅用于避免已知无意义的用户态往返。文档**必须**明确两项边界：（1）仅限目的 IP，不包含域名；（2）评估位于 `sing-box` **之前**且为最终决定——直连 IP 即使命中 `sing-box` 代理规则也不会进入引擎（端口 53 查询除外，其走表 `20261`）。
 
 以下容量上限**必须**严格执行；超限时**必须**拒绝整个候选配置，**禁止**截断：
@@ -107,7 +107,7 @@ Flux **禁止**向 `config/sing-box.json` 自动注入 `route.rules`。但 `etc/
 
 受信任对象：设备 root、root 管理器、`/data/adb/modules/flux-rs`、本地管理员及 `config/sing-box.json`（视为代码级配置；`sing-box check` 仅校验语法与 schema，不提供沙箱隔离）。**不**防御第二个恶意 root。
 
-非特权本地进程无法窃取已捕获流：`flux_steer` 仅从 root 写入的 `flux_listeners` 中按套接字身份选取目标，空槽返回 `SK_DROP` 而不回落至普通监听表。非特权进程仅能在无引擎占用时抢占监听端口（属拒绝服务，由 `status` 报告，不会造成流量劫持）。
+非特权本地进程无法窃取已捕获流：`flux_steer` 仅从 root 写入的 `flux_listeners` 中按套接字身份选取目标，空槽返回 `SK_DROP` 而不回落至普通监听表（唯一极短例外见下方 `RTM_NEWADDR` 到达竞态）。非特权进程仅能在无引擎占用时抢占监听端口（属拒绝服务，由 `status` 报告，不会造成流量劫持）。
 
 ## 数据路径与失败语义
 
@@ -164,9 +164,10 @@ Flux **禁止**向 `config/sing-box.json` 自动注入 `route.rules`。但 `etc/
    设置 `oif != 0` 会**同时**绕过 `RTN_LOCAL dev flux0` 与 `RTN_UNREACHABLE` 地板（**Measured**，Linux `6.18` `veth`，2026-12-16）：
    - IPv6 因 `RT6_LOOKUP_F_IFACE` 失败回落（`-EAGAIN`）至上行表。
    - IPv4 `ip_route_output_key_hash_rcu` 将 FIB 错误（含 `unreachable`/`prohibit`/`blackhole`）覆写为从 `oif` 直出的链路路由（在 `NOARP` 蜂窝口 `rmnet_data*`/`ccmni*`/`v4-*` 直接出网，在以太网/Wi-Fi 发送 ARP）。
+   - 因此 Flux 防护的是**合作应用**免于意外泄漏，而非主动调用 `SO_BINDTODEVICE` / `*_PKTINFO` 绕过策略路由的对抗性应用。
 3. **关闭后 TCP `TIME_WAIT` 裸 `ACK`/`RST`**：`inet_timewait_sock` 无 `tw_uid`；迟到 `ACK`/`RST` 回复经每 netns 控制套接字（`UID 0`）发出并绕过 `uidrange`，向上行发送 0 字节裸包（无载荷、无 `SYN`、无 SNI；**Measured**，SM-S9180 `rmnet_data0` IPv6，2026-12-16）。FakeIP 隐藏远端 IP；字面 IP 流会暴露 `dst:dport`。
-4. **`RTM_NEWADDR` 到达竞态**：内核分配新地址与写入 `flux_self4`/`flux_self6` 之间的极短窗口内，`flux_steer` 暂不识别该新源地址。
-5. **引擎事件循环卡死**：在禁止周期探测的前提下不可检测；引擎进程死亡则自动清空 `SOCKMAP` 槽位。
+4. **`RTM_NEWADDR` 到达竞态**：内核分配新地址与写入 `flux_self4`/`flux_self6` 之间的极短窗口内，`flux_steer` 暂不识别该新源地址，可能返回 `SK_PASS`（理论上 UDP 报文可落向绑定同端口的通配旁观套接字）。因 `bpf_sk_lookup.ingress_ifindex` 直到 Linux `5.17` 才引入，为维持单一 `107` 槽 `5.15+` 版本无关程序，此竞态保留为已公开边界（见下方「依赖的内核机制」）。
+5. **引擎事件循环卡死与 `disable` 瞬时 `EIO`**：在**禁止**周期探测的前提下，事件循环卡死不可检测（引擎进程死亡则自动清空 `SOCKMAP` 槽位）。另当 `/data/adb/modules/flux-rs/disable` 的 `symlink_metadata` 返回非 `ENOENT` 错误（如瞬时 `EIO`）时，为避免用户关闭开关后被永久断网，Flux 将其视为 `Presence::Unreadable`（非启用）并撤回策略（见 [`failures.md`](failures.md)）。
 6. **按应用流量统计**：代理后的上行字节计入上行接口上的 `UID 0`；`(app UID, lo)` 与无接口维度的 `TrafficStats` 记录回环段。
 7. **`[network]` 作用域与 QoS/DSCP**：`[network]` 仅检查各族**默认**网络；`[interfaces]` 与 `[capture]` **必须**解析失败。物理接口 DSCP（`dscpPolicy`）与厂商 QoS 仅能看到引擎的 root 套接字。
 8. **`lo` 上的 netfilter 与 Android cgroup 防火墙**：已捕获流在 `lo` 上经过 `OUTPUT`/`INPUT` 并持有独立于引擎出站的 conntrack 条目。Android cgroup 属主防火墙在 `lo` 上继续生效，但豁免 `BACKGROUND_MATCH`（`netd.c:476`）。
@@ -202,7 +203,7 @@ Flux **禁止**向 `config/sing-box.json` 自动注入 `route.rules`。但 `etc/
 - **`netd`、fwmark 与 RPDB**：`netd` 将 netId 与权限位打包进 32 位 fwmark，规则位于 `10000–32000`（`RouteController.h:34-85`，显式网络规则位于 `16000`）。Flux **禁止**读写 fwmark、虚构私有 mark、改动 `netd` 规则或假定 `main` 为活动表。Flux 位于 `8990..=8996` 并以 `UID 0` 查询路由。`netd` 重启会清空优先级 `> 0` 的全部规则，Flux 收到删除事件后自动补回。
 - **根 cgroup `SOCK_ADDR`**：快照观测为空，但无法保证与动态 `flags=0` 的 AOSP 挂载共存。Flux **禁止**挂载任何 cgroup BPF 程序，也**禁止**在 cgroup 间迁移应用或引擎。
 - **CLAT464**：已选 IPv4 流在进入 `v4-*` 前被 Flux 捕获（不经翻译）；引擎 IPv4 出站原生走 `v4-*`。`v4-<base>` 继承 `<base>` 的上行类别。
-- **VPN / TUN**：Flux 优先于 `netd` VPN 规则，不与系统 VPN 叠加；需走系统 VPN 的应用**应**从 `[apps]` 移除。`flux0` 无地址且被 `netd` 忽略。
+- **VPN / TUN**：Flux 位于 `8990..=8996`，优先于 `netd` 的 `SECURE_VPN`（`12000`/`13000`）、`PROHIBIT_NON_VPN`（`12500`，Always-on VPN「阻止未经 VPN 的连接」）与 `BYPASSABLE_VPN`（`20000+`）规则。未选应用经 `8991 -> 8996` 正常进入系统 VPN；**已选应用及其 `:53` DNS 会先命中 Flux 并经 `sing-box`（`UID 0`）走底层物理上行，从而绕过 `PROHIBIT_NON_VPN` 锁死**，仅命中 `throw` 的网段（如 RFC 1918 内网）继续落入系统 VPN。因出厂 `[apps]` 为空黑名单，需走系统 VPN 的应用及 VPN 应用本身**应**加入排除列表。`flux0` 无地址且被 `netd` 忽略。
 - **显式网络与认证门户**：`android_setsocknetwork()` 的 fwmark 规则位于 `16000`（低于 Flux），因此 `sing-box` 从默认 root 网络拨号，不继承应用 netId（裸 CLI 不支持 `network_strategy`；`SO_BINDTODEVICE` 则完全绕过）。`Active` 仅表示本地捕获已武装，**不**证明互联网或代理可达。
   `module/flux.toml` 默认 `list = []`，并在注释中提供 `com.google.android.captiveportallogin` 与 `com.android.captiveportallogin`。`sing-box` 的 `DIRECT` 出站仍新建 root 套接字；`type: local` DNS 不继承 Android 每网络 DNS。Flux 不添加门户模式或网关轮询，协议与 DNS 策略留在 `config/sing-box.json`。
 - **GKI、OEM、SELinux 与 Root 管理器**：不维护设备目录，无 KMI 依赖，**禁止**注入宽泛 sepolicy。激活前运行隔离能力探针（`unshare(CLONE_NEWNET)` 线程 + 跨进程 `fork()` `pidfd_getfd`，见 [`dataplane.md`](dataplane.md)）。
@@ -217,20 +218,20 @@ Flux **禁止**向 `config/sing-box.json` 自动注入 `route.rules`。但 `etc/
 
 | 机制 | `5.15` 参考位置 | 用途 | 失败后果（冷启 / 已武装） |
 |---|---|---|---|
-| 策略规则（`FR_ACT_TO_TBL`、`FR_ACT_GOTO`、`FR_ACT_NOP`；`FRA_UID_RANGE`、`FRA_IP_PROTO`、`FRA_DPORT_RANGE`、`FRA_PROTOCOL`） | `net/core/fib_rules.c:305-323`、`net/ipv4/fib_rules.c:191-199`、`net/ipv6/fib6_rules.c:333-341` | UID 准入、未选跳过、协议/端口分发、归属标记 | 直连 / `Inactive` |
-| 带 metric 的 `RTN_THROW`、`RTN_LOCAL`、`RTN_UNREACHABLE` | `net/ipv4/fib_semantics.c:126-137`、`net/ipv4/route.c:2812`、`net/ipv6/route.c:1010-1099` | 直连、捕获、fail-closed 地板 | 直连 / `Inactive` |
-| 带 `RTA_UID` 的 `RTM_GETROUTE` | `net/ipv4/route.c:3305-3335` | 查询 `UID 0` 上行与 `prefsrc` | 直连 / 无路由 |
-| `NETLINK_GET_STRICT_CHK` | `net/ipv4/fib_frontend.c:913-979` | 按协议过滤的严格转储 | 直连 / `Inactive` |
-| 非持久 TUN/TAP | `drivers/net/tun.c:636-686` | `flux0` 锚设备 | `anchor_unavailable:<errno>`（直连 / fail-closed） |
-| `BPF_PROG_TYPE_SK_LOOKUP` + netns link | `net/core/filter.c:10776-10952`、`kernel/bpf/net_namespace.c:476` | 流导向 | 直连 / fail-closed |
-| `BPF_MAP_TYPE_SOCKMAP` + `bpf_sk_assign`/`bpf_sk_release` | `net/core/sock_map.c:391,546-549`、`kernel/bpf/verifier.c:490-502` | 带引用的监听槽位 | 直连 / fail-closed |
-| `BPF_MAP_TYPE_HASH`、`BPF_MAP_TYPE_PERCPU_ARRAY` | — | 本机地址、查找计数 | 直连 / fail-closed |
-| `pidfd_open`、`pidfd_getfd` | `kernel/pid.c:641-688` | 引擎生命周期与监听 fd 复制 | 直连 / fail-closed |
-| `NETLINK_SOCK_DIAG`（`inet_diag`） | — | 监听校验、流重置转储 | 直连 / fail-closed |
+| 策略规则（`FR_ACT_TO_TBL`、`FR_ACT_GOTO`、`FR_ACT_NOP`；`FRA_UID_RANGE`、`FRA_IP_PROTO`、`FRA_DPORT_RANGE`、`FRA_PROTOCOL`） | `net/core/fib_rules.c:305-323`、`net/ipv4/fib_rules.c:191-199`、`net/ipv6/fib6_rules.c:333-341` | UID 准入、未选跳过、协议/端口分发、归属标记 | 直连 / 保留既有策略（`held`） |
+| 带 metric 的 `RTN_THROW`、`RTN_LOCAL`、`RTN_UNREACHABLE` | `net/ipv4/fib_semantics.c:126-137`、`net/ipv4/route.c:2812`、`net/ipv6/route.c:1010-1099` | 直连、捕获、fail-closed 地板 | 直连 / 保留既有策略（`held`） |
+| 带 `RTA_UID` 的 `RTM_GETROUTE` | `net/ipv4/route.c:3305-3335` | 查询 `UID 0` 上行与 `prefsrc` | 直连 / 无路由（`held`） |
+| `NETLINK_GET_STRICT_CHK` | `net/ipv4/fib_frontend.c:913-979` | 按协议过滤的严格转储 | 直连 / 保留既有策略（`held`） |
+| 非持久 TUN/TAP | `drivers/net/tun.c:636-686` | `flux0` 锚设备 | `anchor_unavailable:<errno>`（直连 / `held`） |
+| `BPF_PROG_TYPE_SK_LOOKUP` + netns link | `net/core/filter.c:10776-10952`、`kernel/bpf/net_namespace.c:476` | 流导向 | 直连 / `held` |
+| `BPF_MAP_TYPE_SOCKMAP` + `bpf_sk_assign`/`bpf_sk_release` | `net/core/sock_map.c:391,546-549`、`kernel/bpf/verifier.c:490-502` | 带引用的监听槽位 | 直连 / `held` |
+| `BPF_MAP_TYPE_HASH`、`BPF_MAP_TYPE_PERCPU_ARRAY` | — | 本机地址、查找计数 | 直连 / `held` |
+| `pidfd_open`、`pidfd_getfd` | `kernel/pid.c:641-688` | 引擎生命周期与监听 fd 复制（配合 `/proc/<pid>/fd`） | 直连 / `held` |
+| `NETLINK_SOCK_DIAG`（`inet_diag`） | — | 撤回流重置转储（监听校验改经 `/proc/<pid>/fd` + `pidfd_getfd`） | 仅告警（跳过重置） |
 | `SOCK_DESTROY` | `CONFIG_INET_DIAG_DESTROY` | 撤回时重置 TCP 与已连接 UDP | 仅告警 |
-| `PR_SET_PDEATHSIG` | — | 随守护进程退出终止引擎 | 直连 / `Inactive` |
-| `epoll` / `signalfd` / `inotify` / `timerfd` | — | 事件循环 | 直连 / `Inactive` |
-| `nl80211`（generic netlink） | — | Wi-Fi 分类与 `[ssid]` | 无 `wifi` 类；`[ssid]` 静默 |
+| `PR_SET_PDEATHSIG` | — | 随守护进程退出终止引擎 | 直连 / 拒绝启动（`held`） |
+| `epoll` / `signalfd` / `inotify` / `timerfd` | — | 事件循环 | 进程退出（已武装则地板留存 `held`） |
+| `nl80211`（generic netlink） | — | Wi-Fi 分类与 `[ssid]` | 无 `wifi` 类；`[ssid]` 告警 `ssid_unreadable` 且不暂停 |
 
 `flux_steer` **禁止**读取 `bpf_sk_lookup.ingress_ifindex`：`5.15–5.16` 不存在该字段（`include/uapi/linux/bpf.h:6263-6278`），且在 Linux `6.18.58.1`（**Measured**）上 `RTN_LOCAL dev flux0` 将 `rt_iif` 设为随锚重建变化的 `flux0`，而非 `lo`。
 
@@ -269,25 +270,25 @@ Flux **禁止**向 `config/sing-box.json` 自动注入 `route.rules`。但 `etc/
 
 1. **诚实状态**：未经新鲜内核枚举证明所有带标记对象与 `flux0` 均已消失，`status` **禁止**宣称“已清理”、`Inactive` 或“无残留”。
 2. **测行为不测源码字面**：在宿主机解释器与真实内核验证器中执行 `flux_steer`；**禁止**用源码字符串匹配验证语义不变量。
-3. **文档与 CI 机械一致**：`cargo xtask doc-check` 校验相对 Markdown 链接、受跟踪文件卫生、全部活跃 `cargo xtask <sub>` 引用（`CHANGELOG.md` 豁免，是退役任务名唯一允许出现处）及工作流 SHA 固定 `uses:`。
+3. **文档与 CI 机械一致**：`cargo xtask doc-check` 校验相对 Markdown 链接与 `#fragment` 锚点、`docs/README.md` 索引覆盖、`docs/spec/` 禁用 RFC 同义词、重复工作区版本号、受跟踪文件卫生（含 Windows/POSIX/WSL 本机路径）、全部活跃 `cargo xtask <sub>` 引用（`CHANGELOG.md` 豁免，是退役任务名唯一允许出现处）及工作流 SHA 固定 `uses:`。
 4. **单一规范语料**：`docs/spec/` 下六份原地维护文件为唯一技术合同（不设 ADR 目录）；[`../guide/architecture.md`](../guide/architecture.md) 为面向读者的非权威说明。
 
 ## 发布前验收
 
-打发布标签**必须**同时满足以下全部 15 项（**已验证** / **待验证** 按当前证据标注）：
+打发布标签**必须**同时满足以下全部 15 项（**已验证** / **待复测** / **待验证** 按当前证据标注；注意仓库内 [`../../tools/device/results/2026-12-16-sm-s9180-b1plus-c17.txt`](../../tools/device/results/2026-12-16-sm-s9180-b1plus-c17.txt) 为重构前 `0aa6f3a`/`41e3aff` 基线，凡依赖该真机记录的条目均标注**待复测**直至归档本轮新日志）：
 
-1. **已验证**：真机记录通过真实引擎观测到的原始目的地址证明核心接缝。
+1. **待复测（基线 `0aa6f3a`）**：真机记录通过真实引擎观测到的原始目的地址证明核心接缝。
 2. **已验证**：仓库布局符合 [`dataplane.md`](dataplane.md)，无遗留旧代码或杂项产物。
 3. **已验证**：官方 `sing-box` 提交源码包经校验并按 [`engine.md`](engine.md) 零补丁编译；`build-info.toml` 与产物、修订、标签、链接器参数及 Go 版本一致；宿主 `sing-box version` 匹配版本与标签集；Android `bin/sing-box` 通过 `0x4000` `PT_LOAD` 对齐与同余。
 4. **已验证**：运行期通过 `flux_core::elf` 按 `sysconf(_SC_PAGESIZE)` 校验 `bin/sing-box` `PT_LOAD`；`fluxd` 满足 16 KiB 对齐与同余；不兼容时冷启动显式报错直连（`unsupported_page_size:<ps>`）。
-5. **已验证**：未选流仅在路由查找时付出 UID 比较开销，零逐包开销，不进入 Flux 路由表或守护进程。
-6. **已验证**：双栈 TCP 与 UDP 原始目的地址与 `sing-box` 实际观测一致。
-7. **已验证**：真机实测武装后 fail-closed：缺监听返回无套接字（不直连、不落旁观者）；`SIGKILL` 后代理流返回 `EHOSTUNREACH`，直连与未选流仍直连（SM-S9180，[`../../tools/device/results/2026-12-16-sm-s9180-b1plus-c17.txt`](../../tools/device/results/2026-12-16-sm-s9180-b1plus-c17.txt)）。
+5. **待复测（基线 `0aa6f3a`）**：未选流仅在路由查找时付出 UID 比较开销，零逐包开销，不进入 Flux 路由表或守护进程。
+6. **待复测（基线 `0aa6f3a`）**：双栈 TCP 与 UDP 原始目的地址与 `sing-box` 实际观测一致。
+7. **待复测（基线 `0aa6f3a`）**：真机实测武装后 fail-closed：缺监听返回无套接字（不直连、不落旁观者）；`SIGKILL` 后代理流返回 `EHOSTUNREACH`，直连与未选流仍直连（历史基线 SM-S9180，[`../../tools/device/results/2026-12-16-sm-s9180-b1plus-c17.txt`](../../tools/device/results/2026-12-16-sm-s9180-b1plus-c17.txt)）。
 8. **已验证**：不触碰 VPN TUN；不修改 `netd` 规则、fwmark 与系统 sysctl；新增对象严格限于 [`dataplane.md`](dataplane.md) 所列集合。
-9. **已验证**：无论守护进程是否存活，`stop` 与 `disable` 均清除全部带标记对象；`SIGKILL` 清除捕获路由并保留地板；重启后零残留。
-10. **待验证**：Magisk、KernelSU、APatch 三者各自完成一次 `install -> boot -> status -> disable -> uninstall/reboot` 冒烟（当前仅 KernelSU 已完成）。
+9. **待复测（基线 `0aa6f3a`）**：无论守护进程是否存活，`stop` 与 `disable` 均清除全部带标记对象；`SIGKILL` 清除捕获路由并保留地板；重启后零残留。
+10. **待验证**：Magisk、KernelSU、APatch 三者各自完成一次 `install -> boot -> status -> disable -> uninstall/reboot` 冒烟（当前仅 KernelSU 已完成历史基线）。
 11. **已验证**：模块 ZIP 与 `SHA256SUMS` 来自同一次 `xtask` 调用，且两次干净构建字节完全一致。
-12. **已验证**：在公网与私网解析器上均实测按应用 DNS 精度，含未选排除与链路本地 IPv6（`fe80::`）边界（SM-S9180，[`../decisions.md`](../decisions.md)）。
+12. **待复测（基线 `0aa6f3a`）**：在公网与私网解析器上均实测按应用 DNS 精度，含未选排除与链路本地 IPv6（`fe80::`）边界（[`../decisions.md`](../decisions.md)）。
 13. **已验证**：`docs/guide/` 完整说明非目标、五项残余 DNS 边界、`hijack-dns` 要求及“被选中的应用要么经代理出网，要么离线”；**禁止**出现“任何失败自动回落直连”或“兼容所有 Android”等表述。
-14. **待验证**：[`../roadmap.md`](../roadmap.md) 中全部未闭合软件缺口与硬件门禁均已关闭。
+14. **待验证**：[`../roadmap.md`](../roadmap.md) 中全部未闭合硬件与发布门禁均已关闭。
 15. **待验证**：数据面已在原生 stock GKI 内核上实测（当前真机实测仅来自第三方编译内核）。

@@ -42,7 +42,7 @@
 
 | 对象 | 是什么 | 归属怎么认 |
 |---|---|---|
-| **准入** | 按活跃 Android 用户（`/data/user_de/`）范围减法生成的 7 级 `FR_ACT_GOTO` 规则梯（`8990..=8996`，每族 `R + 6` 条规则，黑名单典型仅 8–38 条/族），外加两张经加权双色 ORTC 压缩最小 FIB 覆盖的表：`throw` 表示「不归我管，往下走」，`local` 表示「交给本机」，`unreachable` 是垫在每条 `local` 下面的地板 | 每条规则与路由都带协议标记 202。Flux 只删内核报告带这个标记的对象，不按名字、不按位置、不按「我记得建过」 |
+| **准入** | 按活跃 Android 用户（`/data/user_de/` 与 `/data/user/`）范围减法生成的 7 级 `FR_ACT_GOTO` 规则梯（`8990..=8996`，每族 `R + 6` 条规则，第三方应用同步镜像 SDK Sandbox `20000..=29999`，空黑名单单用户仅 1 条 `10000..=29999`），外加两张经加权双色 ORTC 压缩最小 FIB 覆盖的表：`throw` 表示「不归我管，往下走」，`local` 表示「交给本机」，`unreachable` 是垫在每条 `local` 下面的地板 | 每条规则与路由都带协议标记 202。Flux 只删内核报告带这个标记的对象，不按名字、不按位置、不按「我记得建过」 |
 | **锚** | 一个非持久的 TAP 设备 `flux0`。所有 `local` 路由都挂在它上面 | daemon 持有它的 fd。**锚在，流被交给本机；锚不在，内核连同 `local` 路由一起收走，地板作答**——不管是主动放手还是被杀。地板不挂在任何设备上，只有 Flux 自己的写入能拿走它 |
 | **导向** | 一段挂在网络命名空间上的 `sk_lookup` 程序和四个 map（本机地址 ×2、监听 socket、计数器） | 全部只由 fd 持有，没有 pin。引擎的监听 socket 关闭或进程死掉时，自己从 slot 里消失 |
 
@@ -110,7 +110,7 @@ CLI 退出码把三件事拆开（见 [`../spec/interaction.md`](../spec/interac
 
 ## 失败语义
 
-整个系统最重要的一条规则（见 [`../spec/contract.md`](../spec/contract.md) 与 [`../spec/failures.md`](../spec/failures.md)，C15/C17）：**冷启动能力/引导门控直连，武装之后严格 fail-closed——配置送往代理的流要么被代理，要么不出本机。**
+整个系统最重要的一条规则（见 [`../spec/contract.md`](../spec/contract.md) 与 [`../spec/failures.md`](../spec/failures.md)）：**冷启动能力/引导门控直连，武装之后严格 fail-closed——配置送往代理的流要么被代理，要么不出本机。**
 
 冷启动时先过 `ArmGate`：初始 netns、`bin/sing-box` 动态 ELF 页对齐与同余校验（`flux_core::elf`）、有效 `flux.toml` 与多用户 `packages.list`、存在且有效的 `config/sing-box.json`（含通过 `sing-box check`），以及独立 `unshare(CLONE_NEWNET)` + `fork()` 跨进程 `pidfd_getfd` 能力探针。任一项未满足时保持不写入内核（直连；`sing-box.json` 尚未放置时为干净的未配置 `Inactive`，`last_error: None`），不把不兼容或未配置的手机锁断网。
 
@@ -142,6 +142,6 @@ reactor 是单线程 epoll，没有周期性轮询，也没有后台订阅工作
 
 **网络变化不是状态机的刺激。** 换网、断网、地址变化只让 `reconcile` 重新读一次事实并写入差异；`Active` 不因此离开。一个地址族没有上行，就没有它的捕获路由，地板作答——和没装 Flux 时应用在那个地址族上没有路由是同一件事。连着 `[ssid]` 列出的 Wi-Fi 时，Flux 走的是开关关掉时那一次转移，只是状态报 `Inactive` 并说明原因。
 
-`[network]` 的 `wifi` / `cellular` 按该地址族**默认网络**的类别判定：默认网络是蜂窝而 `cellular = false`，这个地址族既不挂捕获路由也不放地板，选中的应用在那里直连，`status` 会写明。热点代理因 AOSP IPv6 tether offload 的永久边界已移出产品范围（`hotspot` 键解析拒绝，C17）。`self_addr` 同步严格按「先加新地址 → reconcile → 成功后删旧地址」三步执行，避免换网窗口误放。
+`[network]` 的 `wifi` / `cellular` 按该地址族**默认网络**的类别独立判定：默认网络是蜂窝而 `cellular = false`，这个地址族既不挂捕获路由也不放地板，选中的应用在那里直连，`status` 会写明；无默认上行的地址族保留其 `RTN_UNREACHABLE` 地板。热点代理因 AOSP IPv6 tether offload 的永久边界已移出产品范围（`hotspot` 键解析拒绝）。`self_addr` 同步严格按「先加新地址 → reconcile → 成功后删旧地址」三步执行，避免换网窗口误放。
 
 `Active` 只描述本地机制就绪；网络策略与可达性证据见 [`network-policy.md`](network-policy.md)。

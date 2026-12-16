@@ -37,7 +37,7 @@ adb push scratch/device/fluxd scratch/device/plane scratch/device/daemon_device 
 adb shell su -c 'sh /data/local/tmp/flux-suites/device-suites.sh'
 ```
 
-全部通过时脚本末尾输出 `DEVICE_SUITES_OK`，且不在内核中遗留任何属于 Flux 的规则、路由、虚拟网卡或 BPF 链接。脚本启动前会先暂停设备上正在运行的生产守护进程，并在所有退出路径上恢复拉起，全程不触碰管理器模块开关文件。
+全部通过时脚本末尾输出 `DEVICE_SUITES_OK`，且不在内核中遗留任何属于 Flux 的规则、路由、虚拟网卡或 BPF 链接。脚本启动前会先暂停设备上正在运行的生产守护进程，并在所有退出路径上恢复拉起，全程不触碰管理器模块开关文件。运行期间请保持设备亮屏唤醒或退出 Android Doze（轻度/深度 Doze 下 `FIREWALL_CHAIN_DOZABLE` 会对探测 UID `19990` 直接返回 `EPERM`）。
 
 在 Linux 宿主机（含托管 CI）上，`plane`、`daemon_netns` 与 `singbox_netns` 以 root 身份运行于各自独立的网络命名空间（`FLUX_PLANE_TEST=netns`），不触碰宿主机网络栈。宿主机 `netns` 能端到端证明规划逻辑与真实内核数据面闭环，但**不能替代**对 Android `5.15` BPF verifier、`netd` 交互与 `SELinux Enforcing` 策略的真机实证——因此真机运行 `device-suites.sh` 是不可省略的发布门禁（见 [`../../docs/spec/contract.md`](../../docs/spec/contract.md)）。
 

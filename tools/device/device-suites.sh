@@ -25,6 +25,9 @@
 # an assertion message, so a failure goes through the shared redactor unless
 # FLUX_PROBE_RAW=1. The device serial is never read.
 #
+# Keep the device awake / out of Android Doze while running (Light/Deep Doze
+# FIREWALL_CHAIN_DOZABLE returns EPERM for probe UID 19990 before sk_lookup).
+#
 # Usage, after bash tools/device/build-android.sh:
 #   adb shell mkdir -p /data/local/tmp/flux-suites
 #   adb push scratch/device/fluxd scratch/device/plane scratch/device/daemon_device \
@@ -36,6 +39,7 @@ MOD=/data/adb/modules/flux-rs
 PRODUCT="$MOD/bin/fluxd"
 ENGINE="$MOD/bin/sing-box"
 LOG=/data/adb/flux-rs/run/service.log
+umask 077
 ENVFILE="$DIR/.product-env"
 OUT="$DIR/.suite-output"
 

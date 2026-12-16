@@ -33,7 +33,7 @@ Flux-rs/
 │   │   ├── ssid.rs                # [ssid] 判定（线协议不携带 SSID 字节）
 │   │   ├── steer.rs               # flux_steer sk_lookup 程序与 map 规格
 │   │   ├── version.rs             # SemVer 到 versionCode 与产物名
-│   │   └── zip.rs                 # 确定性 ZIP 读写辅助
+│   │   └── zip.rs                 # 确定性 ZIP 只写辅助
 │   └── fluxd/                     # Linux/Android 运行时二进制
 │       ├── src/
 │       │   ├── main.rs            # CLI 分发（含 ui-url、open-ui）
@@ -46,7 +46,7 @@ Flux-rs/
 │       │   ├── reactor.rs         # 单线程水平触发 epoll 调和器
 │       │   ├── converge.rs        # 策略/引擎计划、诊断、DirtyFlags、ShutdownPhase
 │       │   ├── status_view.rs     # 只读 JSON 状态与 module.prop 投影
-│       │   ├── watch.rs           # inotify WatchSet（根目录、config/、packages.list、/data/user_de/）
+│       │   ├── watch.rs           # inotify WatchSet（根目录、config/、packages.list、settings_global.xml、/data/user_de/ 与 /data/user/）
 │       │   ├── packages.rs        # 带 stat 缓存的 PackagesCache、PrivateDnsCache 与 VPN 查询
 │       │   ├── netlink/           # rtnetlink、SOCK_DIAG、genl 与线帧封装（仅限此目录）
 │       │   ├── bpf.rs             # 原始 bpf(2) 调用（仅限此文件）
@@ -69,7 +69,7 @@ Flux-rs/
 
 - `fluxd` **必须**零 C 编译，且**禁止**携带内嵌 BPF 对象文件或 HTTP/TLS 依赖。
 - 依赖方向：`fluxd -> flux-core`、`xtask -> flux-core`。`flux-core` **禁止**执行 I/O、调用系统调用、包含 `unsafe` 或依赖 `fluxd`。**禁止**新增平台抽象 crate、testkit、后端注册表或单实现 trait 抽象。
-- `fluxd` 内部**禁止**反向依赖 `reactor`。原始 netlink 封装、序列号、ACK 与超时**必须**仅存于 `fluxd/src/netlink/`；原始 `bpf(2)` **必须**仅存于 `fluxd/src/bpf.rs`。`reactor` 仅通过 `enforce`、`withdraw`、`register_listeners` 与 `on_network_event` 调用 `dataplane`，不接触 `nlmsghdr` 或 map 描述符。
+- `fluxd` 内部**禁止**反向依赖 `reactor`。原始 netlink 封装、序列号、ACK 与超时**必须**仅存于 `fluxd/src/netlink/`；原始 `bpf(2)` **必须**仅存于 `fluxd/src/bpf.rs`。`reactor` 仅通过 `Manager` 的类型化方法（`ensure_capable`/`cached_probe_warnings`、`enforce`、`hold_existing_policy`、`withdraw`、`register_listeners` [无 `fallback` 回滚参数]、`on_network_event(allow_withdraw)`、`counters`、`status`、`withdraw_pending`）调用 `dataplane`，不接触 `nlmsghdr` 或 map 描述符。
 
 ## BPF 对象
 
@@ -142,7 +142,7 @@ S0  family ∉ {AF_INET, AF_INET6}                           -> SK_PASS
 S1  dst ∈ self                                             -> SK_PASS   # 本机普通流量
       内联：IPv4 127.0.0.0/8；IPv6 fe80::/10、::、::1
 S2  src ∉ self                                             -> SK_PASS   # 网络入站流量
-      内联：IPv4 127.0.0.0/8；IPv6 fe80::/10、::1（:: 不视为 self）
+      内联：IPv4 127.0.0.0/8（IPv6 全部经 flux_self6 查询；不内联 fe80::/10 以防局域网对端伪造本机源）
 S3  TCP -> slot = family * 2；UDP -> family * 2 + 1；其余  -> SK_PASS
     -- 此后属于 Flux 流 --
 S4  sk = flux_listeners[slot]
@@ -176,11 +176,11 @@ S5  r = bpf_sk_assign(ctx, sk, 0); bpf_sk_release(sk)
 
 ### 监听存活（`SOCKMAP`）
 
-套接字关闭或 unhash 时，内核自动将其移出 `flux_listeners`（`net/core/sock_map.c:1507-1539`）。`dataplane::register_listeners` 在 `/proc/<pid>/fd` 定位四个就绪校验通过的 inode，用 `pidfd_getfd` 复制，经 `fstat` 复核 inode，以 `BPF_MAP_UPDATE_ELEM` 原子写入槽位后立即关闭守护进程副本 fd。引擎无需传递 fd，也无需知晓 Flux。`Active` 状态下 `miss` 持续上升表明存活引擎内部关闭了监听器。
+套接字关闭或 unhash 时，内核自动将其移出 `flux_listeners`（`net/core/sock_map.c:1507-1539`）。监听校验直接扫描 `/proc/<pid>/fd` 并用 `pidfd_getfd` 复制四个候选描述符（不经 `SOCK_DIAG` 枚举），`dataplane::register_listeners` 复核套接字属性后以 `BPF_MAP_UPDATE_ELEM` 写入槽位并立即关闭守护进程副本 fd（无 `replace_listeners` / `fallback` 路径）。引擎无需传递 fd，也无需知晓 Flux。`Active` 状态下 `miss` 持续上升表明存活引擎内部关闭了监听器。
 
 ### 撤回时的流终止（`SOCK_DESTROY`）
 
-路由变更会失效套接字缓存路由，因此 Flux 通过 `NETLINK_SOCK_DIAG`（`SOCK_DIAG_BY_FAMILY = 20`、`SOCK_DESTROY = 21`；**禁止**调用 `ss -K`）重置正在失去捕获的活跃 **TCP 与已连接 UDP**（QUIC/HTTP/3/DoQ）流。**禁止**针对未连接 UDP、`UID 0` 与 `OVERFLOWUID`（`65534`）；正在*获得*捕获的流保持不动。
+路由变更会失效套接字缓存路由，因此 Flux 通过 `NETLINK_SOCK_DIAG`（`SOCK_DIAG_BY_FAMILY = 20`、`SOCK_DESTROY = 21`；**禁止**调用 `ss -K`）重置正在失去捕获的活跃 **TCP 与已连接 UDP**（QUIC/HTTP/3/DoQ）流。**禁止**针对未连接 UDP、`UID 0` 与 `OVERFLOWUID`（`65534`）；正在*获得*捕获的流保持不动（TCP 会因 `rt_genid` 失效并在下一非 `SYN` 包触发重置；已连接 UDP/QUIC 则静默迁移至代理，属已公开行为）。
 
 - **内核状态掩码**：TCP 使用 `LIVE_TCP_STATES_MASK`（`ESTABLISHED`、`SYN_SENT`、`SYN_RECV`、`FIN_WAIT1`、`FIN_WAIT2`、`CLOSE_WAIT`、`LAST_ACK`、`CLOSING`；排除 `LISTEN`、`TIME_WAIT`、`CLOSE`）。已连接 UDP 使用 `1 << TCP_ESTABLISHED`；若内核对 UDP diag/destroy 返回 `EOPNOTSUPP`，跳过其余 UDP 目标但不中断 TCP。
 - **两阶段撤回清扫（`reset_leaving_flows`）**：每当 `transition` 撤回捕获（删除规则、删除 `local` 路由或写入 `throw`）或删除外部 `proto 202` 规则时：
@@ -201,11 +201,11 @@ S5  r = bpf_sk_assign(ctx, sk, 0); bpf_sk_release(sk)
 
 ### 锚设备（`flux0`）
 
-- 在 `/dev/tun`（Android）或 `/dev/net/tun` 通过 `TUNSETIFF`（`IFF_TAP | IFF_NO_PI`）创建；**禁止**调用 `TUNSETPERSIST`。
+- 在 `/dev/tun`（Android）或 `/dev/net/tun` 通过 `TUNSETIFF`（`IFF_TAP | IFF_NO_PI | IFF_TUN_EXCL`）创建；**禁止**调用 `TUNSETPERSIST`。`IFF_TUN_EXCL`（`0x8000`）防止静默附着到外部已存在的持久 `flux0`（否则 `SIGKILL` 后内核不会注销该设备，`local` 路由会残留在 `sk_lookup` 解绑之后）。
 - 零 IPv4/IPv6 地址。创建后、拉起链路前，**必须**向 `/proc/sys/net/ipv6/conf/flux0/addr_gen_mode` 写入 `1`（无 IPv6 内核缺失该文件不视为错误），阻止生成链路本地地址。
 - 拉起为 UP；`fluxd` 从不读写该 fd。创建或重新拉起 `flux0` 后，立即排空该 `ifindex` 同步产生的内核（`pid == 0`）`RTM_NEWLINK` 与 IPv6 `addrconf_add_mroute`（`ff00::/8 table local proto kernel`）通知，避免冗余调和。
 - 关闭最后一个 fd（含 `SIGKILL`）会自动注销 `flux0`（`drivers/net/tun.c:636-686`）并删除全部引用它的 `local` 路由（`net/ipv4/fib_frontend.c:1466-1477`、`net/ipv6/route.c:4851-4910`）。
-- 若 `flux0` 已被外部占用，返回 `anchor_unavailable:<errno>`；**禁止**改名或删除外部设备。每次调和校验 `flux0` 的 `ifindex` 是否仍与描述符一致，遭外部删除时重新打开。
+- 若 `flux0` 已被外部占用（含持久 TAP），`IFF_TUN_EXCL` 返回 `anchor_unavailable:EBUSY`；**禁止**改名或删除外部设备。每次调和校验 `flux0` 的 `ifindex` 是否仍与描述符一致，遭外部删除时重新打开，重新拉起前同样写入 `addr_gen_mode = 1`。
 
 ### 策略规则与路由表
 
@@ -223,7 +223,7 @@ S5  r = bpf_sk_assign(ctx, sk, 0); bpf_sk_release(sk)
 
 **禁止**在 `uidrange` 上使用 `FRA_INVERT`：当存在 `R >= 2` 个不相交区间时，多条取反规则取补集之并集，会匹配全部 UID。优先级 `8990..=8996` 与表号 `20260`（普通流量）/ `20261`（DNS）为固定值，**禁止**动态分配；位于 `netd` 规则（`10000+`，显式网络 `16000`）之前、`netd` `1000 + ifindex` 表号之外，并保留 `1–8989` 空闲。
 
-**加权双色 ORTC**：当 `R > 0` 且 `[network]` 允许该族时（否则 `0` 条路由），表 `20260` 输出迭代加权双色 ORTC 计算的最小 FIB 覆盖（`w(Direct) = 1`、`w(Proxied) = 2`，`0/0` 隐式 `Direct`，先聚合相邻保留前缀如 `::/128 + ::1/128 -> ::/127`）。表 `20261` 采用空用户列表的 `blacklist` 形态。
+**加权双色 ORTC**：当 `R > 0` 且该地址族未被 `[network]` 排除时（否则 `0` 条路由；`[network]` 严格按地址族独立判定，无默认上行的族保留其 `RTN_UNREACHABLE` 地板），表 `20260` 输出迭代加权双色 ORTC 计算的最小 FIB 覆盖（`w(Direct) = 1`、`w(Proxied) = 2`，`0/0` 隐式 `Direct`，先聚合相邻保留前缀如 `::/128 + ::1/128 -> ::/127`）。表 `20261` 采用空用户列表的 `blacklist` 形态。
 
 ```text
 throw       <prefix>                                metric 1  proto 202   # ANSWER_METRIC
@@ -237,7 +237,7 @@ unreachable <prefix>                                metric 2  proto 202   # FLOO
 
 ### 上行查询与分类
 
-每族发送一次 `RTM_GETROUTE`（仅 `NLM_F_REQUEST`），查询 `192.0.2.1` 或 `2001:db8:ffff::1`（`RTA_UID = 0`）。单播回复给出 `(oif, prefsrc)`；`ENETUNREACH`、`EHOSTUNREACH`、`EACCES` 或非单播回复表示无上行。分类规则（`flux_core::egress`，按序匹配，按接口生命周期缓存）：
+每族发送一次 `RTM_GETROUTE`（仅 `NLM_F_REQUEST`），查询 `192.0.2.1` 或 `2001:db8:ffff::1`（`RTA_UID = 0`）。单播回复给出 `(oif, prefsrc)`（拒绝链路本地 `prefsrc`）；`ENETUNREACH`、`EHOSTUNREACH`、`EACCES`、`EADDRNOTAVAIL`、`ENODEV` 或非单播回复表示无上行。`Manager` 通过 `LinkCache`（缓存 `links` 与 `iftypes`）与 `nl80211` family ID 在仅策略变更或 no-op 调和间复用分类结果，并在收到 `rtnetlink` `Changed`/`Resync` 事件或未知 `ifindex` 时失效重读。分类规则（`flux_core::egress`，按序匹配）：
 
 | 首个命中证据 | 类别 |
 |---|---|
@@ -264,7 +264,7 @@ withdraw():
   按空计划调和 -> 释放 flux0 -> 释放 flux_steer/maps/link
 ```
 
-- **冷启动**：若 `!in_force` 且 `arm` 失败，丢弃部分状态且**禁止**写入地板（显式报错直连）。`ArmGate` 通过后，`enforce` 在启动 `sing-box run` **之前**提交。此后若导向或 `flux0` 失败，仍写入规则、`throw` 与地板（无 `local`）；若事实读取失败，沿用上次事实（初始为“无上行”）；若单条 `local` 路由被拒（`src` 消失），**必须**继续写入其余项（含地板与规则）；其余写入错误中止当前批次，保留合法迁移前缀，并排队一次新鲜调和。
+- **冷启动与孤儿地板接管（`PlaneState::Orphaned`）**：`Manager::open()` 启动时枚举一次现有 `RTPROT_FLUX = 202` 对象（`test_bypass` 跳过）：若为空或返回 `EACCES`/`EPERM`，进入 `Disarmed`；若发现任意残留规则或路由（例如上次反应器遭 `SIGKILL`），**必须**直接接管为 `PlaneState::Orphaned`（`in_force = true`、`armed = false`、`cold_start = false`、`withdraw_pending = false`），并让反应器将 `ever_armed` 置为 `true`；若遇其他瞬时错误则返回 `Err` 交监督进程退避重试。仅在 `Disarmed`（`cold_start = true`）且 `arm` 或首次 `reconcile` 失败时，丢弃部分状态并保持直连；`Orphaned` 或已武装态下任何瞬时失败**禁止**触发撤回。`ArmGate` 通过后，`enforce` 在启动 `sing-box run` **之前**提交。此后若导向或 `flux0` 失败，仍写入规则、`throw` 与地板（无 `local`）；若网络事实读取失败（`read_network`），按 `Network::default()`（无上行）且置 `anchor = None` 调和（保留地板、不沿用可能陈旧的上行与捕获路由）；若单条 `local` 路由被拒（`src` 消失），**必须**继续写入其余项（含地板与规则）；其余写入错误中止当前批次，保留合法迁移前缀，并排队一次新鲜调和。
 - **安全顺序不变量**：`flux_steer` 先于 `flux0` 挂载；新增本机地址先于引用它的路由写入；消失地址仅在调和成功后裁剪。
 - **三阶段迁移顺序**（保证任意中间写入仅产生旧或新 epoch 结果；见 [`control.md`](control.md)）：
   1. **SHRINK**：将规则收缩至前后 epoch 共选 UID（全量撤回时先删跳转再删目标：`8990 -> 8992..=8995 -> 8991 -> 8996`）。
@@ -278,13 +278,13 @@ withdraw():
 
 ### Netlink 线格式编码
 
-全部写入设置 `NLM_F_REQUEST | NLM_F_ACK`，且**必须**校验 `NLMSG_ERROR`（`error == 0`）。请求套接字设置 `NETLINK_CAP_ACK = 10`、`NETLINK_GET_STRICT_CHK = 12` 与 `REQUEST_TIMEOUT = 3 s`。
+全部写入设置 `NLM_F_REQUEST | NLM_F_ACK`，按同类操作打包为单次 `sendto` slab（每包 `<= 128` 条操作且 `<= 16 KiB`，避免 Android 4 KiB 页碎片下触发 `order-4` 分配失败），并**必须**逐条校验 `NLMSG_ERROR`（`error == 0`，支持 `u32::MAX -> 1` 回绕安全的 `O(1)` 序列号索引与 `nlmsg_pid` 校验）。请求套接字设置 `NETLINK_CAP_ACK = 10`、`NETLINK_GET_STRICT_CHK = 12`、`REQUEST_TIMEOUT = 3 s`，接收缓冲优先 `SO_RCVBUFFORCE` 并回退 `SO_RCVBUF`；非阻塞发送对 `EINTR` 与 `EAGAIN`/`WouldBlock` 重试并等待 `POLLOUT`。
 
 - **路由写入（`RTM_NEWROUTE`，`NLM_F_CREATE | NLM_F_REPLACE`）**：`rtm_table = RT_TABLE_UNSPEC (0)`，`rtm_protocol = 202`，`rtm_scope = RT_SCOPE_HOST`（`RTN_LOCAL`）或 `RT_SCOPE_UNIVERSE`（`RTN_THROW = 9`、`RTN_UNREACHABLE = 7`），`rtm_type = 2 | 9 | 7`。
   - 属性：`RTA_TABLE = 20260 | 20261`（表号 `> 255` **必须**走属性）；`RTA_DST`（`/0` 写全零，注意内核转储 `/0` 时会**省略** `RTA_DST`）；`RTA_PRIORITY = 1 | 2`（每次写入/删除**必须**显式携带，metric `0` 删除会通配匹配；历史 IPv4 metric `0` / IPv6 metric `1024` 视为陈旧）。
   - 仅 `RTN_LOCAL` 携带 `RTA_OIF = flux0_ifindex` 与 `RTA_PREFSRC = uplink_addr`。
   - `RTM_DELROUTE` 设 `rtm_scope = RT_SCOPE_NOWHERE`；`ESRCH`/`ENOENT` 视为成功。
-- **规则写入（`RTM_NEWRULE`，`NLM_F_CREATE | NLM_F_EXCL`）**：`fib_rule_hdr` 设 `table = RT_TABLE_UNSPEC`、`action = FR_ACT_TO_TBL (1) | FR_ACT_GOTO (2) | FR_ACT_NOP (6)`、`flags = 0`，`EEXIST` 视为成功。
+- **规则写入（`RTM_NEWRULE`，`NLM_F_CREATE | NLM_F_EXCL`）**：`fib_rule_hdr` 设 `table = RT_TABLE_UNSPEC`、`action = FR_ACT_TO_TBL (1) | FR_ACT_GOTO (2) | FR_ACT_NOP (3)`、`flags = 0`，`EEXIST` 视为成功。
   - 属性：`FRA_PRIORITY = 8990..=8996`、`FRA_PROTOCOL = 202`（`u8`）、`FRA_GOTO = 8992 | 8996`（`u32`，仅 `FR_ACT_GOTO`）、`FRA_TABLE = 20260 | 20261`（`u32`，仅 `FR_ACT_TO_TBL`）、`FRA_UID_RANGE = {start, end}`（两个闭区间主机序 `u32`，仅 `8990`）、`FRA_IP_PROTO = 6 | 17`（`u8`，`8992..=8995`）、`FRA_DPORT_RANGE = {53, 53}`（两个闭区间主机序 `u16`，`8992..=8993`）。
   - **禁止**设置 `FRA_FWMARK`、`FRA_INVERT` 或 `iif`。`RTM_DELRULE` **必须**携带观测到的全部选择器与动作目标。
   - Linux `6.12+` 转储每条 `FRA_DPORT_RANGE` 规则时会附加 `FRA_DPORT_MASK = 0xffff`（属性 `29`，`u16`；**Measured** `6.18.58.1`）；解析器**必须**接受 `0xffff` 为平凡掩码，并将其余掩码归类为外部选择器。
@@ -305,7 +305,7 @@ withdraw():
 1. **创建 map**：四次 `BPF_MAP_CREATE`（无标志、不 pin、无 BTF）；`EPERM`/`EACCES` **必须**报告 `bpf_denied`。
 2. **加载程序**：首次 `BPF_PROG_LOAD` 设 `prog_type = BPF_PROG_TYPE_SK_LOOKUP`、`expected_attach_type = BPF_SK_LOOKUP`、`license = "GPL"`、`prog_name = "flux_steer"`，**不带**日志缓冲区。仅在被拒时以 `log_level = 1` 与 `64 KiB` 缓冲区重试一次；仍失败时以**首次** errno 报告 `steer_load:<errno>`，并附带验证器日志末尾 `4 KiB`。
 3. **挂载**：`BPF_LINK_CREATE` 指向 `/proc/thread-self/ns/net`，`attach_type = BPF_SK_LOOKUP`。与其他 `sk_lookup` 程序共存：非 Flux 流返回 `SK_PASS`；若更早程序已选中套接字，`bpf_sk_assign` 失败（计入 `error`）并保留既有选择。
-4. **隔离能力探针（`Manager::probe` / `fluxd check`）**：派生辅助线程调用 `unshare(CLONE_NEWNET)`，创建四张 map，加载并将 `flux_steer` 挂载至 `/proc/thread-self/ns/net`，打开探针 TAP 锚设备，再 `fork()` 异步信号安全子进程持有套接字，以验证**跨进程** `pidfd_getfd(child_pidfd, fd, 0)`（对 `self` 调用会在 `kernel/ptrace.c` 短路 `ptrace_may_access` 并跳过 LSM 检查）。线程退出后宿主机零残留。
+4. **隔离能力探针（`Manager::probe` / `fluxd check`）**：先执行**跨进程** `fork()` `pidfd_getfd(child_pidfd, fd, 0)` 探针（对 `self` 调用会在 `kernel/ptrace.c` 短路 `ptrace_may_access` 并跳过 LSM 检查）；再派生辅助线程调用 `unshare(CLONE_NEWNET)`，创建四张 map，加载并将 `flux_steer` 挂载至 `/proc/thread-self/ns/net`，打开探针 TAP 锚设备并演练策略规则/路由写入，线程退出后宿主机零残留。若 `unshare(CLONE_NEWNET)` 被内核或 SELinux 拒绝，探针**必须**回退为不改动 `init_net` 的非挂载检查（仅运行 `Steer::load()` 与 `/dev/tun` 可打开性检查，跳过 `BPF_LINK_CREATE`、`TUNSETIFF` 与策略规则/路由演练）并发出告警 `probe_unshare_denied`（该告警由 `ensure_capable()` 缓存并经 `cached_probe_warnings()` 暴露给 `fluxd check`）。
 
 | # | 加载器加固项 |
 |---:|---|

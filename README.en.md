@@ -10,17 +10,17 @@ Once active, selected apps always follow your configuration. During an engine re
 
 ## Features
 
-- **Per-App Proxy**: Whitelist and blacklist modes across active users (primary, Work Profile, Private Space, Dual Apps), including plaintext DNS queries (port 53) for selected apps.
-- **True Direct & VPN Coexistence**: Unselected apps, listed prefixes, and default private LAN ranges go straight through Android's native network, coexisting with corporate VPNs.
+- **Per-App Proxy**: Whitelist and blacklist modes across active users (primary, Work Profile, Private Space, Dual Apps, plus mirrored Android 13+ SDK Sandbox UIDs), including plaintext DNS queries (port 53) for selected apps.
+- **True Direct & VPN Coexistence**: Unselected apps, listed prefixes, and default private LAN ranges go straight through Android's native network, coexisting with corporate VPNs (the default empty blacklist captures all apps, so exclude your VPN app when running one alongside Flux-rs).
 - **Fail-Closed Isolation**: While active, selected apps stay isolated across engine restarts, config errors, or daemon exits, with live status shown in the root manager's module description.
 - **Two Clean Configs**: `flux.toml` controls apps, CIDR ranges, Wi-Fi SSIDs, and network type (Wi-Fi / cellular); `sing-box.json` holds your own `sing-box` routing and outbounds, paired with external subscription tools or the bundled `update-subscription.sh`.
-- **Native Manager Integration**: Toggle directly with Magisk, KernelSU, or APatch's built-in module switch; includes a read-only status page and opens external Clash dashboards in the browser when `clash_api` is enabled.
+- **Native Manager Integration**: Toggle directly with Magisk, KernelSU, or APatch's built-in module switch; includes a read-only status page on managers with WebUI support (KernelSU / APatch; Magisk has no built-in WebUI) and opens external Clash dashboards in the browser when `clash_api` is enabled.
 
 ## How It Works
 
 - **Kernel-Level Splitting**: Splitting happens at route-lookup time directly in kernel routing tables (`[cidr]` lists are compressed with ORTC), with zero per-packet overhead for established flows. Selected traffic is handed to `sing-box` transparent listeners via `sk_lookup` eBPF with original addresses and ports intact.
 - **Kernel-Owned Isolation & Cleanup**: Capture routes attach to an ephemeral `flux0` device that lives only while `fluxd` runs, layered over an `unreachable` floor route. Even if `fluxd` is killed, the kernel immediately reclaims `flux0` and drops selected apps onto the floor while unselected apps stay online. Every rule and route carries Flux's own tag so teardown removes only its own objects.
-- **In-Memory Config & Smooth Reload**: Transparent inbounds are injected in memory at startup and passed to `sing-box` through a read-only `memfd`, leaving credentials solely in your original config file. Routes stay in place across reloads and restarts; once new listeners are verified, `SOCKMAP` swaps atomically, and leaving connections are reset on withdrawal.
+- **In-Memory Config & Serial Reload**: For both validation and launch, transparent inbounds are injected in memory and passed to `sing-box` through a read-only `memfd`, leaving credentials solely in your original config file. Because `cache/sing-box.db` (`bbolt`) holds an exclusive file lock, reloads stop the old engine before starting the new one (never running two engines concurrently): routes and floors stay in place, selected traffic is briefly `held` during the swap, `SOCKMAP` updates once new listeners are verified, an abnormal exit within 3 s of commit triggers a one-shot rollback to the previous valid config, and leaving connections are reset on withdrawal.
 - **Lean & Event-Driven**: The `fluxd` daemon is written in Rust, calls stock Linux kernel interfaces directly, and wakes only on kernel events. The bundled `sing-box` is compiled from unmodified official source with only the tags needed for transparent proxying.
 
 ## Requirements
@@ -32,10 +32,10 @@ Once active, selected apps always follow your configuration. During an engine re
 ## Usage
 
 1. Download `flux-rs-v<version>-arm64.zip` from [Releases](https://github.com/Chth1z/Flux-rs/releases), flash it in your root manager, and reboot once (stays idle and direct until a config is placed).
-2. Save your `sing-box` configuration (routing and outbounds; inbounds are injected automatically) to `/data/adb/flux-rs/config/sing-box.json`, starting from `/data/adb/modules/flux-rs/etc/sing-box.example.json` if needed.
-3. Enable the module switch in your root manager and adjust `/data/adb/flux-rs/config/flux.toml` as needed.
+2. Stage your `sing-box` configuration (routing and outbounds; inbounds are injected automatically) at `/data/adb/flux-rs/config/sing-box.json.draft` (mode `0600`), replace any placeholder node, and then `mv` it atomically to `sing-box.json` (starting from `/data/adb/modules/flux-rs/etc/sing-box.example.json` if needed, so the module does not arm against a placeholder node mid-edit).
+3. The module switch is **already enabled** after a fresh install; once `sing-box.json` is moved into place it validates and activates automatically. Adjust `/data/adb/flux-rs/config/flux.toml` as needed.
 
-**Both module toggles and saved config edits take effect immediately.** See the [User Guide](docs/guide/how-to.md) (Chinese) for full examples and troubleshooting.
+**Both module toggles and saved config edits take effect immediately.** See the [User Guide](docs/guide/how-to.md) (Chinese) for full examples and troubleshooting, and the [Documentation Index](docs/README.md) (Chinese) for philosophy, specs, and contributor guides.
 
 ## License
 

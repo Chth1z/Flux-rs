@@ -69,7 +69,7 @@ traffic:    proxied
 generation: 7
 manager:    kernelsu 12118 (lkm)
 engine:     running (pid 4821, 4/4 sockets verified)
-policy:     apps blacklist (all apps, 19998 UIDs), 2 ranges; cidr blacklist (3 v4, 1 v6); 4 self addresses
+policy:     apps blacklist (all apps, 40000 UIDs), 2 ranges; cidr blacklist (3 v4, 1 v6); 4 self addresses
 network:    wifi on, cellular on
 uplink:     ipv4 wlan0 (wifi)
 uplink:     ipv6 wlan0 (wifi)
@@ -132,9 +132,9 @@ last error: none
 | 清理不是自己建的系统网络对象 | Flux 只删带自己标记的规则和路由；别人的东西长得再像也不碰 |
 | 装内核模块 | 不同厂商、不同版本的内核不保证接受同一个模块；用内核自带的接口，才谈得上"装上就能用" |
 
-上面这些是**长期不做**的，理由是结构性的，不随版本改变。
+| 自建内置控制面板或 Clash 代理层 | 仅提供管理器原域只读状态页，面板由外部浏览器打开用户自配的 `clash_api` |
 
-内置控制面板暂未纳入。已否决的路线与后续计划见 [`../decisions.md`](../decisions.md) 与 [`../roadmap.md`](../roadmap.md)。
+上面这些是**长期不做**的，理由是结构性的，不随版本改变。已否决的路线与后续计划见 [`../decisions.md`](../decisions.md) 与 [`../roadmap.md`](../roadmap.md)。
 
 ## 名字
 

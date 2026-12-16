@@ -16,8 +16,8 @@
 
 1. 从 Releases 下载 `flux-rs-v<version>-arm64.zip`，在管理器中刷入。
 2. **重启一次手机**。之后切换开关或修改配置均即时生效，无需再次重启。
-3. 首次安装不会自动生成 `sing-box.json`。在放入该文件前，模块处于空闲直连状态（`IDLE`），手机可正常联网。
-4. 准备 `/data/adb/flux-rs/config/sing-box.json`（见下文），在管理器中打开模块开关。配置校验通过后会自动生效。
+3. 首次安装不会自动生成 `sing-box.json`，且模块开关**默认已开启**。在放入该文件前，模块处于空闲直连状态（`IDLE`），手机可正常联网。
+4. 先将配置草稿写入 `/data/adb/flux-rs/config/sing-box.json.draft`（见下文），编辑完成并替换占位节点后再原子重命名为 `sing-box.json`；配置校验通过后会自动生效，无需手动拨动开关。
 
 > 一旦有效配置生效并启动代理，后续重启或运行期间都会进入故障隔离模式（Fail-closed）：引擎崩溃、配置被删除或热更新出错时，选中应用会保持隔离而不回落直连，直到修复配置或关闭开关。
 
@@ -56,17 +56,19 @@ list = [
 [cidr]
 # blacklist：列表内网段直连；whitelist：仅代理列表内网段
 # 须使用规范 CIDR，支持 "@文件名"
+# 若使用 CGNAT 或 Tailscale 且希望直连，可追加 "100.64.0.0/10"
 mode = "blacklist"
 list = ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "fc00::/7"]
 
 [ssid]
 # 精确匹配 Wi-Fi 名称，支持 "@文件名"；非 Wi-Fi 时忽略
-# blacklist：连入列表中的 Wi-Fi 时暂停；whitelist：仅在列表中的 Wi-Fi 运行
+# blacklist：连入列表中的 Wi-Fi 时暂停
+# whitelist：连入 Wi-Fi 时仅在列表中的 SSID 运行（蜂窝网络保持启用；空列表停用 [ssid] 监听而非暂停）
 mode = "blacklist"
 list = []
 
 [network]
-# 按当前默认网络类型开关（省略则均为 true）
+# 按当前默认网络类型开关（设为 false 时该网络直连而非断网；省略则均为 true）
 wifi = true
 cellular = true
 
@@ -77,10 +79,12 @@ level = "info"
 
 使用要点：
 
-- **多用户**：自动覆盖主用户、工作资料、私密空间与双开。黑名单中出现未安装的包名只会发出告警；白名单中仅当非空列表未匹配到任何已安装应用时才报错。
-- **局域网与 DNS**：默认四段私有地址让选中应用可直接访问局域网（投屏、打印机、路由器后台），也允许局域网设备回连；删除它们后，局域网流量会交给 `sing-box.json` 处理。无论 `[cidr]` 如何设置，选中应用的明文 DNS 查询（端口 53）都会交给 `sing-box`。
-- **配置文件缺失**：删除 `flux.toml` 会被视为配置错误，不会扩大接管范围。
-- **网络类型**：`[network]` 仅支持 `wifi` 与 `cellular`。
+- **多用户与 SDK Sandbox**：自动覆盖主用户、工作资料、私密空间与双开（可用 `pm list users` 查看 `userId`），并对第三方应用（`app_id` `10000..=19999`）同步镜像 Android 13+ SDK Sandbox UID（`app_id + 10000`，即 `20000..=29999`；应用计数仍按去重 `app_id` 展示）。隔离进程（`99000..=99999`）与应用 Zygote（`90000..=98999`）无联网权限，保持排除。黑名单中出现未安装的包名只会发出告警（若标准认证门户两个包中已装其一，缺席兄弟包静默免警）；白名单中仅当非空列表未匹配到任何已安装应用时才报错。
+- **公司 VPN 共存**：出厂 `[apps]` 为空黑名单（全选第三方应用）。若需同时使用公司 VPN 等系统专网，请将 VPN 应用包名加入 `[apps]` 黑名单，否则其外层隧道套接字会被 Flux 接管。
+- **局域网与 DNS**：默认四段私有地址让选中应用可直接访问局域网（投屏、打印机、路由器后台），也允许局域网设备回连；删除它们后，局域网流量会交给 `sing-box.json` 处理。无论 `[cidr]` 如何设置，选中应用的明文 DNS 查询（端口 53）都会交给 `sing-box`（详细边界见第 5 节）。
+- **SSID 语法限制**：`[ssid]` 仅做精确字节匹配；不支持以 `@` 开头的名称（行内或 `@file` 中均保留为文件引用），`@file` 内也不支持以 `#` 开头或带首尾空白的名称。
+- **配置文件缺失与失效语义**：删除 `flux.toml` 会被视为配置错误，不会扩大接管范围。策略武装后，**被选中的应用要么经代理出网，要么离线**，绝不因故障静默回落直连。
+- **网络类型**：`[network]` 仅支持 `wifi` 与 `cellular`；设为 `false` 会令对应网络保持直连而非断网。
 
 ### 2.2 代理引擎（`sing-box.json`）
 
@@ -88,25 +92,30 @@ Flux-rs 不改写你的 `sing-box.json`，也不在磁盘保存含节点密钥�
 
 - 合法的 `sing-box` JSONC 对象；
 - 不声明 `inbounds`（也不使用保留标签 `flux-in-v4` / `flux-in-v6`）；
-- 包含非空的 `outbounds`。
+- 包含非空的 `outbounds`；
+- 建议在 `route.rules` 中包含 `sniff` 与 `hijack-dns` 规则以接管端口 53 查询；若启用 FakeIP，网段须避开保留地址及直连私网段（例如 IPv6 使用 `2001:db8:f::/48` 而非 `fc00::/7`，否则 `fluxd check` 会因重叠拒绝；`[cidr]` 为 `whitelist` 时需将 FakeIP 网段纳入列表）。
 
 常见准备方式：
 
 **方式一：从示例复制编辑（推荐）**
 
+因首次安装后开关默认已开启，请先复制到临时文件名 `.draft`，替换示例占位节点（`192.0.2.1:1080`）后再原子重命名，避免尚未填写真实节点即触发激活：
+
 ```sh
-cp /data/adb/modules/flux-rs/etc/sing-box.example.json /data/adb/flux-rs/config/sing-box.json
-chmod 600 /data/adb/flux-rs/config/sing-box.json
+cp /data/adb/modules/flux-rs/etc/sing-box.example.json /data/adb/flux-rs/config/sing-box.json.draft
+chmod 600 /data/adb/flux-rs/config/sing-box.json.draft
+# 编辑 sing-box.json.draft，将 EXAMPLE-NODE 替换为真实节点，然后：
+mv /data/adb/flux-rs/config/sing-box.json.draft /data/adb/flux-rs/config/sing-box.json
 ```
 
-将示例中的占位节点（`192.0.2.1:1080`）替换为你的真实节点，或直接粘贴由 `sub-store` 等工具导出的 `sing-box` 配置并删除 `inbounds`。
+也可直接粘贴由 `sub-store` 等工具导出的 `sing-box` 配置并删除 `inbounds`。
 
 **方式二：手动运行可选订阅脚本**
 
-如果订阅源直接提供 `sing-box` JSON，可在终端（需 `curl`，可选 `jq`）手动执行：
+如果订阅源直接提供 `sing-box` JSON，可在终端（需 `curl`，可选 `jq`；原生 Android 不自带 `curl`，可借助 Termux 等环境）通过 `SUB_URL` 手动执行（避免订阅链接留在位置参数中）：
 
 ```sh
-sh /data/adb/modules/flux-rs/etc/update-subscription.sh "https://provider.example.invalid/sing-box.json"
+SUB_URL="https://provider.example.invalid/sing-box.json" sh /data/adb/modules/flux-rs/etc/update-subscription.sh
 ```
 
 脚本会限制单次下载不超过 8 MiB，存在 `jq` 时自动移除顶层 `inbounds`，通过 `sing-box check` 校验后备份旧文件为 `sing-box.json.bak` 并原子替换（传入 `--reload` 可主动触发重载）。
@@ -137,6 +146,7 @@ Seamlessly redirect your network Flux.
 | `😴 [DISABLED] direct · module disabled` | 模块开关已关闭 |
 | `😴 [STOPPED] direct · daemon stopped` | 守护进程已手动停止 |
 | `🤯 [ERROR] held · ... (apps offline)` | 发生异常，选中应用处于隔离状态；按提示修复配置或关闭开关即可 |
+| `🤯 [ERROR] direct · ...` | 未武装（冷启动）时发生能力或配置错误，当前保持直连；按提示修复即可 |
 
 热更新被拒绝时，旧配置会继续运行，并在状态行末尾附带 `reload failed: <原因>`；存在非致命提示时会附带 `N warning(s)`。
 
@@ -163,7 +173,7 @@ FLUXD=/data/adb/modules/flux-rs/bin/fluxd
 
 如需使用图形化控制面板，在 `sing-box.json` 的 `experimental` 中启用 `clash_api` 与 `external_ui`（建议监听回环地址 `127.0.0.1` 并设置非空 `secret`）。
 
-在管理器中点击模块的 WebUI 入口，会打开只读状态页；引擎运行且配置了面板时，点击 `Open Clash UI` 即可在外部浏览器中打开控制面板。
+在管理器中点击模块的 WebUI 入口（KernelSU / APatch 支持；Magisk 无内置 WebUI），会打开只读状态页；引擎运行且配置了面板时，点击 `Open Clash UI` 即可在外部浏览器中打开控制面板。为避免密钥进入 `logcat`、HTTP 请求行或浏览器历史，`fluxd open-ui` 与 `ui-url` 仅输出 `#/setup?hostname=...&port=...`（**不包含 `secret`**），首次打开面板时按提示填入一次即可。
 
 ## 5. 校园网、认证门户与 DNS
 
@@ -173,7 +183,15 @@ FLUXD=/data/adb/modules/flux-rs/bin/fluxd
 - **放行认证应用**：取消 `flux.toml` 中 `captiveportallogin` 两行注释（或补充你的 ROM 所用认证应用包名）。
 - **按 Wi-Fi 暂停**：将该 Wi-Fi 名称加入 `flux.toml` 的 `[ssid]` 黑名单。
 
-系统设置中的「私人 DNS」（DoT）归属系统解析服务，由 Android 原生处理，不受 Flux-rs 接管。若在校园网遇到复杂 DNS 或规则集问题，请参阅 [校园网排查与配置适配](network-policy.md)。
+### DNS 边界（不接管 / 需留意）
+
+- **系统私人 DNS（DoT / DoH）**：归属系统解析服务 `AID_DNS`（`1051`），Flux 不接管也不篡改系统设置；Android 默认的「自动」模式会触发 `status`/`check` 提示（`1 warning`）。
+- **OEM / 网络 `enforce_dns_uid`**：若系统或网络强制将明文解析归属 `AID_DNS`，查询会绕过 Flux 而数据流仍走代理（无法逐包检测）。
+- **mDNS 组播**：`224.0.0.251:5353` 与 `[ff02::fb]:5353` 落在保留组播段，保持直连。
+- **链路本地与回环解析器**：如 `fe80::1%wlan0` 与 `127.0.0.53` 属保留前缀，保持直连（私网解析器如 `192.168.1.1:53` **会**进入 `sing-box`）。
+- **仅限本地解析的主机名**：路由器、NAS、校园内网等名称会进入 `sing-box` DNS，需在 `dns.rules` 中显式转发给本地解析器。
+
+若在校园网遇到复杂 DNS 或规则集问题，请参阅 [校园网排查与配置适配](network-policy.md)；其余非目标与设计文档见 [文档导航](../README.md)。
 
 ## 6. 升级与故障恢复
 

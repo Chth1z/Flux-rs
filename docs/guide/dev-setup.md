@@ -16,7 +16,7 @@
 
 ## Windows 主机
 
-1. 装 rustup。`rust-toolchain.toml` 跟随 `stable` 通道，包含 `rustfmt`、`clippy`、`aarch64-linux-android` target；不固定 Rust 版本。用 `rustup update stable` 更新已安装的通道。Cargo 依赖没有版本上界，`Cargo.lock` 是不提交的本地解析结果；已有工作区用 `cargo update` 更新依赖。
+1. 装 rustup。`rust-toolchain.toml` 跟随 `stable` 通道，包含 `rustfmt`、`clippy`、`aarch64-linux-android` target；不固定 Rust 版本。用 `rustup update stable` 更新已安装的通道。Cargo 依赖采用主版本脱字符约束（如 `"1"`、`"0.2"`、`"0.9"`，拒绝 `"*"` 通配符），开发期次版本与补丁滚动更新，`Cargo.lock` 是不提交的本地解析结果（发布期消费 `dist/freeze/Cargo.lock` 并加 `--locked`）；已有工作区用 `cargo update` 更新依赖。
 2. 装 Git。仓库文件一律 **LF、无 BOM、UTF-8**；`.gitattributes` 已对全部文本强制 `eol=lf`。
 3. 装 `rg`（ripgrep）用于快速检索文档与代码。
 4. **不要用 Windows PowerShell 5.1 读写含中文的文件**——5.1 版按 GBK 解释无 BOM 文件，写会毁字、读会数错行。用编辑器、`rg` 或 UTF-8 Python 脚本；PowerShell 5.1 不支持 `&&`/`||`（请用 `;` 并检查 `$LASTEXITCODE`）也没有 heredoc，提交说明请用 `git commit -F <file>`。
@@ -71,7 +71,7 @@ CARGO_TARGET_DIR=/tmp/flux-linux   sh tools/ci/module-lifecycle-test.sh
 
 最后一行也要带上 target 目录：这个测试会自己 `cargo build` 一个宿主 `fluxd` 来跑真实的安装流程，不带就会建到 Windows 的 `target/` 里去。
 
-`cargo test --workspace` 里 `daemon_e2e` 会真的起一个 `fluxd daemon`（测试二进制自己冒充 sing-box），跑完应无残留：`pgrep -a fluxd` 为空。这套不需要 root，也不碰内核里的数据面。`plane`、`daemon_netns` 与 `daemon_device` 在没设对应环境变量时只打印 `skipped`。
+`cargo test --workspace` 里 `daemon_e2e` 会真的起一个 `fluxd daemon`（测试二进制自己冒充 sing-box），跑完应无残留：`pgrep -a fluxd` 为空。这套不需要 root，也不碰内核里的数据面。`plane`、`daemon_netns`、`singbox_netns` 与 `daemon_device` 在没设对应环境变量时只打印 `skipped`。
 
 **数据面与真实守护进程，在自己造的网络命名空间里**（需要 root 和 `/dev/net/tun`）：
 
@@ -115,7 +115,7 @@ cargo xtask verify-package   # 两次干净交叉构建（fluxd + 16 KiB sing-bo
 
   脚本的开头写明了它碰什么：只碰带 Flux 标记的规则、路由、锚与导向程序，只用一个没有任何包持有的探测 UID，目的地址只用文档保留前缀。产品 daemon 在运行时它会先 `fluxd stop`，结束或中断时原样拉起；它不改 `disable` 开关。`plane` 测内核里的每一条边界；`daemon_device` 用设备上已安装的官方 sing-box 走完整的 daemon 生命周期。全部通过时最后一行是 `DEVICE_SUITES_OK`，并且内核里没有任何 Flux 的对象残留。
 - 只读地看一台设备的现状（规则、表、netfilter、BPF 挂载点、sysctl）：`tools/device/observe.sh`。它不写任何东西，输出默认脱敏。
-- 量已安装的 daemon 本身：`tools/device/device-measure.sh`。空闲时有没有被唤醒、被什么唤醒（`idle`），inotify 挂在哪些 inode 上（`watches`），被代理的流量 Android 记在谁头上（`account`），当前网络的解析器是不是私网地址（`dns`），开关前后内核里剩什么（`switch`，唯一会改状态的子命令）。规范里这几条带数字的结论都能用它在下一台设备上复测。
+- 量已安装的 daemon 本身：`tools/device/device-measure.sh`。空闲时有没有被唤醒、被什么唤醒（`idle`），inotify 挂在哪些 inode 上（`watches`），被代理的流量 Android 记在谁头上（`account`），当前网络的解析器是不是私网地址（`dns`），以及会改动状态的 `switch`、`hold`、`orphan` 三个子命令（见 [`../../tools/device/README.md`](../../tools/device/README.md)）。规范里这几条带数字的结论都能用它在下一台设备上复测。
 - 把结果存进仓库之前必须脱敏审计：不留序列号、公网地址、SSID、包名之外的身份信息。
 
 ## `scratch/`

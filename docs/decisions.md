@@ -8,7 +8,7 @@
 
 - **7 级 `FR_ACT_GOTO` 规则分发器（`8990..=8996`）**：按活跃 Android 用户范围减法在 `8990` 生成 `R` 条 `uidrange -> goto 8992` 入口规则；未选应用命中 `8991 -> goto 8996` 一步跳过 4 条协议/端口规则，每族合计 `R + 6` 条规则（`R = 1024` 时较 `4R` 平铺缩减 `4×`）。
 - **加权双色 ORTC 路由表（`20260` 流量 / `20261` DNS）**：
-  - 按 `w(Direct) = 1, w(Proxied) = 2` 计算最小 FIB 覆盖，`::/128 + ::1/128 -> ::/127` 保留聚合，空 UID 或被 `[network]` 排除族发 `0` 条路由。
+  - 按 `w(Direct) = 1, w(Proxied) = 2` 计算最小 FIB 覆盖，`::/128 + ::1/128 -> ::/127` 保留聚合；空 UID 选集发 `0` 条路由，`[network]` 严格按地址族独立排除（当前族默认上行命中被禁用类别时该族发 `0` 条路由；无默认上行的族保留 `RTN_UNREACHABLE` 地板）。
   - 表内由 `throw`、`RTN_LOCAL dev flux0 src <uplink>`（`metric 1`）与 `RTN_UNREACHABLE` fail-closed 地板（`metric 2`）构成。
 - **单段 `sk_lookup` Loopback 转向**：数据包经 `lo` 原样本机交付至运行期生成的版本无关 `107` 槽 / `16 B` 栈 `sk_lookup` BPF 程序（`flux_steer`），转向零补丁裁剪官方 `sing-box` 的 4 个透明监听 socket（规范见 [`spec/dataplane.md`](spec/dataplane.md)）。
 - **零侵入边界**：`fluxd` 零 C/TLS 依赖、零 `.ko` 内核模块、零 netfilter/TC 钩子、零 VPN 槽位占用、零未选应用每包触碰。
@@ -24,10 +24,10 @@
 - **两份用户文件**：
   - `config/flux.toml`：仅 5 张扁平表 `[apps]`、`[cidr]`、`[ssid]`、`[network]`、`[log]`（无 `[nodes]`，英文零隐藏键模板，不带 pre-1.0 迁移层）。
   - `config/sing-box.json`：完整无 `inbounds` 的用户 `sing-box` JSONC；新装**不**预写，模块目录提供只读示例 `/data/adb/modules/flux-rs/etc/sing-box.example.json` 与可选用户自运行脚本 `etc/update-subscription.sh`。
-- **多用户与出厂策略**：`[network]` 仅 `wifi` / `cellular` 两布尔；裸包名经 `/data/user_de/`（交叉核对 `/data/system/users/<id>.xml`）覆盖全部活跃 Android 用户；`[apps]` 出厂 `mode = "blacklist"`、`list = []`（两项系统认证门户包附于注释说明供自选）；默认保留四段私网直连（用户可删），`:53` 强制进表 `20261` 由引擎接管。
+- **多用户与出厂策略**：`[network]` 仅 `wifi` / `cellular` 两布尔；裸包名经 `/data/user_de/` 与 `/data/user/`（交叉核对 `/data/system/users/<id>.xml`）覆盖全部活跃 Android 用户，并对第三方应用 `app_id ∈ [10000, 19999]` 同步镜像 Android 13+ SDK Sandbox UID（`app_id + 10000`，即 `20000..=29999`，空黑名单合并为单条 `10000..=29999` 规则）；`[apps]` 出厂 `mode = "blacklist"`、`list = []`（两项系统认证门户包附于注释说明供自选）；默认保留四段私网直连（用户可删），`:53` 强制进表 `20261` 由引擎接管。
 - **密封 `memfd` 零落盘配置**：
   - 注入 `flux-in-v4`/`flux-in-v6` 与默认缓存路径后的生效配置全程经 `memfd_create`（优先 `MFD_NOEXEC_SEAL`，`EINVAL` 回退）加 `F_ADD_SEALS`（`F_SEAL_WRITE | F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_SEAL`）以 `-c /proc/self/fd/3` 传给 `sing-box check` 与 `sing-box run`。
-  - 不在 `run/` 落盘任何含节点凭据的生成文件（已在 `SM-S9180` `SELinux Enforcing` `u:r:ksu:s0` 实测通过）。
+  - 不在 `run/` 落盘任何含节点凭据的生成文件（`fluxd check` 同样经内存 `run_check_bytes` 传入密封 `memfd`，即使 `run/` 缺失或只读也可校验；`memfd` 交付已在 `SM-S9180` `SELinux Enforcing` `u:r:ksu:s0` 实测，待本轮归档新真机日志）。
 - **状态投影、WebUI 与目录职责**（规范见 [`spec/interaction.md`](spec/interaction.md)）：
   - `module.prop` 保留 `\n` 转义分隔符（KernelSU / APatch 经 `java_properties` 渲染为两行）并按去重应用数展示选择摘要。
   - `webroot/index.html` 在 `https://mui.kernelsu.org` 原域渲染只读状态卡片，并经 `fluxd open-ui`（`am start --user current`）拉起外部浏览器，不在特权 WebView 内跳转 `http://127.0.0.1` 或向 JS 暴露 `clash_api.secret`。
@@ -68,10 +68,10 @@
 ### 3.2 SM-S9180 真机实测（`Measured`, `5.15.211` / Android 16 / `SELinux Enforcing` / KernelSU `3.3.2`）
 
 - **基线与空载**：
-  - 基线记录见 [`tools/device/results/2026-12-16-sm-s9180-b1plus-c17.txt`](../tools/device/results/2026-12-16-sm-s9180-b1plus-c17.txt)；2026-12-16 高强度真机压测（`183d0c9` + 官方 `sing-box 1.14.9`）`device-suites.sh` 全绿（`DEVICE_SUITES_OK`）。
+  - 历史基线快照见 [`tools/device/results/2026-12-16-sm-s9180-b1plus-c17.txt`](../tools/device/results/2026-12-16-sm-s9180-b1plus-c17.txt)（记录自重构前提交 `0aa6f3a`/`41e3aff` + 官方 `sing-box 1.14.1`）；另在 `183d0c9` + 官方 `sing-box 1.14.9`（同样早于 `498c836`/`66a4a3c`/`c9df190`，未单独入库原始日志）跑过 `device-suites.sh`（`DEVICE_SUITES_OK`）。以下数字为重构前历史参考，待本轮真机复测归档替换。
   - 未选 UID 每条规则查找 `5.4–7.4 ns`、每包开销为零；`flux_steer` ARM64 JIT `1,028 B`（4 张 BPF map 共 `40 KiB`）；30 秒静默 `Δutime=Δstime=Δvcs=Δnvcs=0`（`VmRSS` `2.40 / 2.48 MiB`）；`loopback_permission_enabled_map`（`bpftool map dump`）实测为 `false`。
 - **规模与耐久**：
-  - `9,999` 连续 `/24` 聚合为 `16` 条路由；`10,000` 非邻接 v4+v6 CIDR 加载 `637 ms` / no-op `65 ms`（`VmHWM 7.45 MiB`）；`20,000` 非邻接加载 `1,805 ms` / no-op `93 ms`（`VmHWM 9.90 MiB`）。
+  - `9,999` 连续 `/24` 在重构前测得聚合为 `16` 条路由（现行加权双色 ORTC 在 Linux 6.18 `plane` 中为 `13` 条 `throw`）；`10,000` 非邻接 v4+v6 CIDR 加载 `637 ms` / no-op `65 ms`（`VmHWM 7.45 MiB`）；`20,000` 非邻接加载 `1,805 ms` / no-op `93 ms`（`VmHWM 9.90 MiB`）。（Linux 6.18 离线基准证实 `flux-core` 规划仅占 `< 0.3%` 且 netlink 严格线性，2.83× 增幅属设备 / 5.15 侧现象。）
   - 连续 50 次 `reload` 均值 `22 ms`、`ΔFD=0`、`VmRSS` 不涨反降；`512` 路跨 `user 0` 与双开 `user 95` TCP/UDP 并发 `SOCK_DESTROY` `110 ms` 全清（`0` 残留、`64/64` 旁观者 `0` 误杀）。
 - **吞吐、故障注入与实网切换**：
   - 同机隔离 `veth` 下未选直连 4 流 TCP `22.12 Gbps`；`sk_lookup + sing-box DIRECT` `7.70–14.53 Gbps`（TCP p50 `+0.79 ms`、UDP 64B `+0.11 ms`）；`SOCKS5` 4 流 `10.02 Gbps`（UDP `1200B` `0.00%` 丢包、`1000/1000` TProxy 源址写回）。
@@ -110,7 +110,7 @@
 |---|---|---|
 | **`pidfd_getfd(self)` LSM 短路** | 内核对同线程组 `same_thread_group()` 短路跳过 `security_ptrace_access_check()` / SELinux / OEM LSM，自检假绿而接管真实子进程时 `EACCES` | 隔离能力探针必须 `fork()` 跨进程验证 `pidfd_getfd`（[`spec/dataplane.md`](spec/dataplane.md)） |
 | **`ABX\0` 尾随 `<namespaceHashes>`** | Android 14–16 `settings_global.xml`（`ABX\0` 二进制 XML）在 `</settings>` 后附带同级顶层 `<namespaceHashes>` | `flux_core::android` 无 Binder 解析器已兼容合法尾随兄弟节点并拒绝截断/伪造文档 |
-| **arm64 5.15 fetching-atomic `-ENOTSUPP`** | Linux `5.15` arm64 BPF JIT 不支持带返回值的原子指令（`BPF_FETCH`），加载即报 `-524`（`-ENOTSUPP`） | `flux_steer` 计数器统一采用无返回值 `lock xadd`（non-fetching atomic add） |
+| **arm64 5.15 fetching-atomic `-ENOTSUPP`** | Linux `5.15` arm64 BPF JIT 不支持带返回值的原子指令（`BPF_FETCH`），加载即报 `-524`（`-ENOTSUPP`） | `flux_steer` 禁止发出任何原子指令；计数器使用 `PERCPU_ARRAY` 普通 `load64` / `add_imm` / `store64`（[`spec/dataplane.md`](spec/dataplane.md)） |
 | **`NLM_F_DUMP_INTR` 与半截 dump 残流** | 并发路由变更触发 `NLM_F_DUMP_INTR`；若中途放弃未读完的 netlink dump，同一 socket 下次请求直接报 `-EBUSY` | 必须读尽至 `NLMSG_DONE` 并重试（最多 16 次），异常中断时自动重开请求 socket；未完备快照绝不驱动删除 |
 | **`FRA_INVERT` 多区间并集恒真** | `R >= 2` 段不连续 UID 区间时，多条 `not uidrange` 规则取逻辑或恒真，吞没系统与未选 UID | 永久禁用 `FRA_INVERT`，统一使用 `8990..=8996` 正向 `FR_ACT_GOTO` 分发器 |
 | **`sing-box` `box.go:603..659` 监听绑定窗口** | `sing-box check -c` 仅执行 `box.New`；`Start()` 中 `cache-file` 在 `box.go:603` 打开、`inbound` 在 `619` 绑定 4 个 `tproxy` socket、`clash_api` 在 `659` 最后绑定 | `pidfd_getfd` 就绪探测在 `619..659` 即可看到 4/4 socket；运行期启动回滚测试须用 `box.go:603` 前置确定性失败夹具，生产监督通过 `pidfd` 捕获后置崩溃并回滚或退避 |
@@ -119,6 +119,7 @@
 | **继承高位非 `CLOEXEC` FD** | `adbd` 或管理器 shell 启动时可能泄漏高位打开描述符（真机曾捕获 `fd=22`），导致锁或管道生命周期被子进程意外延长 | `supervisor` 与 `reactor` 入口及 `fork` 子进程执行 `SYS_close_range` 统一清理高位继承 FD |
 | **`rt_iif` 为 `flux0` 而非 `lo`** | `RTN_LOCAL dev flux0` 本机交付在 Linux `6.18.58.1` 上的 `bpf_sk_lookup.ingress_ifindex`（`rt_iif`）为随锚重建变化的 `flux0` ifindex，而非 `lo` | 否决 `ingress_ifindex == lo` 过滤，统一保持单段 `107` 槽地址判定 BPF 程序 |
 | **Linux 6.12+ `FRA_DPORT_MASK = 0xffff`** | Linux `6.12+` 回读单端口 `FRA_DPORT_RANGE` 规则时额外附带 `FRA_DPORT_MASK = 0xffff`（`attr 29`） | netlink 规则解码器显式接纳等价全 `1` 掩码，避免误判为外部异己规则触发死循环重写 |
+| **`sing-box` `contextjson` 键名大小写折叠** | SM-S9180 真机实测 `sing-box 1.14.9`（Go `strings.EqualFold`）：仅 `type` 鉴别键区分大小写，`Inbounds`、`DNS`、`Servers`、`Inet4_Range` 等结构体字段均折叠解码并生效 | `flux_core::engine_config` 按 Go `EqualFold`（ASCII 小写 + `U+017F` `ſ→s` + `U+212A` `K→k`，采用末键胜出 `next_back`）匹配全部被检结构键并校验所有折叠副本（[`spec/engine.md`](spec/engine.md)） |
 
 ## 5. 外部重评触发器
 
