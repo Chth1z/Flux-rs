@@ -13,7 +13,7 @@ const SAFE_TAGS: [&str; 15] = [
     "HK", "TW", "JP", "SG", "US",
 ];
 
-const DIAGNOSTIC_FILENAMES: [&str; 10] = [
+const DIAGNOSTIC_FILENAMES: [&str; 8] = [
     "packages.list",
     "control.sock",
     "daemon.lock",
@@ -21,8 +21,6 @@ const DIAGNOSTIC_FILENAMES: [&str; 10] = [
     "sing-box.db",
     "module.prop",
     "settings_global.xml",
-    "flux.toml.original",
-    "advanced.toml.original",
     "service.log",
 ];
 
@@ -51,23 +49,44 @@ pub(crate) fn redact_with_steps(text: &str) -> (String, usize) {
     (out, steps)
 }
 
-fn ensure_buf<'a>(buf: &'a mut Option<String>, line: &str, copied_up_to: usize) -> &'a mut String {
-    buf.get_or_insert_with(|| {
-        let mut s = String::with_capacity(line.len() + 32);
-        s.push_str(&line[..copied_up_to]);
-        s
-    })
+struct CowWriter<'a> {
+    line: &'a str,
+    buf: Option<String>,
+    copied: usize,
 }
 
-fn finish_cow<'a>(buf: Option<String>, line: &'a str, copied_up_to: usize) -> Cow<'a, str> {
-    match buf {
-        Some(mut out) => {
-            if copied_up_to < line.len() {
-                out.push_str(&line[copied_up_to..]);
-            }
-            Cow::Owned(out)
+impl<'a> CowWriter<'a> {
+    fn new(line: &'a str) -> Self {
+        Self {
+            line,
+            buf: None,
+            copied: 0,
         }
-        None => Cow::Borrowed(line),
+    }
+
+    fn splice(&mut self, replace_start: usize, replace_end: usize) -> &mut String {
+        let line = self.line;
+        let copied = self.copied;
+        let out = self.buf.get_or_insert_with(|| {
+            let mut s = String::with_capacity(line.len() + 32);
+            s.push_str(&line[..copied]);
+            s
+        });
+        out.push_str(&line[copied..replace_start]);
+        self.copied = replace_end;
+        out
+    }
+
+    fn finish(self) -> Cow<'a, str> {
+        match self.buf {
+            Some(mut out) => {
+                if self.copied < self.line.len() {
+                    out.push_str(&self.line[self.copied..]);
+                }
+                Cow::Owned(out)
+            }
+            None => Cow::Borrowed(self.line),
+        }
     }
 }
 
@@ -115,8 +134,7 @@ fn redact_uris<'a>(line: &'a str, steps: &mut usize) -> Cow<'a, str> {
         return Cow::Borrowed(line);
     }
     let bytes = line.as_bytes();
-    let mut buf: Option<String> = None;
-    let mut copied = 0usize;
+    let mut w = CowWriter::new(line);
     let mut i = 0;
 
     while i < bytes.len() {
@@ -210,8 +228,7 @@ fn redact_uris<'a>(line: &'a str, steps: &mut usize) -> Cow<'a, str> {
                 };
 
                 if needs_change {
-                    let out = ensure_buf(&mut buf, line, copied);
-                    out.push_str(&line[copied..body_start]);
+                    let out = w.splice(body_start, end);
                     if is_opaque {
                         out.push_str("[payload-redacted]");
                     } else {
@@ -242,7 +259,6 @@ fn redact_uris<'a>(line: &'a str, steps: &mut usize) -> Cow<'a, str> {
                             }
                         }
                     }
-                    copied = end;
                 }
                 i = end;
                 continue;
@@ -252,7 +268,7 @@ fn redact_uris<'a>(line: &'a str, steps: &mut usize) -> Cow<'a, str> {
         }
         i += utf8_len(bytes[i]).min(bytes.len() - i);
     }
-    finish_cow(buf, line, copied)
+    w.finish()
 }
 
 fn is_secret_key(raw: &str) -> (bool, bool) {
@@ -321,14 +337,136 @@ fn is_secret_key(raw: &str) -> (bool, bool) {
     (matched, is_auth_header)
 }
 
+/// Scans optional closing key quote (`"` / `'` / `\"` / `\'`), whitespace,
+/// `:` or `=` separator, and the assigned value (escaped-quoted, quoted,
+/// line-remainder for HTTP `Authorization`, or balanced-`[...]` token),
+/// redacting in place when `should_redact` returns `true`.
+fn redact_kv_after_key(
+    w: &mut CowWriter<'_>,
+    key_end: usize,
+    to_eol: bool,
+    replacement: &str,
+    should_redact: impl FnOnce(&str) -> bool,
+    steps: &mut usize,
+) -> Option<usize> {
+    let bytes = w.line.as_bytes();
+    let mut j = key_end;
+    let mut escaped_key_quote = false;
+    if j + 1 < bytes.len() && bytes[j] == b'\\' && matches!(bytes[j + 1], b'"' | b'\'') {
+        escaped_key_quote = true;
+        j += 2;
+    } else if j < bytes.len() && matches!(bytes[j], b'"' | b'\'') {
+        j += 1;
+    }
+    while j < bytes.len() && matches!(bytes[j], b' ' | b'\t') {
+        *steps += 1;
+        j += 1;
+    }
+    if j >= bytes.len() || !matches!(bytes[j], b':' | b'=') {
+        return None;
+    }
+    j += 1;
+    while j < bytes.len() && matches!(bytes[j], b' ' | b'\t') {
+        *steps += 1;
+        j += 1;
+    }
+    let val_start = j;
+
+    let quoted = if escaped_key_quote
+        && j + 1 < bytes.len()
+        && bytes[j] == b'\\'
+        && matches!(bytes[j + 1], b'"' | b'\'')
+    {
+        j += 2;
+        Some((bytes[j - 1], true))
+    } else if j < bytes.len() && matches!(bytes[j], b'"' | b'\'') {
+        j += 1;
+        Some((bytes[j - 1], false))
+    } else {
+        None
+    };
+
+    if let Some((quote, escaped)) = quoted {
+        let start = j;
+        let mut closed = false;
+        while j < bytes.len() && bytes[j] != b'\n' {
+            *steps += 1;
+            if bytes[j] == b'\\' {
+                if escaped && j + 1 < bytes.len() && bytes[j + 1] == quote {
+                    closed = true;
+                    break;
+                }
+                j += 1;
+                if j < bytes.len() && bytes[j] != b'\n' {
+                    j += 1;
+                }
+                continue;
+            }
+            if bytes[j] == quote {
+                closed = !escaped;
+                break;
+            }
+            j += 1;
+        }
+        let after = j + if !closed {
+            0
+        } else if escaped {
+            2
+        } else {
+            1
+        };
+        if should_redact(&w.line[start..j]) {
+            let out = w.splice(val_start, after);
+            if escaped {
+                out.push('\\');
+            }
+            out.push(quote as char);
+            out.push_str(replacement);
+            if closed {
+                if escaped {
+                    out.push('\\');
+                }
+                out.push(quote as char);
+            }
+        }
+        return Some(after);
+    }
+
+    if to_eol {
+        while j < bytes.len() && !matches!(bytes[j], b'\r' | b'\n') {
+            *steps += 1;
+            j += 1;
+        }
+    } else {
+        let mut bracket_depth = 0usize;
+        while j < bytes.len() && !bytes[j].is_ascii_whitespace() {
+            *steps += 1;
+            if bytes[j] == b'[' {
+                bracket_depth += 1;
+            } else if bytes[j] == b']' {
+                if bracket_depth == 0 {
+                    break;
+                }
+                bracket_depth -= 1;
+            } else if matches!(bytes[j], b',' | b'}' | b')' | b';' | b'"' | b'\'' | b'\\') {
+                break;
+            }
+            j += 1;
+        }
+    }
+    if should_redact(&w.line[val_start..j]) {
+        w.splice(val_start, j).push_str(replacement);
+    }
+    Some(j)
+}
+
 fn redact_assignments<'a>(line: &'a str, steps: &mut usize) -> Cow<'a, str> {
     let bytes = line.as_bytes();
     if !bytes.iter().any(|&b| b == b':' || b == b'=') {
         *steps += bytes.len();
         return Cow::Borrowed(line);
     }
-    let mut buf: Option<String> = None;
-    let mut copied = 0usize;
+    let mut w = CowWriter::new(line);
     let mut i = 0;
 
     while i < bytes.len() {
@@ -350,148 +488,15 @@ fn redact_assignments<'a>(line: &'a str, steps: &mut usize) -> Cow<'a, str> {
             }
             let (is_secret, is_auth_header) = is_secret_key(&line[i..k_end]);
             if is_secret {
-                let mut j = k_end;
-                let mut escaped_key_quote = false;
-                if j + 1 < bytes.len() && bytes[j] == b'\\' && matches!(bytes[j + 1], b'"' | b'\'')
-                {
-                    escaped_key_quote = true;
-                    j += 2;
-                } else if j < bytes.len() && matches!(bytes[j], b'"' | b'\'') {
-                    j += 1;
-                }
-                while j < bytes.len() && bytes[j].is_ascii_whitespace() {
-                    *steps += 1;
-                    j += 1;
-                }
-                if j < bytes.len() && matches!(bytes[j], b':' | b'=') {
-                    j += 1;
-                    while j < bytes.len() && bytes[j].is_ascii_whitespace() {
-                        *steps += 1;
-                        j += 1;
-                    }
-                    let val_prefix_end = j;
-                    if escaped_key_quote
-                        && j + 1 < bytes.len()
-                        && bytes[j] == b'\\'
-                        && matches!(bytes[j + 1], b'"' | b'\'')
-                    {
-                        let quote = bytes[j + 1];
-                        j += 2;
-                        let inner_start = j;
-                        let mut closed = false;
-                        while j < bytes.len() && bytes[j] != b'\n' {
-                            *steps += 1;
-                            if bytes[j] == b'\\' {
-                                if j + 1 < bytes.len() && bytes[j + 1] == quote {
-                                    closed = true;
-                                    break;
-                                }
-                                j += 1;
-                                if j < bytes.len() && bytes[j] != b'\n' {
-                                    j += 1;
-                                }
-                                continue;
-                            }
-                            if bytes[j] == quote {
-                                break;
-                            }
-                            j += 1;
-                        }
-                        if &line[inner_start..j] != "[credential-redacted]" {
-                            let out = ensure_buf(&mut buf, line, copied);
-                            out.push_str(&line[copied..val_prefix_end]);
-                            out.push('\\');
-                            out.push(quote as char);
-                            out.push_str("[credential-redacted]");
-                            if closed {
-                                out.push('\\');
-                                out.push(quote as char);
-                            }
-                            if closed {
-                                j += 2;
-                            }
-                            copied = j;
-                        } else if closed {
-                            j += 2;
-                        }
-                    } else if j < bytes.len() && matches!(bytes[j], b'"' | b'\'') {
-                        let quote = bytes[j];
-                        j += 1;
-                        let inner_start = j;
-                        while j < bytes.len() && bytes[j] != b'\n' {
-                            *steps += 1;
-                            if bytes[j] == b'\\' {
-                                j += 1;
-                                if j < bytes.len() && bytes[j] != b'\n' {
-                                    j += 1;
-                                }
-                                continue;
-                            }
-                            if bytes[j] == quote {
-                                break;
-                            }
-                            j += 1;
-                        }
-                        let has_close = j < bytes.len() && bytes[j] == quote;
-                        if &line[inner_start..j] != "[credential-redacted]" {
-                            let out = ensure_buf(&mut buf, line, copied);
-                            out.push_str(&line[copied..val_prefix_end]);
-                            out.push(quote as char);
-                            out.push_str("[credential-redacted]");
-                            if has_close {
-                                out.push(quote as char);
-                            }
-                            if has_close {
-                                j += 1;
-                            }
-                            copied = j;
-                        } else if has_close {
-                            j += 1;
-                        }
-                    } else if is_auth_header {
-                        let inner_start = j;
-                        while j < bytes.len() && !matches!(bytes[j], b'\r' | b'\n') {
-                            *steps += 1;
-                            j += 1;
-                        }
-                        if &line[inner_start..j] != "[credential-redacted]" {
-                            let out = ensure_buf(&mut buf, line, copied);
-                            out.push_str(&line[copied..val_prefix_end]);
-                            out.push_str("[credential-redacted]");
-                            copied = j;
-                        }
-                    } else {
-                        let inner_start = j;
-                        let mut bracket_depth = 0usize;
-                        while j < bytes.len() && !bytes[j].is_ascii_whitespace() {
-                            *steps += 1;
-                            if bytes[j] == b'[' {
-                                bracket_depth += 1;
-                                j += 1;
-                                continue;
-                            }
-                            if bytes[j] == b']' {
-                                if bracket_depth == 0 {
-                                    break;
-                                }
-                                bracket_depth -= 1;
-                                j += 1;
-                                continue;
-                            }
-                            if matches!(bytes[j], b',' | b'}' | b')' | b';' | b'"' | b'\'' | b'\\')
-                            {
-                                break;
-                            }
-                            j += 1;
-                        }
-                        if &line[inner_start..j] != "[credential-redacted]" {
-                            let out = ensure_buf(&mut buf, line, copied);
-                            out.push_str(&line[copied..val_prefix_end]);
-                            out.push_str("[credential-redacted]");
-                            copied = j;
-                        }
-                    }
-                    i = j;
+                if let Some(after) = redact_kv_after_key(
+                    &mut w,
+                    k_end,
+                    is_auth_header,
+                    "[credential-redacted]",
+                    |val| val != "[credential-redacted]",
+                    steps,
+                ) {
+                    i = after;
                     continue;
                 }
             }
@@ -500,7 +505,7 @@ fn redact_assignments<'a>(line: &'a str, steps: &mut usize) -> Cow<'a, str> {
         }
         i += utf8_len(bytes[i]).min(bytes.len() - i);
     }
-    finish_cow(buf, line, copied)
+    w.finish()
 }
 
 fn redact_tags<'a>(line: &'a str, steps: &mut usize) -> Cow<'a, str> {
@@ -509,139 +514,27 @@ fn redact_tags<'a>(line: &'a str, steps: &mut usize) -> Cow<'a, str> {
         *steps += bytes.len();
         return Cow::Borrowed(line);
     }
-    let mut buf: Option<String> = None;
-    let mut copied = 0usize;
+    let mut w = CowWriter::new(line);
     let mut i = 0;
 
     while i < bytes.len() {
         *steps += 1;
         if key_at(bytes, i, b"tag") {
-            let mut j = i + 3;
-            let mut escaped_key_quote = false;
-            if j + 1 < bytes.len() && bytes[j] == b'\\' && matches!(bytes[j + 1], b'"' | b'\'') {
-                escaped_key_quote = true;
-                j += 2;
-            } else if j < bytes.len() && matches!(bytes[j], b'"' | b'\'') {
-                j += 1;
-            }
-            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
-                *steps += 1;
-                j += 1;
-            }
-            if j < bytes.len() && matches!(bytes[j], b'=' | b':') {
-                j += 1;
-                while j < bytes.len() && bytes[j].is_ascii_whitespace() {
-                    *steps += 1;
-                    j += 1;
-                }
-                let val_prefix_end = j;
-                if escaped_key_quote
-                    && j + 1 < bytes.len()
-                    && bytes[j] == b'\\'
-                    && matches!(bytes[j + 1], b'"' | b'\'')
-                {
-                    let quote = bytes[j + 1];
-                    j += 2;
-                    let start = j;
-                    let mut closed = false;
-                    while j < bytes.len() && bytes[j] != b'\n' {
-                        *steps += 1;
-                        if bytes[j] == b'\\' {
-                            if j + 1 < bytes.len() && bytes[j + 1] == quote {
-                                closed = true;
-                                break;
-                            }
-                            j += 1;
-                            if j < bytes.len() && bytes[j] != b'\n' {
-                                j += 1;
-                            }
-                            continue;
-                        }
-                        if bytes[j] == quote {
-                            break;
-                        }
-                        j += 1;
-                    }
-                    let tag = &line[start..j];
-                    if tag != "[node-redacted]" && !SAFE_TAGS.contains(&tag) {
-                        let out = ensure_buf(&mut buf, line, copied);
-                        out.push_str(&line[copied..val_prefix_end]);
-                        out.push('\\');
-                        out.push(quote as char);
-                        out.push_str("[node-redacted]");
-                        if closed {
-                            out.push('\\');
-                            out.push(quote as char);
-                            j += 2;
-                        }
-                        copied = j;
-                    } else if closed {
-                        j += 2;
-                    }
-                    i = j;
-                    continue;
-                }
-
-                let quoted = j < bytes.len() && (bytes[j] == b'"' || bytes[j] == b'\'');
-                let quote = if quoted { Some(bytes[j]) } else { None };
-                if quoted {
-                    j += 1;
-                }
-                let start = j;
-                let mut bracket_depth = 0usize;
-                while j < bytes.len() && bytes[j] != b'\n' {
-                    *steps += 1;
-                    if let Some(quote) = quote {
-                        if bytes[j] == b'\\' {
-                            j += 1;
-                            if j < bytes.len() && bytes[j] != b'\n' {
-                                j += 1;
-                            }
-                            continue;
-                        }
-                        if bytes[j] == quote {
-                            break;
-                        }
-                    } else if bytes[j] == b'[' {
-                        bracket_depth += 1;
-                    } else if bytes[j] == b']' {
-                        if bracket_depth == 0 {
-                            break;
-                        }
-                        bracket_depth -= 1;
-                    } else if bytes[j].is_ascii_whitespace()
-                        || matches!(bytes[j], b',' | b'}' | b')' | b';' | b'"' | b'\'' | b'\\')
-                    {
-                        break;
-                    }
-                    j += 1;
-                }
-                let tag = &line[start..j];
-                let has_close = quote.is_some_and(|q| j < bytes.len() && bytes[j] == q);
-                if tag != "[node-redacted]" && !SAFE_TAGS.contains(&tag) {
-                    let out = ensure_buf(&mut buf, line, copied);
-                    out.push_str(&line[copied..val_prefix_end]);
-                    if let Some(q) = quote {
-                        out.push(q as char);
-                    }
-                    out.push_str("[node-redacted]");
-                    if let Some(q) = quote {
-                        if has_close {
-                            out.push(q as char);
-                            j += 1;
-                        }
-                    }
-                    copied = j;
-                } else if has_close {
-                    j += 1;
-                }
-                i = j;
+            if let Some(after) = redact_kv_after_key(
+                &mut w,
+                i + 3,
+                false,
+                "[node-redacted]",
+                |tag| tag != "[node-redacted]" && !SAFE_TAGS.contains(&tag),
+                steps,
+            ) {
+                i = after;
                 continue;
             }
         }
         i += utf8_len(bytes[i]).min(bytes.len() - i);
     }
-    finish_cow(buf, line, copied)
+    w.finish()
 }
 
 fn key_at(bytes: &[u8], i: usize, key: &[u8]) -> bool {
@@ -689,14 +582,12 @@ fn redact_line_addrs<'a>(line: &'a str, steps: &mut usize) -> Cow<'a, str> {
         *steps += bytes.len();
         return Cow::Borrowed(line);
     }
-    let mut buf: Option<String> = None;
-    let mut copied = 0usize;
+    let mut w = CowWriter::new(line);
     let mut i = 0;
 
     while i < bytes.len() {
         *steps += 1;
         if bytes[i] == b'"' {
-            let quote_pos = i;
             i += 1;
             let digits = i;
             while i < bytes.len() && bytes[i].is_ascii_digit() {
@@ -704,22 +595,16 @@ fn redact_line_addrs<'a>(line: &'a str, steps: &mut usize) -> Cow<'a, str> {
                 i += 1;
             }
             if i - digits >= 6 && bytes.get(i) == Some(&b':') {
-                let out = ensure_buf(&mut buf, line, copied);
-                out.push_str(&line[copied..=quote_pos]);
-                out.push_str("[cookie-redacted]:");
                 i += 1;
-                copied = i;
+                w.splice(digits, i).push_str("[cookie-redacted]:");
                 continue;
             }
             i = digits;
             continue;
         }
         if is_dash_mac_at(bytes, i) {
-            let out = ensure_buf(&mut buf, line, copied);
-            out.push_str(&line[copied..i]);
-            out.push_str("[mac-redacted]");
+            w.splice(i, i + 17).push_str("[mac-redacted]");
             i += 17;
-            copied = i;
             continue;
         }
         if bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' {
@@ -746,12 +631,9 @@ fn redact_line_addrs<'a>(line: &'a str, steps: &mut usize) -> Cow<'a, str> {
             *steps += 1;
             i += 1;
         }
-        let token = &line[start..i];
-        if write_masked_addr(token, &mut buf, line, copied, start) {
-            copied = i;
-        }
+        write_masked_addr(&mut w, start, i);
     }
-    finish_cow(buf, line, copied)
+    w.finish()
 }
 
 fn is_addr_byte(b: u8) -> bool {
@@ -794,13 +676,8 @@ impl AddrMask<'_> {
     }
 }
 
-fn write_masked_addr(
-    token: &str,
-    buf: &mut Option<String>,
-    line: &str,
-    copied: usize,
-    token_start: usize,
-) -> bool {
+fn write_masked_addr(w: &mut CowWriter<'_>, token_start: usize, token_end: usize) {
+    let token = &w.line[token_start..token_end];
     let (leading_colon, core) = if token.starts_with(':') && !token.starts_with("::") {
         (true, &token[1..])
     } else {
@@ -811,38 +688,35 @@ fn write_masked_addr(
         trimmed = &trimmed[..trimmed.len() - 1];
     }
     if trimmed.is_empty() {
-        return false;
+        return;
     }
     let trail = &core[trimmed.len()..];
 
-    if let Some(mask) = classify_trimmed_address(trimmed) {
-        let out = ensure_buf(buf, line, copied);
-        out.push_str(&line[copied..token_start]);
-        if leading_colon {
-            out.push(':');
-        }
-        mask.write_into(out);
-        out.push_str(trail);
-        return true;
-    }
-
-    if let Some((prefix, rest)) = trimmed.split_once(':') {
+    let (hex_prefix, mask) = if let Some(mask) = classify_trimmed_address(trimmed) {
+        (None, mask)
+    } else if let Some((prefix, rest)) = trimmed.split_once(':') {
         if !prefix.is_empty() && prefix.bytes().all(|b| b.is_ascii_hexdigit()) && !rest.is_empty() {
-            if let Some(mask) = classify_trimmed_address(rest) {
-                let out = ensure_buf(buf, line, copied);
-                out.push_str(&line[copied..token_start]);
-                if leading_colon {
-                    out.push(':');
-                }
-                out.push_str(prefix);
-                out.push(':');
-                mask.write_into(out);
-                out.push_str(trail);
-                return true;
-            }
+            let Some(mask) = classify_trimmed_address(rest) else {
+                return;
+            };
+            (Some(prefix), mask)
+        } else {
+            return;
         }
+    } else {
+        return;
+    };
+
+    let out = w.splice(token_start, token_end);
+    if leading_colon {
+        out.push(':');
     }
-    false
+    if let Some(prefix) = hex_prefix {
+        out.push_str(prefix);
+        out.push(':');
+    }
+    mask.write_into(out);
+    out.push_str(trail);
 }
 
 fn classify_trimmed_address(trimmed: &str) -> Option<AddrMask<'_>> {
@@ -1125,6 +999,16 @@ mod tests {
         assert!(out.contains("[payload-redacted]"), "{out}");
         assert!(out.contains("[node-redacted]"), "{out}");
         assert!(out.contains("tag=DIRECT"), "{out}");
+
+        for empty_eol in [
+            "password : \n",
+            "tag: \nservice.log\n",
+            "Authorization: \r\n",
+        ] {
+            let once = redact(empty_eol);
+            assert_eq!(redact(&once), once, "{empty_eol:?}");
+            assert_eq!(once.matches('\n').count(), empty_eol.matches('\n').count());
+        }
     }
 
     #[test]

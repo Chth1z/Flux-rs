@@ -32,10 +32,10 @@
 #   adb shell su -c 'sh /data/local/tmp/flux-suites/device-suites.sh'
 
 DIR=${0%/*}
-MOD=/data/adb/modules/Flux-rs
+MOD=/data/adb/modules/flux-rs
 PRODUCT="$MOD/bin/fluxd"
 ENGINE="$MOD/bin/sing-box"
-LOG=/data/adb/flux-rs/service.log
+LOG=/data/adb/flux-rs/run/service.log
 ENVFILE="$DIR/.product-env"
 OUT="$DIR/.suite-output"
 

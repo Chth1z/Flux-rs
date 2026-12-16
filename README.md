@@ -33,7 +33,7 @@ While the switch is on, what your configuration sends to the proxy never goes
 direct because something failed:
 
 - **Direct is what the configuration says is direct**: the app is not
-  selected, the destination is on your direct list, or `[capture]` turned the
+  selected, the destination is on your direct list, or `[network]` turned the
   default network's class off. That traffic is routed by Android as if Flux
   were not installed.
 - **Everything else the selected apps send is proxied or does not leave the
@@ -57,11 +57,12 @@ direct because something failed:
   detected. There is no heartbeat or active connectivity probe.
 
 `fluxd status` says which of the three it is — `proxied`, `held` or `direct` —
-and the manager's module description ends a failure line with
-`选中的应用已断网` whenever the selected apps are being held (`traffic == held`).
+and the manager's module description follows the unified status grammar
+`<emoji> [<STATE>] <traffic> · <detail>`, ending an error line with
+`(apps offline)` whenever the selected apps are being held (`traffic == held`).
 On cold start, the **Capability/Bootstrap Gate** (C17) keeps traffic **Direct**
-and reports the error loudly if the device is incompatible or no node source has
-been configured yet (`engine_config_unfilled`), so an unconfigured install never
+and reports `🥱 [IDLE] direct · no nodes configured` (`engine_config_unfilled`)
+or the concrete error if the device is incompatible, so an unconfigured install never
 locks out the phone. Once capable and a valid non-empty candidate exists
 (including on reboot with cached/manual nodes), Flux arms the policy **before**
 starting `sing-box` and holds it fail-closed until the switch is turned off or
@@ -73,7 +74,7 @@ rules and routes, change a system-wide sysctl, inject SELinux policy, or ship a
 Flux WebUI. Everything it puts in the kernel carries its own tag, and it
 removes only what carries that tag. Hotspot / tethering capture is permanently
 out of scope (Android's IPv6 tether offload in `offload.c` redirects forwarded
-traffic on TC ingress before routing); `[capture]` holds cleanly `wifi` and
+traffic on TC ingress before routing); `[network]` holds cleanly `wifi` and
 `cellular`. A selected app's flow is answered before Android's VPN rules are
 consulted; that composition has no switch.
 
@@ -155,7 +156,7 @@ captured traffic is routed.
   merged `loopback_permission_enabled_map` (currently `false` on Android 16).
   If a future Android release enables it globally, every `lo`-based Android
   TProxy design (including Flux-rs) must be re-evaluated (`docs/spec/blueprint.md` §2.2.3(9)).
-- `[capture] wifi` / `cellular` follow the class of the device's default
+- `[network] wifi` / `cellular` follow the class of the device's default
   network, not the interface an individual packet would have left on.
 - A peer cannot connect *into* a selected app from an address the
   configuration sends to the proxy: the app's reply is routed like any other
@@ -168,42 +169,50 @@ captured traffic is routed.
 
 ## Install and first use
 
-Verify the release's `Flux-rs-v<version>-arm64.zip` against the adjacent `SHA256SUMS`, then install
-it from the Magisk, KernelSU, or APatch manager app. **A fresh install
-lands as a disabled module on purpose**, so installation alone does not capture
-traffic. Upgrades preserve the switch, template and explicit settings; structural
-TOML migrations retain original files under `run/migrations/`.
+Verify the release's `flux-rs-v<version>-arm64.zip` against the adjacent `SHA256SUMS`, then install
+it from the Magisk, KernelSU, or APatch manager app. Installation checks `arm64`
+before unpacking `bin/sing-box`, extracts license materials into
+`/data/adb/modules/flux-rs`, and installs a thin `0755` boot launcher at
+`/data/adb/service.d/flux-rs.sh` delegating to `/data/adb/modules/flux-rs/service.sh`
+so that even when the module starts disabled, `fluxd` runs passively in `Disabled`
+watching `disable` via `inotify` and re-enabling needs no second reboot. Upgrades
+stop the running daemon (until reboot), preserve your switch, template, and
+existing `flux.toml` verbatim, and carry no pre-1.0 TOML migration layer.
 
-The switch is your root manager's own module toggle. `fluxd` watches that file
-with inotify, so toggling the module takes effect immediately instead of at the
-next boot, and there is no separate switch file, no `action.sh` and no second
-place to look. `fluxd enable` / `fluxd disable` write the same file. The
-manager's module description doubles as a live status readout, for example
-`🥰 [RUNNING] PID: 1234 · 黑名单 · 排除清单 3 项`.
+The switch is your root manager's own module toggle (`/data/adb/modules/flux-rs/disable`).
+`fluxd` watches that file with inotify, so toggling the module takes effect
+immediately instead of at the next boot, and there is no separate switch file,
+no `action.sh` and no second place to look. `fluxd enable` / `fluxd disable`
+write the same file. The manager's module description doubles as a live English
+status readout (`<emoji> [<STATE>] <traffic> · <detail>`), for example
+`🥰 [RUNNING] proxied · blacklist (0 excluded, 198 apps)`.
 This reports local capture readiness, not Internet connectivity.
 
 Configuration lives in cleanly **two user files**:
 
 - `/data/adb/flux-rs/config/flux.toml` — which apps (supporting all active
   Android users — primary `0`, Work Profile, Private Space, Dual Apps — via bare
-  `packageName` or single-user `u:packageName`, with GMS/AOSP captive-portal
-  login packages excluded by default), which destinations and which Wi-Fi
-  networks (each as `mode` + `list`), which network classes to proxy on
-  (`[capture]` `wifi` / `cellular`), the ordered `[nodes] sources` list, plus
-  optional `[nodes.fetch]`, `[nodes.refine]`, `[nodes.groups]`, and `[log]`
-  tables (built-in defaults when omitted). The shipped `[cidr]` blacklist holds
-  the four private ranges. Each destination entry is a kernel route, so tens of
-  thousands of prefixes cost nothing per packet.
+  `packageName` or single-user `u:packageName`, default `mode = "blacklist"` and
+  `list = []` with Android's two captive-portal login packages commented out in
+  place), which destinations and which Wi-Fi networks (each as `mode` + `list`),
+  which network classes to proxy on (`[network]` `wifi` / `cellular`), `[nodes]`
+  (`subscriptions`, `list`, `refresh_interval`, `user_agent`, plus optional
+  `[nodes.refine]` and `[nodes.groups]`), and `[log]` (`level = "info"` —
+  `off | error | warn | info | debug`). Every legal key is shown explicitly in
+  English with zero hidden schema. The shipped `[cidr]` blacklist holds the four
+  private ranges. Each destination entry is a kernel route, so tens of thousands
+  of prefixes cost nothing per packet.
 - `/data/adb/flux-rs/config/template.json` — the sing-box configuration
   template: DNS, routing rules, official upstream SagerNet `.srs` rule-sets, and
   the skeleton of the selector groups.
 
 **You edit the template; Flux generates what the engine runs.** From the
-template plus manual and available subscription nodes it produces `run/sing-box.<generation>.json`,
-filling the selector groups that are still vacant and appending the refined
-nodes. Generation preserves the template
-menus and native policy. Runtime completion injects the two TProxy inbounds and
-supplies an implicit enabled engine-cache path under `run/cache/`; explicit paths
+template plus manual and available subscription nodes it writes a transient
+`run/sing-box.<generation>.json` only during `sing-box check` and startup (and
+re-materializes it if rollback is needed), **unlinking the file immediately once
+the generation commits**. Generation preserves the template menus and native
+policy. Runtime completion injects the two TProxy inbounds and supplies an
+implicit enabled engine-cache path under `cache/sing-box.db`; explicit paths
 retain their meaning. Comments and formatting stay in the source template. A
 subscription update needs no manual merge.
 
@@ -225,16 +234,17 @@ populated siblings remain, or bound to an internal `flux-empty-group` `block`
 outbound if directly referenced — **never `DIRECT`** — with a
 `region_empty:<tag>` warning.
 
-**The running daemon only reads `config/`.** Installation owns one-time
-configuration migrations (including folding any legacy `config/advanced.toml`
-into `config/flux.toml`). `run/` contains logs, caches, generated files and IPC;
-it persists across reboot and upgrade. Never unlink a live daemon lock or socket.
-A missing main configuration is an error, not a request to select more apps.
+**The running daemon only reads `config/`.** Persistent caches (`cache/sing-box.db`
+and `cache/sources/<sha256>.raw`) live under `cache/`, while `run/` holds locks,
+`control.sock`, `fluxd.log`, and `service.log` (capped at 64 KiB by the supervisor
+on startup); both persist across reboot and upgrade. Never unlink a live daemon
+lock or socket. A missing main configuration is an error, not a request to select
+more apps.
 
-After editing the configuration, enable the module in the manager and reboot
-once. Once capable and a valid non-empty candidate exists, Flux arms your policy
-before starting `sing-box`, validates the complete configuration, and fetches a
-subscription when configured — as itself, so the fetch is not held. Valid manual
+After rebooting once, edit `config/flux.toml` to add subscriptions or manual
+nodes. Once capable and a valid non-empty candidate exists, Flux arms your policy
+before starting `sing-box`, validates the complete configuration, and fetches
+subscriptions directly — as `uid 0`, so the fetch is not held. Valid manual
 nodes can run while an optional subscription is unavailable; the fetch error
 remains visible. Later toggles and saved configuration edits take effect without
 rebooting.
@@ -242,49 +252,59 @@ rebooting.
 For details or diagnostics after that first reboot:
 
 ```sh
-FLUXD=/data/adb/modules/Flux-rs/bin/fluxd
+FLUXD=/data/adb/modules/flux-rs/bin/fluxd
 $FLUXD status
-$FLUXD check
+$FLUXD check           # add --dump to print effective JSON to stdout
 ```
 
 `check` is optional diagnostics, not an activation prerequisite. It does not
 fetch subscriptions. If neither manual nodes nor a cached response fill the
-template, it reports `engine_config_unfilled`.
+template, it reports `engine_config_unfilled`; `check --dump` writes diagnostics
+to stderr and prints the effective JSON (including credentials) to stdout without
+leaving a file on disk.
 
-### One node-source list
+### Explicit subscriptions and manual nodes
 
 ```toml
 [nodes]
-sources = ["https://provider.example.invalid/sub", "@nodes.txt"]
+subscriptions = ["https://provider.example.invalid/sub"]
+list = ["@nodes.txt", "http://user:password@proxy.example.invalid:8080#HTTP"]
+refresh_interval = 86400
+user_agent = ""
 ```
 
-Use either input alone or mix several subscriptions, local files and inline
-sharing URIs. A local file contains one manual URI per line. Sources preserve
-order; an exact duplicate remote URL contributes once. HTTP(S) strings identify
-subscriptions, so an HTTP proxy is explicit: `{ node = "http://user:password@proxy.example.invalid:8080#HTTP" }`.
-Manual names remain untouched, and conflicting tags report source positions.
+`subscriptions` accepts HTTP(S) subscription URLs only (fetched directly,
+deduplicated in order, no `@file`). `list` accepts manual proxy sharing URIs
+directly — including `http://` and `https://` without wrapper tables — as well as
+`@file` lists in `config/` containing one manual URI per line. Subscription nodes
+precede manual nodes; manual names remain untouched, and conflicting tags report
+source positions.
 
 The original regional menus remain unchanged: use a matching regional name,
-reference a node tag in a menu, or add an empty `AUTO` selector for all nodes.
-Optional `[nodes.refine]`, `[nodes.fetch]`, `[nodes.groups]`, and `[log]` live
-directly inside `flux.toml`. No second TOML file, overlapping configuration
-layers, or user modes are needed. Native engine policy stays in the template.
-See the [configuration guide](docs/guide/how-to.md) for examples.
+reference a node tag in a menu, or rely on the shipped `AUTO` selector for all
+nodes. Optional `[nodes.refine]`, `[nodes.groups]`, and `[log]` live directly
+inside `flux.toml`. No second TOML file, overlapping configuration layers, or
+user modes are needed. Native engine policy stays in the template. See the
+[configuration guide](docs/guide/how-to.md) for examples.
 
-Accepted raw responses live in `run/cache/sources/<source-id>.raw`, identified by
+Accepted raw responses live in `cache/sources/<source-id>.raw`, identified by
 the exact URL. There is no second URL marker file. Local policy edits reuse the
 raw response offline; failed refreshes keep the schedule and accepted cache.
-Default logs and diagnostic bundles also live under `run/`. Required licence
-materials accompany the ZIP without becoming runtime installation prerequisites.
+Logs (`run/fluxd.log`, `run/service.log`) and default diagnostic bundles live
+under `run/`. License files are extracted into the module directory at install
+time.
 
-The manager's WebUI entry opens a redirect page for the external controller
-configured in the template's optional `clash_api` block. When no controller is
-configured, it explains how to enable one. The module toggle remains the only
-switch.
+The manager's WebUI entry opens `webroot/index.html`, which resolves the
+controller redirect URL via `fluxd ui-url` for the `clash_api` block configured
+in `template.json` — so WebView JavaScript never reads the full generated engine
+config or node secrets, and `clash_api.secret` stays out of `status --json` and
+`bugreport`. When no controller or `external_ui` is configured, it renders the
+read-only status summary. The module toggle remains the only switch.
 
-`fluxd bugreport` creates a redacted diagnostic ZIP. Raw config files are never
-included and logcat is excluded by default; `--with-logcat` is explicit opt-in
-and `--raw` disables address redaction with a warning.
+`fluxd bugreport` creates a redacted diagnostic ZIP (including redacted tails of
+`run/fluxd.log` and `run/service.log`). Raw config files are never included and
+logcat is excluded by default; `--with-logcat` is explicit opt-in and `--raw`
+disables address redaction with a warning.
 
 ## Build and verify
 
@@ -303,15 +323,17 @@ cargo xtask verify-package
 ```
 
 `verify-package` performs two clean Android release builds and requires
-byte-identical module ZIPs from the same resolved dependencies. It verifies the
-official sing-box archive, measures ELF alignment, records actual inputs in
-`build-info.toml`, and writes the ZIP plus `dist/SHA256SUMS`. Builds that resolve
-different upstream versions are not expected to match.
+byte-identical deterministic DEFLATE/STORE module ZIPs from the same resolved
+dependencies. It verifies the official sing-box archive, measures ELF alignment,
+records actual inputs in `build-info.toml`, and writes `flux-rs-v<version>-arm64.zip`
+plus `dist/SHA256SUMS`. Builds that resolve different upstream versions are not
+expected to match.
 
 Only a signed annotated `v*` tag whose suffix exactly matches
-`[workspace.package] version` can run the release workflow. The release also
-publishes the sing-box source archive for the same resolved upstream revision,
-including upstream build scripts and dependency manifests.
+`[workspace.package] version` can run the release workflow (`-rc.` tags are
+published as `--prerelease`). The release publishes `update.json` (matching
+`module.prop`'s `updateJson`) alongside the module ZIP, `SHA256SUMS`, and the
+sing-box source archive for the same resolved upstream revision.
 
 ## Documentation and license
 

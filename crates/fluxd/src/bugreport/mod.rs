@@ -94,6 +94,17 @@ pub fn run(layout: &Layout, options: &BugreportOptions) -> io::Result<PathBuf> {
         maybe_redact(&log_tail, redact_on).into_bytes(),
     ));
 
+    // Boot wrapper log written by `service.sh`.
+    let service_tail = match tail_file(&layout.service_log(), LOG_TAIL_BYTES) {
+        Ok(text) => text,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => "(absent)\n".to_string(),
+        Err(e) => format!("(log unreadable: {e})\n"),
+    };
+    entries.push(zip_entry(
+        "service.log.txt",
+        maybe_redact(&service_tail, redact_on).into_bytes(),
+    ));
+
     // Kernel facts, read-only. Redact custom build hostnames/usernames in default reports.
     let proc_version =
         fs::read_to_string("/proc/version").unwrap_or_else(|e| format!("(unreadable: {e})\n"));

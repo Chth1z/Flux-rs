@@ -44,10 +44,19 @@ impl CheckReport {
 /// and the best-effort `BIND_VPN_SERVICE` advisory query (§11.3, §24.3).
 /// CLI-only; the daemon must use [`quick_check`].
 pub fn full_check(layout: &Layout, spec: &EngineSpec) -> CheckReport {
+    full_check_with_dump(layout, spec).0
+}
+
+/// Like [`full_check`], also returning the effective engine JSON (with
+/// `cache_file.path` completed and injected tproxy inbounds) for `check --dump`.
+pub fn full_check_with_dump(
+    layout: &Layout,
+    spec: &EngineSpec,
+) -> (CheckReport, Option<serde_json::Value>) {
     let (mut report, flux, generated) = quick_check_inner(layout, spec);
-    run_engine_check(layout, spec, generated.as_ref(), &mut report);
+    let effective = run_engine_check(layout, spec, generated.as_ref(), &mut report);
     check_vpn_providers(flux.as_ref(), &mut report);
-    report
+    (report, effective)
 }
 
 /// The bounded-time check: `flux.toml`, `packages.list` resolution,
@@ -224,7 +233,7 @@ fn check_flux_toml(layout: &Layout, report: &mut CheckReport) -> Option<FluxConf
     };
     if !config.capture.wifi && !config.capture.cellular {
         report.warnings.push(
-            "capture_all_off: [capture] wifi and cellular are both false; selected apps are never proxied"
+            "capture_all_off: [network] wifi and cellular are both false; selected apps are never proxied"
                 .to_string(),
         );
     }
@@ -261,30 +270,13 @@ fn check_kernel(report: &mut CheckReport) {
 /// Resolved UID ranges plus non-fatal warnings, or a `(token, detail)` error.
 pub type AppPolicyResolution = Result<(Vec<UidRange>, Vec<String>), (String, Option<String>)>;
 
-/// Maximum fallback UID candidates retained per policy candidate for
-/// `[nodes.fetch] proxy = "auto"`.
-const FALLBACK_UID_LIMIT: usize = 32;
-
-/// Resolved UID ranges, ordered `[nodes.fetch] proxy = "auto"` fallback UID
-/// candidates, and non-fatal warnings, or a `(token, detail)` error.
-pub type AppPolicyWithFallback =
-    Result<(Vec<UidRange>, Vec<u32>, Vec<String>), (String, Option<String>)>;
-
 /// Resolves `[apps]` into canonical kernel UID ranges and non-fatal warnings
 /// using `/data/system/packages.list` and active Android user IDs (Decisions
 /// 2A & 4A). Shared by `fluxd check` and the daemon reactor so both enforce
 /// identical multi-user and missing-package semantics.
 pub fn resolve_app_policy(flux: &FluxConfig) -> AppPolicyResolution {
-    resolve_app_policy_with_fallback(flux).map(|(ranges, _, warnings)| (ranges, warnings))
-}
-
-/// Like [`resolve_app_policy`], also computing the preferred `AID_INET`-first
-/// fallback UID for `[nodes.fetch] proxy = "auto"` from the same parsed
-/// [`PackageIndex`] without re-reading `/data/system/packages.list`.
-pub fn resolve_app_policy_with_fallback(flux: &FluxConfig) -> AppPolicyWithFallback {
     if flux.apps_mode == ListMode::Whitelist && flux.apps.is_empty() {
         return Ok((
-            Vec::new(),
             Vec::new(),
             vec!["flux.toml selects no apps: nothing will be proxied".to_string()],
         ));
@@ -296,16 +288,15 @@ pub fn resolve_app_policy_with_fallback(flux: &FluxConfig) -> AppPolicyWithFallb
     resolve_app_policy_with_index(flux, &index, &active_users)
 }
 
-/// Like [`resolve_app_policy_with_fallback`], reusing a stat-cached
+/// Like [`resolve_app_policy`], reusing a stat-cached
 /// [`crate::packages::PackagesCache`] on the reactor thread so non-package
 /// `flux.toml` edits pay one `stat(2)` instead of reparsing `packages.list`.
 pub fn resolve_app_policy_with_cache(
     flux: &FluxConfig,
     packages: &mut crate::packages::PackagesCache,
-) -> AppPolicyWithFallback {
+) -> AppPolicyResolution {
     if flux.apps_mode == ListMode::Whitelist && flux.apps.is_empty() {
         return Ok((
-            Vec::new(),
             Vec::new(),
             vec!["flux.toml selects no apps: nothing will be proxied".to_string()],
         ));
@@ -323,19 +314,8 @@ fn resolve_app_policy_from(
     packages_text: &str,
     active_users: &[u32],
 ) -> AppPolicyResolution {
-    resolve_app_policy_from_with_fallback(flux, packages_text, active_users)
-        .map(|(ranges, _, warnings)| (ranges, warnings))
-}
-
-#[cfg(test)]
-fn resolve_app_policy_from_with_fallback(
-    flux: &FluxConfig,
-    packages_text: &str,
-    active_users: &[u32],
-) -> AppPolicyWithFallback {
     if flux.apps_mode == ListMode::Whitelist && flux.apps.is_empty() {
         return Ok((
-            Vec::new(),
             Vec::new(),
             vec!["flux.toml selects no apps: nothing will be proxied".to_string()],
         ));
@@ -348,10 +328,9 @@ fn resolve_app_policy_with_index(
     flux: &FluxConfig,
     index: &PackageIndex,
     active_users: &[u32],
-) -> AppPolicyWithFallback {
+) -> AppPolicyResolution {
     if flux.apps_mode == ListMode::Whitelist && flux.apps.is_empty() {
         return Ok((
-            Vec::new(),
             Vec::new(),
             vec!["flux.toml selects no apps: nothing will be proxied".to_string()],
         ));
@@ -364,8 +343,6 @@ fn resolve_app_policy_with_index(
         };
         (token.to_string(), Some(describe_flux_error(&error)))
     })?;
-    let fallback_uids =
-        flux_core::selector::select_fallback_uids(&resolved.ranges, index, FALLBACK_UID_LIMIT);
     let effect = match flux.apps_mode {
         ListMode::Whitelist => "proxied together",
         ListMode::Blacklist => "excluded together",
@@ -375,7 +352,7 @@ fn resolve_app_policy_with_index(
         .iter()
         .map(|warning| warning.render(effect))
         .collect();
-    Ok((resolved.ranges, fallback_uids, warnings))
+    Ok((resolved.ranges, warnings))
 }
 
 /// Output of [`compile_engine_candidate`], the single compilation path shared
@@ -756,20 +733,22 @@ fn run_engine_check(
     spec: &EngineSpec,
     user: Option<&serde_json::Value>,
     report: &mut CheckReport,
-) {
+) -> Option<serde_json::Value> {
     if !report.errors.is_empty() || !spec.binary.exists() {
-        return;
+        return None;
     }
-    let Some(user) = user else {
-        return;
-    };
+    let user = user?;
     let params = EngineParams {
         generation: 0,
         port_v4: flux_core::engine_config::LISTEN_PORT_MIN,
         port_v6: flux_core::engine_config::LISTEN_PORT_MIN + 1,
     };
-    let Ok(effective) = engine_config::build_effective(user, &params) else {
-        return;
+    let effective = match engine_config::build_effective(user, &params) {
+        Ok(effective) => effective,
+        Err(e) => {
+            report.errors.push(format!("engine config: {e:?}"));
+            return None;
+        }
     };
 
     let tmp = match write_check_config(layout, &effective) {
@@ -778,7 +757,7 @@ fn run_engine_check(
             report.warnings.push(format!(
                 "engine check skipped: cannot write temp config: {e}"
             ));
-            return;
+            return Some(effective);
         }
     };
     let result = engine::run_check(spec, &tmp);
@@ -790,6 +769,7 @@ fn run_engine_check(
         }
         report.errors.push(message);
     }
+    Some(effective)
 }
 
 /// Writes a root-safe throwaway config inside `layout.run_dir()` (0700 private
@@ -896,7 +876,7 @@ mod tests {
             r#"{"outbounds":[{"type":"selector","tag":"PROXY","outbounds":[]}]}"#,
         )
         .unwrap();
-        let flux = FluxConfig::parse(b"[nodes]\nsources = ['trojan://placeholder@example.invalid:443#manual', 'https://example.invalid/sub']\n").unwrap();
+        let flux = FluxConfig::parse(b"[nodes]\nsubscriptions = ['https://example.invalid/sub']\nlist = ['trojan://placeholder@example.invalid:443#manual']\n").unwrap();
         let mut report = CheckReport::default();
         let generated = check_template_json(&layout, Some(&flux), &mut report).unwrap();
         assert!(report.errors.is_empty());
@@ -907,7 +887,7 @@ mod tests {
         layout.ensure_source_cache().unwrap();
         for (url, expected) in [
             ("https://example.invalid/old", vec!["manual"]),
-            ("https://example.invalid/sub", vec!["manual", "remote"]),
+            ("https://example.invalid/sub", vec!["remote", "manual"]),
         ] {
             let source = flux_core::subscription::RemoteSource::parse(url).unwrap();
             std::fs::write(layout.source_cache(&source), br#"{"outbounds":[{"type":"trojan","tag":"remote","server":"example.invalid","server_port":443,"password":"placeholder"}]}"#).unwrap();
@@ -924,8 +904,8 @@ mod tests {
     #[test]
     fn pending_response_bypasses_broken_old_cache_and_cache_errors_keep_their_token() {
         let layout = tmp_layout("pending-cache");
-        let flux =
-            FluxConfig::parse(b"[nodes]\nsources = ['https://example.invalid/sub']\n").unwrap();
+        let flux = FluxConfig::parse(b"[nodes]\nsubscriptions = ['https://example.invalid/sub']\n")
+            .unwrap();
         layout.ensure_source_cache().unwrap();
         let source = flux.nodes.remote_sources().next().unwrap().clone();
         let path = layout.source_cache(&source);
@@ -1302,8 +1282,7 @@ com.example.beta 10200 0 /data/user/0/com.example.beta\n";
             b"[apps]\nmode = \"whitelist\"\nlist = [\"0:android\", \"0:com.android.shell\", \"0:com.example.alpha\", \"com.missing\"]\n",
         )
         .unwrap();
-        let (ranges, fallback_uids, warnings) =
-            resolve_app_policy_from_with_fallback(&wl_mixed, pkgs, &[0]).unwrap();
+        let (ranges, warnings) = resolve_app_policy_from(&wl_mixed, pkgs, &[0]).unwrap();
         assert_eq!(
             ranges,
             vec![
@@ -1312,22 +1291,6 @@ com.example.beta 10200 0 /data/user/0/com.example.beta\n";
                 UidRange::single(10_200),
             ]
         );
-        // Whitelist prefers ordinary app UID 10200 over platform UIDs 1000/2000.
-        assert_eq!(fallback_uids, vec![10_200, 1000, 2000]);
-
-        // Blacklist prefers an installed AID_INET (3003) app UID (Tier 1), then
-        // any installed app UID in [10000..=19999] (Tier 2 — here 10178 on this
-        // minimal 4-column fixture, or 10390 when an explicit `3003` app exists).
-        let bl = FluxConfig::parse(b"[apps]\nmode = \"blacklist\"\nlist = []\n").unwrap();
-        let (_, bl_fallback, _) = resolve_app_policy_from_with_fallback(&bl, pkgs, &[0]).unwrap();
-        assert_eq!(bl_fallback.first().copied(), Some(10_178));
-        assert_eq!(bl_fallback.len(), FALLBACK_UID_LIMIT);
-        let pkgs_with_inet = "\
-com.google.android.trichromelibrary 10411 0 /data/user/0/com.google.android.trichromelibrary default none 0 1 @null\n\
-org.telegram.messenger 10390 0 /data/user/0/org.telegram.messenger default 3002,3003 0 1 @null\n";
-        let (_, bl_inet_fallback, _) =
-            resolve_app_policy_from_with_fallback(&bl, pkgs_with_inet, &[0]).unwrap();
-        assert_eq!(bl_inet_fallback.first().copied(), Some(10_390));
         assert!(warnings.iter().any(|w| w.contains("no internet")));
         assert!(warnings
             .iter()
@@ -1354,7 +1317,7 @@ org.telegram.messenger 10390 0 /data/user/0/org.telegram.messenger default 3002,
         )
         .unwrap();
         let flux = FluxConfig::parse(
-            b"[nodes]\nsources = ['trojan://placeholder@example.invalid:443#JP-01']\n",
+            b"[nodes]\nlist = ['trojan://placeholder@example.invalid:443#JP-01']\n",
         )
         .unwrap();
         let mut report = CheckReport::default();

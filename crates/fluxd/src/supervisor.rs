@@ -128,6 +128,7 @@ pub(crate) fn run() -> u8 {
             return 1;
         }
     };
+    cap_service_log(&layout.service_log());
 
     let signal_set = match block_supervised_signals() {
         Ok(signal_set) => signal_set,
@@ -609,6 +610,31 @@ fn log_outcome(outcome: ReactorOutcome, action: &str) {
             log(format_args!("reactor killed by signal {signal}; {action}"));
         }
     }
+}
+
+/// Caps `run/service.log` at 64 KiB on supervisor startup so `service.sh`'s
+/// `>>` append redirect can never grow unboundedly across reboots. Strictly
+/// skips symlinks and foreign-owned files.
+fn cap_service_log(path: &std::path::Path) {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    const SERVICE_LOG_MAX_BYTES: u64 = 64 * 1024;
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return;
+    };
+    // SAFETY: geteuid has no preconditions and cannot fail.
+    let own_uid = unsafe { libc::geteuid() };
+    if meta.file_type().is_symlink()
+        || !meta.is_file()
+        || meta.uid() != own_uid
+        || meta.len() <= SERVICE_LOG_MAX_BYTES
+    {
+        return;
+    }
+    let _ = std::fs::OpenOptions::new()
+        .write(true)
+        .truncate(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(path);
 }
 
 /// Writes a best-effort single line without panicking when stderr is broken.

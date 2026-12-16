@@ -335,14 +335,11 @@ pub fn decompose_uid(uid: u32) -> (u32, u32) {
 
 /// Android `AID_INET` supplementary group ID (`INTERNET` permission in
 /// `/data/system/packages.list` column 6).
-const AID_INET_TOKEN: &str = "3003";
-
 /// A parsed view of `/data/system/packages.list` (blueprint §11.3).
 #[derive(Debug, Clone, Default)]
 pub struct PackageIndex {
     by_package: BTreeMap<String, u32>,
     by_app_id: BTreeMap<u32, Vec<String>>,
-    inet_app_ids: BTreeSet<u32>,
 }
 
 impl PackageIndex {
@@ -350,7 +347,6 @@ impl PackageIndex {
     pub fn parse(text: &str) -> Self {
         let mut by_package = BTreeMap::new();
         let mut by_app_id: BTreeMap<u32, Vec<String>> = BTreeMap::new();
-        let mut inet_app_ids = BTreeSet::new();
         for line in text.lines() {
             let mut fields = line.split_whitespace();
             let Some(package) = fields.next() else {
@@ -360,13 +356,6 @@ impl PackageIndex {
                 continue;
             };
             let app_id = uid % USER_ID_STRIDE;
-            // Column layout of `/data/system/packages.list`:
-            // 0: package, 1: uid, 2: debuggable, 3: data_dir, 4: seinfo, 5: gids.
-            if let Some(gids) = fields.nth(3) {
-                if gids.split(',').any(|tok| tok == AID_INET_TOKEN) {
-                    inet_app_ids.insert(app_id);
-                }
-            }
             by_package.insert(package.to_string(), app_id);
             let bucket = by_app_id.entry(app_id).or_default();
             if !bucket.iter().any(|p| p == package) {
@@ -379,7 +368,6 @@ impl PackageIndex {
         Self {
             by_package,
             by_app_id,
-            inet_app_ids,
         }
     }
 
@@ -391,12 +379,6 @@ impl PackageIndex {
     /// Whether any installed package holds `app_id` (`uid % 100000`).
     pub fn contains_app_id(&self, app_id: u32) -> bool {
         self.by_app_id.contains_key(&app_id)
-    }
-
-    /// Whether any installed package holding `app_id` explicitly carries
-    /// `AID_INET` (`3003`) in `/data/system/packages.list`'s `gids` column.
-    pub fn has_inet_permission(&self, app_id: u32) -> bool {
-        self.inet_app_ids.contains(&app_id)
     }
 
     /// Every package that shares an app id, sorted. Empty if the id is unknown.
@@ -462,153 +444,6 @@ impl PackageIndex {
             .next()
             .expect("resolve_for_users always produces at least one user"))
     }
-}
-
-/// Picks up to `limit` distinct non-root kernel UIDs from `ranges` for
-/// `[nodes.fetch] proxy = "auto"`.
-///
-/// Empirical Android 16 (`SDK 36`) / OEM BPF firewall (`semUidBPF` + `netd`
-/// `dnsproxyd` + Samsung Freecess) testing on `SM-S9180` proved that:
-///
-/// * Uninstalled UIDs (e.g. `19999`) and installed apps without `AID_INET`
-///   (`3003`) are rejected with `EPERM` / `ETIMEDOUT` even when `gid = 3003`.
-/// * Idle/frozen installed apps with zero live processes can also be blocked
-///   by OEM app-freezer BPF hooks, so callers pass a bounded ranked slice to
-///   `subscription.rs` to stably promote currently running UIDs and retry.
-///
-/// Priority order (deduplicated, strictly non-zero, preferring primary user
-/// `0` over secondary users within each tier):
-///
-/// 1. Installed third-party app UID (`[10000..=19999]`) in `ranges` whose
-///    `packages.list` `gids` column explicitly carries `AID_INET` (`3003`).
-/// 2. Any installed third-party app UID (`[10000..=19999]`) in `ranges`
-///    (handles minimal synthetic `packages.list` inputs without a `gids` column).
-/// 3. An uninstalled third-party app UID (`[10000..=19999]`, scanning downward
-///    from `19999` — handles empty `packages.list` or Linux `netns` suites).
-/// 4. Any non-zero UID in `ranges` (e.g. system-only whitelist).
-pub fn select_fallback_uids(ranges: &[UidRange], index: &PackageIndex, limit: usize) -> Vec<u32> {
-    if limit == 0 {
-        return Vec::new();
-    }
-    let mut out = Vec::with_capacity(limit.min(32));
-    let mut seen = BTreeSet::new();
-    let mut push = |uid: u32| -> bool {
-        if uid != 0 && seen.insert(uid) {
-            out.push(uid);
-        }
-        out.len() >= limit
-    };
-
-    // Tier 1: installed third-party app UID with explicit `AID_INET` (`3003`).
-    for primary_only in [true, false] {
-        for range in ranges {
-            if range.first > range.last {
-                continue;
-            }
-            let first_user = range.first / USER_ID_STRIDE;
-            let last_user = (range.last / USER_ID_STRIDE).min(USER_ID_MAX);
-            for user in first_user..=last_user {
-                if primary_only != (user == 0) {
-                    continue;
-                }
-                let base = user * USER_ID_STRIDE;
-                let lo = range.first.max(base + APP_ID_MIN);
-                let hi = range.last.min(base + APP_ID_MAX);
-                if lo <= hi {
-                    let app_lo = lo - base;
-                    let app_hi = hi - base;
-                    for &app_id in index.inet_app_ids.range(app_lo..=app_hi) {
-                        if push(base + app_id) {
-                            return out;
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    // Tier 2: any installed third-party app UID in `ranges`.
-    for primary_only in [true, false] {
-        for range in ranges {
-            if range.first > range.last {
-                continue;
-            }
-            let first_user = range.first / USER_ID_STRIDE;
-            let last_user = (range.last / USER_ID_STRIDE).min(USER_ID_MAX);
-            for user in first_user..=last_user {
-                if primary_only != (user == 0) {
-                    continue;
-                }
-                let base = user * USER_ID_STRIDE;
-                let lo = range.first.max(base + APP_ID_MIN);
-                let hi = range.last.min(base + APP_ID_MAX);
-                if lo <= hi {
-                    let app_lo = lo - base;
-                    let app_hi = hi - base;
-                    for &app_id in index.by_app_id.range(app_lo..=app_hi).map(|(k, _)| k) {
-                        if push(base + app_id) {
-                            return out;
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    // Tier 3: uninstalled third-party app UID scanning downward from `19999`.
-    for primary_only in [true, false] {
-        for range in ranges.iter().rev() {
-            if range.first > range.last {
-                continue;
-            }
-            let first_user = range.first / USER_ID_STRIDE;
-            let last_user = (range.last / USER_ID_STRIDE).min(USER_ID_MAX);
-            for user in (first_user..=last_user).rev() {
-                if primary_only != (user == 0) {
-                    continue;
-                }
-                let base = user * USER_ID_STRIDE;
-                let lo = range.first.max(base + APP_ID_MIN);
-                let hi = range.last.min(base + APP_ID_MAX);
-                if lo <= hi {
-                    for uid in (lo..=hi).rev() {
-                        if !index.contains_app_id(uid % USER_ID_STRIDE) && push(uid) {
-                            return out;
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    // Tier 4: any non-zero UID in `ranges` (primary user `0` first).
-    for primary_only in [true, false] {
-        for range in ranges {
-            if range.first > range.last {
-                continue;
-            }
-            let (lo, hi) = if primary_only {
-                (range.first.max(1), range.last.min(USER_ID_STRIDE - 1))
-            } else {
-                (range.first.max(USER_ID_STRIDE), range.last)
-            };
-            if lo <= hi {
-                for uid in lo..=hi {
-                    if push(uid) {
-                        return out;
-                    }
-                }
-            }
-        }
-    }
-
-    out
-}
-
-/// Convenience wrapper returning the highest-priority UID from
-/// [`select_fallback_uids`].
-pub fn select_fallback_uid(ranges: &[UidRange], index: &PackageIndex) -> Option<u32> {
-    select_fallback_uids(ranges, index, 1).into_iter().next()
 }
 
 #[cfg(test)]
@@ -805,127 +640,6 @@ com.example.rootowned 0 0 /data/system default none 0
         assert_eq!(
             index.resolve(&AppSelector::parse("0:com.absent").unwrap()),
             Err(SelectorError::UnknownPackage("com.absent".to_string()))
-        );
-    }
-
-    #[test]
-    fn select_fallback_uid_follows_four_tier_aid_inet_priority() {
-        // Real Android 16 / Samsung layout: installed app with `3003` (AID_INET),
-        // installed app with `none` (no INTERNET permission), system UID with `3003`,
-        // and uninstalled UIDs like 19999.
-        let android_index = PackageIndex::parse(
-            "com.android.shell 2000 0 /data/data/com.android.shell default 3003,3002 0 1 @null\n\
-             com.google.android.trichromelibrary 10411 0 /data/user/0/com.google.android.trichromelibrary default none 0 1 @null\n\
-             org.telegram.messenger 10390 0 /data/user/0/org.telegram.messenger default 3002,3003 0 1 @null\n",
-        );
-        assert!(android_index.has_inet_permission(10_390));
-        assert!(android_index.has_inet_permission(2000));
-        assert!(!android_index.has_inet_permission(10_411));
-        assert!(!android_index.has_inet_permission(19_999));
-
-        // Tier 1: Blacklist [10000..=19999] MUST pick installed AID_INET app 10390,
-        // NEVER non-INTERNET 10411 and NEVER uninstalled 19999!
-        let blacklist = vec![UidRange::user_app_range(0).unwrap()];
-        assert_eq!(
-            select_fallback_uid(&blacklist, &android_index),
-            Some(10_390)
-        );
-
-        // Tier 1 prefers primary user 0 over secondary user 10 even if user 10 is listed first.
-        let multi = vec![
-            UidRange::user_app_range(10).unwrap(),
-            UidRange::user_app_range(0).unwrap(),
-        ];
-        assert_eq!(select_fallback_uid(&multi, &android_index), Some(10_390));
-
-        // Tier 1 works on secondary-user-only ranges too (composes user 10 + appId 10390).
-        let secondary_only = vec![UidRange::user_app_range(10).unwrap()];
-        assert_eq!(
-            select_fallback_uid(&secondary_only, &android_index),
-            Some(1_010_390)
-        );
-
-        // Tier 1 in whitelist mode prefers 10390 (AID_INET) over non-INET 10411 and platform 2000.
-        let mixed_wl = vec![
-            UidRange::single(2000),
-            UidRange::single(10_411),
-            UidRange::single(10_390),
-        ];
-        assert_eq!(select_fallback_uid(&mixed_wl, &android_index), Some(10_390));
-
-        // Tier 2: Minimal synthetic `packages.list` without a `gids` column picks
-        // an installed app UID in [10000..=19999] (primary user 0 first) over uninstalled 19999.
-        let minimal_index = PackageIndex::parse(
-            "android 1000 0 /system/framework\n\
-             com.example.app 10200 0 /data/user/0/com.example.app\n",
-        );
-        assert!(!minimal_index.has_inet_permission(10_200));
-        assert_eq!(
-            select_fallback_uid(&blacklist, &minimal_index),
-            Some(10_200)
-        );
-        assert_eq!(
-            select_fallback_uid(
-                &[UidRange::single(1000), UidRange::single(10_200)],
-                &minimal_index
-            ),
-            Some(10_200)
-        );
-
-        // Tier 3: Empty `packages.list` (no installed app UID in ranges, e.g. Linux netns)
-        // scans downward from 19999 (primary user 0 first), respecting split ranges.
-        let empty_index = PackageIndex::parse("");
-        let split_blacklist = vec![
-            UidRange {
-                first: 10_000,
-                last: 10_177,
-            },
-            UidRange {
-                first: 10_179,
-                last: 19_999,
-            },
-        ];
-        assert_eq!(
-            select_fallback_uid(&split_blacklist, &empty_index),
-            Some(19_999)
-        );
-        assert_eq!(select_fallback_uid(&multi, &empty_index), Some(19_999));
-
-        // Tier 4: System-only whitelist falls back to non-root UID 1000; UID 0 / empty refused.
-        assert_eq!(
-            select_fallback_uid(&[UidRange::single(1000)], &android_index),
-            Some(1000)
-        );
-        assert_eq!(
-            select_fallback_uid(&[UidRange::single(0)], &android_index),
-            None
-        );
-        assert_eq!(select_fallback_uid(&[], &android_index), None);
-
-        // Multi-candidate helper respects limit, deduplication, and primary-first tiering.
-        assert_eq!(
-            select_fallback_uids(&blacklist, &android_index, 0),
-            Vec::<u32>::new()
-        );
-        assert_eq!(
-            select_fallback_uids(&blacklist, &android_index, 4),
-            vec![10_390, 10_411, 19_999, 19_998]
-        );
-        assert_eq!(
-            select_fallback_uids(&multi, &android_index, 4),
-            vec![10_390, 1_010_390, 10_411, 1_010_411]
-        );
-        assert_eq!(
-            select_fallback_uids(
-                &[
-                    UidRange::single(1_001_000),
-                    UidRange { first: 0, last: 1 },
-                    UidRange::single(1000)
-                ],
-                &android_index,
-                4
-            ),
-            vec![1, 1000, 1_001_000]
         );
     }
 }

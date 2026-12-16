@@ -13,3 +13,4 @@ flux-core = { workspace = true }
 # and generated build evidence.
 toml = { workspace = true }
 serde_json = { workspace = true }
+miniz_oxide = { version = "*", default-features = false, features = ["with-alloc"] }

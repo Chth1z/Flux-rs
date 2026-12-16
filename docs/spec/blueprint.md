@@ -61,7 +61,7 @@ ambiguity. Implementers supply bodies, error paths and tests.
 |---|---|
 | Product / repository | `Flux-rs` |
 | Version | the workspace manifest is the only source; `versionCode` and the module artifact name are derived from it (§13.4). Never restate a literal version here |
-| root module id | `Flux-rs`, installed by the manager to `/data/adb/modules/Flux-rs` |
+| root module id | `flux-rs` (display `name=Flux-rs`), installed by the manager to `/data/adb/modules/flux-rs` |
 | Product state root | `/data/adb/flux-rs`, `root:root 0700` |
 | ABI / target | `arm64-v8a` / `aarch64-linux-android`, API 31 |
 | Build API level | `aarch64-linux-android` API 31 — a compile target, not a runtime gate |
@@ -135,7 +135,7 @@ system qdiscs and rules; detecting, migrating, rejecting or cleaning up an
 older Flux installation; pre-building a schema registry, migration framework or
 compatibility matrix for a future version.
 
-**`[capture] hotspot` is permanently removed (C17).** Its presence in `flux.toml`
+**`hotspot` capture is permanently out of scope (C17).** Its presence under `[network]` in `flux.toml`
 MUST fail parsing, naming the AOSP IPv6 tether-offload boundary (`../decisions.md`).
 
 **Subscription is no longer on this list.** It was excluded from 0.9.1 by
@@ -710,7 +710,7 @@ reloads, bad updates, and daemon `SIGKILL` until the switch, `stop`, or an
 
 | What the configuration says about a flow | What becomes of it |
 |---|---|
-| direct: the UID is not selected, the destination is reserved or listed direct, or `[capture]` excludes the default network | **Direct.** Android's own route, exactly as if Flux were not installed. Flux is not on the path |
+| direct: the UID is not selected, the destination is reserved or listed direct, or `[network]` excludes the default network | **Direct.** Android's own route, exactly as if Flux were not installed. Flux is not on the path |
 | to the proxy, and an engine generation is committed | **proxied** |
 | to the proxy, and no engine generation is committed: at start, during a switch, after the engine died, on a configuration the engine rejects | **held**: delivered to this device, where nobody receives it. It is dropped or reset and counted as a miss; it is never direct and never another socket's (§2.2.2) |
 | to the proxy, and there is nothing to deliver it through: the daemon is dead, the anchor could not be opened, the family has no uplink | **no route**: the kernel refuses it at once with "host unreachable" |
@@ -741,7 +741,7 @@ a branch in code Flux runs. They are of two kinds.
 - the destination is reserved, is one of this device's own addresses, or is
   direct by the user's list. Private address space is the user's list's to
   say (§11.2.3), and a name lookup ignores that list (§8.3);
-- the default network of that family is of a class `[capture]` turned off;
+- the default network of that family is of a class `[network]` turned off;
 - the socket names an explicit output device via `SO_BINDTODEVICE` or per-packet
   ancillary `IP_PKTINFO` (`ipi_ifindex`) / `IPV6_PKTINFO` (`ipi6_ifindex`). A
   lookup that sets `oif != 0` bypasses **both** armed `RTN_LOCAL dev flux0`
@@ -872,7 +872,7 @@ When there is to be no other daemon, the user says so: `fluxd stop` and
    selects on the UID of the socket asking for a route. A packet forwarded for
    a hotspot client asks through the input path and has no such socket, and
    Android's IPv6 tether offload (`offload.c:64-247`) bypasses routing entirely
-   on TC ingress. Hotspot is permanently out of scope (C17); `[capture]
+   on TC ingress. Hotspot is permanently out of scope (C17); `[network]
    hotspot` is a parse error (§11.2).
 2. **Late control packets.** A reset or a final ACK the stack sends after its
    socket is gone is routed with the namespace's root UID
@@ -898,10 +898,10 @@ When there is to be no other daemon, the user says so: `fluxd stop` and
    key, which `TrafficStats` reads per UID, counts the loopback leg, so an app
    that measures itself still sees its own bytes once. Common to every proxy
    that terminates the flow locally.
-5. **`[interfaces]` is deleted, and `[capture]` is about the default network.**
+5. **`[interfaces]` is deleted, and `[network]` is about the default network.**
    Capture is by app UID, never by interface name: a `flux.toml` that still
-   contains `[interfaces]` MUST fail to parse, naming the table and saying so.
-   `[capture] wifi` / `cellular` decide per family from the class of that
+   contains `[interfaces]` or `[capture]` MUST fail to parse, naming the table.
+   `[network] wifi` / `cellular` decide per family from the class of that
    family's **default** network (§8.6): when the class is turned off, the
    family has no capture route and every selected flow in it is Direct. A
    socket an app bound to a different network through the Android API is not
@@ -1174,7 +1174,7 @@ host tests.)
   rules are consulted. The two do not compose. An app that must use the system
   VPN is removed from `[apps]`. There is no "VPN first" switch.
 - **The engine egresses as root.** What uid 0 would use is what the daemon asks
-  the kernel (§8.6), so the capture route's source and the `[capture]` class
+  the kernel (§8.6), so the capture route's source and the `[network]` class
   are those of the network root sockets use, whatever that is on the device.
 - What a VPN provider's own UID sends is that provider's outer socket, and is
   classified on that UID like any other app.
@@ -1194,7 +1194,7 @@ selected app, and what it asked for is not seen:
 - the sing-box outbound is a new socket in a root process and **does not
   inherit** the app's netId, VPN protection or per-flow network identity. Flux
   uses whatever network Android selects for that root socket;
-- `[capture]` judges the class of the **default** network, not of the network
+- `[network]` judges the class of the **default** network, not of the network
   the app chose (§2.2.3(5));
 - this holds for private destinations too, wherever the configuration does
   not list them as direct (§11.2.3). An app that binds a socket to a network
@@ -1231,13 +1231,14 @@ Android's captive portal UI may bind itself to the network being authenticated.
 Capturing that app and replacing its connection with an engine outbound can
 change this identity as described above, and C16's port-53 capture otherwise
 breaks portal-domain resolution before authentication. The shipped `flux.toml`
-therefore excludes `com.google.android.captiveportallogin` and
-`com.android.captiveportallogin` by default (C17; missing-package tolerance
-ensures both GMS and AOSP/LineageOS ROMs start cleanly). When preserving the
-original Android network context for another app is required, the user excludes
-that app from UID selection or lists the destination as direct. A sing-box
-`DIRECT` outbound still creates a new root-owned connection; it is not
-equivalent to leaving the original flow uncaptured.
+starts with `list = []` and documents `com.google.android.captiveportallogin`
+and `com.android.captiveportallogin` commented out in place (with missing-package
+sibling tolerance so uncommenting both works cleanly across GMS and
+AOSP/LineageOS ROMs). When preserving the original Android network context for
+an app is required, the user excludes that app from UID selection or lists the
+destination as direct. A sing-box `DIRECT` outbound still creates a new
+root-owned connection; it is not equivalent to leaving the original flow
+uncaptured.
 
 DNS and service routing remain the user's sing-box policy. A rule matching the
 original DNS server's destination can forward DNS before `hijack-dns`;
@@ -1393,7 +1394,6 @@ Flux-rs/
 │   │       ├── control_wire.rs    # control protocol request/response types
 │   │       ├── runtime.rs         # §26 DesiredMode / Phase::observe / ArmGate / CommittedView
 │   │       ├── subscription/      # zero-dep RFC 3986 URI/JSON parse, single-pass refine, assemble_nodes
-│   │       ├── migration.rs       # install-time TOML reshape (folds legacy advanced.toml)
 │   │       ├── ssid.rs            # [ssid] verdict, no SSID bytes on the wire
 │   │       └── version.rs         # SemVer to versionCode and artifact name
 │   └── fluxd/                     # the Linux/Android runtime: one product binary
@@ -1415,7 +1415,7 @@ Flux-rs/
 │   │       ├── engine_fsm.rs      # algebraic §9.4 EngineState FSM with ownership-moved PendingSubBytes
 │   │       ├── subscription.rs    # fetch worker + schedule/staging coordinator
 │   │       ├── configuration.rs   # path I/O over flux-core parsers
-│   │       ├── install.rs         # one-shot upgrade migration
+│   │       ├── install.rs         # stop/sweep, layout init, missing-default seeding & flux.toml check
 │   │       ├── supervisor.rs      # fork/execveat/restart policy holding run/supervisor.lock; no Flux state
 │   │       ├── logger.rs          # write-time log retention with unlinked-inode recovery
 │   │       ├── bugreport/         # the diagnostic archive and the shared zero-alloc redactor
@@ -1774,7 +1774,7 @@ live TCP flows that are about to lose it** (`dataplane::reset_leaving_flows`):
 3. Then the writes are applied, in the order of §10.5.
 
 This one mechanism covers deselecting an app, listing a destination as direct,
-switching `[cidr]` mode, turning a `[capture]` class off, an `[ssid]` pause,
+switching `[cidr]` mode, turning a `[network]` class off, an `[ssid]` pause,
 `disable` and `stop`. An engine switch and an engine exit are not on that
 list: they withdraw nothing, so there is nothing for Flux to reset, and the
 flows end because the engine that held their other half closed it.
@@ -1937,7 +1937,7 @@ What each choice is for:
   "capture can fail" from "the flow goes direct" into "the flow does not
   leave" (§2.2). It is written under exactly the destinations the
   configuration sends to the proxy, never under a `throw`, and not at all in a
-  family whose default network `[capture]` turned off.
+  family whose default network `[network]` turned off.
 - **The metric tells an answer from its floor.** The kernel keeps two routes
   to one destination apart by metric and tries the lower first. A put or a
   delete names the metric, so it touches that one route (§8.9.2).
@@ -2012,7 +2012,7 @@ match it, and uid 0 is asked because that is who will actually dial. No
 routing table is read, no interface list is filtered, and no `operstate`,
 carrier flag or address scope is interpreted.
 
-**The class of an uplink** — what `[capture]` speaks about — comes from the
+**The class of an uplink** — what `[network]` speaks about — comes from the
 interface the kernel named:
 
 | Evidence, in order | Class |
@@ -2031,7 +2031,7 @@ app, not about recognising its uplink. The names are a mechanism table in
 duty of the mechanism. The class of an interface is asked once and remembered
 for as long as that interface exists.
 
-`[capture]` then decides per family: a family whose uplink is of a class the
+`[network]` then decides per family: a family whose uplink is of a class the
 user turned off gets no capture route and no floor — it is direct by
 configuration (§2.2.3(5)) — and `status` says so with `capture_off`.
 
@@ -2435,8 +2435,7 @@ living in two places — the template and the daemon — with no mechanism
 keeping them equal, so it needs a validator to confirm the template still says
 what the data plane believes. Injection makes the question unrepresentable
 instead: there is one writer, and the template that could disagree does not exist
-(`../engineering.md`, sections 2 & 4). Transparency is served by `run/sing-box.<gen>.json` being a
-readable file the user can inspect at any time (§28.1).
+(`../engineering.md`, sections 2 & 4). Transparency is served by `fluxd check --dump` printing the exact effective JSON on demand while `run/sing-box.<gen>.json` is unlinked as soon as a generation commits (§9.4, §28.1).
 
 Only these keys may appear in the injected JSON: `type`, `tag`, `listen`,
 `listen_port`. `sniff*`, `domain_strategy`, `udp_disable_domain_unmapping`
@@ -2512,11 +2511,11 @@ The injected inbounds carry neither (§9.1).
 ## 9.4 The engine candidate switch commits by registering its listeners
 
 1. Allocate a new `generation`, monotonic and never reused within the boot, and two random ports. Write `run/sing-box.<generation>.json` with `O_CREAT|O_EXCL|O_NOFOLLOW`, `fsync` it, mode `0600`, and run `sing-box check -c` against that exact immutable path **from the same working directory `run` uses**. A write or check failure deletes only the candidate file; **the running engine is not touched at all**.
-2. Keep the current generation's file. **Nothing is taken out of the kernel**: the policy stays in force, with its rules, its capture routes and the anchor where they are (§8.7).
+2. Keep the current generation's in-memory snapshot. **Nothing is taken out of the kernel**: the policy stays in force, with its rules, its capture routes and the anchor where they are (§8.7).
 3. Terminate the old child normally: `SIGTERM`, a short deadline, then `SIGKILL`, with pidfd confirming exit. **At most one sing-box runs at any instant.** Its sockets leave their slots as it closes them (§7.4), and the flows it was carrying end with it.
 4. Start the candidate child and wait for the four sockets of the two inbounds to pass the PID and inode cross-check.
-5. **Register the four listeners. That is the commit point of the switch.** From it, new flows enter the new generation. Then mark the candidate current in memory and delete the old generation's file best-effort — a failed delete is a control-plane error only and MUST NOT undo a registration that has already happened.
-6. If the candidate fails to start, or registering fails, stop it and restart the old generation from its file — which was **never renamed and never overwritten** — then re-verify its four sockets and register them. A failed recovery leaves no engine, the policy in force, and the error in `status`.
+5. **Register the four listeners. That is the commit point of the switch.** From it, new flows enter the new generation. Then mark the candidate current in memory and **unlink the committed `run/sing-box.<generation>.json` immediately** (along with any prior generation file) best-effort — node credentials do not remain at rest in `run/`, and a failed delete is a control-plane error only that MUST NOT undo a registration that has already happened.
+6. If the candidate fails to start, or registering fails, stop it, re-materialize the old generation's file from its retained in-memory snapshot if absent, restart the old generation, and re-verify and register its four sockets (unlinking the re-materialized file once committed again). A failed recovery leaves no engine, the policy in force, and the error in `status`.
 
 Flux does not use sing-box's `SIGHUP`, whose success cannot be confirmed synchronously, and does not run two complete engines in parallel, which would contend over ports, cache, logs and the API.
 
@@ -2540,7 +2539,7 @@ At most 8 MiB, and a complete official configuration satisfying:
 
 - `inbounds` absent or an empty array, since the two tproxy inbounds are injected by fluxd alone;
 - no tag equal to either injected inbound's tag, `flux-in-v4` or `flux-in-v6`. Only those two are reserved: the mechanism needs its inbounds to be unambiguous and nothing wider. An earlier draft reserved the whole `flux-` prefix, which let a provider naming a node `flux-hk` invalidate the entire generated configuration — external data deciding whether the user's proxy runs (`../engineering.md`, section 1);
-- Flux MUST NOT overwrite the user's `dns`, `outbounds`, `route`, `log` or `experimental`. Node filling/appending is specified in §28.2. If `experimental.cache_file.enabled` is true and its `path` is absent or empty, the generated runtime configuration supplies an absolute path under `run/cache/`; this is the only additional completion of an engine output path. An explicit non-empty path retains its native meaning. The source template is never rewritten;
+- Flux MUST NOT overwrite the user's `dns`, `outbounds`, `route`, `log` or `experimental`. Node filling/appending is specified in §28.2. If `experimental.cache_file.enabled` is true and its `path` is absent or empty, the generated runtime configuration supplies an absolute path at `cache/sing-box.db`; this is the only additional completion of an engine output path. An explicit non-empty path retains its native meaning. The source template is never rewritten;
 - the Android consequences of a user's own outbound `routing_mark` or `bind_interface` are the user's to own. Flux warns in `status` and does not build a large, brittle policy validator (`../engineering.md`, section 7).
 
 The shipped default template carries the official direct outbound and a `final`,
@@ -2613,11 +2612,11 @@ selected apps** (§24.1), and it has three values of its own:
 |---|---|
 | `proxied` | `Active` |
 | `held` | a policy is in force and the state is not `Active`: what it sends to the proxy has no way out until an engine generation is committed (§2.2) |
-| `direct` | no policy is in force — `Disabled`, paused, stopping, or no valid configuration — or `[capture]` turned off every network the device is on |
+| `direct` | no policy is in force — `Disabled`, paused, stopping, or no valid configuration — or `[network]` turned off every network the device is on |
 
 `Active` says that selected apps *can* be captured, not that each family is:
 a family with no uplink has a floor and no capture route, one whose default
-network `[capture]` turned off has neither, and `status` lists both per family
+network `[network]` turned off has neither, and `status` lists both per family
 (§24.1).
 
 An invalid hot candidate **keeps the current `Active` generation** and attaches the candidate error to it. It MUST NOT create a fourth persistent state — a state that exists only to describe a failed attempt is a state every transition afterwards has to account for. A daemon restart re-evaluates from the authority files alone.
@@ -2723,7 +2722,7 @@ device, and that is the anchor it has just created and holds.
 `flux.toml` (policy) and `config/template.json` with its generated output (engine) are two independent authority domains, and Flux **does not attempt a distributed transaction across them**. Changing one triggers only that flow. `reload` processes both in turn, promoting each independently and reporting both in `status`. One succeeding while the other keeps its old state is allowed; **half-applying a policy or half-starting a generation is not.**
 
 **A policy update (D5) touches neither the anchor nor the generation.**
-The selected UIDs, `cidr.mode`, both families' prefix lists and the `[capture]`
+The selected UIDs, `cidr.mode`, both families' prefix lists and the `[network]`
 roles constitute one **PolicyEpoch**. A flow has one of three outcomes —
 direct, captured, or no route — and at every instant, for every flow, the
 kernel MUST give either the outcome of the old epoch or the outcome of the new
@@ -2803,7 +2802,8 @@ direct instead of held.
 |---|---|
 | `fluxd daemon` | invoked by `service.sh`; supervises the reactor, restarting it after a crash (§13.2.2) |
 | `fluxd status` | prints the response of §24.1, human-readable or `--json` |
-| `fluxd check` | read-only validation of both configurations, package resolution, the engine `check`, and — as root — that this kernel accepts the steering objects, which are created and dropped without being attached; changes no state |
+| `fluxd check [--dump]` | read-only validation of both configurations, package resolution, the engine `check`, and — as root — that this kernel accepts the steering objects, which are created and dropped without being attached; `--dump` writes diagnostics to stderr and prints the effective JSON to stdout without leaving a file on disk; changes no state |
+| `fluxd ui-url` | reads `config/template.json`'s `experimental.clash_api` and prints only the RFC 3986 percent-encoded controller UI URL to stdout (or exits non-zero when absent/invalid); talks to no daemon |
 | `fluxd enable` | deletes the `disable` file and requests activation. **A front end to the switch file** (C9), never a second source of truth |
 | `fluxd disable` | creates the `disable` file, takes Flux out of the kernel, stops the engine; the daemon keeps waiting for commands. With no daemon to ask, it removes what a killed one left in force (§8.8) |
 | `fluxd reload` | triggers the policy and engine candidate flows. While disabled there is nothing to reload, and it answers with the `check` report |
@@ -2822,20 +2822,16 @@ direct instead of held.
 
 | Path | What it is authoritative for | On failure |
 |---|---|---|
-| `/data/adb/modules/Flux-rs/disable` | The only persistent switch (C9, §27.1.1). **Present** means disabled; **absent** means enabled; **any other metadata failure** is Unreadable. Contents are never read. It lives in the **module** directory, owned by the manager, and is watched via the module directory so a toggle takes effect during the current boot | Unreadable MUST NOT be treated as enabled. Capture does not start. `status` reports that the switch could not be observed |
-| `config/flux.toml` and its referenced list files | single Flux configuration: app selection, destination policy, `[capture]`, `[ssid]`, node sources, and optional `[nodes.fetch]`, `[nodes.refine]`, `[nodes.groups]`, `[log]` (§11.2, §11.2.4, C17) | invalid at cold start means there is no policy to put in force: Direct, with the reason (§2.2.1); invalid on reload keeps the current policy |
+| `/data/adb/modules/flux-rs/disable` | The only persistent switch (C9, §27.1.1). **Present** means disabled; **absent** means enabled; **any other metadata failure** is Unreadable. Contents are never read. It lives in the **module** directory, owned by the manager, and is watched via the module directory so a toggle takes effect during the current boot | Unreadable MUST NOT be treated as enabled. Capture does not start. `status` reports that the switch could not be observed |
+| `config/flux.toml` and its referenced list files | single English Flux configuration: app selection, destination policy, `[network]`, `[ssid]`, `[nodes]` (`subscriptions`, `list`, `refresh_interval`, `user_agent`, plus optional `[nodes.refine]` and `[nodes.groups]`), and `[log]` (`level`, §11.2, §11.2.4) | invalid at cold start means there is no policy to put in force: Direct, with the reason (§2.2.1); invalid on reload keeps the current policy |
 | `config/template.json` | the user-owned engine template (§28.1) | invalid or unfilled at cold start (before first arm) stays Direct under C17 (§23.1); invalid on reload (after arm) keeps the current generation |
-| `run/sing-box.<generation>.json` | the immutable generated artifact for one child; at most current plus candidate exist during a transaction | Not authoritative for anything. A daemon restart deletes them precisely and rebuilds from the template |
-| `run/daemon.lock`, `run/control.sock` | single-instance enforcement and IPC | — |
+| `run/sing-box.<generation>.json` | transient generated artifact during `check`/start/rollback, unlinked immediately on commit (§9.4) | Not authoritative for anything. A daemon restart deletes any stale file precisely and rebuilds from the template |
+| `cache/sing-box.db`, `cache/sources/<source-id>.raw` | persistent machine-managed engine cache and accepted remote subscription responses | Not user-edited; supports offline candidate rebuilds |
+| `run/daemon.lock`, `run/supervisor.lock`, `run/control.sock` | single-instance enforcement and IPC | — |
 
-**No last-known-good persistent configuration is kept**, `enabled` is not duplicated into the TOML, and runtime state is never inferred from `module.prop` — that file is an output of the daemon, not an input to it (§27.1.3). The consequence is the one case §2.2.1 names: a `flux.toml` left invalid across a restart of the daemon has no earlier policy to fall back on, and nothing is in force until it is repaired. **The running daemon never writes back to a user-owned file.** Installation alone may perform the one-time migration of §13.2.3. A fresh install is disabled by default, with the installer creating the `disable` file (§13.2).
+**No last-known-good persistent configuration is kept**, `enabled` is not duplicated into the TOML, and runtime state is never inferred from `module.prop` — that file is an output of the daemon, not an input to it (§27.1.3). The consequence is the one case §2.2.1 names: a `flux.toml` left invalid across a restart of the daemon has no earlier policy to fall back on, and nothing is in force until it is repaired. **Neither the daemon nor installation rewrites an existing user-owned file**: installation seeds defaults only when `flux.toml` or `template.json` is absent (§13.2.3).
 
-Flux-managed logs, diagnostic bundles, generated configurations and caches live
-under `run/`. This is persistent machine-managed data, not a directory cleared
-on every boot or upgrade. A live daemon's lock or socket MUST NOT be unlinked
-as cache cleanup. The engine retains the data root as its working directory so
-existing explicit relative template paths keep their meaning; its default
-cache path is completed under `run/cache/` as specified in §9.6.
+Persistent caches live under `cache/` (`cache/sing-box.db` and `cache/sources/<source-id>.raw`); logs (`run/fluxd.log`, `run/service.log`), diagnostic bundles, locks, `control.sock`, and transient candidate configs live under `run/`. Neither directory is cleared on boot or upgrade, and `backups/` is not pre-created. A live daemon's lock or socket MUST NOT be unlinked as cache cleanup. The engine retains the data root as its working directory so existing explicit relative template paths keep their meaning; its default cache path is completed to `cache/sing-box.db` as specified in §9.6.
 
 After a cold start confirms it has no surviving child of its own, the daemon enumerates and deletes only the regular, root-owned files in `run/` matching exactly the `sing-box.<u64>.json` form. Anything else in that directory is left alone, because a pattern loose enough to catch a stranger's file is loose enough to delete one.
 
@@ -2844,20 +2840,22 @@ Permissions: the state root and its subdirectories are `root:root 0700`; user co
 ## 11.2 The `flux.toml` schema
 
 Traffic-selection dimensions share **one idiom**: a mode and a list. Each
-defaults to `blacklist` with an empty list. Optional `[nodes.fetch]`,
-`[nodes.refine]`, `[nodes.groups]`, and `[log]` tables live in the same
-`config/flux.toml` file (built-in defaults when omitted, §11.2.4, C17) — there
-is no separate `advanced.toml`. The shipped file sets two practical defaults:
-its `[apps]` list excludes Android's two captive-portal login packages (C17),
-and its `[cidr]` list holds the four private prefixes (§11.2.3).
+defaults to `blacklist` with an empty list. Every legal key — `[apps]`, `[cidr]`,
+`[ssid]`, `[network]`, `[nodes]` (`subscriptions`, `list`, `refresh_interval`,
+`user_agent`, plus optional `[nodes.refine]` and `[nodes.groups]`), and `[log]`
+(`level`) — lives in `config/flux.toml` (§11.2.4) and is shown explicitly in the
+shipped English template with zero hidden schema. Its `[apps]` list starts empty
+with Android's two captive-portal login packages commented out in place, and its
+`[cidr]` list holds the four private prefixes (§11.2.3).
 
 ```toml
 [apps]
 # whitelist = proxy only what is listed; blacklist = proxy everything except
 mode = "blacklist"
 list = [
-  "com.google.android.captiveportallogin",
-  "com.android.captiveportallogin",
+  # Uncomment on captive-portal Wi-Fi networks so the system login page stays direct:
+  # "com.google.android.captiveportallogin",
+  # "com.android.captiveportallogin",
 ]
 
 [cidr]
@@ -2868,23 +2866,24 @@ mode = "blacklist"
 list = ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "fc00::/7", "@chnroute.txt"]
 ```
 
-A `[interfaces]` table MUST fail to parse, naming the table and stating that
-capture is by app UID (§2.2.3(5)). It is not a fourth dimension.
+An `[interfaces]` or `[capture]` table MUST fail to parse (§2.2.3(5)).
 
-`[capture]` is not a mode/list dimension. It is two role booleans
-(`wifi`, `cellular`) whose absence is `true` / `true` (C17).
-Unknown keys, `hotspot` (permanently removed due to AOSP's IPv6 tether offload,
-§1.3), and non-boolean values MUST fail to parse, naming the key and the legal
-roles. Names and ifindexes MUST NOT be representable here. `wifi` and
-`cellular` speak about the class of each family's default network (§8.6).
+`[network]` is not a mode/list dimension. It is two role booleans
+(`wifi`, `cellular`) whose absence is `true` / `true`.
+Unknown keys, `hotspot` (permanently out of scope due to AOSP's IPv6 tether
+offload, §1.3), and non-boolean values MUST fail to parse. Names and ifindexes
+MUST NOT be representable here. `wifi` and `cellular` speak about the class of
+each family's default network (§8.6).
 
 §29.1 adds `[ssid]` as a third traffic-selection dimension in the same shape.
 
-Node inputs use `[nodes] sources` (§28.2.2), without a mode: sources contribute
-nodes rather than matching traffic. Remote subscriptions, inline sharing URIs
-and local node files share this one entry point. There is no `[subscription]`
-table. Optional `[nodes.fetch]`, `[nodes.refine]`, `[nodes.groups]`, and
-`[log]` tables sit inside the same `flux.toml` (§11.2.4).
+Node inputs live under `[nodes]` (§28.2.2) via two explicit arrays —
+`subscriptions` (HTTP(S) subscription URLs only, direct-fetched, no `@file`) and
+`list` (manual proxy sharing URIs including `http(s)://`, plus `@file` references,
+with no `{ node = ... }` wrapper tables) — alongside `refresh_interval` and
+`user_agent`. There is no `[subscription]`, `[nodes] sources`, or `[nodes.fetch]`
+table. Optional `[nodes.refine]`, `[nodes.groups]`, and `[log]` sit inside the
+same `flux.toml` (§11.2.4).
 
 A missing main file is a configuration error, not an empty configuration:
 changing the default app mode MUST NOT make deleting a file silently widen
@@ -2971,21 +2970,20 @@ An installation made before this revision has a `flux.toml` without the four ent
 
 ### 11.2.4 Optional advanced policy
 
-Optional `[nodes.fetch]`, `[nodes.refine]`, `[nodes.groups]`, and `[log]`
-tables live directly inside `config/flux.toml` (C17 — consolidated from the
-retired `config/advanced.toml` so users edit only two configuration files:
-`flux.toml` and `template.json`). Omitted tables and keys use built-in defaults.
-There is no include chain, generic overlay, profile switch or precedence order;
-`FluxConfig::parse_with_list_files` parses the single file into one immutable
-candidate. Existing configuration-directory inotify events cover `flux.toml`
-and referenced `@file` lists.
+`[nodes]` parameters, optional `[nodes.refine]` and `[nodes.groups]`, and `[log]`
+live directly inside `config/flux.toml` so users edit only two configuration
+files (`flux.toml` and `template.json`). Omitted tables and keys use built-in
+defaults. There is no include chain, generic overlay, profile switch or
+precedence order; `FluxConfig::parse_with_list_files` parses the single file
+into one immutable candidate. Existing configuration-directory inotify events
+cover `flux.toml` and referenced `@file` lists.
 
 | Table | Keys and defaults | Effect |
 |---|---|---|
-| `nodes.fetch` | `interval = 86400`, `timeout = 10`, `retries = 2`, `user_agent = ""` | Seconds; interval zero disables scheduled refresh. Timeout must be positive. Retries counts additional attempts in one bounded fetch. Empty user agent selects the existing versioned Flux/sing-box user agent; a custom value selects a provider response format |
+| `nodes` | `subscriptions = []`, `list = []`, `refresh_interval = 86400`, `user_agent = ""` | `subscriptions` holds HTTP(S) URLs fetched directly (fixed 10 s timeout, 2 retries); `list` holds manual proxy URIs and `@file` references; `refresh_interval = 0` disables scheduled refresh; empty `user_agent` selects the versioned Flux/sing-box user agent (control bytes rejected) |
 | `nodes.refine` | `exclude_pattern`, ordered `rename`, `strip_emoji`, `max_tag_length` | Existing provider-cleanup defaults and order (§28.4); exact default expressions have one home in `flux-core` |
 | `nodes.groups` | selector tag → matching expression; absent entries use the built-in regional expressions | Replace the expression for that tag or add a custom tag. Case-insensitive matching follows refinement for provider nodes and observes the unchanged name of manual nodes. It only fills an existing empty template selector/urltest; it never creates or edits menus |
-| `log` | `max_size_mib = 4`, `retain = 1` | Flux log rotation threshold and number of rotated files retained; zero retain keeps only the current file. The size threshold is positive |
+| `log` | `level = "info"` (`off \| error \| warn \| info \| debug`) | Controls `run/fluxd.log` verbosity; rotation is fixed at 4 MiB with 1 retained rotated file, and `level = "off"` creates and writes no `run/fluxd.log` (including forwarded engine output) |
 
 `PROXY`, `GLOBAL` and `AUTO` continue to mean every available node (§28.2), so
 they are not expression-driven groups. Invalid expressions are rejected during
@@ -2993,7 +2991,8 @@ configuration parsing even when no remote response is available. Expressions
 are compiled once per candidate rather than once per node.
 
 Log rotation happens on writes, not on a timer or only on startup. The logger
-owns the file, byte count and retention policy; a record may cross the threshold
+defers creating `run/fluxd.log` until the first accepted record and closes any
+open descriptor when switched to `off`; a record may cross the 4 MiB threshold
 once, and the next write rotates it. Existing bounded diagnostic records remain
 bounded. Logger failure is reported through stderr and never changes packet
 admission. New settings take effect with the accepted configuration candidate.
@@ -3177,14 +3176,15 @@ byte-identical so the property is checkable rather than asserted.
 toggle, so a second button would be a second way to express one state — and it
 would additionally impose a Magisk v28+ floor for no gain.
 
-`module.prop` is generated by xtask: `id=Flux-rs`, `name=Flux-rs`,
-`author=Flux-rs contributors`, with the version and `versionCode` derived from
-the single version source (§13.4). Its `description` is one sentence that **MUST
-NOT overstate the failure semantics** — §2.2 is the contract it has to be
-consistent with — and `fluxd` rewrites that line at runtime to carry live status
-(§27.1.3). No `updateJson` is shipped.
+`module.prop` is generated by xtask: `id=flux-rs`, `name=Flux-rs`,
+`author=Flux-rs contributors`, and
+`updateJson=https://github.com/Chth1z/Flux-rs/releases/latest/download/update.json`,
+with the version and `versionCode` derived from the single version source
+(§13.4). Its `description` is one sentence that **MUST NOT overstate the failure
+semantics** — §2.2 is the contract it has to be consistent with — and `fluxd`
+rewrites that line at runtime to carry live status (§27.1.3).
 
-**Forbidden:** `post-fs-data.sh`, a recovery `META-INF`, `service.d`, a WebUI,
+**Forbidden:** `post-fs-data.sh`, a recovery `META-INF`, a WebUI,
 an APK, SEPolicy, multi-ABI directories, a per-file installation hash manifest,
 and **a compiled object of any kind other than the two executables** — no
 `.o`, and no `.ko`. Flux loads nothing into the kernel that it did not
@@ -3194,14 +3194,16 @@ Since libbpf, libelf and zlib were removed (D10), `licenses/` needs only the
 sing-box licence and the Rust dependency licences.
 
 The archive inventory and the installed payload have different purposes.
-`customize.sh` uses selective extraction: binaries, lifecycle scripts, module
-metadata, the redirect page and `build-info.toml` remain in the module
-directory;
-default files supply configuration only as specified in §13.2.3. Required
-licences and notices accompany the ZIP but need not be extracted to the device
-or checked as runtime prerequisites. The engine source archive remains a
-separate release artifact (§9.7). No files from the working tree are included
-by recursive packaging.
+`customize.sh` checks `arm64` before unpacking `bin/sing-box`, extracts binaries,
+lifecycle scripts, module metadata, the redirect page, `build-info.toml`, and
+the license files into `/data/adb/modules/flux-rs`, and installs one thin `0755`
+launcher at `/data/adb/service.d/flux-rs.sh` delegating to
+`/data/adb/modules/flux-rs/service.sh` so `fluxd` starts passively in `Disabled`
+even on boots where `disable` is present (allowing subsequent toggles to arm
+without a second reboot); default files supply configuration only when absent as
+specified in §13.2.3. The engine source archive remains a separate release
+artifact (§9.7). No files from the working tree are included by recursive
+packaging.
 
 ## 13.2 Scripts stay thin
 
@@ -3313,7 +3315,9 @@ Constraints, because the supervisor's only virtue is that it cannot fail:
 - The reactor starts with default signal dispositions and an empty signal mask;
   the supervisor's blocked set MUST NOT leak through `execve`.
 - It writes one line per event to stderr, which `service.sh` has pointed at
-  `service.log`. It has no other output.
+  `run/service.log` (after acquiring `run/supervisor.lock`, the supervisor
+  truncates `run/service.log` via `O_NOFOLLOW` if it is a regular owned file
+  exceeding 64 KiB). It has no other output.
 
 **The reactor does not die with the supervisor.** No `PR_SET_PDEATHSIG` is set on
 it: a supervisor killed by hand leaves a working proxy in place, merely
@@ -3330,79 +3334,36 @@ forever at eight-second intervals against the instance that was working.
 
 In `ps`, both processes read `fluxd daemon`; the parent is the supervisor.
 
-- **`customize.sh`** checks arm64 and payload integrity, creates directories and
-  sets modes and owners; copies a default configuration **only when the file is
-  absent**, so an ordinary reinstall never overwrites a user's configuration;
-  and runs no BPF capability test at install time — capability is decided by
-  activation actually working (§3.7), and an install-time test would report a
-  verdict that may not hold at boot.
-- **`uninstall.sh`** requests `fluxd stop` synchronously — which takes Flux's
-  own objects out of the kernel (§8.7) — and then deletes only
-  `/data/adb/flux-rs`. It MUST NOT scan for, read or delete any older Flux
-  path, and MUST NOT flush anything itself: what is Flux's is known to the
-  daemon by its tag, not to a script by its looks (§8.3).
+- **`customize.sh`** checks `arm64` before unpacking `bin/sing-box`, verifies
+  payload integrity, extracts binaries, scripts, metadata, and license files,
+  installs `/data/adb/service.d/flux-rs.sh` (`0755`) delegating to
+  `/data/adb/modules/flux-rs/service.sh`, invokes `fluxd install` (noting on
+  upgrade that the previous daemon was stopped until reboot), and runs no BPF
+  capability test at install time — capability is decided by activation actually
+  working (§3.7), and an install-time test would report a verdict that may not
+  hold at boot.
+- **`uninstall.sh`** removes `/data/adb/service.d/flux-rs.sh`, requests
+  `fluxd stop` synchronously — which takes Flux's own objects out of the kernel
+  (§8.7) — and then deletes only `/data/adb/flux-rs`. It MUST NOT scan for, read
+  or delete any older Flux path, and MUST NOT flush anything itself: what is
+  Flux's is known to the daemon by its tag, not to a script by its looks (§8.3).
 
 ### 13.2.3 Configuration-preserving upgrades
 
-Installation owns a one-shot Rust configuration migration; the daemon remains
-read-only with respect to configuration. This operation has no network access,
-does not start an engine and never edits the user's template. The shell locates
-the payload, invokes that operation and sets permissions.
+`fluxd install` runs with no network access and starts no engine:
 
-An ordinary upgrade preserves explicit values and uses runtime defaults for
-new optional fields. It MUST NOT reformat or rewrite an already-current file
-merely to insert defaults. Structural migration moves old `nodes.list` and a
-non-empty `subscription.url` into `nodes.sources`, and folds any legacy
-`config/advanced.toml` (`[nodes.fetch]`, `[nodes.refine]`, `[nodes.groups]`,
-`[log]`) directly into `config/flux.toml` before retiring `advanced.toml` (C17).
-Existing explicit app selection is preserved, including the old implicit
-whitelist default: migration materialises that mode before the new blacklist
-default could broaden selection.
-
-An apps-only or empty document does not identify its own historical default.
-For that case, installation uses positive previous-module identity evidence
-(`id=flux_rs`, `name=Flux-rs`, with no current `Flux-rs` installation) to request
-legacy-default migration. It never guesses from the absence of an apps table.
-Writing `nodes.sources` completes that structural migration; retries recognise
-the completed main document. Current unmarked documents keep current semantics.
-
-Migration prepares and validates the unified `flux.toml` before publishing it.
-Existing destination values may be reused when equal; conflicting explicit
-values produce a field-specific error and leave all inputs intact. Preserve
-comments and unrelated content where the TOML editing representation permits
-it. Before changing any input, preserve its exact prior bytes under the private
-`run/migrations/` directory (`flux.toml.original`, and `advanced.toml.original`
-when folding a legacy advanced file). Publish `flux.toml` using same-directory
-atomic replacement, and remove the retired `config/advanced.toml` only after
-`flux.toml` is published. The main-file schema is the completion marker; no
-second persistent schema-version file is added. Retrying after interruption
-must reuse matching migrated values without duplicating sources or replacing
-the original backups.
-
-Migration is an installation operation performed with this Flux-rs daemon
-stopped; manager staging remains the binary-installation mechanism. Stopped
-means out of the kernel: once it holds the daemon's lock, the installer
-removes every rule and route that carries Flux's tag, which is what a daemon
-that had been killed earlier left in force (§8.8). Failing to is reported and
-does not fail the installation; a reboot clears the kernel either way. Retain
-the manager's enabled/disabled choice on upgrade, and disable a fresh
-installation.
-When replacing the positively identified previous Rust module `flux_rs`, the
-current `Flux-rs` identity takes precedence for the switch, including an absent
-`disable` file. After successful migration and switch transfer, remove only the
-previous Rust module's `service.sh` and `uninstall.sh`, then set its manager
-`remove` flag. This transfers ownership of the shared data root: the old launch
-entry must not compete for its lock and the old uninstaller must not delete its
-data. Preserve the previous switch until retirement so retries inherit the same
-choice. The manager removes the old envelope at reboot.
-This contract does not migrate or manage the retired shell Flux project.
-
-Existing default log and engine-cache files may be moved to their exact new
-owned paths while the daemon is stopped. An old subscription response is
-adopted only when its accompanying URL exactly identifies a configured source;
-remove the old pair only after its new source cache has been written. User
-templates and unrelated relative-path assets are left in place. Never clear
-the whole `run/` tree as an upgrade step.
+1. Ensure the private state directories (`/data/adb/flux-rs`, `run/`, `config/`,
+   `cache/`, mode `0700`) exist without pre-creating `backups/`.
+2. Stop any running supervisor/reactor and, while holding the daemon lock, sweep
+   every rule and route carrying Flux's tag (`RTPROT_FLUX = 202`, §8.8). A sweep
+   error is reported without failing installation; reboot clears the kernel
+   either way.
+3. Seed `config/flux.toml` and `config/template.json` from `etc/` **only when
+   absent**, never overwriting or reformatting an existing user file, and
+   validate any existing `config/flux.toml` directly through `FluxConfig` without
+   a pre-1.0 TOML migration layer, `advanced.toml` folding, `run/migrations/`,
+   or `flux_rs` module takeover. Upgrades preserve the manager's `disable`
+   switch, `cache/`, and `run/`.
 
 ## 13.3 The child process and orphan prevention
 
@@ -3442,8 +3403,8 @@ receives a new version. **No second version file is maintained** (`../engineerin
 3. Obtain the official engine resolved in §9.7, verify its archive and measure its ELF load alignment. Check the generated default template with the host binary from that same resolved release. Generate `build-info.toml` from these actual inputs; derive the dependency inventory from the local Cargo resolution.
 4. Generate `module.prop`.
 5. Copy files by the allowlist, normalising line endings to LF and fixing modes.
-6. Build the ZIP with a fixed entry order, `SOURCE_DATE_EPOCH`, and no extra attributes.
-7. Emit the ZIP and `SHA256SUMS`.
+6. Build the deterministic ZIP (`flux-rs-v<version>-arm64.zip`, or revision-suffixed for development builds) with a fixed entry order, `SOURCE_DATE_EPOCH`, no extra attributes, and deterministic pure-Rust DEFLATE (`miniz_oxide` level 6, falling back to STORE whenever DEFLATE is not strictly smaller).
+7. Emit the ZIP and `SHA256SUMS` (plus deterministic `dist/update.json` during `cargo xtask release`, published by `release.yml` alongside `--prerelease` tagging for `-rc.` versions).
 
 Build, artifact reads, staging and clean-build verification MUST agree on
 Cargo's resolved target directory, including `CARGO_TARGET_DIR` and Cargo
@@ -3753,14 +3714,14 @@ changes.
 
 | Path | Owner | Notes |
 |---|---|---|
-| `config/flux.toml` | user | single Flux configuration: traffic-selection dimensions, node sources, and optional `[nodes.fetch]`, `[nodes.refine]`, `[nodes.groups]`, `[log]` |
+| `config/flux.toml` | user | single English Flux configuration: traffic-selection dimensions, `[network]`, `[nodes]`, optional `[nodes.refine]`/`[nodes.groups]`, `[log]` |
 | `config/template.json` | user | sing-box config template: DNS, route rules, selector skeleton |
 | `config/*.txt` | user | list files referenced by `@` (§11.2) |
-| `run/cache/sources/<source-id>.raw` | machine | one accepted raw response per remote source; no separate URL marker |
-| `run/sing-box.<gen>.json` | machine | one per generation, read-only, deleted on rotation |
+| `cache/sources/<source-id>.raw` | machine | one accepted raw response per remote source; no separate URL marker |
+| `run/sing-box.<gen>.json` | machine | transient during `check`/start/rollback; unlinked immediately on commit (§9.4) |
 
-The running daemon MUST NOT write to any user-owned path. Installation may
-perform only the migration of §13.2.3. Neither operation edits `template.json`
+The running daemon MUST NOT write to any user-owned path. Installation seeds
+defaults only when absent (§13.2.3). Neither operation edits `template.json`
 in place or treats a generated engine file as an input on the next run.
 
 `config/template.json` carries the same name and meaning as `Flux-original`'s
@@ -3835,7 +3796,7 @@ the group.
   (before any policy has been armed), the Capability/Bootstrap Gate (C17) keeps
   the daemon `Inactive` and traffic **Direct** with `engine_config_unfilled` so
   a fresh install does not lock out the device before the user configures
-  `nodes.sources`; on a hot update after activation, the current generation
+  `[nodes]`; on a hot update after activation, the current generation
   stays running (§23.1).
 
 **Nodes that no group selects are a warning, not an error** (`nodes_unreferenced`).
@@ -3854,18 +3815,20 @@ comment-stripped field, or normalises a number fails it. This test is required
 
 ### 28.2.1 Subscription parameters
 
-Fetch policy belongs to `flux.toml`'s optional `[nodes.fetch]` table; its schema and defaults
-are defined once in §11.2.4. It applies to every remote source. No remote source
-means no fetch, no subscription timer and no remote-response cache. This is the
-shipped default. `interval = 0` disables scheduled refresh, while explicit
-refresh and the existing route-recovery event retain their meanings (§29.4).
+Fetch parameters belong to `[nodes]` (`refresh_interval` and `user_agent`; schema
+and defaults in §11.2.4), with a fixed 10 s per-request timeout, 2 retries, and
+strictly direct transport (`uid 0` — no UID-impersonation proxy fallback). They
+apply to every remote entry in `subscriptions`. No remote source means no fetch,
+no subscription timer and no remote-response cache. This is the shipped default.
+`refresh_interval = 0` disables scheduled refresh, while explicit refresh and the
+existing route-recovery event retain their meanings (§29.4).
 
 One worker handles a finite batch of the configured remote sources. Each request
-has its configured deadline and retry count. Results carry source identity and
-are returned to the reactor; network I/O never blocks its event loop. A failure
-at one source does not prevent attempting the others, and remains visible even
-when the available pool forms a valid candidate. There is no independent worker,
-timer or retry loop for every source.
+uses the fixed timeout and retry budget within the 60 s / 8 MiB batch cap.
+Results carry source identity and are returned to the reactor; network I/O never
+blocks its event loop. A failure at one source does not prevent attempting the
+others, and remains visible even when the available pool forms a valid candidate.
+There is no independent worker, timer or retry loop for every source.
 
 Introducing a remote source triggers its initial acquisition when no usable
 snapshot is available. Ordinary convergence, source reordering and unrelated
@@ -3873,28 +3836,28 @@ network events do not repeat that initial acquisition. Subsequent refreshes
 come from the configured cadence, an explicit request or the existing
 route-recovery event. An unaccepted response never prevents a new refresh.
 
-### 28.2.2 One node-source list
+### 28.2.2 Explicit subscriptions and manual node list
 
 ```toml
 [nodes]
-sources = ["https://provider.example.invalid/sub", "@nodes.txt"]
+subscriptions = ["https://provider.example.invalid/sub"]
+list = ["@nodes.txt", "http://user:password@proxy.example.invalid:8080#HTTP"]
 ```
 
-The parser constructs a typed source from each entry, without network or
-filesystem I/O. Strings beginning with `@` name local node lists using the
-direct-child, non-recursive rules of §11.2.2. HTTP(S) strings name remote
-subscriptions. Other supported URI schemes name one manual node. Since HTTP
-also names a proxy protocol, `{ node = "http://user:password@proxy.example.invalid:8080#HTTP" }`
-explicitly identifies a manual URI; this single-key table is accepted for any
-supported manual protocol. No parser fallback guesses which kind was intended.
+The parser separates remote subscriptions from manual nodes explicitly without
+network I/O or wrapper tables. `subscriptions` accepts only `http://` or
+`https://` subscription URLs (rejecting `@file` references and non-HTTP(S) URIs,
+deduplicating exact URLs in first-seen order). `list` accepts manual proxy URIs
+directly — including `http://` and `https://` without `{ node = ... }` inline
+tables — as well as `@file` references using the direct-child, non-recursive
+rules of §11.2.2. Subscription sources precede manual nodes in the combined pool.
 
-A local node file contains one manual URI per line, including HTTP proxy URIs;
-it does not recursively introduce remote subscriptions. Only whole lines
-starting with `#` are comments because a URI fragment is its node name. An empty
-or absent source list means no externally supplied nodes. Multiple distinct
-remote URLs are supported; a repeated exact URL is fetched and contributed once,
-at its first occurrence. Diagnostics identify entry/line positions without
-printing credentials, URLs or complete input lines.
+A local `@file` in `list` contains one manual URI per line, including HTTP(S)
+proxy URIs; it does not introduce remote subscriptions. Only whole lines
+starting with `#` are comments because a URI fragment is its node name. Empty or
+absent `subscriptions` and `list` arrays mean no externally supplied nodes.
+Diagnostics identify entry/line positions without printing credentials, URLs or
+complete input lines.
 
 The parser preserves the manual node's name and protocol settings. Provider
 announcement filters, renaming and truncation MUST NOT alter a node the user
@@ -3991,7 +3954,7 @@ what distinguishes the two.
 
 ## 28.5 The cache holds the raw response
 
-`run/cache/sources/<source-id>.raw` stores one accepted response exactly as
+`cache/sources/<source-id>.raw` stores one accepted response exactly as
 received, **before** refinement. The source ID is the lowercase SHA-256 of the
 exact configured URL bytes; source-list reordering does not change it, and
 changing a URL cannot bind old bytes to a new source. This is an identity key,
@@ -4008,8 +3971,7 @@ A pending response has precedence over disk for the same source. It is written
 by one atomic file replacement only after the combined candidate has passed the
 normal validation/activation transaction. An invalid response never replaces
 that source's accepted bytes. Cache persistence failure is a diagnostic failure,
-not a reason to undo an already committed data plane. The old two-file cache
-can be adopted by the installer as specified in §13.2.3.
+not a reason to undo an already committed data plane.
 
 ## 28.6 A subscription update must never take the network down
 
@@ -4065,11 +4027,15 @@ and the standalone WebUI launchers used with Magisk, which itself has no module
 WebUI — exposes the same JavaScript bridge, `ksu.exec(command, options,
 callback)`, which runs a command in a root shell and returns `errno`, `stdout`
 and `stderr` (Verified: `kernelsu.org/guide/module-webui.html`; APatch's FAQ
-states its implementation is identical). The page runs `fluxd status --json`,
-reads `engine.effective_config`, reads that generation's `experimental.clash_api`
-through the same bridge, and then either navigates to the controller or explains
-which precondition is missing: the bridge, a running daemon, a running engine, or
-a configured controller. `fluxd` gains no new command and writes nothing for it.
+states its implementation is identical). The page runs `fluxd status --json` and,
+when the engine is active, invokes `fluxd ui-url` — which reads only
+`config/template.json`'s `experimental.clash_api` and outputs the RFC 3986
+percent-encoded controller URL — then either navigates to the controller or
+renders the read-only status summary explaining which precondition is missing:
+the bridge, a running daemon, a running engine, or a configured controller with
+`external_ui`. WebView JavaScript never reads the generated engine configuration
+or node secrets, and `clash_api.secret` never enters `status --json` or
+`bugreport`.
 
 `webroot/index.html` joins the packaging allowlist (§13.1). It is one file with
 no assets, and it stays one file: anything beyond the redirect is the WebUI C8
@@ -4162,12 +4128,12 @@ already be stale.
 ## 29.3 A one-shot timer is not polling
 
 §10.1 forbids periodic polling. Subscription refresh (§28.7) arms a timerfd for
-`nodes.fetch.interval` seconds (under `[nodes.fetch]` in `flux.toml`) and re-arms it after a refresh attempt, which needs to be reconciled with
+`nodes.refresh_interval` seconds (under `[nodes]` in `flux.toml`) and re-arms it after a refresh attempt, which needs to be reconciled with
 that rule explicitly rather than left to the reader.
 
 The prohibition targets health probes: waking every N seconds to ask whether
 something is still true. A refresh timer asks nothing. It performs an action the
-user configured, at a time the user chose, and with `interval = 0` no timer is
+user configured, at a time the user chose, and with `refresh_interval = 0` no timer is
 armed at all. **Recorded as an explicit exception**, on those grounds.
 
 `cron` is not used. Android ships no `crond`; relying on busybox would add an
@@ -4179,7 +4145,7 @@ the reactor's event loop and costs nothing new.
 A failed fetch MUST NOT create a second retry schedule. A usable default route
 returning may trigger one earlier attempt through the existing rtnetlink event.
 The user's configured refresh interval (§29.3) continues independently after
-success or failure. `interval = 0` still means no scheduled refresh.
+success or failure. `refresh_interval = 0` still means no scheduled refresh.
 
 Route presence is not proof of Internet access or completion of a captive
 portal login. HTTP/TLS failures MUST NOT disable future configured refreshes

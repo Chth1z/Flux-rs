@@ -179,7 +179,7 @@ mod tests {
         // leaves everything else alone.
         std::fs::write(
             root.join("module.prop"),
-            "id=Flux-rs\nname=Flux-rs\nversion=test\nversionCode=1\nauthor=test\ndescription=fixture\n",
+            "id=flux-rs\nname=Flux-rs\nversion=test\nversionCode=1\nauthor=test\ndescription=fixture\n",
         )
         .unwrap();
 
@@ -204,6 +204,7 @@ mod tests {
                 scenario_queued_reload_waits_for_convergence(&env);
                 scenario_subscription_refresh_after_failure(&env);
                 scenario_multiple_sources(&env);
+                scenario_at_file_inotify_reload(&env);
             }
             scenario_bugreport(&env);
             scenario_stop(&env, &mut daemon, &root);
@@ -277,16 +278,14 @@ mod tests {
             assert!(response.engine.running, "engine must be running");
             assert_eq!(response.engine.sockets_verified, 4, "4/4 sockets");
             assert_eq!(response.generation, 1);
-            let effective = response
-                .engine
-                .effective_config
-                .as_deref()
-                .expect("effective path reported");
-            assert!(
-                effective.ends_with("sing-box.1.json"),
-                "generation-named effective config: {effective}"
+            assert_eq!(
+                response.engine.effective_config, None,
+                "committed effective_config must be None (file unlinked)"
             );
-            assert!(Path::new(effective).exists());
+            assert!(
+                !env.root.join("run/sing-box.1.json").exists(),
+                "run/sing-box.1.json must be unlinked once committed"
+            );
             println!("PASS cold start via daemon (pid {:?})", response.engine.pid);
         } else {
             assert!(!response.engine.running);
@@ -313,7 +312,14 @@ mod tests {
             "{stdout}"
         );
         assert!(stdout.contains("warning:"), "{stdout}");
-        wait_prop(env, if full { "[RUNNING]" } else { "[FAILED]" });
+        wait_prop(
+            env,
+            if full {
+                "[RUNNING] proxied ·"
+            } else {
+                "[ERROR]"
+            },
+        );
     }
 
     fn scenario_private_dns_and_vpn_warnings(env: &Env) {
@@ -423,7 +429,7 @@ mod tests {
         assert_eq!(response.traffic, Traffic::Direct, "disabled => direct");
         assert!(!response.engine.running, "disabled => engine stopped");
         assert!(env.root.join("disable").exists(), "the C9 switch file");
-        wait_prop(env, "[STOPPED]");
+        wait_prop(env, "[DISABLED] direct · module disabled");
 
         let (code, _, stderr) = env.run(&["enable"]);
         assert_eq!(code, 0, "enable: {stderr}");
@@ -480,9 +486,9 @@ mod tests {
             Traffic::Direct,
             "Decision 1A: invalid template before first arm must stay Direct"
         );
-        let line = wait_prop(env, "[FAILED] engine_config_invalid");
+        let line = wait_prop(env, "[ERROR] direct · invalid template");
         assert!(
-            !line.contains("选中的应用已断网"),
+            !line.contains("apps offline"),
             "Direct bootstrap failure must not claim selected apps are offline: {line}"
         );
         let (_, stdout, _) = env.run(&["status"]);
@@ -508,9 +514,9 @@ mod tests {
             Traffic::Direct,
             "Decision 1A: cold-start `sing-box check` failure must stay Direct"
         );
-        let check_line = wait_prop(env, "[FAILED] engine_check_failed");
+        let check_line = wait_prop(env, "[ERROR] direct · engine check failed");
         assert!(
-            !check_line.contains("选中的应用已断网"),
+            !check_line.contains("apps offline"),
             "Direct check failure must not claim selected apps are offline: {check_line}"
         );
 
@@ -569,8 +575,7 @@ mod tests {
             &flux_path,
             format!(
                 "[apps]\nmode = 'whitelist'\nlist = ['{SELECTED_PACKAGE}']\n\
-                 [nodes]\nsources = ['{}']\n\
-                 [nodes.fetch]\ninterval = 0\ntimeout = 5\nretries = 0\n",
+                 [nodes]\nsubscriptions = ['{}']\nrefresh_interval = 0\n",
                 provider.url()
             ),
         )
@@ -612,13 +617,13 @@ mod tests {
         );
         wait_prop(env, "[RUNNING]");
 
-        let eff_path = active
-            .engine
-            .effective_config
-            .as_deref()
-            .expect("effective config path");
-        let eff: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(eff_path).expect("read effective")).unwrap();
+        let eff = dump_effective(env);
+        assert!(
+            !env.root
+                .join(format!("run/sing-box.{}.json", active.generation))
+                .exists(),
+            "committed effective config must be unlinked"
+        );
         let outbounds = eff["outbounds"].as_array().expect("outbounds");
         let proxy = outbounds
             .iter()
@@ -662,7 +667,7 @@ mod tests {
             &flux_path,
             format!(
                 "[apps]\nmode = 'blacklist'\nlist = ['{SELECTED_PACKAGE}', 'com.example.not_installed']\n\
-                 [log]\nmax_size_mib = 2\nretain = 2\n"
+                 [log]\nlevel = 'info'\n"
             ),
         )
         .expect("write blacklist flux.toml");
@@ -766,9 +771,9 @@ mod tests {
                 Traffic::Held,
                 "a dead engine takes nothing out of force"
             );
-            let line = wait_prop(env, "[FAILED] engine_exited:signal=9");
+            let line = wait_prop(env, "[ERROR] held · engine exited (apps offline)");
             assert!(
-                line.ends_with("选中的应用已断网"),
+                line.ends_with("(apps offline)"),
                 "runtime C15 failure must say selected apps are offline: {line}"
             );
 
@@ -1010,13 +1015,21 @@ mod tests {
                 .count()
         };
         let baseline = scheduled();
-        // Loopback port zero cannot be a subscription service. No external
-        // network or route changes are needed to exercise failed refreshes.
-        // Optional `[nodes.fetch]` lives directly in single-file `flux.toml`.
+        // Bind and drop an ephemeral loopback listener so `connect(2)` fails
+        // immediately with ECONNREFUSED rather than stalling on port 0 for the
+        // full 10s default fetch timeout.
+        let closed_port = std::net::TcpListener::bind("127.0.0.1:0")
+            .expect("bind ephemeral port")
+            .local_addr()
+            .expect("local addr")
+            .port();
+        let closed_url = format!("http://127.0.0.1:{closed_port}");
         std::fs::write(
             &config_path,
-            "[apps]\nmode = 'whitelist'\n[nodes]\nsources = ['http://127.0.0.1:0']\n\
-             [nodes.fetch]\ninterval = 1\ntimeout = 1\nretries = 0\n",
+            format!(
+                "[apps]\nmode = 'whitelist'\n[nodes]\nsubscriptions = ['{closed_url}']\n\
+                 refresh_interval = 1\n"
+            ),
         )
         .unwrap();
         let _ = env.run(&["reload"]);
@@ -1035,8 +1048,10 @@ mod tests {
 
         std::fs::write(
             &config_path,
-            "[apps]\nmode = 'whitelist'\n[nodes]\nsources = ['http://127.0.0.1:0']\n\
-             [nodes.fetch]\ninterval = 0\ntimeout = 1\nretries = 0\n",
+            format!(
+                "[apps]\nmode = 'whitelist'\n[nodes]\nsubscriptions = ['{closed_url}']\n\
+                 refresh_interval = 0\n"
+            ),
         )
         .unwrap();
         let _ = env.run(&["reload"]);
@@ -1155,22 +1170,19 @@ mod tests {
             std::fs::read(&template_path).unwrap(),
         );
         let configure = |urls: &[String]| {
-            let mut sources = vec!["trojan://fixture-only@example.invalid:443#manual".to_string()];
-            sources.extend_from_slice(urls);
             std::fs::write(
                 &main_path,
                 format!(
-                    "[apps]\nmode = 'whitelist'\n[nodes]\nsources = {}\n\
-                     [nodes.fetch]\ninterval = 0\ntimeout = 5\nretries = 0\n",
-                    serde_json::to_string(&sources).unwrap()
+                    "[apps]\nmode = 'whitelist'\n[nodes]\nsubscriptions = {}\n\
+                     list = ['trojan://fixture-only@example.invalid:443#manual']\n\
+                     refresh_interval = 0\n",
+                    serde_json::to_string(urls).unwrap()
                 ),
             )
             .unwrap();
         };
         let current_tags = || {
-            let path = env.status().engine.effective_config.unwrap();
-            let effective: serde_json::Value =
-                serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+            let effective = dump_effective(env);
             effective["outbounds"][1]["outbounds"].clone()
         };
         let wait = |predicate: &dyn Fn() -> bool| {
@@ -1204,7 +1216,7 @@ mod tests {
 
         second.node("second");
         let _ = env.run(&["subscribe"]);
-        wait(&|| current_tags() == serde_json::json!(["manual", "duplicate", "second"]));
+        wait(&|| current_tags() == serde_json::json!(["duplicate", "second", "manual"]));
         let generation = env.status().generation;
         let _ = env.run(&["subscribe"]);
         assert_eq!(
@@ -1215,7 +1227,7 @@ mod tests {
         let counts = (first.count(), second.count());
         configure(&[second.url(), first.url()]);
         let _ = env.run(&["reload"]);
-        wait(&|| current_tags() == serde_json::json!(["manual", "second", "duplicate"]));
+        wait(&|| current_tags() == serde_json::json!(["second", "duplicate", "manual"]));
         assert_eq!(
             (first.count(), second.count()),
             counts,
@@ -1251,17 +1263,86 @@ mod tests {
         configure(&[second.url()]);
         let _ = env.run(&["reload"]);
         let _ = refresh.wait();
-        wait(&|| current_tags() == serde_json::json!(["manual", "second"]));
+        wait(&|| current_tags() == serde_json::json!(["second", "manual"]));
         let source = flux_core::subscription::RemoteSource::parse(&first.url()).unwrap();
         assert!(!env
             .root
-            .join(format!("run/cache/sources/{}.raw", source.id()))
+            .join(format!("cache/sources/{}.raw", source.id()))
             .exists());
 
         std::fs::write(&main_path, previous.0).unwrap();
         std::fs::write(&template_path, previous.1).unwrap();
         let _ = env.run(&["reload"]);
         println!("PASS source collision recovery, ordered cache reuse, unchanged generation, invalid response and late removal");
+    }
+
+    fn scenario_at_file_inotify_reload(env: &Env) {
+        let config_dir = env.root.join("config");
+        let main_path = config_dir.join("flux.toml");
+        let template_path = config_dir.join("template.json");
+        let apps_file = config_dir.join("apps.txt");
+        let nodes_file = config_dir.join("nodes.txt");
+        let previous = (
+            std::fs::read(&main_path).unwrap(),
+            std::fs::read(&template_path).unwrap(),
+        );
+
+        std::fs::write(
+            &template_path,
+            r#"{"outbounds":[{"type":"direct","tag":"DIRECT"},{"type":"selector","tag":"AUTO","outbounds":[]}]}"#,
+        )
+        .unwrap();
+        std::fs::write(&apps_file, "# empty whitelist\n").unwrap();
+        std::fs::write(
+            &nodes_file,
+            "trojan://fixture-only@example.invalid:443#node-one\n",
+        )
+        .unwrap();
+        std::fs::write(
+            &main_path,
+            "[apps]\nmode = 'whitelist'\nlist = ['@apps.txt']\n\
+             [nodes]\nlist = ['@nodes.txt']\n",
+        )
+        .unwrap();
+        let _ = env.run(&["reload"]);
+        let initial = wait_status(env, Duration::from_secs(10), |s| {
+            s.state == State::Active && s.policy.selected == 0 && s.engine.running
+        });
+        let eff_one = dump_effective(env);
+        assert_eq!(
+            eff_one["outbounds"][1]["outbounds"],
+            serde_json::json!(["node-one"])
+        );
+
+        // Edit @apps.txt and @nodes.txt directly WITHOUT touching flux.toml or calling reload.
+        std::fs::write(&apps_file, format!("{SELECTED_PACKAGE}\n")).unwrap();
+        wait_status(env, Duration::from_secs(10), |s| s.policy.selected == 2);
+
+        let gen_before = initial.generation;
+        std::fs::write(
+            &nodes_file,
+            "trojan://fixture-only@example.invalid:443#node-two\n",
+        )
+        .unwrap();
+        wait_status(env, Duration::from_secs(10), |s| {
+            s.state == State::Active && s.generation > gen_before && s.engine.running
+        });
+        let eff_two = dump_effective(env);
+        assert_eq!(
+            eff_two["outbounds"][1]["outbounds"],
+            serde_json::json!(["node-two"])
+        );
+
+        std::fs::write(&main_path, previous.0).unwrap();
+        std::fs::write(&template_path, previous.1).unwrap();
+        let _ = std::fs::remove_file(&apps_file);
+        let _ = std::fs::remove_file(&nodes_file);
+        let (code, stdout, stderr) = env.run(&["reload"]);
+        assert_eq!(
+            code, 0,
+            "restore reload after @file test: {stdout} {stderr}"
+        );
+        println!("PASS editing @apps.txt and @nodes.txt directly triggers live inotify reload");
     }
 
     fn scenario_bugreport(env: &Env) {
@@ -1374,6 +1455,16 @@ mod tests {
         }
     }
 
+    fn dump_effective(env: &Env) -> serde_json::Value {
+        let (code, stdout, stderr) = env.run(&["check", "--dump"]);
+        assert_eq!(code, 0, "check --dump failed: stderr={stderr}");
+        assert!(
+            stderr.contains("check: ok"),
+            "check --dump must write diagnostics to stderr: {stderr}"
+        );
+        serde_json::from_str(&stdout).expect("check --dump stdout must be valid JSON")
+    }
+
     /// Waits until the description line the daemon mirrors into the manager's
     /// `module.prop` contains `needle`, and returns that line.
     fn wait_prop(env: &Env, needle: &str) -> String {
@@ -1388,7 +1479,7 @@ mod tests {
                 .to_string();
             if line.contains(needle) {
                 assert!(
-                    prop.starts_with("id=Flux-rs\nname=Flux-rs\n"),
+                    prop.starts_with("id=flux-rs\nname=Flux-rs\n"),
                     "every other key is left alone: {prop}"
                 );
                 return line;

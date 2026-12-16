@@ -982,10 +982,10 @@ mod tests {
         ] {
             let mut config =
                 json!({"experimental": {"cache_file": cache}, "route": {"final": "DIRECT"}});
-            complete_cache_path(&mut config, "/state/run/cache/sing-box.db");
+            complete_cache_path(&mut config, "/state/cache/sing-box.db");
             assert_eq!(
                 config["experimental"]["cache_file"]["path"],
-                "/state/run/cache/sing-box.db"
+                "/state/cache/sing-box.db"
             );
             assert_eq!(config["route"]["final"], "DIRECT");
         }
@@ -996,7 +996,7 @@ mod tests {
         ] {
             let mut config = json!({"experimental": {"cache_file": cache}});
             let original = config.clone();
-            complete_cache_path(&mut config, "/state/run/cache/sing-box.db");
+            complete_cache_path(&mut config, "/state/cache/sing-box.db");
             assert_eq!(config, original);
         }
     }

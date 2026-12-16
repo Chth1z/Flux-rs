@@ -14,22 +14,20 @@
 
 ## 装完之后
 
-**刷入后只需重启一次，无需手动二次重启。** 新安装时尚未配置节点，Flux 的冷启动门控会自动停留在 `Inactive`、报告 `engine_config_unfilled` 并**保持全部流量直连**，同时持续监听配置目录；保存节点配置后几秒内自动验证并生效。
+**刷入后只需重启一次，无需手动二次重启。** 安装脚本会在校验 `arm64` 后解压文件、把许可证释放到模块目录，并在 `/data/adb/service.d/flux-rs.sh` 安装薄启动器转发至 `/data/adb/modules/flux-rs/service.sh`——因此即便模块处于关闭状态开机，`fluxd` 也会在后台以 `Disabled` 静默监听 `disable` 开关，日后重新打开无需二次重启。新安装时尚未配置节点，冷启动门控会自动停留在 `Inactive`、报告 `engine_config_unfilled`（管理器显示 `🥱 [IDLE] direct · no nodes configured`）并**保持全部流量直连**，同时持续监听配置目录；保存节点配置后几秒内自动验证并生效。
 
 ### 1. 填好两份配置文件
 
-都在 `/data/adb/flux-rs/config/`（只有这两份用户文件，不再拆分 `advanced.toml`）：
+都在 `/data/adb/flux-rs/config/`（只有这两份用户文件，英文注释列出全部合法键，零隐藏配置）：
 
 | 文件 | 干什么 |
 |---|---|
-| `flux.toml` | 选哪些应用（支持全部活跃用户）、哪些目的地址保持直连、在哪些 Wi-Fi 上暂停、代理哪一类网络（`[capture]`）、统一节点来源，以及可选的 `[nodes.fetch]` / `[nodes.refine]` / `[nodes.groups]` / `[log]` |
+| `flux.toml` | 选哪些应用（支持全部活跃用户）、哪些目的地址保持直连、在哪些 Wi-Fi 上暂停、代理哪一类网络（`[network]`）、远端订阅与手工节点（`[nodes]`，以及可选 `[nodes.refine]` / `[nodes.groups]`）和日志级别（`[log]`） |
 | `template.json` | 代理配置的**模板**：DNS、路由规则、官方 SagerNet `.srs` 规则集、节点分组骨架 |
 
 **提示：** 如果忘了先填节点就打开开关，冷启动引导门控会报错（`engine_config_unfilled`）并保持直连，不会把手机锁断网；但一旦填入节点并成功武装，此后每次重启和运行期间都会严格遵守「要么代理，要么断网」，不会悄悄回落直连。
 
-**你编辑模板，不编辑引擎实际跑的那份。** Flux 拿模板加上手工节点和可用订阅内容，生成 `run/sing-box.<代数>.json` 交给 sing-box。运行中的 daemon 只读取 `config/`；安装升级时可进行一次结构迁移并保留原件。日志、缓存、生成配置和默认诊断包归 `run/`。它跨重启保留；不要删除运行中 daemon 的锁和 socket。
-
-此前 Rust 版本若使用 `flux_rs` 模块 id，本次安装会迁移到 `Flux-rs`，保留配置和管理器开关，并把旧 Rust 模块交给管理器在重启时移除。旧模块的启动、卸载入口会先退出，避免再次运行旧程序或删除已经移交的配置。旧版 shell Flux 不参与这次迁移。
+**你编辑模板，不编辑引擎实际跑的那份。** Flux 拿模板加上手工节点和可用订阅内容，在校验与启动期间临时写出 `run/sing-box.<代数>.json` 交给 sing-box，**一旦该代引擎就绪提交便立即从磁盘删除**（仅在回滚旧代时按内存快照重新生成），避免节点密钥常驻磁盘。运行中的 daemon 只读取 `config/`；持久化缓存在 `cache/`（`sing-box.db`、`sources/<sha256>.raw`），锁、控制 socket、日志（`run/fluxd.log`、`run/service.log`）与默认诊断包在 `run/`，两者均跨重启保留；不要删除运行中 daemon 的锁和 socket。
 
 这样订阅更新才不需要你手工合并——填空和追加节点是 Flux 的活。
 
@@ -41,28 +39,28 @@
 
 > 刷入模块后重启一次，让 `fluxd` 启动并开始监听配置目录；之后改配置或拨动开关均当场生效，无需再重启。
 
-首次启动会先校验设备能力（隔离网络命名空间探针与 `sing-box` 动态 ELF 页对齐检查），再把可用节点组成完整配置，交给官方 sing-box 检查。如果设备不兼容或尚未配置任何节点，Flux 停在 `Inactive`、报告具体错误并**保持直连**；一旦具备能力且非空候选有效（包括之后重启时已有的手工节点或本地订阅缓存），Flux 会**先武装策略与地板，再启动引擎**，其间及之后任何引擎崩溃或热更新错误都会保持选中的应用断网而不直连。订阅可选：只用手工节点也能运行；订阅由 Flux 自己去拉，不算选中的应用，不受断网策略影响。
+首次启动会先校验设备能力（隔离网络命名空间探针与 `sing-box` 动态 ELF 页对齐检查），再把可用节点组成完整配置，交给官方 sing-box 检查。如果设备不兼容或尚未配置任何节点，Flux 停在 `Inactive`、报告具体原因并**保持直连**；一旦具备能力且非空候选有效（包括之后重启时已有的手工节点或本地订阅缓存），Flux 会**先武装策略与地板，再启动引擎**，其间及之后任何引擎崩溃或热更新错误都会保持选中的应用断网而不直连。订阅可选：只用手工节点也能运行；远端订阅由 Flux 自己（`uid 0`）直接拉取，不受选中应用断网策略影响。
 
 ## 看它有没有在工作
 
-不用开终端：管理器里这个模块的描述就是实时状态。
+不用开终端：管理器里这个模块的描述采用统一英文状态语法 `<emoji> [<STATE>] <traffic> · <detail>`（第一槽固定显示 `proxied` / `held` / `direct`）：
 
 ```
 Seamlessly redirect your network Flux.
-🥰 [RUNNING] PID: 1234 · 黑名单 · 排除清单 3 项
+🥰 [RUNNING] proxied · blacklist (0 excluded, 198 apps)
 ```
 
-出问题时它会说是哪一种问题，比如武装后引擎故障显示 `🤯 [FAILED] engine_exited:code=1 · 选中的应用已断网`，冷启动尚未填节点显示 `🤯 [FAILED] engine_config_unfilled`（无断网后缀，此时为直连），停用时显示 `😴 [STOPPED] 已停用`。结尾那半句只在选中的应用确实被留住（`traffic == held`）时出现；没有它，说明这次失败没有接管任何应用。
+出问题时它会用可读原因说明情况，例如武装后引擎异常退出显示 `🤯 [ERROR] held · engine exited (apps offline)`，冷启动尚未填节点显示 `🥱 [IDLE] direct · no nodes configured`，`[ssid]` 或 `[network]` 暂停显示 `😴 [PAUSED] direct · Wi-Fi excluded`，停用时显示 `😴 [DISABLED] direct · module disabled`。结尾的 `(apps offline)` 只在选中的应用确实被留住（`traffic == held`）时出现；没有它，说明当前未接管任何应用。
 
-`RUNNING` 表示本地接管已就绪，不证明节点或互联网可达。配置更新被拒绝时，正在运行的旧代可继续显示 `RUNNING` 并附上更新错误。
+`RUNNING` 表示本地接管已就绪，不证明节点或互联网可达。配置更新被拒绝时，正在运行的旧代可继续显示 `RUNNING` 并附上 ` · reload failed: <reason>`（或有告警时附上 ` · N warning(s)`）。
 
 要更细的就跑 `fluxd status`。第二行 `traffic` 直接回答选中的应用现在是走代理（`proxied`）、被留住（`held`）还是直连（`direct`）；下面按地址族列出当前被代理的上行网络，以及某一类网络为什么没被代理——完整示例与怎么读见 [`introduction.md`](introduction.md#状态会直接列出覆盖面)。
 
-需要诊断配置和设备能力时运行 `fluxd check`。它只检查、不下载订阅；`engine_config_unfilled` 表示手工节点和已有缓存仍无法填充分组。启用前无需先跑这条命令，启动过程会验证完整配置。
+需要诊断配置和设备能力时运行 `fluxd check`（它只检查、不下载订阅；`engine_config_unfilled` 表示手工节点和已有缓存仍无法填充分组）。如需查看注入入站并补全缓存路径后的完整生成配置，可运行 `fluxd check --dump`（诊断写入 stderr，完整 JSON 输出到 stdout 且含节点凭据，磁盘不留文件）。启用前无需先跑 `check`，启动过程会验证完整配置。
 
 ## 出问题怎么自救
 
-**选中的应用上不了网，先看管理器里那行状态。** 写着 `FAILED … 选中的应用已断网`，就是代理用不了、Flux 按你的配置把它们留住了：修好它说的那一项，或者走下面第 1 条。
+**选中的应用上不了网，先看管理器里那行状态。** 写着 `ERROR] held · … (apps offline)`，就是代理用不了、Flux 按你的配置把它们留住了：修好它说的那一项，或者走下面第 1 条。
 
 三条路从轻到重，**任何一条都不需要电脑**：
 
@@ -80,21 +78,26 @@ Seamlessly redirect your network Flux.
 
 Flux 只负责"挑出哪些应用的流量"。挑出来之后怎么走——用哪个服务器、按什么规则——由 [sing-box](https://github.com/SagerNet/sing-box) 负责，Flux **原封不动**用官方版本，不打补丁。
 
-### 一个节点来源列表
+### 订阅与手工节点分开声明
 
-`flux.toml` 的 `[nodes]` 同时接收订阅和手工节点：
+`flux.toml` 的 `[nodes]` 将远端订阅 URL 与手工节点列表清晰分开：
 
 ```toml
 [nodes]
-sources = [
+subscriptions = [
   "https://provider.example.invalid/subscription",
-  "@nodes.txt",
 ]
+list = [
+  "@nodes.txt",
+  "http://user:password@proxy.example.invalid:8080#HTTP",
+]
+refresh_interval = 86400   # 秒；0 关闭定时刷新（仍可手动 subscribe 或在网络恢复时重试）
+user_agent = ""            # 空字符串使用内置 Flux/sing-box UA
 ```
 
-只用手工节点就删除订阅项；只用订阅就删除本地文件项。也可以直接放完整的 `hysteria2://…`、`vless://…` 等分享链接。多个订阅按来源顺序合并，相同 URL 只取第一次；手工节点保持名称，不经过机场公告过滤或改名。来源间重名会报告冲突位置，不自动覆盖或重命名。
+`subscriptions` 仅接收 `http://` 或 `https://` 订阅链接（由 `fluxd` 直接拉取，超时固定 10 秒、重试 2 次，不支持 `@文件`，重复 URL 自动去重并保留首次顺序）。`list` 接收手工分享链接（包含 `http://`、`https://`、`socks5://`、`hysteria2://`、`vless://` 等，无需任何内联表包装）以及 `@nodes.txt` 本地文件引用。订阅节点排在手工节点之前；手工节点保持原名，不经过机场公告过滤或改名。来源间重名会报告冲突位置，不自动覆盖或重命名。
 
-`nodes.txt` 在同一个目录，每行一条手工 URI：
+`nodes.txt` 在同一个 `config/` 目录，每行一条手工 URI：
 
 ```text
 # 只有整行注释；链接内部 # 后面是节点名
@@ -103,22 +106,13 @@ hysteria2://user%3Apassword@proxy.example.invalid:443?sni=front.example.invalid#
 
 文件只能是 `config/` 的直接子文件，不能递归引用。粘贴原始 URI，不要连同 Markdown 链接包装一起复制。
 
-HTTP(S) 字符串代表订阅。手工 HTTP 代理用明确的对象写法：
-
-```toml
-[nodes]
-sources = [{ node = "http://user:password@proxy.example.invalid:8080#HTTP" }]
-```
-
-本地节点文件里的 HTTP URI 本来就是手工节点，无需额外包装。
-
 **自带 `AUTO` 测速组与五个地区组，空地区组绝不静默直连。** 自带模板的 `PROXY` 将 `AUTO`（`urltest` 自动选最快可用节点）置于五个地区组之前，并使用官方 SagerNet `.srs` 规则集。无论多地区机场订阅还是单个欧洲自建 VPS，填入后立刻可用。当个别地区组没有匹配节点时，Flux 会从 `PROXY`/`GLOBAL` 父菜单中自动修剪该空组，若该组仍被直接引用则绑定到内部 `flux-empty-group`（`block` 出站，绝不回落 `DIRECT`），同时在 `status` 里发出 `region_empty:<组名>` 警告。
 
 分享 URI 支持主流协议（含 `vless`/`vmess`/`trojan`/`ss`/`hysteria`/`hysteria2`/`tuic`/`https`/`http`/`socks5`/`socks5h`、Hysteria2 `mport` 端口跳跃、WS 路径内 `?ed=<N>` early-data 提取、gRPC `path=` 回退、纯文本或 base64 订阅列表，以及多行列表中单条不支持协议的告警跳过）；HTML 错误页、Clash YAML、无认证远端 HTTP 及无法安全转换的字段（如未知 `security=`、非 `none` VLESS 加密、VMess 未知 TLS 类型、Hysteria2 `pinSHA256`）会被拒绝，绝不静默降级为明文。原生 sing-box JSON 则由实际安装的官方引擎校验。
 
 ### 常用选择与可选进阶表（全部在 `flux.toml` 内）
 
-三个选择维度——`[apps]`、`[cidr]`、`[ssid]`——都采用 `mode` + `list` 写法。`[apps]` 默认采用**跨全部活跃 Android 用户**（主用户 `0`、工作资料、私密空间、双开应用）的范围减法黑名单，出厂默认排除 Android 两个认证门户包（`com.google.android.captiveportallogin` 与 `com.android.captiveportallogin`）：
+三个选择维度——`[apps]`、`[cidr]`、`[ssid]`——都采用 `mode` + `list` 写法（均支持 `@文件`）。`[apps]` 默认采用**跨全部活跃 Android 用户**（主用户 `0`、工作资料、私密空间、双开应用）的范围减法黑名单，出厂 `list = []`，并在注释中附上 Android 两个认证门户包（`com.google.android.captiveportallogin` 与 `com.android.captiveportallogin`）及说明供需要登录公共门户 Wi-Fi 的用户取消注释：
 
 - 写裸包名（如 `"com.example.bank"`）匹配全部活跃用户；写 `"10:com.example.bank"` 仅匹配指定用户 `10`。
 - 黑名单里写了未安装的包名只会发出 `app_not_installed:<包名>` 警告，不会阻断启动；白名单里只有当非空清单解析出 0 个已安装 UID 时才报错。
@@ -133,10 +127,10 @@ list = ["com.example.browser"]   # 或 "0:com.example.browser" 仅限主用户
 
 缺失 `flux.toml` 是配置错误；删除文件不会让默认黑名单扩大接管。
 
-`[capture]` 决定代理哪一类网络，只有两个布尔，不写网卡名：
+`[network]` 决定代理哪一类网络，只有两个布尔，不写网卡名：
 
 ```toml
-[capture]
+[network]
 wifi = true        # 默认网络是 Wi-Fi 时代理
 cellular = true    # 默认网络是蜂窝时代理
 ```
@@ -160,13 +154,6 @@ list = ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "fc00::/7"]
 以下可选进阶表可直接写在 `flux.toml` 末尾（省略项全部使用内置默认值）：
 
 ```toml
-[nodes.fetch]
-interval = 0       # 关闭定时刷新，仍可手动刷新或在网络恢复时重试
-timeout = 10
-retries = 2
-user_agent = ""    # 空值使用内置 UA
-proxy = "direct"   # direct（默认直连）或 auto（预留回退预算，直连失败且代理已就绪时以 AID_INET 权限的选中应用 UID 经代理回退）
-
 [nodes.refine]
 strip_emoji = false
 max_tag_length = 64
@@ -176,27 +163,24 @@ rename = [{ match = "旧名称", replace = "新名称" }]
 HK = "香港|Hong Kong|HK"
 
 [log]
-max_size_mib = 4
-retain = 1
+level = "info"     # off | error | warn | info | debug（轮转固定 4 MiB / 保留 1 份；off 不创建或写入 run/fluxd.log）
 ```
 
-分组优先识别国旗 emoji 与去噪截断前的原始名称，不区分大小写；写了某个地区就替换该地区规则，其余内置规则保留。只填现有空分组，不创建菜单。`PROXY`、`GLOBAL`、`AUTO` 始终收全部节点。日志在实际写入时轮转，`retain = 0` 仅留当前文件。
+分组优先识别国旗 emoji 与去噪截断前的原始名称，不区分大小写；写了某个地区就替换该地区规则，其余内置规则保留。只填现有空分组，不创建菜单。`PROXY`、`GLOBAL`、`AUTO` 始终收全部节点。日志在实际写入时按 4 MiB 阈值自动轮转并保留 1 份历史文件，`level = "off"` 时不落盘任何日志。
 
 DNS、路由、TLS、出站和引擎日志直接使用 `template.json` 的原生字段；不在 `flux.toml` 里重复包装。
 
 ### 升级与运行文件
 
-安装器保留当前配置和模板。旧版配置的 `nodes.list`、`subscription.url` 以及此前拆分出来的 `config/advanced.toml` 会自动合并进统一的 `flux.toml`（并在确认发布后退役旧 `advanced.toml`）；旧的隐式 whitelist 在可识别的旧安装上被显式保留。迁移前的原件保存在 `run/migrations/`，失败时提示冲突字段。已经使用新结构的配置保持字节不变。模板始终原样保留。
+安装器先停止运行中的旧守护进程并清理内核标记对象（提示重启后新守护进程生效），确保 `config/`、`run/`、`cache/` 目录存在，仅在缺失时写入默认 `flux.toml` 与 `template.json`（从不覆盖或改写用户已有文件），并直接校验现有 `flux.toml`。
 
-**从更早的候选版升级要看一眼 `[cidr]`。** 私有地址段以前是内建直连，现在由 `[cidr]` 决定。安装器不改你的 `flux.toml`，所以旧文件里没有那四行：升级之后局域网地址会进代理。想保持局域网直连，把上一节那四个前缀加进 `[cidr]` 的 `list`。
+每个远端来源只有一个 `cache/sources/<来源标识>.raw`，没有配套 URL 文件或清洗结果缓存。来源换序可复用缓存，换 URL 不会串用旧响应。名称整理和分组修改可以离线重建。只有通过正常验证和激活的响应才替换缓存；某个来源失败仍会尝试其余来源，错误会继续显示。
 
-每个远端来源只有一个 `run/cache/sources/<来源标识>.raw`，没有配套 URL 文件或清洗结果缓存。来源换序可复用缓存，换 URL 不会串用旧响应。名称整理和分组修改可以离线重建。只有通过正常验证和激活的响应才替换缓存；某个来源失败仍会尝试其余来源，错误会继续显示。
+`fluxd subscribe` 手动刷新所有远端来源；默认每天刷新一次（`refresh_interval = 86400`）。失败不会取消非零刷新计划。生成结果相同则不重启引擎，候选检查不通过则保留当前代。
 
-`fluxd subscribe` 手动刷新所有远端来源；默认每天刷新一次。失败不会取消非零刷新计划。生成结果相同则不重启引擎，候选检查不通过则保留当前代。
+模块 ID 为 `flux-rs`（显示名 `Flux-rs`，`module.prop` 内置 `updateJson`），命令位于 `/data/adb/modules/flux-rs/bin/fluxd`。许可证文件在安装时一并释放至模块目录；运行日志是 `run/fluxd.log`，监督进程事件日志是 `run/service.log`（启动时超过 64 KiB 自动截断，并经脱敏纳入 `fluxd bugreport`），默认引擎缓存是 `cache/sing-box.db`。模板里显式指定的非空缓存路径及其它相对路径保持原有含义。
 
-模块 ID 为 `Flux-rs`，命令位于 `/data/adb/modules/Flux-rs/bin/fluxd`。许可证和构建说明随发行 ZIP 提供，设备只安装运行所需文件及配置参考；运行日志是 `run/fluxd.log`，默认引擎缓存是 `run/cache/sing-box.db`。模板里显式指定的非空缓存路径及其它相对路径保持原有含义。
-
-要用外部控制面板，就在模板里启用 `clash_api`。建议控制器监听回环且 secret 非空；Flux 会对不符合这两项的配置给出告警。管理器里那个按钮会在启用 `clash_api` 时直接跳过去（URL 自带 secret）；未启用时则直接渲染只读的实时运行状态摘要。
+要用外部控制面板，就在模板里启用 `clash_api`（含 `external_ui`）。建议控制器监听回环且 secret 非空；Flux 会对不符合这两项的配置给出告警。管理器里的 WebUI 按钮通过 `fluxd ui-url` 解析控制器地址与 secret 并直接跳转（WebView 绝不读取含节点凭据的生成配置，secret 也绝不进入 `status --json` 或 `bugreport`）；未启用 `clash_api` 或 `external_ui` 时则直接渲染只读的实时运行状态摘要。
 
 开启后在校园网无法联网，或希望借鉴 Clash-Config 的 DNS、分流策略时，见 [`校园网排查与参考配置适配`](network-policy.md)。
 

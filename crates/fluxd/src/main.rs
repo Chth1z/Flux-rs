@@ -104,9 +104,10 @@ USAGE:
     fluxd <COMMAND> [OPTIONS]
 
 COMMANDS:
-    daemon     Run the daemon in the foreground (aliases: start, run)
+    daemon     Run the daemon in the foreground
     status     Ask the daemon for its state (--json for the raw response)
-    check      Validate configuration and engine without changing anything
+    check      Validate config and engine (--dump prints effective JSON, incl. node credentials, to stdout)
+    ui-url     Print the configured Clash control-panel URL (read from template.json)
     reload     Ask the daemon to re-read configuration and converge
     subscribe  Fetch the subscription once and rotate only when output changes
     stop       Take Flux out of the kernel, stop the engine and the daemon
@@ -300,17 +301,13 @@ fn dispatch(command: &str, rest: &[String]) -> ExitCode {
         "install" => {
             let mut root = None;
             let mut defaults = None;
-            let mut legacy = false;
             let mut args = rest.iter();
             while let Some(arg) = args.next() {
                 match arg.as_str() {
                     "--root" => root = args.next().map(std::path::PathBuf::from),
                     "--defaults" => defaults = args.next().map(std::path::PathBuf::from),
-                    "--legacy-config" => legacy = true,
                     _ => {
-                        eprintln!(
-                            "fluxd install: expected --root PATH --defaults PATH [--legacy-config]"
-                        );
+                        eprintln!("fluxd install: expected --root PATH --defaults PATH");
                         return ExitCode::from(2);
                     }
                 }
@@ -323,7 +320,7 @@ fn dispatch(command: &str, rest: &[String]) -> ExitCode {
                 eprintln!("fluxd install: paths must be absolute");
                 return ExitCode::from(2);
             }
-            match install::run(&Layout::at(root), &defaults, legacy) {
+            match install::run(&Layout::at(root), &defaults) {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(error) => {
                     eprintln!("fluxd install: {error}");
@@ -362,10 +359,8 @@ fn dispatch(command: &str, rest: &[String]) -> ExitCode {
             }
         }
 
-        // Blueprint §10.6 calls it `daemon`; `start` (implementation plan
-        // §17.5) and `run` (service.sh, phase 1) are aliases of the same
-        // foreground mode — service.sh owns backgrounding.
-        "daemon" | "start" | "run" => {
+        // Foreground daemon mode — service.sh owns backgrounding (blueprint §10.6).
+        "daemon" => {
             if std::env::var_os("FLUX_SUPERVISOR").is_some() {
                 ExitCode::from(reactor::run_daemon())
             } else {
@@ -399,21 +394,57 @@ fn dispatch(command: &str, rest: &[String]) -> ExitCode {
         }
 
         "check" => {
+            let mut dump = false;
+            for arg in rest {
+                match arg.as_str() {
+                    "--dump" => dump = true,
+                    other => {
+                        eprintln!("fluxd check: unknown option `{other}` (expected [--dump])");
+                        return ExitCode::from(2);
+                    }
+                }
+            }
             let spec = EngineSpec::product(&layout);
-            let report = checks::full_check(&layout, &spec);
+            let (report, effective) = checks::full_check_with_dump(&layout, &spec);
+            let emit = |line: &str| {
+                if dump {
+                    eprintln!("{line}");
+                } else {
+                    println!("{line}");
+                }
+            };
             for error in &report.errors {
-                println!("error:   {error}");
+                emit(&format!("error:   {error}"));
             }
             for warning in &report.warnings {
-                println!("warning: {warning}");
+                emit(&format!("warning: {warning}"));
             }
             if report.ok() {
-                println!("check: ok");
+                emit("check: ok");
+                if dump {
+                    if let Some(effective) = effective {
+                        match serde_json::to_string_pretty(&effective) {
+                            Ok(json) => println!("{json}"),
+                            Err(e) => {
+                                eprintln!("fluxd check: cannot serialize effective config: {e}");
+                                return ExitCode::FAILURE;
+                            }
+                        }
+                    }
+                }
                 ExitCode::SUCCESS
             } else {
-                println!("check: FAILED ({} error(s))", report.errors.len());
+                emit(&format!("check: FAILED ({} error(s))", report.errors.len()));
                 ExitCode::FAILURE
             }
+        }
+
+        "ui-url" => {
+            if !rest.is_empty() {
+                eprintln!("fluxd ui-url: unexpected argument `{}`", rest[0]);
+                return ExitCode::from(2);
+            }
+            run_ui_url(&layout)
         }
 
         "reload" => match ask(&layout, Request::Reload) {
@@ -632,6 +663,133 @@ fn dispatch(command: &str, rest: &[String]) -> ExitCode {
     }
 }
 
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn run_ui_url(layout: &layout::Layout) -> ExitCode {
+    use flux_core::engine_config::{parse_jsonc, MAX_ENGINE_CONFIG_BYTES};
+    let path = layout.template_json();
+    let bytes = match layout::read_capped(&path, MAX_ENGINE_CONFIG_BYTES + 1) {
+        Ok(bytes) => bytes,
+        Err(e) => {
+            eprintln!("fluxd ui-url: cannot read {}: {e}", path.display());
+            return ExitCode::FAILURE;
+        }
+    };
+    if bytes.len() > MAX_ENGINE_CONFIG_BYTES {
+        eprintln!("fluxd ui-url: template.json exceeds {MAX_ENGINE_CONFIG_BYTES} bytes");
+        return ExitCode::FAILURE;
+    }
+    let Ok(text) = std::str::from_utf8(&bytes) else {
+        eprintln!("fluxd ui-url: template.json is not valid UTF-8");
+        return ExitCode::FAILURE;
+    };
+    let value = match parse_jsonc(text) {
+        Ok(value) => value,
+        Err(e) => {
+            eprintln!("fluxd ui-url: invalid JSONC in template.json: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let clash = value.pointer("/experimental/clash_api");
+    let Some(raw) = clash
+        .and_then(|c| c.get("external_controller"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        eprintln!("no Clash control panel configured");
+        return ExitCode::from(3);
+    };
+    let Some((host, port)) = parse_controller(raw) else {
+        eprintln!("invalid external_controller: {raw}");
+        return ExitCode::from(4);
+    };
+    let has_ui = clash
+        .and_then(|c| c.get("external_ui"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .is_some_and(|s| !s.is_empty());
+    if !has_ui {
+        eprintln!("controller={raw} (no external_ui configured)");
+        return ExitCode::from(5);
+    }
+    let secret = clash
+        .and_then(|c| c.get("secret"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    println!("{}", format_ui_url(&host, port, secret));
+    ExitCode::SUCCESS
+}
+
+#[cfg(any(target_os = "linux", target_os = "android", test))]
+fn parse_port(text: &str) -> Option<u16> {
+    if text.is_empty() || !text.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    text.parse::<u16>().ok().filter(|&p| p > 0)
+}
+
+#[cfg(any(target_os = "linux", target_os = "android", test))]
+fn parse_controller(raw: &str) -> Option<(String, u16)> {
+    let raw = raw.trim();
+    if let Some(port_str) = raw.strip_prefix(':') {
+        return Some(("0.0.0.0".to_string(), parse_port(port_str)?));
+    }
+    if let Some(rest) = raw.strip_prefix('[') {
+        let (host, port_str) = rest.split_once("]:")?;
+        if host.is_empty()
+            || !host.contains(':')
+            || host
+                .bytes()
+                .any(|b| b.is_ascii_whitespace() || b == b'[' || b == b']')
+        {
+            return None;
+        }
+        return Some((host.to_string(), parse_port(port_str)?));
+    }
+    let (host, port_str) = raw.rsplit_once(':')?;
+    if host.is_empty()
+        || host
+            .bytes()
+            .any(|b| b.is_ascii_whitespace() || matches!(b, b':' | b'/' | b'?' | b'#' | b'@'))
+    {
+        return None;
+    }
+    Some((host.to_string(), parse_port(port_str)?))
+}
+
+#[cfg(any(target_os = "linux", target_os = "android", test))]
+fn percent_encode(input: &str) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(input.len());
+    for byte in input.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
+            out.push(byte as char);
+        } else {
+            let _ = write!(out, "%{byte:02X}");
+        }
+    }
+    out
+}
+
+#[cfg(any(target_os = "linux", target_os = "android", test))]
+fn format_ui_url(host: &str, port: u16, secret: &str) -> String {
+    let mapped = if host == "0.0.0.0" || host == "::" {
+        "127.0.0.1"
+    } else {
+        host
+    };
+    let authority = if mapped.contains(':') {
+        format!("[{mapped}]")
+    } else {
+        mapped.to_string()
+    };
+    let h = percent_encode(&authority);
+    let p = percent_encode(&port.to_string());
+    let s = percent_encode(secret);
+    let query = format!("hostname={h}&port={p}&secret={s}");
+    format!("http://{authority}:{port}/ui/?{query}#/setup?{query}")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -648,5 +806,31 @@ mod tests {
         assert_eq!(authority_file_exit(true, false), (0, true));
         assert_eq!(authority_file_exit(true, true), (0, false));
         assert_eq!(authority_file_exit(false, false), (1, false));
+    }
+
+    #[test]
+    fn ui_url_parses_controllers_and_percent_encodes_rfc3986() {
+        assert_eq!(parse_controller(":9090"), Some(("0.0.0.0".into(), 9090)));
+        assert_eq!(
+            parse_controller("127.0.0.1:9090"),
+            Some(("127.0.0.1".into(), 9090))
+        );
+        assert_eq!(parse_controller("[::]:9090"), Some(("::".into(), 9090)));
+        assert_eq!(parse_controller("[::1]:8080"), Some(("::1".into(), 8080)));
+        for bad in ["", ":", ":0", "9090", "::1:9090", "[::1]", "bad host:9090"] {
+            assert_eq!(parse_controller(bad), None, "accepted {bad:?}");
+        }
+        assert_eq!(
+            format_ui_url("0.0.0.0", 9090, "a+b/c= ?#&~-._"),
+            "http://127.0.0.1:9090/ui/?hostname=127.0.0.1&port=9090&secret=a%2Bb%2Fc%3D%20%3F%23%26~-._#/setup?hostname=127.0.0.1&port=9090&secret=a%2Bb%2Fc%3D%20%3F%23%26~-._"
+        );
+        assert_eq!(
+            format_ui_url("::1", 8080, ""),
+            "http://[::1]:8080/ui/?hostname=%5B%3A%3A1%5D&port=8080&secret=#/setup?hostname=%5B%3A%3A1%5D&port=8080&secret="
+        );
+        assert_eq!(
+            format_ui_url("::", 9090, "s"),
+            "http://127.0.0.1:9090/ui/?hostname=127.0.0.1&port=9090&secret=s#/setup?hostname=127.0.0.1&port=9090&secret=s"
+        );
     }
 }

@@ -862,7 +862,7 @@ mod platform {
             if policy.is_some() {
                 for uplink in uplinks.iter().filter(|uplink| !uplink.admitted) {
                     warnings.push(format!(
-                        "capture_off: the {} default network is {} and [capture] {} is false; selected apps are not proxied there",
+                        "capture_off: the {} default network is {} and [network] {} is false; selected apps are not proxied there",
                         uplink.family, uplink.class, uplink.class
                     ));
                 }

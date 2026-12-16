@@ -31,10 +31,9 @@ pub(crate) fn read_capped(path: &Path, cap: usize) -> io::Result<Vec<u8>> {
 pub const RUNTIME_ROOT: &str = "/data/adb/flux-rs";
 
 /// The root manager's module directory: where the `disable` switch and
-/// `module.prop` live. Note the underscore, and note that this directory
-/// belongs to the manager — Flux writes only those two files and never
-/// creates, moves or deletes the directory itself.
-pub const MODULE_DIR: &str = "/data/adb/modules/Flux-rs";
+/// `module.prop` live. This directory belongs to the manager — Flux writes
+/// only those two files and never creates, moves or deletes it itself.
+pub const MODULE_DIR: &str = "/data/adb/modules/flux-rs";
 
 /// Environment override for the runtime root. A test hook only: it lets the
 /// integration tests run a full daemon against a temp directory as an ordinary
@@ -180,7 +179,7 @@ impl Layout {
     /// holds an open descriptor to our exact `supervisor.lock` `(dev, ino)`
     /// and (2) its `/proc/<pid>/exe` matches our binary or has basename
     /// `fluxd` / `fluxd (deleted)` (covering Magisk/KSU/APatch upgrades from
-    /// `modules_update/Flux-rs/bin/fluxd`), before sending `SIGTERM` through
+    /// `modules_update/flux-rs/bin/fluxd`), before sending `SIGTERM` through
     /// `pidfd_send_signal(2)`.
     pub fn stop_backoff_supervisor(&self, budget: std::time::Duration) {
         if !self.supervisor_lock_held() {
@@ -261,14 +260,14 @@ impl Layout {
         self.config_dir().join("template.json")
     }
 
-    /// Optional disjoint advanced policy (§11.2.4).
-    pub fn advanced_toml(&self) -> PathBuf {
-        self.config_dir().join("advanced.toml")
+    /// Root of persistent daemon and engine caches (`/data/adb/flux-rs/cache`).
+    pub fn cache_dir(&self) -> PathBuf {
+        self.root.join("cache")
     }
 
     /// Source-addressed raw response caches (§28.5).
     pub fn source_cache_dir(&self) -> PathBuf {
-        self.run_dir().join("cache/sources")
+        self.cache_dir().join("sources")
     }
 
     pub fn source_cache(&self, source: &flux_core::subscription::RemoteSource) -> PathBuf {
@@ -276,13 +275,18 @@ impl Layout {
     }
 
     pub fn engine_cache(&self) -> PathBuf {
-        self.run_dir().join("cache/sing-box.db")
+        self.cache_dir().join("sing-box.db")
     }
 
     /// The daemon's own log. Appended by the daemon and the engine's captured
     /// stdout/stderr (blueprint §13.3); included in `bugreport`.
     pub fn log_file(&self) -> PathBuf {
         self.run_dir().join("fluxd.log")
+    }
+
+    /// Boot wrapper log written by `service.sh`.
+    pub fn service_log(&self) -> PathBuf {
+        self.run_dir().join("service.log")
     }
 
     /// The immutable per-generation engine config (blueprint §11.1).
@@ -305,7 +309,7 @@ impl Layout {
             self.root.clone(),
             self.run_dir(),
             self.config_dir(),
-            self.run_dir().join("cache"),
+            self.cache_dir(),
         ])
     }
 
@@ -439,9 +443,9 @@ impl Layout {
     }
 
     /// Removes stale PID-tagged atomic-replace temporary files left behind by a
-    /// crashed process (`.<name>.flux.<pid>.tmp` or legacy `.<name>.flux.<pid>`)
-    /// across Flux's owned directories. Strictly skips symlinks, foreign-owned
-    /// files, and temps belonging to a still-live PID.
+    /// crashed process (`.<name>.flux.<pid>.tmp`) across Flux's owned
+    /// directories. Strictly skips symlinks, foreign-owned files, and temps
+    /// belonging to a still-live PID.
     pub fn clean_stale_atomic_temps(&self) -> io::Result<Vec<PathBuf>> {
         // SAFETY: geteuid has no preconditions and cannot fail.
         let own_uid = unsafe { libc::geteuid() };
@@ -518,12 +522,11 @@ fn installed_module_dir() -> PathBuf {
 }
 
 /// Matches PID-tagged atomic temporary files created by [`write_atomic`]
-/// (`".<name>.flux.<pid>.tmp"`) or legacy `write_replace` (`".<name>.flux.<pid>"`),
-/// returning the parsed PID.
+/// (`".<name>.flux.<pid>.tmp"`), returning the parsed PID.
 fn stale_atomic_temp_pid(name: &OsStr) -> Option<u32> {
     let name = name.to_str()?;
     let rest = name.strip_prefix('.')?;
-    let trimmed = rest.strip_suffix(".tmp").unwrap_or(rest);
+    let trimmed = rest.strip_suffix(".tmp")?;
     let (_, pid_str) = trimmed.rsplit_once(".flux.")?;
     if pid_str.is_empty() || !pid_str.bytes().all(|b| b.is_ascii_digit()) {
         return None;
@@ -753,7 +756,7 @@ fn pid_holds_inode(pid: i32, dev: u64, ino: u64) -> bool {
 /// Returns `true` if `exe` resolves to our own binary or a `fluxd` binary
 /// (including `fluxd (deleted)` after an in-place module replacement, or a
 /// different module directory during Magisk/KernelSU/APatch upgrade from
-/// `modules_update/Flux-rs/bin/fluxd`).
+/// `modules_update/flux-rs/bin/fluxd`).
 fn is_fluxd_exe(exe: &Path) -> bool {
     if let Ok(own_exe) = std::env::current_exe().and_then(fs::canonicalize) {
         if exe == own_exe {
@@ -835,15 +838,23 @@ mod tests {
             layout.config_dir().join("template.json")
         );
         assert_eq!(layout.log_file(), layout.run_dir().join("fluxd.log"));
+        assert_eq!(layout.service_log(), layout.run_dir().join("service.log"));
+        assert_eq!(layout.cache_dir(), layout.root().join("cache"));
         assert_eq!(
             layout.source_cache_dir(),
-            layout.run_dir().join("cache/sources")
+            layout.cache_dir().join("sources")
         );
+        assert_eq!(
+            layout.engine_cache(),
+            layout.cache_dir().join("sing-box.db")
+        );
+        assert!(!layout.root().join("backups").exists());
         assert!(layout.ensure().expect("idempotent").is_empty());
         for dir in [
             layout.root().to_path_buf(),
             layout.run_dir(),
             layout.config_dir(),
+            layout.cache_dir(),
         ] {
             let mode = fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
             assert_eq!(mode, 0o700, "{dir:?}");
@@ -1021,17 +1032,17 @@ mod tests {
     #[test]
     fn is_fluxd_exe_matches_upgrade_and_deleted_paths() {
         assert!(is_fluxd_exe(Path::new(
-            "/data/adb/modules/Flux-rs/bin/fluxd"
+            "/data/adb/modules/flux-rs/bin/fluxd"
         )));
         assert!(is_fluxd_exe(Path::new(
             "/data/adb/modules/flux_rs/bin/fluxd"
         )));
         assert!(is_fluxd_exe(Path::new(
-            "/data/adb/modules/Flux-rs/bin/fluxd (deleted)"
+            "/data/adb/modules/flux-rs/bin/fluxd (deleted)"
         )));
         assert!(!is_fluxd_exe(Path::new("/system/bin/sh")));
         assert!(!is_fluxd_exe(Path::new(
-            "/data/adb/modules/Flux-rs/bin/sing-box"
+            "/data/adb/modules/flux-rs/bin/sing-box"
         )));
     }
 
@@ -1046,23 +1057,17 @@ mod tests {
         // Dead PID temp (u32::MAX cannot exist in /proc) must be removed;
         // live own PID temp and normal files must survive.
         let dead_tmp = layout.run_dir().join(".sample.txt.flux.4294967295.tmp");
-        let legacy_dead = layout.module_dir().join(".module.prop.flux.4294967295");
         let live_tmp = layout
             .run_dir()
             .join(format!(".sample.txt.flux.{}.tmp", std::process::id()));
         fs::write(&dead_tmp, b"old").unwrap();
-        fs::write(&legacy_dead, b"old").unwrap();
         fs::write(&live_tmp, b"active").unwrap();
 
         let removed = layout.clean_stale_atomic_temps().expect("clean");
         assert!(!dead_tmp.exists(), "dead PID temp must be cleaned");
-        assert!(
-            !legacy_dead.exists(),
-            "legacy dead PID temp must be cleaned"
-        );
         assert!(live_tmp.exists(), "live PID temp must not be removed");
         assert!(target.exists());
-        assert_eq!(removed.len(), 2);
+        assert_eq!(removed.len(), 1);
         fs::remove_dir_all(layout.root()).unwrap();
     }
 }

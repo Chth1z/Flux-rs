@@ -31,8 +31,8 @@ traffic.
 | Second instance | `flock(LOCK_EX\|LOCK_NB)` fails | Immediately `exit(3)` — the code the supervisor treats as "do not restart" (§13.2.2); **touch no object and do not unlink the socket** | Second invocation reports "already running" and names the holder's pid |
 | Engine ELF `PT_LOAD` incompatible with host page size | Parse `bin/sing-box` `PT_LOAD` `p_align` and `(p_offset % page_size) == (p_vaddr % page_size)` via `flux_core::elf` against `sysconf(_SC_PAGESIZE)` | Cold start: remain `Inactive` and **do not arm a policy or start the engine**: **Direct** (§3.8). If a policy was already in force (hot binary replacement), retain it: **held** | `status.last_error = "unsupported_page_size:16384"` |
 | netns is not the initial netns | Compare `/proc/self/ns/net` with `/proc/1/ns/net` | `Inactive`; create nothing and put no policy in force — nothing written from here would be where the apps are: **Direct** | `"netns_mismatch"` |
-| A symlink or a non-directory sits where the state root, `run/` or `config/` must be | `symlink_metadata` on each of the three, every start and every convergence | `Inactive`; **MUST NOT replace, unlink or follow it** — the object is not Flux's (`../engineering.md`, section 5). No configuration is read through it: at a cold start no policy is in force, **Direct**; later, what is in force stays | `"runtime_dir_type:<path> expected directory"` |
-| The state root's mode or owner has drifted from `root:root 0700` | the same inspection | **Not a failure.** The three directories are Flux's own (§11.1): restore `0700` and the owner, log one line per repair, continue. An earlier revision refused to run here, on the theory that the user may have loosened the mode deliberately; but `/data/adb` is itself root-only, so the mode protected nothing, and the boot script was tightening it anyway — the refusal contradicted the script and belonged in neither (`../engineering.md`, section 9) | `fluxd.log`: `state root repaired: <path>: mode 0755 restored to 0700` |
+| A symlink or a non-directory sits where the state root, `run/`, `config/` or `cache/` must be | `symlink_metadata` on each of the four, every start and every convergence | `Inactive`; **MUST NOT replace, unlink or follow it** — the object is not Flux's (`../engineering.md`, section 5). No configuration is read through it: at a cold start no policy is in force, **Direct**; later, what is in force stays | `"runtime_dir_type:<path> expected directory"` |
+| The state root's mode or owner has drifted from `root:root 0700` | the same inspection | **Not a failure.** The four directories are Flux's own (§11.1): restore `0700` and the owner, log one line per repair, continue. An earlier revision refused to run here, on the theory that the user may have loosened the mode deliberately; but `/data/adb` is itself root-only, so the mode protected nothing, and the boot script was tightening it anyway — the refusal contradicted the script and belonged in neither (`../engineering.md`, section 9) | `fluxd.log`: `state root repaired: <path>: mode 0755 restored to 0700` |
 | `bpf(2)` is refused when creating a map | `EPERM` / `EACCES` from `BPF_MAP_CREATE` (during isolated capability probe or arming) | Cold start (never armed): `Inactive`, touch nothing in the kernel, no engine started: **Direct** (C17). Once armed: keep existing rules and floor: **held** (§8.7). One retry is queued (§10.5) and each network change tries again | `"bpf_denied"` + the map and errno in the detail |
 | A map cannot be created for another reason | errno from `BPF_MAP_CREATE` | Cold start: **Direct**; once armed: **held** | `"map_create:<map>:<errno>"` |
 | The verifier refuses the steering program | errno from `BPF_PROG_LOAD` | Cold start: **Direct**; once armed: **held**. The load is repeated once with a log buffer (§12.4) | `"steer_load:<errno>"` + the last 4 KiB of the verifier log in the detail |
@@ -47,7 +47,7 @@ traffic.
 | A rule or route write is refused | errno in the netlink ACK | The reconciliation stops at that write, and every flow has its old or its new outcome (§10.5). **One kind of write does not stop it**: a refused capture route is recorded and the writes after it go on, because they are the floor under that destination and the rules that select it (§8.7). One retry is queued | `"rule_add:<errno>"` / `"rule_del:…"` / `"route_put:…"` / `"route_del:…"` |
 | More than 1024 UID ranges after normalization/subtraction | range count after resolution (`MAX_UID_RANGES`) | Reject the candidate; retain the current policy. At a cold start there is none: **Direct** | `"flux_config_invalid"` + the range count in the detail |
 | More than 65 536 prefixes in one family | count | Reject the candidate; **do not silently discard entries**. At a cold start, **Direct** | `"flux_config_invalid"` + the count in the detail |
-| `flux.toml` cannot be read, or does not parse (including removed keys such as `[interfaces]` or `[capture] hotspot`) | errno from the bounded read; `FluxConfig::parse_with_list_files` | Reject the candidate; retain the current policy. At a cold start there is no configuration to obey: `Inactive`, **Direct** (§11.1) | `"flux_config_unreadable"` / `"flux_config_invalid"` + the file and the reason in the detail |
+| `flux.toml` cannot be read, or does not parse (including unknown keys such as `[interfaces]`, `[capture]`, or `hotspot`) | errno from the bounded read; `FluxConfig::parse_with_list_files` | Reject the candidate; retain the current policy. At a cold start there is no configuration to obey: `Inactive`, **Direct** (§11.1) | `"flux_config_unreadable"` / `"flux_config_invalid"` + the file and the reason in the detail |
 | `packages.list` is unreadable | errno from `open` | Retain the current policy; at a cold start, `Inactive`, **Direct** | `"packages_list_unreadable"` (`fluxd check` appends `: <errno>`) |
 | A configured package is not installed | Table lookup misses after parsing | **Mode-asymmetric (C17):** in `blacklist` mode, **warning only** (`app_not_installed:<pkg>`), and remaining exclusions apply normally. In `whitelist` mode, warn on missing entries and keep valid ones; **reject** only if a non-empty whitelist resolves to zero installed UIDs (retain current policy; cold start: **Direct**) | Warning `app_not_installed:<pkg>`; or `"selector_empty_after_resolve"` when a non-empty whitelist selects zero UIDs |
 | A configured package runs as root (`appId` 0) | Composition refuses it (§1.4) | Reject the entire candidate configuration; retain current policy (cold start: **Direct**) — no spelling of the entry can work, so the detail says why rather than suggesting a fix | `"selector_invalid"` + detail identifying the entry |
@@ -96,7 +96,7 @@ traffic.
 |---|---|---|
 | `fluxd stop` | withdraw the policy — which resets the captured flows and deletes every tagged rule and route — release the anchor, drop the steering objects; `SIGTERM` engine → short deadline → `SIGKILL` → confirm via pidfd → exit normally (0) | **None.** service.sh does not restart after exit code 0 |
 | `fluxd stop` or `fluxd disable` with no daemon running | nothing holds `run/daemon.lock` | The command removes every tagged rule and route itself (§10.6) and says how many. If a daemon holds the lock and does not answer, nothing is removed: that daemon would put it back | **None.** This is how the floor of a killed daemon is taken away without a reboot |
-| Disable the module in the manager | The manager creates `/data/adb/modules/Flux-rs/disable`; inotify wakes the daemon, which then behaves as in the next row | Same as the next row; no reboot required |
+| Disable the module in the manager | The manager creates `/data/adb/modules/flux-rs/disable`; inotify wakes the daemon, which then behaves as in the next row | Same as the next row; no reboot required |
 | `fluxd disable` | Create the same `disable`, take Flux out of the kernel as for `stop`, and stop the engine; the daemon continues running and waiting for commands | **None** |
 | `SIGTERM` / `SIGINT` | Same as `stop` | None |
 | The reactor receives `SIGKILL` | The kernel unregisters the anchor, and with it every capture route; the steering link, program and maps are released; `PDEATHSIG=SIGKILL` kills the engine | The rules, the `throw` routes and the floor. They capture nothing and release nothing: **what the policy sent to the proxy has no route, and everything else is Direct**. **This is the critical path, and no code of Flux's runs on it** (§8.8) |
@@ -104,7 +104,7 @@ traffic.
 | The module is installed or upgraded over a daemon that had been killed | the installer holds the daemon's lock | It removes every tagged rule and route before anything else (§13.2.3); a failure is reported and does not fail the installation | None |
 | The supervisor itself is killed | Nothing changes for traffic: the reactor keeps running and keeps the lock, only unsupervised. A later `fluxd daemon` is rejected as a second instance | None |
 | Device reboots | No object of Flux's is persistent | None |
-| Module is uninstalled | `uninstall.sh` synchronously requests `fluxd stop`, then deletes only `/data/adb/flux-rs` | None: `stop` removes a dead daemon's leftovers as well as a living one's. **The script itself MUST NOT flush anything** |
+| Module is uninstalled | `uninstall.sh` removes `/data/adb/service.d/flux-rs.sh`, synchronously requests `fluxd stop`, then deletes only `/data/adb/flux-rs` | None: `stop` removes a dead daemon's leftovers as well as a living one's. **The script itself MUST NOT flush anything** |
 
 **Invariant across the entire table**: `status` MUST NOT report a state cleaner than the one it has proven. "Nothing of Flux remains in the kernel" is a claim about a fresh dump of the tagged objects and the absence of the anchor, and only the reconciliation that just emptied them may make it. If that cannot be shown, `status` MUST NOT make a cleanup claim and MUST include the first concrete error.
 
@@ -130,7 +130,7 @@ traffic.
   "engine": {
     "running": true, "pid": 1234,
     "sockets_verified": 4,            // Expect 4; fewer than 4 means readiness has not closed
-    "effective_config": "run/sing-box.7.json"
+    "effective_config": null          // Transient path while checking/starting; null once unlinked on commit (§9.4)
   },
   "policy": {
     "apps_mode": "blacklist", "cidr_mode": "blacklist",
@@ -164,19 +164,19 @@ traffic.
 
 | `traffic` | When | What the app sees |
 |---|---|---|
-| `direct` | no policy is in force — `Disabled`, an `[ssid]` pause, or cold-start capability/bootstrap gate not yet satisfied (§23.1, C17) —, or the policy selects no UID, or every family with a default network has it in a class `[capture]` turned off | Android's own route. Flux is not on the path |
+| `direct` | no policy is in force — `Disabled`, an `[ssid]` pause, or cold-start capability/bootstrap gate not yet satisfied (§23.1, C17) —, or the policy selects no UID, or every family with a default network has it in a class `[network]` turned off | Android's own route. Flux is not on the path |
 | `proxied` | a policy is in force and `state` is `Active` | the engine |
 | `held` | a policy is in force and `state` is not `Active` | a timeout, a reset or "host unreachable": the flow does not leave the device (§2.2.2) |
 
 `state: Inactive` therefore reads two ways, and `traffic` is what tells them apart. A family is not a flow: with `traffic: proxied`, a family that has no uplink still has no route, and the `uplinks` rows say so.
 
-A family with no row in `uplinks` has no route for the engine, so it has no capture route either and the floor answers for it; a row with `admitted: false` is a default network of a class `[capture]` turned off, where that family is direct. **The source address of an uplink is deliberately not reported**: it is the device's address on that network, and no diagnosis needs its value.
+A family with no row in `uplinks` has no route for the engine, so it has no capture route either and the floor answers for it; a row with `admitted: false` is a default network of a class `[network]` turned off, where that family is direct. **The source address of an uplink is deliberately not reported**: it is the device's address on that network, and no diagnosis needs its value.
 
 There is no `abi_magic` and no `sysctl` object: there is no ABI (§6) and no routing or forwarding sysctl bears on the path (Flux writes only §8.9.6 on its own anchor).
 
-The presence of `/data/adb/modules/Flux-rs/disable` means the desired state is disabled—that is the manager's own module switch, and `fluxd` watches it with inotify. While the engine is still terminating or convergence remains busy, the top-level state MAY briefly be `Inactive` with a pending warning; it becomes `Disabled` only after completion.
+The presence of `/data/adb/modules/flux-rs/disable` means the desired state is disabled—that is the manager's own module switch, and `fluxd` watches it with inotify. While the engine is still terminating or convergence remains busy, the top-level state MAY briefly be `Inactive` with a pending warning; it becomes `Disabled` only after completion.
 
-`fluxd` also renders the same state as one line in `module.prop` under `description=` for display in the manager's module list; that is only a **projection**, and the JSON here remains authoritative. A failure line there ends by saying that the selected apps are offline exactly when `traffic` is `held` (§27.1.3).
+`fluxd` also renders the same state as one line in `module.prop` under `description=` for display in the manager's module list; that is only a **projection**, and the JSON here remains authoritative. An error line there ends with `(apps offline)` exactly when `traffic` is `held` (§27.1.3).
 
 ## 24.2 Error code naming rules
 
@@ -201,11 +201,11 @@ There is no per-interface array. `status` reports the engine's uplink per family
 | User JSON lacks :53 handling | `"no hijack-dns rule; selected apps' DNS will be forwarded verbatim and domain rules will not apply"` (§1.3.4) |
 | System Private DNS is not `off` | `"system private DNS is on; name resolution bypasses Flux"` (§1.3.3 boundary ①) |
 | The user set outbound `routing_mark` / `bind_interface` | `"user-set outbound routing_mark/bind_interface: Android network consequences are yours"` |
-| A family's default network is of a class `[capture]` turned off | `"capture_off: the ipv4 default network is cellular and [capture] cellular is false; selected apps are not proxied there"` |
+| A family's default network is of a class `[network]` turned off | `"capture_off: the ipv4 default network is cellular and [network] cellular is false; selected apps are not proxied there"` |
 | A configured package in `[apps]` is not installed | `"app_not_installed:<pkg> (<selector> is not installed)"` (non-fatal in blacklist; fatal in whitelist only if zero UIDs remain) |
 | A template regional group matched zero nodes | `"region_empty:<tag>: no nodes matched regional group `<tag>`; pruned from parent selectors or bound to block"` (§28.2) |
 | Isolated capability probe fell back because `unshare(CLONE_NEWNET)` was denied | `"probe_unshare_denied: isolated netns capability probe was denied; fell back to unattached checks"` (§12.5) |
-| `[capture]` wifi and cellular are both false | `"capture_all_off: [capture] wifi and cellular are both false; selected apps are never proxied"` |
+| `[network]` wifi and cellular are both false | `"capture_all_off: [network] wifi and cellular are both false; selected apps are never proxied"` |
 | `[cidr]` is a blacklist that does not cover all of private address space, and the engine configuration has no `ip_is_private` rule | `"private_follows_final: private address space is not listed as direct in [cidr] and template.json has no ip_is_private rule; a selected app's local-network traffic follows the engine's final outbound"` (§11.2.3) |
 | Live TCP or connected UDP was reset because capture was withdrawn from it | `"sock_destroy: destroyed=2 gone=0"` |
 | A complete `SOCK_DIAG` dump could not be assembled when withdrawing capture | `"sock_destroy_incomplete: live flows leaving the proxy were not all reset"` |

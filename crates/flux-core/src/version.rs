@@ -6,13 +6,19 @@
 //! version file can drift out of sync (blueprint §15.4(3)).
 
 /// The root module id and installation directory name (blueprint §13.1).
-pub const MODULE_ID: &str = "Flux-rs";
+pub const MODULE_ID: &str = "flux-rs";
 /// Human-readable module name.
 pub const MODULE_NAME: &str = "Flux-rs";
 /// Module author, as it should appear in `module.prop`.
 pub const MODULE_AUTHOR: &str = "Flux-rs contributors";
 /// Base description, before the daemon appends its live status (§13.1).
 pub const MODULE_DESCRIPTION: &str = "Seamlessly redirect your network Flux.";
+/// Root-manager auto-update manifest URL emitted as `updateJson=` in `module.prop`.
+pub const UPDATE_JSON_URL: &str =
+    "https://github.com/Chth1z/Flux-rs/releases/latest/download/update.json";
+/// Raw changelog URL linked from `update.json`.
+pub const CHANGELOG_URL: &str =
+    "https://raw.githubusercontent.com/Chth1z/Flux-rs/main/CHANGELOG.md";
 
 /// Derives a monotonic `versionCode` from a SemVer triple.
 ///
@@ -110,9 +116,9 @@ pub fn version_tag(version: &str) -> String {
     format!("v{version}")
 }
 
-/// The release artifact name, e.g. `Flux-rs-v0.9.0-arm64.zip` (blueprint §13.4).
+/// The release artifact name, e.g. `flux-rs-v0.9.0-arm64.zip` (blueprint §13.4).
 pub fn artifact_name(version: &str) -> String {
-    format!("{MODULE_NAME}-{}-arm64.zip", version_tag(version))
+    format!("{MODULE_ID}-{}-arm64.zip", version_tag(version))
 }
 
 /// Development artifact with an explicit hexadecimal VCS revision and dirty
@@ -129,16 +135,16 @@ pub fn development_artifact_name(version: &str, revision: &str, dirty: bool) -> 
     }
     let dirty = if dirty { "-dirty" } else { "" };
     Some(format!(
-        "{MODULE_NAME}-{}-g{revision}{dirty}-arm64.zip",
+        "{MODULE_ID}-{}-g{revision}{dirty}-arm64.zip",
         version_tag(version)
     ))
 }
 
 /// Renders `module.prop` for a version (blueprint §13.1, §13.4).
 ///
-/// LF line endings, one trailing newline, and no `updateJson` for 0.9.0. The id
-/// matches `^[a-zA-Z][a-zA-Z0-9._-]+$` as the Magisk parser requires
-/// (blueprint §13.2.0).
+/// LF line endings, one trailing newline, and `updateJson` pointing at
+/// [`UPDATE_JSON_URL`]. The id matches `^[a-zA-Z][a-zA-Z0-9._-]+$` as the
+/// Magisk parser requires (blueprint §13.2.0).
 pub fn module_prop(version: &str) -> Option<String> {
     let code = parse_version(version)?.version_code()?;
     Some(format!(
@@ -147,7 +153,8 @@ pub fn module_prop(version: &str) -> Option<String> {
          version={tag}\n\
          versionCode={code}\n\
          author={MODULE_AUTHOR}\n\
-         description={MODULE_DESCRIPTION}\n",
+         description={MODULE_DESCRIPTION}\n\
+         updateJson={UPDATE_JSON_URL}\n",
         tag = version_tag(version),
     ))
 }
@@ -287,14 +294,14 @@ mod tests {
 
     #[test]
     fn artifact_name_matches_the_blueprint() {
-        assert_eq!(artifact_name("0.9.0"), "Flux-rs-v0.9.0-arm64.zip");
+        assert_eq!(artifact_name("0.9.0"), "flux-rs-v0.9.0-arm64.zip");
         assert_eq!(
             artifact_name(crate::VERSION),
-            format!("Flux-rs-v{}-arm64.zip", crate::VERSION)
+            format!("flux-rs-v{}-arm64.zip", crate::VERSION)
         );
         assert_eq!(
             development_artifact_name("1.0.0-rc.2", "abcdef0", true).as_deref(),
-            Some("Flux-rs-v1.0.0-rc.2-gabcdef0-dirty-arm64.zip")
+            Some("flux-rs-v1.0.0-rc.2-gabcdef0-dirty-arm64.zip")
         );
         assert_ne!(
             development_artifact_name("1.0.0", "abcdef0", false),
@@ -311,19 +318,21 @@ mod tests {
         let prop = module_prop("0.9.0").expect("valid version");
         assert_eq!(
             prop,
-            "id=Flux-rs\n\
-             name=Flux-rs\n\
-             version=v0.9.0\n\
-             versionCode=900999\n\
-             author=Flux-rs contributors\n\
-             description=Seamlessly redirect your network Flux.\n"
+            format!(
+                "id=flux-rs\n\
+                 name=Flux-rs\n\
+                 version=v0.9.0\n\
+                 versionCode=900999\n\
+                 author=Flux-rs contributors\n\
+                 description=Seamlessly redirect your network Flux.\n\
+                 updateJson={UPDATE_JSON_URL}\n"
+            )
         );
         // LF only, exactly one trailing newline, id matches the Magisk pattern.
         assert!(!prop.contains('\r'));
         assert!(prop.ends_with('\n') && !prop.ends_with("\n\n"));
-        assert!(prop.contains("id=Flux-rs"));
-        // 0.9.0 ships no updateJson (blueprint §13.1).
-        assert!(!prop.contains("updateJson"));
+        assert!(prop.contains("id=flux-rs"));
+        assert!(prop.contains(&format!("updateJson={UPDATE_JSON_URL}\n")));
     }
 
     #[test]
@@ -351,7 +360,8 @@ mod tests {
                 "version",
                 "versionCode",
                 "author",
-                "description"
+                "description",
+                "updateJson"
             ]
         );
         assert!(out.contains("description=Seamlessly redirect your network Flux.\\n[Active] gen 7"));

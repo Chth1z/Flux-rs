@@ -44,7 +44,7 @@
 #   adb shell su -c 'sh /data/local/tmp/flux-suites/device-measure.sh idle 300'
 
 DIR=${0%/*}
-MOD=/data/adb/modules/Flux-rs
+MOD=/data/adb/modules/flux-rs
 F="$MOD/bin/fluxd"
 RUN=/data/adb/flux-rs/run
 NETD=/sys/fs/bpf/netd_shared

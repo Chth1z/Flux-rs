@@ -77,10 +77,18 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          set -eu
+          PRERELEASE=""
+          case "$GITHUB_REF_NAME" in
+            *-rc.*) PRERELEASE="--prerelease" ;;
+          esac
+          # shellcheck disable=SC2086
           gh release create "$GITHUB_REF_NAME" \
-            dist/Flux-rs-"$GITHUB_REF_NAME"-arm64.zip \
+            dist/flux-rs-"$GITHUB_REF_NAME"-arm64.zip \
             dist/SHA256SUMS \
+            dist/update.json \
             dist/sing-box-v*-source.tar.gz \
+            $PRERELEASE \
             --verify-tag \
             --generate-notes \
             --title "Flux-rs $GITHUB_REF_NAME"

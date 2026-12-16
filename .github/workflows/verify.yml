@@ -158,7 +158,7 @@ jobs:
         with:
           name: flux-rs-module-${{ github.sha }}
           path: |
-            dist/Flux-rs-v*-arm64.zip
+            dist/flux-rs-v*-arm64.zip
             dist/SHA256SUMS
           if-no-files-found: error
           retention-days: 7

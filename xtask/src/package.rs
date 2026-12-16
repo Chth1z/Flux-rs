@@ -14,7 +14,7 @@
 //!    there is no kernel object and no BPF object to ship.
 //! 4. Stage the §13.1 allowlist — never "everything except" — with LF line
 //!    endings and fixed modes.
-//! 5. Write a deterministic STORE ZIP in allowlist order plus `SHA256SUMS`.
+//! 5. Write a deterministic DEFLATE/STORE ZIP in allowlist order plus `SHA256SUMS`.
 //!
 //! `verify-package` runs the whole pipeline twice from clean cross-build
 //! state and asserts the two archives hash identically (§17.4 exit
@@ -138,8 +138,28 @@ pub fn release(tag: &str) -> Result<(), String> {
         &sums,
         format!("{module_sum}{}  {source_name}\n", sha256::hex(&digest)).as_bytes(),
     )?;
-    println!("release: OK — {tag}, {zip_name}, {source_name}, and SHA256SUMS agree");
+    let update_json = render_update_json(&version)?;
+    util::write_bytes(&root.join("dist/update.json"), update_json.as_bytes())?;
+    println!("release: OK — {tag}, {zip_name}, {source_name}, update.json, and SHA256SUMS agree");
     Ok(())
+}
+
+fn render_update_json(version: &str) -> Result<String, String> {
+    let version_code = flux_core::version::parse_version(version)
+        .and_then(|v| v.version_code())
+        .ok_or_else(|| format!("workspace version `{version}` is not representable"))?;
+    let tag = flux_core::version::version_tag(version);
+    let zip_name = flux_core::version::artifact_name(version);
+    let body = serde_json::json!({
+        "version": tag,
+        "versionCode": version_code,
+        "zipUrl": format!("https://github.com/Chth1z/Flux-rs/releases/download/{tag}/{zip_name}"),
+        "changelog": flux_core::version::CHANGELOG_URL,
+    });
+    let mut rendered =
+        serde_json::to_string_pretty(&body).map_err(|e| format!("serialize update.json: {e}"))?;
+    rendered.push('\n');
+    Ok(rendered)
 }
 
 fn package_once(target: &Path, inputs: &Inputs) -> Result<(PathBuf, [u8; 32]), String> {
@@ -203,7 +223,9 @@ fn package_once(target: &Path, inputs: &Inputs) -> Result<(PathBuf, [u8; 32]), S
         .and_then(|v| v.parse::<i64>().ok())
         .unwrap_or(0);
     let (dos_date, dos_time) = zip::dos_datetime(epoch);
-    let archive = zip::build(&entries, dos_date, dos_time);
+    let archive = zip::build_with_compressor(&entries, dos_date, dos_time, &[], |data| {
+        Some(miniz_oxide::deflate::compress_to_vec(data, 6))
+    });
     let digest = sha256::digest(&archive);
 
     let zip_path = root.join("dist").join(&zip_name);
@@ -1008,13 +1030,8 @@ mod tests {
         let flux_bytes = util::read_bytes(&root.join("module/flux.toml")).unwrap();
         let flux = flux_core::config::FluxConfig::parse(&flux_bytes).unwrap();
         assert_eq!(flux.apps_mode, flux_core::config::ListMode::Blacklist);
-        assert_eq!(
-            flux.apps
-                .iter()
-                .map(|app| app.canonical())
-                .collect::<Vec<_>>(),
-            flux_core::config::DEFAULT_CAPTIVE_PORTAL_PACKAGES
-        );
+        assert!(flux.apps.is_empty());
+        assert_eq!(flux.log.level, flux_core::config::LogLevel::Info);
 
         let template = util::read_text(&root.join("module/template.json")).unwrap();
         validate_default_template_shape(&template).unwrap();
@@ -1057,6 +1074,22 @@ mod tests {
         let error = validate_default_template_shape(&template_with_fakeip_v6("fc00::/6"))
             .expect_err("a wider fakeip range overlapping reserved/private must not pass");
         assert!(error.contains("overlaps"), "{error}");
+    }
+
+    #[test]
+    fn update_json_is_deterministic_and_uses_flux_rs_artifact_name() {
+        let one = render_update_json("1.0.0").unwrap();
+        let two = render_update_json("1.0.0").unwrap();
+        assert_eq!(one, two);
+        assert!(!one.contains('\r') && one.ends_with('\n'));
+        let parsed: serde_json::Value = serde_json::from_str(&one).unwrap();
+        assert_eq!(parsed["version"], "v1.0.0");
+        assert_eq!(parsed["versionCode"], 10_000_999);
+        assert_eq!(
+            parsed["zipUrl"],
+            "https://github.com/Chth1z/Flux-rs/releases/download/v1.0.0/flux-rs-v1.0.0-arm64.zip"
+        );
+        assert_eq!(parsed["changelog"], flux_core::version::CHANGELOG_URL);
     }
 
     #[test]

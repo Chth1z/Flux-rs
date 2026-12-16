@@ -1,11 +1,11 @@
-//! Pure deterministic STORE ZIP writer, IEEE CRC-32, and DOS UTC timestamps.
+//! Pure deterministic ZIP writer (STORE / optional DEFLATE), IEEE CRC-32,
+//! and DOS UTC timestamps.
 //!
 //! Shared by both `xtask` (reproducible module ZIPs, blueprint §13.4 step 6)
 //! and `fluxd` (`fluxd bugreport`, `docs/spec/interaction.md` §27.4).
 //!
-//! Entries are written strictly in caller order using method 0 (STORE) with no
-//! extra fields or data descriptors, so identical inputs always produce
-//! byte-identical archives.
+//! Entries are written strictly in caller order with no extra fields or data
+//! descriptors, so identical inputs always produce byte-identical archives.
 
 /// One file to archive. Directories are not stored: every extractor creates
 /// parents, and omitting them removes an ordering degree of freedom.
@@ -32,41 +32,64 @@ pub fn build_with_comment(
     dos_time: u16,
     comment: &[u8],
 ) -> Vec<u8> {
+    build_with_compressor(entries, dos_date, dos_time, comment, |_| None)
+}
+
+/// Builds a deterministic ZIP archive in memory, storing each entry with method
+/// `8` (raw DEFLATE) whenever `compress(&entry.data)` returns `Some(bytes)`
+/// strictly shorter than `entry.data`, and falling back to method `0` (STORE)
+/// otherwise.
+pub fn build_with_compressor<F>(
+    entries: &[Entry],
+    dos_date: u16,
+    dos_time: u16,
+    comment: &[u8],
+    mut compress: F,
+) -> Vec<u8>
+where
+    F: FnMut(&[u8]) -> Option<Vec<u8>>,
+{
     let mut out = Vec::new();
     let mut central = Vec::new();
 
     for entry in entries {
         let crc = crc32(&entry.data);
         let name = entry.name.as_bytes();
-        let size = entry.data.len() as u32;
+        let uncompressed_size = entry.data.len() as u32;
+        let compressed = compress(&entry.data).filter(|c| c.len() < entry.data.len());
+        let (method, payload): (u16, &[u8]) = match compressed.as_deref() {
+            Some(bytes) => (8, bytes),
+            None => (0, &entry.data),
+        };
+        let compressed_size = payload.len() as u32;
         let offset = out.len() as u32;
 
         // Local file header.
         out.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
         out.extend_from_slice(&20u16.to_le_bytes()); // version needed
         out.extend_from_slice(&0u16.to_le_bytes()); // flags
-        out.extend_from_slice(&0u16.to_le_bytes()); // method: STORE
+        out.extend_from_slice(&method.to_le_bytes());
         out.extend_from_slice(&dos_time.to_le_bytes());
         out.extend_from_slice(&dos_date.to_le_bytes());
         out.extend_from_slice(&crc.to_le_bytes());
-        out.extend_from_slice(&size.to_le_bytes()); // compressed
-        out.extend_from_slice(&size.to_le_bytes()); // uncompressed
+        out.extend_from_slice(&compressed_size.to_le_bytes());
+        out.extend_from_slice(&uncompressed_size.to_le_bytes());
         out.extend_from_slice(&(name.len() as u16).to_le_bytes());
         out.extend_from_slice(&0u16.to_le_bytes()); // extra len
         out.extend_from_slice(name);
-        out.extend_from_slice(&entry.data);
+        out.extend_from_slice(payload);
 
         // Central directory record.
         central.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
         central.extend_from_slice(&((3u16 << 8) | 20).to_le_bytes()); // made by: unix
         central.extend_from_slice(&20u16.to_le_bytes()); // version needed
         central.extend_from_slice(&0u16.to_le_bytes()); // flags
-        central.extend_from_slice(&0u16.to_le_bytes()); // method: STORE
+        central.extend_from_slice(&method.to_le_bytes());
         central.extend_from_slice(&dos_time.to_le_bytes());
         central.extend_from_slice(&dos_date.to_le_bytes());
         central.extend_from_slice(&crc.to_le_bytes());
-        central.extend_from_slice(&size.to_le_bytes());
-        central.extend_from_slice(&size.to_le_bytes());
+        central.extend_from_slice(&compressed_size.to_le_bytes());
+        central.extend_from_slice(&uncompressed_size.to_le_bytes());
         central.extend_from_slice(&(name.len() as u16).to_le_bytes());
         central.extend_from_slice(&0u16.to_le_bytes()); // extra len
         central.extend_from_slice(&0u16.to_le_bytes()); // comment len
@@ -200,5 +223,55 @@ mod tests {
         assert_eq!(&with_comment[eocd..eocd + 4], &0x0605_4b50u32.to_le_bytes());
         assert!(with_comment.ends_with(b"test comment"));
         assert_eq!(with_comment[eocd + 10], 2);
+    }
+
+    #[test]
+    fn compressor_selects_deflate_only_when_strictly_smaller_and_is_deterministic() {
+        let entries = vec![
+            Entry {
+                name: "shrink".into(),
+                mode: 0o644,
+                data: b"aaaaaaaaaa".to_vec(),
+            },
+            Entry {
+                name: "same".into(),
+                mode: 0o644,
+                data: b"abcd".to_vec(),
+            },
+            Entry {
+                name: "none".into(),
+                mode: 0o644,
+                data: b"xyz".to_vec(),
+            },
+        ];
+        let mut fake = |data: &[u8]| match data.len() {
+            10 => Some(vec![0x11, 0x22]),
+            4 => Some(vec![1, 2, 3, 4]), // equal length -> STORE fallback
+            _ => None,
+        };
+        let a = build_with_compressor(&entries, 0x21, 0, b"", &mut fake);
+        let b = build_with_compressor(&entries, 0x21, 0, b"", |data| match data.len() {
+            10 => Some(vec![0x11, 0x22]),
+            4 => Some(vec![1, 2, 3, 4]),
+            _ => None,
+        });
+        assert_eq!(a, b);
+        // Entry 0 ("shrink"): method 8, compressed 2, uncompressed 10.
+        assert_eq!(u16::from_le_bytes([a[8], a[9]]), 8);
+        assert_eq!(u32::from_le_bytes([a[18], a[19], a[20], a[21]]), 2);
+        assert_eq!(u32::from_le_bytes([a[22], a[23], a[24], a[25]]), 10);
+        assert_eq!(&a[30 + 6..30 + 6 + 2], &[0x11, 0x22]);
+        // Entry 1 ("same"): equal size -> STORE (0), sizes 4/4.
+        let e1 = 30 + 6 + 2;
+        assert_eq!(u16::from_le_bytes([a[e1 + 8], a[e1 + 9]]), 0);
+        assert_eq!(
+            u32::from_le_bytes([a[e1 + 18], a[e1 + 19], a[e1 + 20], a[e1 + 21]]),
+            4
+        );
+        assert_eq!(&a[e1 + 30 + 4..e1 + 30 + 4 + 4], b"abcd");
+        // Entry 2 ("none"): STORE (0).
+        let e2 = e1 + 30 + 4 + 4;
+        assert_eq!(u16::from_le_bytes([a[e2 + 8], a[e2 + 9]]), 0);
+        assert_eq!(&a[e2 + 30 + 4..e2 + 30 + 4 + 3], b"xyz");
     }
 }

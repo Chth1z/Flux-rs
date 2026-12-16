@@ -412,7 +412,7 @@ impl ControlPool {
                 Ok(Some(conn)) => conn,
                 Ok(None) => break,
                 Err(e) => {
-                    logger.log(&format!("accept failed: {e}"));
+                    logger.warn(&format!("accept failed: {e}"));
                     break;
                 }
             };
@@ -422,7 +422,7 @@ impl ControlPool {
                 continue;
             }
             if self.conns.len() >= MAX_CONTROL_CONNECTIONS {
-                logger.log("control connection cap reached; closing peer");
+                logger.warn("control connection cap reached; closing peer");
                 continue;
             }
             let token = self.next_token;
@@ -432,7 +432,7 @@ impl ControlPool {
                 .filter(|next| *next >= self.base_token)
                 .unwrap_or(self.base_token);
             if let Err(e) = poller.add(conn.as_raw_fd(), token) {
-                logger.log(&format!("cannot watch control connection: {e}"));
+                logger.error(&format!("cannot watch control connection: {e}"));
                 continue;
             }
             self.conns.insert(
@@ -647,7 +647,7 @@ impl ControlPool {
                 PendingControl::Stopping { conn, .. } => (conn, TimeoutKind::Stopping, true),
                 _ => continue,
             };
-            logger.log("control convergence response budget elapsed; returning current status");
+            logger.warn("control convergence response budget elapsed; returning current status");
             let response = Box::new(build_timeout_status(kind));
             let _ = self.send_or_queue(
                 token,
@@ -810,7 +810,7 @@ fn log_send_error(logger: &mut Logger, error: &io::Error) {
         error.kind(),
         io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset
     ) {
-        logger.log(&format!("control response send failed: {error}"));
+        logger.warn(&format!("control response send failed: {error}"));
     }
 }
 

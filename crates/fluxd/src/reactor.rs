@@ -158,13 +158,16 @@ pub fn run_daemon() -> u8 {
     };
 
     let mut logger = Logger::open(&layout);
-    logger.log(&format!(
+    if let Ok(flux) = crate::configuration::load(&layout) {
+        logger.configure(flux.log);
+    }
+    logger.info(&format!(
         "fluxd {} starting (root {})",
         flux_core::VERSION,
         layout.root().display()
     ));
     for repair in repairs {
-        logger.log(&format!("state root repaired: {repair}"));
+        logger.warn(&format!("state root repaired: {repair}"));
     }
 
     match Reactor::new(layout, logger) {
@@ -213,7 +216,7 @@ impl Reactor {
                 removed.len()
             )),
             Ok(_) => {}
-            Err(e) => logger.log(&format!("stale-file cleanup failed: {e}")),
+            Err(e) => logger.warn(&format!("stale-file cleanup failed: {e}")),
         }
         match layout.clean_stale_atomic_temps() {
             Ok(removed) if !removed.is_empty() => logger.log(&format!(
@@ -221,7 +224,7 @@ impl Reactor {
                 removed.len()
             )),
             Ok(_) => {}
-            Err(e) => logger.log(&format!("stale atomic temp cleanup failed: {e}")),
+            Err(e) => logger.warn(&format!("stale atomic temp cleanup failed: {e}")),
         }
 
         let foreign_netns = in_foreign_netns();
@@ -279,7 +282,7 @@ impl Reactor {
             let n = match self.poller.wait(&mut events) {
                 Ok(n) => n,
                 Err(err) => {
-                    self.logger.log(&format!("epoll_wait failed: {err}"));
+                    self.logger.error(&format!("epoll_wait failed: {err}"));
                     return 1;
                 }
             };
@@ -409,18 +412,6 @@ impl Reactor {
 
     fn steering(&self) -> bool {
         self.dataplane.status().armed && self.engine.child().is_some_and(|child| child.registered)
-    }
-
-    /// Ordered non-root app UID candidates available for
-    /// `[nodes.fetch] proxy = "auto"` when Flux is actively steering traffic.
-    fn subscription_fallback_uids(&self) -> Vec<u32> {
-        if !self.steering() {
-            return Vec::new();
-        }
-        self.current_policy
-            .as_ref()
-            .map(|policy| policy.fallback_uids.clone())
-            .unwrap_or_default()
     }
 
     fn observation(&self) -> Observation {
@@ -626,7 +617,8 @@ impl Reactor {
         }
         if rebuild {
             if let Err(error) = self.watches.rebuild(&self.layout) {
-                self.logger.log(&format!("inotify rebuild failed: {error}"));
+                self.logger
+                    .error(&format!("inotify rebuild failed: {error}"));
             }
         }
         if switch_changed
@@ -923,7 +915,7 @@ impl Reactor {
             Request::Enable => {
                 let result = self.layout.set_enabled();
                 if let Err(e) = &result {
-                    self.logger.log(&format!("enable failed: {e}"));
+                    self.logger.error(&format!("enable failed: {e}"));
                 } else {
                     self.reconcile("enable");
                 }
@@ -943,7 +935,7 @@ impl Reactor {
             Request::Disable => {
                 let result = self.layout.set_disabled();
                 if let Err(e) = &result {
-                    self.logger.log(&format!("disable failed: {e}"));
+                    self.logger.error(&format!("disable failed: {e}"));
                 } else {
                     self.reconcile("disable");
                 }
@@ -1307,11 +1299,11 @@ impl Reactor {
         match self.layout.ensure() {
             Ok(repairs) => {
                 for repair in repairs {
-                    self.logger.log(&format!("state root repaired: {repair}"));
+                    self.logger.warn(&format!("state root repaired: {repair}"));
                 }
             }
             Err(error) => {
-                self.logger.log(&format!("state root unusable: {error}"));
+                self.logger.error(&format!("state root unusable: {error}"));
                 self.diag.capability_error = Some((error.token(), Some(error.to_string())));
                 return;
             }
@@ -1435,7 +1427,6 @@ impl Reactor {
         // so fresh installs with remote URLs stay Direct while downloading.
         // `checks::compile_engine_candidate` performs the single canonical
         // FakeIP/bypass validation against `engine_flux`.
-        let fallback_uids = self.subscription_fallback_uids();
         let candidate_generated = if want_engine {
             match engine_flux.as_ref() {
                 Some(flux) => {
@@ -1444,7 +1435,6 @@ impl Reactor {
                         &flux.nodes,
                         self.subscription_active(),
                         engine_busy,
-                        &fallback_uids,
                         &mut self.dataplane,
                         &mut self.logger,
                     ) {
@@ -1661,12 +1651,10 @@ impl Reactor {
             ));
         }
         let flux = crate::configuration::load(&self.layout)?;
-        let fallback_uids = self.subscription_fallback_uids();
         self.subscription.start_fetch(
             &flux.nodes,
             false,
             self.engine.is_busy(),
-            &fallback_uids,
             "manual refresh",
             &mut self.dataplane,
             &mut self.logger,
@@ -1689,12 +1677,10 @@ impl Reactor {
         if config.remote_sources().next().is_none() {
             return;
         }
-        let fallback_uids = self.subscription_fallback_uids();
         if let Err((token, detail)) = self.subscription.start_fetch(
             &config,
             self.layout.disabled(),
             self.engine.is_busy(),
-            &fallback_uids,
             reason,
             &mut self.dataplane,
             &mut self.logger,
@@ -1706,13 +1692,11 @@ impl Reactor {
 
     fn handle_subscription_result(&mut self) {
         let authority = crate::configuration::load(&self.layout);
-        let fallback_uids = self.subscription_fallback_uids();
         match self.subscription.on_worker_result(
             &self.layout,
             authority,
             self.subscription_active(),
             self.engine.is_busy(),
-            &fallback_uids,
             &mut self.dataplane,
             &mut self.logger,
         ) {
@@ -1758,14 +1742,12 @@ impl Reactor {
         else {
             return;
         };
-        let fallback_uids = self.subscription_fallback_uids();
         let outcome = self.subscription.configure(
             &self.layout,
             &config,
             sources_changed,
             self.subscription_active(),
             self.engine.is_busy(),
-            &fallback_uids,
             &mut self.dataplane,
             &mut self.logger,
         );
@@ -1777,7 +1759,7 @@ impl Reactor {
             self.complete_waiting_controls_with_error(
                 true,
                 "subscription_fetch_failed:disabled",
-                "nodes.sources has no remote subscription",
+                "nodes.subscriptions has no remote subscription",
             );
         }
     }
@@ -1835,7 +1817,7 @@ impl Reactor {
     }
 
     fn record_dataplane_error(&mut self, operation: &str, error: crate::dataplane::DataplaneError) {
-        self.logger.log(&format!("{operation} failed: {error}"));
+        self.logger.error(&format!("{operation} failed: {error}"));
         self.diag.dataplane_error = Some((error.code, Some(error.detail)));
     }
 
@@ -1878,13 +1860,25 @@ impl Reactor {
     }
 
     fn sync_module_prop(&mut self) {
+        let disabled = self.layout.disabled();
+        let dp = self.dataplane.status();
+        let warning_count = status_view::active_warning_count(
+            disabled,
+            dp.warnings.len(),
+            &self.diag,
+            self.ssid.warnings(disabled).len(),
+            !disabled && self.private_dns.warning().is_some(),
+        );
         let status = status_view::module_prop_line(
             self.committed_view(),
             self.traffic(),
             self.withdraw_pending(),
             &self.diag,
-            &self.engine,
             self.current_policy.as_ref(),
+            dp.selected,
+            dp.capture,
+            &dp.uplinks,
+            warning_count,
         );
         status_view::sync_module_prop(&self.layout, &mut self.module_prop_status, status);
     }

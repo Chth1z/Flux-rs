@@ -36,13 +36,13 @@ pub fn describe_flux_error(e: &ConfigError) -> String {
         }
         ConfigError::Syntax(detail) => format!("TOML syntax: {detail}"),
         ConfigError::UnknownKey { key, closest } => {
-            if key == "capture" || key.starts_with("capture.") {
+            if key == "network" || key.starts_with("network.") {
                 match closest {
                     Some(hint) => format!(
-                        "unknown key `{key}` under [capture] (did you mean `{hint}`?); legal keys are wifi, cellular"
+                        "unknown key `{key}` under [network] (did you mean `{hint}`?); legal keys are wifi, cellular"
                     ),
                     None => format!(
-                        "unknown key `{key}` under [capture]; legal keys are wifi, cellular"
+                        "unknown key `{key}` under [network]; legal keys are wifi, cellular"
                     ),
                 }
             } else {
@@ -60,8 +60,6 @@ pub fn describe_flux_error(e: &ConfigError) -> String {
         ConfigError::DuplicateApp(app) => format!("app `{app}` is listed twice"),
         ConfigError::DuplicateBypass(prefix) => format!("CIDR `{prefix}` is listed twice"),
         ConfigError::DuplicateSsid(_) => "an SSID entry is listed twice".to_string(),
-        ConfigError::RemovedTable { detail, .. } => detail.clone(),
-        ConfigError::RemovedKey { detail, .. } => detail.clone(),
         ConfigError::NoSelectableApps => {
             "none of the packages listed in [apps] (whitelist) are installed".to_string()
         }

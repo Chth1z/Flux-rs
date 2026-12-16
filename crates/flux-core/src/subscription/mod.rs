@@ -107,7 +107,7 @@ impl fmt::Display for SubscriptionError {
             ),
             Self::ClashYaml => write!(
                 f,
-                "subscription response is Clash YAML; Flux requires sing-box JSON or a proxy URI list (append ?flag=sing-box or set nodes.fetch.user_agent = 'sing-box')"
+                "subscription response is Clash YAML; Flux requires sing-box JSON or a proxy URI list (append ?flag=sing-box or set nodes.user_agent = 'sing-box')"
             ),
             Self::InvalidBase64(reason) => {
                 write!(
@@ -786,7 +786,7 @@ mod tests {
         assert_ne!(first.id(), changed.id());
         assert!(!format!("{first:?}").contains("token="));
         let config = crate::config::FluxConfig::parse(br#"[nodes]
-sources = ["trojan://private-value@example.invalid:443#same", "hy2://secret-value@example.invalid:443#same"]"#).unwrap();
+list = ["trojan://private-value@example.invalid:443#same", "hy2://secret-value@example.invalid:443#same"]"#).unwrap();
         let error = assemble_nodes(&config.nodes, |_| None)
             .unwrap_err()
             .to_string();
@@ -798,7 +798,8 @@ sources = ["trojan://private-value@example.invalid:443#same", "hy2://secret-valu
     fn manual_and_remote_pool_preserves_source_order_and_cleanup_boundary() {
         let config = crate::config::FluxConfig::parse(
             br#"[nodes]
-sources = ["trojan://placeholder@example.invalid:443#traffic%20node", "https://example.invalid/sub"]
+subscriptions = ["https://example.invalid/sub"]
+list = ["trojan://placeholder@example.invalid:443#traffic%20node"]
 
 [nodes.refine]
 rename = [{match = "old", replace = "remote"}]"#,
@@ -807,13 +808,13 @@ rename = [{match = "old", replace = "remote"}]"#,
         let raw = br#"{"outbounds":[{"type":"trojan","tag":"old","server":"example.invalid","server_port":443,"password":"placeholder"}]}"#;
         assert_eq!(assemble_nodes(&config.nodes, |_| None).unwrap().len(), 1);
         let pool = assemble_nodes(&config.nodes, |_| Some(raw.as_slice())).unwrap();
-        assert_eq!(pool[0].outbound["tag"], "traffic node");
-        assert_eq!(pool[1].outbound["tag"], "remote");
+        assert_eq!(pool[0].outbound["tag"], "remote");
+        assert_eq!(pool[1].outbound["tag"], "traffic node");
         let template = json!({"outbounds":[{"type":"selector","tag":"AUTO","outbounds":[]}]});
         let generated = crate::engine_config::generate_from_template(&template, &pool).unwrap();
         assert_eq!(
             generated.value["outbounds"][0]["outbounds"],
-            json!(["traffic node", "remote"])
+            json!(["remote", "traffic node"])
         );
     }
 

@@ -444,7 +444,7 @@ pub fn describe_config_error(e: &EngineConfigError) -> String {
             };
             format!(
                 "template.json is still a template: {subject} {} {verb} no members and there is \
-                 no node to fill {them} with. Add sources under [nodes] in flux.toml, or \
+                 no node to fill {them} with. Add subscriptions or list entries under [nodes] in flux.toml, or \
                  write the nodes into {them} yourself.",
                 tags.join(", ")
             )

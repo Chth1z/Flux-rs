@@ -1,41 +1,69 @@
 # ==============================================================================
-#                            Flux-rs 配置
+#                            Flux-rs Configuration
 # ==============================================================================
-# 位置：/data/adb/flux-rs/config/flux.toml
-# 生效：运行中的 Flux 会在保存后自动验证并应用；`fluxd check` 用于诊断。
-# 严格模式：未知键、重复项、非 canonical CIDR 与超限内容都会使整份候选被拒绝。
-# 唯一开关是 root 管理器里的模块开关（等价命令：fluxd enable / fluxd disable）。
-# 首次安装尚未配置节点时保持直连（不拦截流量），重启一次后填好节点即自动生效；当前状态显示在模块描述里。
+# Path:   /data/adb/flux-rs/config/flux.toml
+# Reload: Saved edits are validated and applied automatically; run `fluxd check`
+#         to inspect errors or warnings without changing live state.
+# Strict: Unknown keys, duplicates, non-canonical CIDRs, and oversize files
+#         reject the entire candidate. Every supported key is shown below.
+# Switch: Toggle the module in your root manager (`fluxd enable` / `disable`).
+#         Until you add at least one node, Flux stays Direct (unproxied).
 # ==============================================================================
 
 [apps]
-# whitelist：只代理清单里的应用；blacklist：代理清单之外的所有应用。
-# 裸包名匹配所有活跃 Android 用户；"userId:packageName" 仅匹配指定用户。
-# `@apps.txt` 读取同目录列表文件（每行一项，`#` 开头为注释）。默认排除认证页登录组件。
+# whitelist: proxy only listed apps; blacklist: proxy all apps except listed.
+# Bare package names match every active Android user; "userId:packageName"
+# targets one user. "@file" loads a sibling list file inside config/ (one entry
+# per line, lines starting with "#" are comments).
+# Tip: uncomment the captive-portal packages below if hotel/campus Wi-Fi login
+# pages stall before authentication.
 mode = "blacklist"
-list = ["com.google.android.captiveportallogin", "com.android.captiveportallogin"]
+list = [
+  # "com.google.android.captiveportallogin",
+  # "com.android.captiveportallogin",
+]
 
 [cidr]
-# blacklist：清单里的目标地址直连；whitelist：只捕获清单里的目标地址（仅 canonical CIDR）。
-# 默认排除局域网与私有地址，便于投屏、打印、配网与局域网互访；删掉则交由 template.json 决定。
-# 不管这里怎么写，选中应用的 DNS 查询（53 端口）总是进入引擎。
+# blacklist: listed destinations bypass the proxy; whitelist: proxy only listed.
+# Canonical CIDRs only; supports "@file". Private ranges stay direct by default
+# for casting, printers, and LAN access; remove them to let template.json decide.
+# DNS queries on port 53 from selected apps always enter the engine.
 mode = "blacklist"
 list = ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "fc00::/7"]
 
 [ssid]
-# 名字须与手机 Wi-Fi 设置里显示的名字逐字相同；没连 Wi-Fi 时此表不起作用。
+# Exact Wi-Fi SSID names (supports "@file"); ignored when not on Wi-Fi.
+# blacklist: pause Flux on listed SSIDs; whitelist: run only on listed SSIDs.
 mode = "blacklist"
 list = []
 
-[capture]
-# 两个角色布尔，不是网卡名。省略本表则 wifi 与 cellular 均开启。
-# wifi = true
-# cellular = true
+[network]
+# Role toggles (not interface names). Omitted table defaults to both true.
+wifi = true
+cellular = true
 
 [nodes]
-# 订阅 URL、手工节点 URI、@本地文件可混合填写，按顺序合并。
-# 例如 sources = ["https://provider.example.invalid/sub", "@nodes.txt"]
-# 本地文件每行一条手工节点 URI；只有整行以 # 开头才是注释。
-# HTTP(S) 字符串表示订阅；手工 HTTP 代理使用 { node = "http://..." }。
-# 可选进阶表 [nodes.fetch]、[nodes.refine]、[nodes.groups] 与 [log] 省略时使用内置默认值。
-sources = []
+# Remote subscription URLs (strictly http:// or https://; no "@file").
+# Subscriptions are ordered before manual nodes in `list`.
+subscriptions = []
+# Manual node URIs (including http:// or https:// proxies) and "@file" refs.
+# List files hold one URI per line; only lines starting with "#" are comments.
+list = []
+# refresh_interval = 86400  # seconds between scheduled fetches (0 = manual)
+# user_agent = ""           # empty uses the built-in Flux user agent
+
+# Optional: [nodes.refine] customizes subscription node cleanup (built-in
+# defaults apply when omitted).
+# [nodes.refine]
+# exclude_pattern = ""  # empty disables the built-in filter; omit to keep default
+# rename = [{ match = "pattern", replace = "" }]
+# strip_emoji = true
+# max_tag_length = 32
+
+# Optional: [nodes.groups] defines custom regex-matched outbound groups
+# (built-in regional groups apply when omitted).
+# [nodes.groups]
+# CUSTOM = "pattern"
+
+[log]
+level = "info"  # off | error | warn | info | debug

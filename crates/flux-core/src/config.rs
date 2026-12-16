@@ -2,14 +2,12 @@
 //!
 //! Implements blueprint §10.2, §11.2, and Decisions 2A, 4A, 5A:
 //!
-//! * Single Flux configuration file (`config/flux.toml`): optional
-//!   `[nodes.fetch]`, `[nodes.refine]`, `[nodes.groups]` and `[log]` tables use
-//!   built-in defaults when omitted.
+//! * Single Flux configuration file (`config/flux.toml`): every optional key
+//!   uses a documented built-in default when omitted.
 //! * Every selectable dimension uses the same two modes (`whitelist`/`blacklist`)
 //!   and one list. Entries beginning with `@` are expanded by a caller-supplied
 //!   reader, keeping this crate free of filesystem access (§11.2.2).
-//! * `[capture]` holds cleanly two role booleans (`wifi`, `cellular`). Presence
-//!   of `hotspot` fails cleanly with the permanent AOSP IPv6 offload boundary.
+//! * `[network]` holds cleanly two role booleans (`wifi`, `cellular`).
 //! * Unknown keys, non-canonical values, duplicates and capacity overruns reject
 //!   the whole candidate; nothing is truncated or partially applied (§11.2.3).
 
@@ -28,21 +26,33 @@ use crate::subscription::{NodePolicy, NodeSource, RemoteSource};
 /// Largest accepted `flux.toml` or referenced list file, in bytes (§11.2.3).
 pub const MAX_CONFIG_BYTES: usize = 256 * 1024;
 
-/// Default captive-portal login packages excluded by the shipped `flux.toml`
-/// (Decision 2A: covers both GMS and AOSP/LineageOS devices).
-pub const DEFAULT_CAPTIVE_PORTAL_PACKAGES: [&str; 2] = [
+/// Known GMS and AOSP/LineageOS captive-portal login packages (Decision 2A).
+/// Used to suppress a duplicate `NotInstalled` warning when a user excludes
+/// both and only one variant exists on the device.
+const DEFAULT_CAPTIVE_PORTAL_PACKAGES: [&str; 2] = [
     "com.google.android.captiveportallogin",
     "com.android.captiveportallogin",
 ];
 
-const TOP_LEVEL_KEYS: &[&str] = &["apps", "cidr", "ssid", "capture", "nodes", "log"];
-const CAPTURE_KEYS: &[&str] = &["wifi", "cellular"];
+/// Default per-attempt subscription fetch timeout in seconds.
+pub const DEFAULT_FETCH_TIMEOUT_SECS: u64 = 10;
+/// Default number of retries after a retryable subscription fetch failure.
+pub const DEFAULT_FETCH_RETRIES: u32 = 2;
+
+const TOP_LEVEL_KEYS: &[&str] = &["apps", "cidr", "ssid", "network", "nodes", "log"];
+const NETWORK_KEYS: &[&str] = &["wifi", "cellular"];
 const DIMENSION_KEYS: &[&str] = &["mode", "list"];
-const NODES_KEYS: &[&str] = &["sources", "fetch", "refine", "groups"];
-const FETCH_KEYS: &[&str] = &["interval", "timeout", "retries", "user_agent", "proxy"];
+const NODES_KEYS: &[&str] = &[
+    "subscriptions",
+    "list",
+    "refresh_interval",
+    "user_agent",
+    "refine",
+    "groups",
+];
 const REFINEMENT_KEYS: &[&str] = &["exclude_pattern", "rename", "strip_emoji", "max_tag_length"];
 const RENAME_KEYS: &[&str] = &["match", "replace"];
-const LOG_KEYS: &[&str] = &["max_size_mib", "retain"];
+const LOG_KEYS: &[&str] = &["level"];
 
 /// The two directions shared by every list dimension (§11.2).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -81,53 +91,20 @@ pub struct RenameRule {
     pub replace: String,
 }
 
-/// Whether subscription fetches may fall back through the active Flux proxy
-/// when direct transport fails.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum FetchProxy {
-    /// Always fetch directly from the physical network (default).
-    #[default]
-    Direct,
-    /// Try direct first; on retryable transport/DNS/TLS/timeout failure while
-    /// Flux is actively steering traffic, retry once using an already-selected
-    /// app UID so the fetch traverses Flux's existing `sk_lookup` plane with
-    /// zero extra loopback ports or engine inbounds.
-    Auto,
-}
-
-impl FetchProxy {
-    /// Stable TOML spelling.
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Direct => "direct",
-            Self::Auto => "auto",
-        }
-    }
-}
-
-/// Shared acquisition policy for remote node sources (§11.2.4).
+/// Shared acquisition policy for remote node subscriptions (§11.2.4).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FetchConfig {
     /// Seconds between refreshes; zero disables scheduled refresh.
     pub interval: u64,
-    /// Per-attempt deadline in seconds.
-    pub timeout: u64,
-    /// Additional attempts after an unsuccessful request.
-    pub retries: u32,
     /// Empty selects the built-in versioned user agent.
     pub user_agent: String,
-    /// Direct-only (`direct`) or direct-then-proxy fallback (`auto`).
-    pub proxy: FetchProxy,
 }
 
 impl Default for FetchConfig {
     fn default() -> Self {
         Self {
             interval: 86_400,
-            timeout: 10,
-            retries: 2,
             user_agent: String::new(),
-            proxy: FetchProxy::Direct,
         }
     }
 }
@@ -153,22 +130,51 @@ impl NodeConfig {
     }
 }
 
-/// Daemon log retention, owned and applied by the logger (§11.2.4).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct LogConfig {
-    /// Rotation threshold in bytes.
-    pub max_bytes: u64,
-    /// Number of closed files retained in addition to the current log.
-    pub retain: u32,
+/// Daemon log verbosity, ordered from quietest to most verbose.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default)]
+pub enum LogLevel {
+    /// Never open, create, write, or rotate `run/fluxd.log`.
+    Off,
+    /// Only errors.
+    Error,
+    /// Errors and warnings.
+    Warn,
+    /// Errors, warnings, and normal lifecycle events (default).
+    #[default]
+    Info,
+    /// Verbose diagnostics.
+    Debug,
 }
 
-impl Default for LogConfig {
-    fn default() -> Self {
-        Self {
-            max_bytes: 4 * 1024 * 1024,
-            retain: 1,
+impl LogLevel {
+    /// Stable lowercase spelling used by TOML and log prefixes.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Error => "error",
+            Self::Warn => "warn",
+            Self::Info => "info",
+            Self::Debug => "debug",
         }
     }
+
+    fn parse(text: &str) -> Option<Self> {
+        match text {
+            "off" => Some(Self::Off),
+            "error" => Some(Self::Error),
+            "warn" => Some(Self::Warn),
+            "info" => Some(Self::Info),
+            "debug" => Some(Self::Debug),
+            _ => None,
+        }
+    }
+}
+
+/// Daemon log configuration, owned and applied by the logger (§11.2.4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct LogConfig {
+    /// Maximum severity recorded to `run/fluxd.log`.
+    pub level: LogLevel,
 }
 
 /// Role booleans for the two capture identities (Decision 5A, §27.2).
@@ -264,20 +270,6 @@ pub enum ConfigError {
     DuplicateBypass(String),
     /// The same SSID appeared twice.
     DuplicateSsid(String),
-    /// A table the current schema deleted; the message names the replacement.
-    RemovedTable {
-        /// The deleted table name, without brackets.
-        name: String,
-        /// User-facing explanation.
-        detail: String,
-    },
-    /// A key the current schema deleted; the message explains why.
-    RemovedKey {
-        /// The deleted dotted key path.
-        key: String,
-        /// User-facing explanation.
-        detail: String,
-    },
     /// A non-empty `[apps]` whitelist resolved to zero installed UIDs (Decision 2A).
     NoSelectableApps,
     /// A selector could not be parsed or resolved.
@@ -386,14 +378,13 @@ impl FluxConfig {
     ) -> Result<Self, ConfigError> {
         let value = parse_document(bytes)?;
         let table = value.as_table().expect("TOML document is a table");
-        reject_removed_tables(table)?;
         reject_unknown_keys(table, "", TOP_LEVEL_KEYS)?;
 
         let (apps_mode, raw_apps) = dimension(table, "apps", ListMode::Blacklist, &mut read_file)?;
         let (cidr_mode, raw_cidrs) = dimension(table, "cidr", ListMode::Blacklist, &mut read_file)?;
         let (ssid_mode, raw_ssids) = dimension(table, "ssid", ListMode::Blacklist, &mut read_file)?;
         let (bypass_v4, bypass_v6) = parse_cidrs(&raw_cidrs)?;
-        let capture = parse_capture(table)?;
+        let capture = parse_network(table)?;
         let nodes = parse_nodes(table, &mut read_file)?;
         let log = parse_log(table)?;
 
@@ -707,34 +698,15 @@ fn deduplicate_strings(raw: &[String]) -> Result<Vec<String>, ConfigError> {
     Ok(raw.to_vec())
 }
 
-fn parse_capture(table: &toml::value::Table) -> Result<CaptureConfig, ConfigError> {
-    let Some(capture) = optional_table(table, "capture", "")? else {
+fn parse_network(table: &toml::value::Table) -> Result<CaptureConfig, ConfigError> {
+    let Some(network) = optional_table(table, "network", "")? else {
         return Ok(CaptureConfig::default());
     };
-    if capture.contains_key("hotspot") {
-        return Err(ConfigError::RemovedKey {
-            key: "capture.hotspot".to_string(),
-            detail: "capture.hotspot was removed: Android IPv6 tether offload intercepts \
-                     forwarded traffic at TC ingress before routing. Delete this key."
-                .to_string(),
-        });
-    }
-    reject_unknown_keys(capture, "capture", CAPTURE_KEYS)?;
+    reject_unknown_keys(network, "network", NETWORK_KEYS)?;
     Ok(CaptureConfig {
-        wifi: optional_bool(capture, "wifi", true, "capture")?,
-        cellular: optional_bool(capture, "cellular", true, "capture")?,
+        wifi: optional_bool(network, "wifi", true, "network")?,
+        cellular: optional_bool(network, "cellular", true, "network")?,
     })
-}
-
-fn reject_removed_tables(table: &toml::value::Table) -> Result<(), ConfigError> {
-    if table.contains_key("interfaces") {
-        return Err(ConfigError::RemovedTable {
-            name: "interfaces".to_string(),
-            detail: "[interfaces] was removed; capture is by app UID. Delete this table."
-                .to_string(),
-        });
-    }
-    Ok(())
 }
 
 /// Parses TOML without returning source lines or embedded credentials in errors.
@@ -788,48 +760,17 @@ fn parse_nodes(
     reject_unknown_keys(table, "nodes", NODES_KEYS)?;
 
     let mut fetch_policy = FetchConfig::default();
-    if let Some(fetch) = optional_table(table, "fetch", "nodes.")? {
-        reject_unknown_keys(fetch, "nodes.fetch", FETCH_KEYS)?;
-        fetch_policy.interval =
-            optional_u64(fetch, "interval", fetch_policy.interval, "nodes.fetch")?;
-        fetch_policy.timeout = optional_u64(fetch, "timeout", fetch_policy.timeout, "nodes.fetch")?;
-        if fetch_policy.timeout == 0 {
-            return Err(ConfigError::InvalidValue(
-                "nodes.fetch.timeout must be positive".into(),
-            ));
-        }
-        fetch_policy.retries = u32::try_from(optional_u64(
-            fetch,
-            "retries",
-            u64::from(fetch_policy.retries),
-            "nodes.fetch",
-        )?)
-        .map_err(|_| ConfigError::InvalidValue("nodes.fetch.retries exceeds u32".into()))?;
-        fetch_policy.user_agent = optional_string(fetch, "user_agent", "", "nodes.fetch")?;
-        if fetch_policy
-            .user_agent
-            .bytes()
-            .any(|byte| byte < 0x20 || byte == 0x7f)
-        {
-            return Err(ConfigError::InvalidValue(
-                "nodes.fetch.user_agent contains a control character".into(),
-            ));
-        }
-        fetch_policy.proxy = match fetch.get("proxy") {
-            None => FetchProxy::Direct,
-            Some(toml::Value::String(mode)) if mode == "direct" => FetchProxy::Direct,
-            Some(toml::Value::String(mode)) if mode == "auto" => FetchProxy::Auto,
-            Some(toml::Value::String(mode)) => {
-                return Err(ConfigError::InvalidValue(format!(
-                    "nodes.fetch.proxy '{mode}' must be 'direct' or 'auto'"
-                )))
-            }
-            Some(_) => {
-                return Err(ConfigError::WrongType(
-                    "nodes.fetch.proxy must be a string".into(),
-                ))
-            }
-        };
+    fetch_policy.interval =
+        optional_u64(table, "refresh_interval", fetch_policy.interval, "nodes")?;
+    fetch_policy.user_agent = optional_string(table, "user_agent", "", "nodes")?;
+    if fetch_policy
+        .user_agent
+        .bytes()
+        .any(|byte| byte < 0x20 || byte == 0x7f)
+    {
+        return Err(ConfigError::InvalidValue(
+            "nodes.user_agent contains a control character".into(),
+        ));
     }
 
     let mut groups = BTreeMap::new();
@@ -864,37 +805,50 @@ fn parse_node_sources(
     policy: &NodePolicy,
     read_file: &mut impl FnMut(&str) -> Result<Vec<u8>, String>,
 ) -> Result<Vec<NodeSource>, ConfigError> {
-    let Some(entries) = table.get("sources") else {
-        return Ok(Vec::new());
-    };
-    let entries = entries
-        .as_array()
-        .ok_or_else(|| ConfigError::WrongType("nodes.sources must be an array".into()))?;
     let mut sources = Vec::new();
     let mut seen = BTreeSet::new();
-    for (index, entry) in entries.iter().enumerate() {
-        let position = format!("nodes.sources entry {}", index + 1);
-        let (uri, explicit) = match entry {
-            toml::Value::String(uri) => (uri.as_str(), false),
-            toml::Value::Table(table) => {
-                reject_unknown_keys(table, &position, &["node"])?;
-                (
-                    table
-                        .get("node")
-                        .and_then(toml::Value::as_str)
-                        .ok_or_else(|| {
-                            ConfigError::WrongType(format!("{position}.node must be a string"))
-                        })?,
-                    true,
-                )
+
+    if let Some(entries) = table.get("subscriptions") {
+        let entries = entries
+            .as_array()
+            .ok_or_else(|| ConfigError::WrongType("nodes.subscriptions must be an array".into()))?;
+        for (index, entry) in entries.iter().enumerate() {
+            let position = format!("nodes.subscriptions entry {}", index + 1);
+            let uri = entry.as_str().ok_or_else(|| {
+                ConfigError::WrongType(format!("{position} must be an http:// or https:// URL"))
+            })?;
+            if uri.starts_with('@') {
+                return Err(ConfigError::InvalidValue(format!(
+                    "{position}: @file references are not allowed in nodes.subscriptions"
+                )));
             }
-            _ => {
-                return Err(ConfigError::WrongType(format!(
-                    "{position} must be a URI, @file, or node table"
-                )))
+            let scheme = uri.split_once(':').map(|(scheme, _)| scheme);
+            if !scheme.is_some_and(|scheme| {
+                scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https")
+            }) {
+                return Err(ConfigError::InvalidValue(format!(
+                    "{position}: nodes.subscriptions only accepts http:// or https:// URLs"
+                )));
             }
-        };
-        if !explicit {
+            let source = RemoteSource::parse(uri)
+                .map_err(|reason| ConfigError::InvalidValue(format!("{position}: {reason}")))?;
+            if seen.insert(source.clone()) {
+                sources.push(NodeSource::Remote { source, position });
+            }
+        }
+    }
+
+    if let Some(entries) = table.get("list") {
+        let entries = entries
+            .as_array()
+            .ok_or_else(|| ConfigError::WrongType("nodes.list must be an array".into()))?;
+        for (index, entry) in entries.iter().enumerate() {
+            let position = format!("nodes.list entry {}", index + 1);
+            let uri = entry.as_str().ok_or_else(|| {
+                ConfigError::WrongType(format!(
+                    "{position} must be a string (manual node URI or @file)"
+                ))
+            })?;
             if let Some(path) = uri.strip_prefix('@') {
                 validate_list_path(path)?;
                 let bytes = read_file(path).map_err(|detail| ConfigError::ListFileUnreadable {
@@ -928,20 +882,10 @@ fn parse_node_sources(
                 }
                 continue;
             }
-            let scheme = uri.split_once(':').map(|(scheme, _)| scheme);
-            if scheme.is_some_and(|scheme| {
-                scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https")
-            }) {
-                let source = RemoteSource::parse(uri)
-                    .map_err(|reason| ConfigError::InvalidValue(format!("{position}: {reason}")))?;
-                if seen.insert(source.clone()) {
-                    sources.push(NodeSource::Remote { source, position });
-                }
-                continue;
-            }
+            sources.push(manual_source(uri, position, policy)?);
         }
-        sources.push(manual_source(uri, position, policy)?);
     }
+
     Ok(sources)
 }
 
@@ -962,16 +906,16 @@ fn parse_log(top: &toml::value::Table) -> Result<LogConfig, ConfigError> {
         return Ok(log);
     };
     reject_unknown_keys(table, "log", LOG_KEYS)?;
-    log.max_bytes = optional_u64(table, "max_size_mib", 4, "log")?
-        .checked_mul(1024 * 1024)
-        .filter(|bytes| *bytes > 0)
-        .ok_or_else(|| {
-            ConfigError::InvalidValue(
-                "log.max_size_mib must be positive and fit in u64 bytes".into(),
-            )
+    if let Some(value) = table.get("level") {
+        let text = value
+            .as_str()
+            .ok_or_else(|| ConfigError::WrongType("log.level must be a string".into()))?;
+        log.level = LogLevel::parse(text).ok_or_else(|| {
+            ConfigError::InvalidValue(format!(
+                "log.level '{text}' must be one of: off, error, warn, info, debug"
+            ))
         })?;
-    log.retain = u32::try_from(optional_u64(table, "retain", 1, "log")?)
-        .map_err(|_| ConfigError::InvalidValue("log.retain exceeds u32".into()))?;
+    }
     Ok(log)
 }
 
@@ -1151,21 +1095,22 @@ mod tests {
     #[test]
     fn unified_flux_toml_parses_sources_groups_refinement_and_log() {
         let source = br#"[nodes]
-sources = ["https://example.invalid/sub", {node = "http://user:password@example.invalid:8080#custom"}, "https://example.invalid/sub", "@nodes.txt"]
+subscriptions = ["https://example.invalid/sub", "https://example.invalid/sub"]
+list = ["http://user:password@example.invalid:8080#custom", "@nodes.txt"]
 [nodes.groups]
 CUSTOM = "custom"
 [nodes.refine]
 rename = [{match = "provider", replace = "custom remote"}]
 [log]
-retain = 0
+level = "warn"
 "#;
         let config = FluxConfig::parse_with_list_files(source, |_| {
-            Ok(b"# comment\nhttp://user:password@example.invalid:8081#local\n".to_vec())
+            Ok(b"# comment\nhttps://user:password@example.invalid:8443#local\n".to_vec())
         })
         .unwrap();
         assert_eq!(config.apps_mode, ListMode::Blacklist);
         assert_eq!(config.nodes.remote_sources().count(), 1);
-        assert_eq!(config.log.retain, 0);
+        assert_eq!(config.log.level, LogLevel::Warn);
         let raw = br#"{"outbounds":[{"type":"trojan","tag":"provider","server":"example.invalid","server_port":443,"password":"placeholder"}]}"#;
         let nodes =
             crate::subscription::assemble_nodes(&config.nodes, |_| Some(raw.as_slice())).unwrap();
@@ -1185,21 +1130,33 @@ retain = 0
             b"[nodes.groups]\nCUSTOM = '['".as_slice(),
             b"[nodes.refine]\nexclude_pattern = '['",
             b"[nodes.fetch]\ntimeout = 0",
-            b"[log]\nmax_size_mib = 0",
+            b"[log]\nmax_size_mib = 1",
+            b"[log]\nretain = 0",
+            b"[log]\nlevel = 'verbose'",
+            b"[nodes]\nsources = []",
+            b"[nodes]\nsubscriptions = ['@subs.txt']",
+            b"[nodes]\nsubscriptions = ['trojan://pw@example.invalid:443#n']",
+            b"[nodes]\nlist = [{node = 'http://u:p@example.invalid:8080#h'}]",
         ] {
-            assert!(FluxConfig::parse(bad).is_err());
+            assert!(
+                FluxConfig::parse(bad).is_err(),
+                "expected rejection for {}",
+                String::from_utf8_lossy(bad)
+            );
         }
     }
 
     #[test]
     fn manual_nodes_expand_files_without_provider_cleanup() {
         let config = FluxConfig::parse_with_list_files(
-            b"[nodes]\nsources = ['trojan://placeholder@example.invalid:443#traffic', '@nodes.txt']\n\
+            b"[nodes]\nlist = ['trojan://placeholder@example.invalid:443#traffic', '@nodes.txt']\n\
               [nodes.refine]\nmax_tag_length = 2\n",
             |path| {
                 assert_eq!(path, "nodes.txt");
-                Ok(b"# whole-line comment\nhy2://user%3Asecret@example.invalid:443#my%20node\n"
-                    .to_vec())
+                Ok(
+                    b"# whole-line comment\nhy2://user%3Asecret@example.invalid:443#my%20node\n"
+                        .to_vec(),
+                )
             },
         )
         .unwrap();
@@ -1213,13 +1170,13 @@ retain = 0
     #[test]
     fn manual_uri_errors_identify_entry_without_credentials() {
         let malformed = FluxConfig::parse(
-            b"[nodes]\nsources = ['hy2://placeholder-secret@example.invalid:443' unexpected]\n",
+            b"[nodes]\nlist = ['hy2://placeholder-secret@example.invalid:443' unexpected]\n",
         )
         .unwrap_err();
         assert!(matches!(malformed, ConfigError::Syntax(ref detail)
             if detail.contains("line 2") && !detail.contains("placeholder-secret") && !detail.contains("hy2://")));
         let error = FluxConfig::parse(
-            b"[nodes]\nsources = ['vless://private-placeholder@example.invalid:443?type=xhttp']\n",
+            b"[nodes]\nlist = ['vless://private-placeholder@example.invalid:443?type=xhttp']\n",
         )
         .unwrap_err();
         assert!(matches!(error, ConfigError::InvalidValue(ref detail)
@@ -1242,10 +1199,9 @@ list = ["192.0.2.0/24", "2001:db8:10::/48"]
 [ssid]
 mode = "whitelist"
 list = ["Office"]
-[nodes.fetch]
-interval = 0
-timeout = 5
-retries = 0
+[nodes]
+refresh_interval = 0
+user_agent = "custom-ua/1.0"
 [nodes.refine]
 exclude_pattern = "announcement"
 rename = [{ match = "old", replace = "new" }]
@@ -1259,47 +1215,47 @@ max_tag_length = 48
         assert_eq!(config.bypass_v6[0].to_string(), "2001:db8:10::/48");
         assert_eq!(config.ssid_mode, ListMode::Whitelist);
         assert_eq!(config.capture, CaptureConfig::default());
-        assert_eq!(config.nodes.fetch.timeout, 5);
+        assert_eq!(config.nodes.fetch.interval, 0);
+        assert_eq!(config.nodes.fetch.user_agent, "custom-ua/1.0");
         assert_eq!(FluxConfig::parse(b"").unwrap(), FluxConfig::default());
-        assert_eq!(
-            FluxConfig::parse(b"[interfaces]\nlist = [\"tun0\"]\n").unwrap_err(),
-            ConfigError::RemovedTable {
-                name: "interfaces".to_string(),
-                detail: "[interfaces] was removed; capture is by app UID. Delete this table."
-                    .to_string(),
-            }
-        );
+        assert!(matches!(
+            FluxConfig::parse(b"[interfaces]\nlist = [\"tun0\"]\n"),
+            Err(ConfigError::UnknownKey { ref key, .. }) if key == "interfaces"
+        ));
     }
 
     #[test]
-    fn capture_table_is_two_role_booleans_and_rejects_hotspot() {
-        let config = FluxConfig::parse(b"[capture]\nwifi = false\ncellular = true\n").unwrap();
+    fn network_table_is_two_role_booleans_and_rejects_unknown_keys() {
+        let config = FluxConfig::parse(b"[network]\nwifi = false\ncellular = true\n").unwrap();
         assert!(!config.capture.wifi);
         assert!(config.capture.cellular);
         assert!(matches!(
-            FluxConfig::parse(b"[capture]\nhotspot = false\n"),
-            Err(ConfigError::RemovedKey { ref key, ref detail })
-                if key == "capture.hotspot" && detail.contains("offload")
+            FluxConfig::parse(b"[capture]\nwifi = true\n"),
+            Err(ConfigError::UnknownKey { ref key, .. }) if key == "capture"
+        ));
+        assert!(matches!(
+            FluxConfig::parse(b"[network]\nhotspot = false\n"),
+            Err(ConfigError::UnknownKey { ref key, .. }) if key == "network.hotspot"
         ));
         assert_eq!(
-            FluxConfig::parse(b"[capture]\nvpn = false\n").unwrap_err(),
+            FluxConfig::parse(b"[network]\nvpn = false\n").unwrap_err(),
             ConfigError::UnknownKey {
-                key: "capture.vpn".to_string(),
+                key: "network.vpn".to_string(),
                 closest: Some("wifi".to_string()),
             }
         );
         assert!(matches!(
-            FluxConfig::parse(b"[capture]\nwifi = 1\n"),
-            Err(ConfigError::WrongType(ref detail)) if detail.contains("capture.wifi")
+            FluxConfig::parse(b"[network]\nwifi = 1\n"),
+            Err(ConfigError::WrongType(ref detail)) if detail.contains("network.wifi")
         ));
         assert!(matches!(
-            FluxConfig::parse(b"[capture]\nwifi = \"yes\"\n"),
+            FluxConfig::parse(b"[network]\nwifi = \"yes\"\n"),
             Err(ConfigError::WrongType(_))
         ));
         assert_eq!(
-            FluxConfig::parse(b"[capture]\nwlan0 = true\n").unwrap_err(),
+            FluxConfig::parse(b"[network]\nwlan0 = true\n").unwrap_err(),
             ConfigError::UnknownKey {
-                key: "capture.wlan0".to_string(),
+                key: "network.wlan0".to_string(),
                 closest: Some("wifi".to_string()),
             }
         );
@@ -1329,15 +1285,17 @@ max_tag_length = 48
 
     #[test]
     fn at_file_expands_without_cidr_guessing() {
-        let source = b"[apps]\nlist = [\"@apps.txt\"]\n[cidr]\nlist = [\"@cidrs.txt\"]";
+        let source = b"[apps]\nlist = [\"@apps.txt\"]\n[cidr]\nlist = [\"@cidrs.txt\"]\n[ssid]\nlist = [\"@ssids.txt\"]";
         let config = FluxConfig::parse_with_list_files(source, |path| match path {
             "apps.txt" => Ok(b"# comment\n0:com.example.app\n".to_vec()),
             "cidrs.txt" => Ok(b"203.0.113.0/24\n".to_vec()),
+            "ssids.txt" => Ok(b"# home\nOffice-WiFi\n\nCafe 5G\n".to_vec()),
             _ => unreachable!(),
         })
         .unwrap();
         assert_eq!(config.apps[0].canonical(), "0:com.example.app");
         assert_eq!(config.bypass_v4[0].to_string(), "203.0.113.0/24");
+        assert_eq!(config.ssids, vec!["Office-WiFi", "Cafe 5G"]);
 
         let mut reads = 0;
         let error =
@@ -1441,33 +1399,28 @@ max_tag_length = 48
     }
 
     #[test]
-    fn fetch_proxy_accepts_direct_and_auto_and_rejects_other_values() {
-        assert_eq!(
-            FluxConfig::parse(b"").unwrap().nodes.fetch.proxy,
-            FetchProxy::Direct
-        );
-        assert_eq!(
-            FluxConfig::parse(b"[nodes.fetch]\nproxy = 'direct'\n")
-                .unwrap()
-                .nodes
-                .fetch
-                .proxy,
-            FetchProxy::Direct
-        );
-        assert_eq!(
-            FluxConfig::parse(b"[nodes.fetch]\nproxy = 'auto'\n")
-                .unwrap()
-                .nodes
-                .fetch
-                .proxy,
-            FetchProxy::Auto
-        );
+    fn log_level_parses_all_five_values_in_order_and_rejects_invalid() {
+        assert_eq!(FluxConfig::parse(b"").unwrap().log.level, LogLevel::Info);
+        for (text, expected) in [
+            ("off", LogLevel::Off),
+            ("error", LogLevel::Error),
+            ("warn", LogLevel::Warn),
+            ("info", LogLevel::Info),
+            ("debug", LogLevel::Debug),
+        ] {
+            let cfg = FluxConfig::parse(format!("[log]\nlevel = '{text}'\n").as_bytes()).unwrap();
+            assert_eq!(cfg.log.level, expected);
+        }
+        assert!(LogLevel::Off < LogLevel::Error);
+        assert!(LogLevel::Error < LogLevel::Warn);
+        assert!(LogLevel::Warn < LogLevel::Info);
+        assert!(LogLevel::Info < LogLevel::Debug);
         assert!(matches!(
-            FluxConfig::parse(b"[nodes.fetch]\nproxy = 'always'\n"),
+            FluxConfig::parse(b"[log]\nlevel = 'INFO'\n"),
             Err(ConfigError::InvalidValue(_))
         ));
         assert!(matches!(
-            FluxConfig::parse(b"[nodes.fetch]\nproxy = true\n"),
+            FluxConfig::parse(b"[log]\nlevel = 2\n"),
             Err(ConfigError::WrongType(_))
         ));
     }
@@ -1538,16 +1491,9 @@ max_tag_length = 48
     }
 
     /// What a fresh installation is configured as: every default, plus
-    /// default captive-portal exclusions (Decision 2A) and private address
-    /// space listed as direct (Decision 3A).
+    /// private address space listed as direct (Decision 3A).
     pub(super) fn shipped_default() -> FluxConfig {
-        let mut config = FluxConfig {
-            apps: DEFAULT_CAPTIVE_PORTAL_PACKAGES
-                .iter()
-                .map(|pkg| AppSelector::parse(pkg).expect("default captive portal package"))
-                .collect(),
-            ..FluxConfig::default()
-        };
+        let mut config = FluxConfig::default();
         for text in crate::cidr::PRIVATE_PREFIXES {
             match (Ipv4Cidr::parse(text), Ipv6Cidr::parse(text)) {
                 (Ok(prefix), _) => config.bypass_v4.push(prefix),

@@ -12,38 +12,64 @@ use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::PathBuf;
 use std::time::SystemTime;
 
-use flux_core::config::LogConfig;
+use flux_core::config::{LogConfig, LogLevel};
 
 use crate::{layout::Layout, time::format_utc};
+
+/// Fixed log rotation threshold (4 MiB).
+const LOG_MAX_BYTES: u64 = 4 * 1024 * 1024;
+/// Fixed number of rotated log files kept alongside `run/fluxd.log`.
+const LOG_RETAIN: u32 = 1;
 
 pub struct Logger {
     path: PathBuf,
     file: Option<File>,
     inode: Option<(u64, u64)>,
     bytes: u64,
+    max_bytes: u64,
+    retain: u32,
     policy: LogConfig,
 }
 
 impl Logger {
+    /// Defers opening/creating `run/fluxd.log` until the first accepted write
+    /// so `[log] level = "off"` never creates or touches the file.
     pub fn open(layout: &Layout) -> Self {
-        let mut logger = Self {
+        Self {
             path: layout.log_file(),
             file: None,
             inode: None,
             bytes: 0,
+            max_bytes: LOG_MAX_BYTES,
+            retain: LOG_RETAIN,
             policy: LogConfig::default(),
-        };
-        let _ = logger.reopen();
-        logger
+        }
+    }
+
+    #[cfg(test)]
+    fn set_limits(&mut self, max_bytes: u64, retain: u32) {
+        self.max_bytes = max_bytes;
+        self.retain = retain;
     }
 
     /// Apply only the policy of an accepted configuration candidate.
     pub fn configure(&mut self, policy: LogConfig) {
         self.policy = policy;
+        if policy.level == LogLevel::Off {
+            self.file = None;
+            self.inode = None;
+        }
     }
 
-    pub fn log(&mut self, line: &str) {
-        let full = format!("[{}] {line}\n", format_utc(SystemTime::now()));
+    pub fn log_level(&mut self, level: LogLevel, line: &str) {
+        if level == LogLevel::Off || level > self.policy.level {
+            return;
+        }
+        let full = format!(
+            "[{}] [{}] {line}\n",
+            format_utc(SystemTime::now()),
+            level.as_str()
+        );
         if let Err(error) = self.append(full.as_bytes()) {
             // Fall back to stderr only when the rotated file cannot be written,
             // so `service.log` never accumulates unbounded steady-state output.
@@ -52,9 +78,32 @@ impl Logger {
         }
     }
 
+    pub fn error(&mut self, line: &str) {
+        self.log_level(LogLevel::Error, line);
+    }
+
+    pub fn warn(&mut self, line: &str) {
+        self.log_level(LogLevel::Warn, line);
+    }
+
+    pub fn info(&mut self, line: &str) {
+        self.log_level(LogLevel::Info, line);
+    }
+
+    pub fn debug(&mut self, line: &str) {
+        self.log_level(LogLevel::Debug, line);
+    }
+
+    pub fn log(&mut self, line: &str) {
+        self.info(line);
+    }
+
     fn append(&mut self, bytes: &[u8]) -> io::Result<()> {
+        if self.policy.level == LogLevel::Off {
+            return Ok(());
+        }
         self.ensure_current_file()?;
-        if self.bytes >= self.policy.max_bytes {
+        if self.bytes >= self.max_bytes {
             self.rotate()?;
         }
         let file = self.file.as_mut().expect("opened above");
@@ -141,13 +190,13 @@ impl Logger {
         }
         indices.sort_unstable_by(|a, b| b.cmp(a));
         for index in indices {
-            if index >= self.policy.retain {
+            if index >= self.retain {
                 ignore_not_found(fs::remove_file(self.rotated(index)))?;
             } else {
                 ignore_not_found(fs::rename(self.rotated(index), self.rotated(index + 1)))?;
             }
         }
-        if self.policy.retain == 0 {
+        if self.retain == 0 {
             ignore_not_found(fs::remove_file(&self.path))?;
         } else {
             ignore_not_found(fs::rename(&self.path, self.rotated(1)))?;
@@ -175,20 +224,14 @@ mod tests {
         let layout = Layout::at(root.clone());
         layout.ensure().unwrap();
         let mut logger = Logger::open(&layout);
-        logger.configure(LogConfig {
-            max_bytes: 4,
-            retain: 2,
-        });
+        logger.set_limits(4, 2);
         logger.append(b"first").unwrap();
         logger.append(b"next").unwrap();
         logger.append(b"last").unwrap();
         assert_eq!(fs::read(layout.log_file()).unwrap(), b"last");
         assert_eq!(fs::read(logger.rotated(1)).unwrap(), b"next");
         assert_eq!(fs::read(logger.rotated(2)).unwrap(), b"first");
-        logger.configure(LogConfig {
-            max_bytes: 4,
-            retain: 0,
-        });
+        logger.set_limits(4, 0);
         logger.append(b"now").unwrap();
         assert_eq!(fs::read(layout.log_file()).unwrap(), b"now");
         assert!(!logger.rotated(1).exists());
@@ -223,10 +266,7 @@ mod tests {
         let layout = Layout::at(root.clone());
         layout.ensure().unwrap();
         let mut logger = Logger::open(&layout);
-        logger.configure(LogConfig {
-            max_bytes: 10,
-            retain: 2,
-        });
+        logger.set_limits(10, 2);
         logger.append(b"1234567890").unwrap();
         assert_eq!(fs::read(layout.log_file()).unwrap(), b"1234567890");
 
@@ -242,6 +282,54 @@ mod tests {
             !logger.rotated(1).exists(),
             "truncating fluxd.log in place must sync self.bytes and not prematurely rotate"
         );
+
+        drop(logger);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn log_level_off_never_creates_file_and_levels_filter_strictly() {
+        let root = std::env::temp_dir().join(format!("flux-logger-level-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let layout = Layout::at(root.clone());
+        layout.ensure().unwrap();
+        let mut logger = Logger::open(&layout);
+        assert!(
+            !layout.log_file().exists(),
+            "open() must not eagerly create fluxd.log"
+        );
+        logger.configure(LogConfig {
+            level: LogLevel::Off,
+        });
+        logger.error("err-off");
+        logger.warn("warn-off");
+        logger.info("info-off");
+        logger.debug("debug-off");
+        logger.log("log-off");
+        assert!(
+            !layout.log_file().exists(),
+            "level = off must never create or write fluxd.log"
+        );
+
+        logger.configure(LogConfig {
+            level: LogLevel::Warn,
+        });
+        logger.error("e1");
+        logger.warn("w1");
+        logger.info("i1");
+        logger.debug("d1");
+        let text = fs::read_to_string(layout.log_file()).unwrap();
+        assert!(text.contains("[error] e1"));
+        assert!(text.contains("[warn] w1"));
+        assert!(!text.contains("i1"));
+        assert!(!text.contains("d1"));
+
+        logger.configure(LogConfig {
+            level: LogLevel::Debug,
+        });
+        logger.debug("d2");
+        let text = fs::read_to_string(layout.log_file()).unwrap();
+        assert!(text.contains("[debug] d2"));
 
         drop(logger);
         fs::remove_dir_all(root).unwrap();

@@ -353,6 +353,7 @@ impl EngineSupervisor {
             EngineState::AwaitingRegister { child, role } => {
                 let generation = child.params.generation;
                 self.generations.commit(generation);
+                let _ = fs::remove_file(&child.effective);
                 let recovered_error = match role {
                     StartRole::Candidate(plan) => {
                         if let Some(old) = plan.old {
@@ -378,6 +379,7 @@ impl EngineSupervisor {
             EngineState::Running { child } => {
                 let generation = child.params.generation;
                 self.generations.commit(generation);
+                let _ = fs::remove_file(&child.effective);
                 log(&format!(
                     "generation {generation}: listeners registered again"
                 ));
@@ -1210,8 +1212,44 @@ impl EngineSupervisor {
         let Some(old) = plan.old.take() else {
             return self.finish_transaction_error(error, None);
         };
+        if !old.effective.exists() {
+            let Some(user) = self.current_user.as_ref() else {
+                return self.finish_transaction_error(
+                    error,
+                    Some(EngineError::Io(io::Error::new(
+                        io::ErrorKind::NotFound,
+                        "cannot rebuild previous effective config: missing user config",
+                    ))),
+                );
+            };
+            let effective = match engine_config::build_effective(user, &old.params) {
+                Ok(value) => value,
+                Err(e) => {
+                    return self
+                        .finish_transaction_error(error, Some(EngineError::ConfigInvalid(e)));
+                }
+            };
+            let bytes = match serde_json::to_vec_pretty(&effective) {
+                Ok(bytes) => bytes,
+                Err(e) => {
+                    return self.finish_transaction_error(
+                        error,
+                        Some(EngineError::WriteEffective(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            e,
+                        ))),
+                    );
+                }
+            };
+            if let Err(e) = crate::layout::write_private_replace(&old.effective, &bytes) {
+                return self.finish_transaction_error(error, Some(EngineError::WriteEffective(e)));
+            }
+        }
         match spawn(spec, &old.effective, old.params) {
-            Err(recovery_error) => self.finish_transaction_error(error, Some(recovery_error)),
+            Err(recovery_error) => {
+                let _ = fs::remove_file(&old.effective);
+                self.finish_transaction_error(error, Some(recovery_error))
+            }
             Ok(child) => match self.register_tx_child(&child, poller) {
                 Ok(()) => {
                     let ready_budget = self
@@ -1578,6 +1616,101 @@ mod tests {
             !layout.effective_path(generation).exists(),
             "failed candidate effective file must be removed"
         );
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn commit_unlinks_effective_config_and_rollback_rematerializes_it() {
+        let mut root = std::env::temp_dir();
+        // SAFETY: getpid has no preconditions and cannot fail.
+        root.push(format!("flux-fsm-unlink-{}", unsafe { libc::getpid() }));
+        let _ = fs::remove_dir_all(&root);
+        let layout = Layout::at(root.clone());
+        layout.ensure().unwrap();
+
+        let script = root.join("fake-engine.sh");
+        write_script(&script, "#!/bin/sh\nsleep 30\n");
+        let spec = EngineSpec::for_binary(script, root.clone());
+        let poller = Poller::new().unwrap();
+
+        let user_v1 = serde_json::json!({ "outbounds": [{ "type": "direct", "tag": "v1" }] });
+        let params_v1 = EngineParams {
+            generation: 1,
+            port_v4: 61_100,
+            port_v6: 61_101,
+        };
+        let eff_v1 = engine_config::build_effective(&user_v1, &params_v1).unwrap();
+        let path_v1 = write_effective(&layout, &eff_v1, 1).unwrap();
+        assert!(path_v1.exists());
+        let child_v1 = spawn(&spec, &path_v1, params_v1).unwrap();
+
+        let mut fsm = EngineSupervisor::new(test_tokens()).unwrap();
+        fsm.state = EngineState::AwaitingRegister {
+            child: child_v1,
+            role: StartRole::Candidate(CandidatePlan {
+                generation: 1,
+                params: params_v1,
+                candidate: path_v1.clone(),
+                user: user_v1.clone(),
+                empty_groups: Vec::new(),
+                old: None,
+                needs_arm_before_spawn: false,
+                pending_sub: None,
+            }),
+        };
+        assert!(fsm.commit_activation(&mut |_| {}).is_none());
+        assert!(
+            !path_v1.exists(),
+            "commit_activation must unlink sing-box.1.json"
+        );
+        if let EngineState::Running { child } = std::mem::replace(&mut fsm.state, EngineState::Idle)
+        {
+            let _ = signal(&child, libc::SIGKILL);
+            let _ = terminate(&child, Duration::from_secs(1));
+        }
+
+        // Simulate candidate 2 failure rolling back to unlinked gen 1.
+        let path_v2 = layout.effective_path(2);
+        fs::write(&path_v2, "{}").unwrap();
+        let plan_v2 = CandidatePlan {
+            generation: 2,
+            params: EngineParams {
+                generation: 2,
+                port_v4: 61_102,
+                port_v6: 61_103,
+            },
+            candidate: path_v2.clone(),
+            user: serde_json::json!({ "outbounds": [] }),
+            empty_groups: Vec::new(),
+            old: Some(OldGeneration {
+                params: params_v1,
+                effective: path_v1.clone(),
+            }),
+            needs_arm_before_spawn: false,
+            pending_sub: None,
+        };
+        let ev = fsm.begin_candidate_failure(
+            plan_v2,
+            EngineError::Io(io::Error::other("boom")),
+            &spec,
+            &poller,
+            &mut |_| {},
+        );
+        assert!(matches!(ev, EngineEvent::None));
+        assert!(!path_v2.exists(), "failed candidate file must be removed");
+        assert!(
+            path_v1.exists(),
+            "rollback must re-materialize missing old effective config"
+        );
+        let rebuilt: serde_json::Value =
+            serde_json::from_slice(&fs::read(&path_v1).unwrap()).unwrap();
+        assert_eq!(rebuilt["outbounds"][0]["tag"], "v1");
+        if let EngineState::Starting { child, .. } =
+            std::mem::replace(&mut fsm.state, EngineState::Idle)
+        {
+            let _ = signal(&child, libc::SIGKILL);
+            let _ = terminate(&child, Duration::from_secs(1));
+        }
         fs::remove_dir_all(&root).unwrap();
     }
 }

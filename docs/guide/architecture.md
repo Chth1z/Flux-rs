@@ -89,13 +89,13 @@ flowchart LR
     E --> K
 ```
 
-来源类型在解析边界决定，不靠抓取失败后猜格式。HTTP 订阅和 HTTP 手工代理有明确写法；本地节点文件只贡献手工节点。可选 `[nodes.fetch]`、`[nodes.refine]`、`[nodes.groups]`、`[log]` 直接写在 `flux.toml` 内，不再维护单独的 `advanced.toml`。清洗与分组正则随候选编译，手工名保留。存在可用节点但个别地区组为空时，优先从父选择器修剪该组，仍被直接引用的组回落内部 `flux-empty-group`（`block`），绝不静默回落 `DIRECT`。
+来源类型在解析边界决定：`[nodes] subscriptions` 仅接收 HTTP(S) 远端订阅 URL（由 `fluxd` 直接拉取，超时固定 10s、重试 2 次，不支持 `@文件`），`[nodes] list` 接收手工分享 URI（含 `http(s)://`，无需包装表）与 `config/` 下的 `@文件` 引用。`refresh_interval`、`user_agent`、可选 `[nodes.refine]`、`[nodes.groups]` 及 `[log] level` 直接写在 `flux.toml` 内。清洗与分组正则随候选编译，手工名保留。存在可用节点但个别地区组为空时，优先从父选择器修剪该组，仍被直接引用的组回落内部 `flux-empty-group`（`block`），绝不静默回落 `DIRECT`。
 
-`configuration` 是运行、诊断和安装共用的配置读取边界。`subscription` 管理有界的单个抓取批次和候选快照（批次墙钟 60s、总正文 8 MiB，不是每源 8 MiB）；reactor 只协调一次引擎事务。迟到结果按 fetch epoch 丢弃。缓存以准确 URL 的 SHA-256 命名，移除正文与 URL 标记的双文件一致性问题。只有接受后的原始响应才持久化，没有缓存索引或精修缓存。
+`configuration` 是运行、诊断和安装共用的配置读取边界。`subscription` 管理有界的单个直接抓取批次和候选快照（批次墙钟 60s、总正文 8 MiB，不是每源 8 MiB）；reactor 只协调一次引擎事务。迟到结果按 fetch epoch 丢弃。原始响应缓存在 `cache/sources/<sha256>.raw`，以准确 URL 的 SHA-256 命名，移除正文与 URL 标记的双文件一致性问题。只有接受后的原始响应才持久化，没有缓存索引或精修缓存。
 
-`logger` 自己持有文件、字节计数和保留策略，在写入时轮转。`layout` 统一私有路径和原子替换。安装器持有 daemon 的同一把锁，使用 `flux-core::migration` 将旧配置（含旧版 `advanced.toml`）折叠进统一的 `flux.toml`，备份原件后原子发布并退役 `advanced.toml`；运行循环不承担迁移工作。
+`logger` 按 `[log] level`（`off | error | warn | info | debug`）过滤并在首次实际写入时惰性创建 `run/fluxd.log`（`off` 不创建或写入文件，固定 4 MiB 轮转并保留 1 份）。`layout` 统一私有路径（`/data/adb/modules/flux-rs`、`config/`、`cache/`、`run/`）和原子替换。安装器（`fluxd install`）停止旧进程并清扫内核标记对象、初始化目录、仅在缺失时写入默认 `flux.toml` 与 `template.json`，并直接校验现有 `flux.toml`，不维护历史配置迁移层。
 
-`run/` 跨重启保留，集中机器产物。sing-box 的工作目录仍是数据根；`check` 与 `run` 共用这份 cwd，只为未明确指定的已启用缓存补全绝对路径，避免改变用户原有相对路径的意义。
+`cache/` 与 `run/` 跨重启保留，分别存放持久化缓存（`cache/sing-box.db`、`cache/sources/`）与运行期锁/日志/IPC。生成配置 `run/sing-box.<gen>.json` 仅在 `sing-box check` 和启动期间存在，激活提交后立即 `unlink`（回滚旧代时从内存快照重新落盘；调试可用 `fluxd check --dump` 查看）。`webroot/index.html` 通过 `fluxd ui-url` 获取跳转链接，不读取完整生成配置。sing-box 的工作目录仍是数据根；`check` 与 `run` 共用这份 cwd，只为未明确指定的已启用缓存补全 `cache/sing-box.db`，避免改变用户原有相对路径的意义。
 
 CLI 退出码把三件事拆开（`docs/spec/interaction.md` §27.3.4）：请求未送达、权威开关文件已写、运行态已达目标。`stop` 仅在 `daemon.lock` 未持有时把通信失败当成幂等成功，并在那时自己清掉被杀的 daemon 留在内核里的规则与路由。
 
@@ -103,7 +103,7 @@ CLI 退出码把三件事拆开（`docs/spec/interaction.md` §27.3.4）：请�
 
 ## 两个进程
 
-`service.sh` 只启动一个进程就退场。那个进程是**监督进程**：它全程持有 `run/supervisor.lock`（覆盖退避睡眠窗口，确保 `fluxd stop`/升级/卸载绝不与退避复活竞态），在启动时打开自身二进制 inode（`O_RDONLY | O_CLOEXEC`）并通过 `execveat(AT_EMPTY_PATH)`（若被 OEM SELinux/seccomp 拒绝则回退 `execve("/proc/self/exe")`）重新执行为 **reactor**（原地升级替换二进制后仍可正常崩溃恢复），然后只做两件事——等它退出、转发信号。reactor 启动时调用 `prctl(PR_SET_NAME, "fluxd")` 保持 `/proc/<pid>/comm` 一致，持 `run/daemon.lock`、开控制 socket、拥有全部内核对象、跑水平触发对账循环。reactor 崩了，监督进程按 1/2/4/8/30 s 退避重启它；reactor 以 `0` 退出（`fluxd stop` 干净完成），监督进程跟着退出 `0`；reactor 以 `3` 退出（锁已被别的实例持有）或以 `4` 退出（`SHUTDOWN_INCOMPLETE_EXIT_CODE`，显式停止排空超时仍留待撤出策略），监督进程均**不重启**（后者以 `1` 退出并释放 `supervisor.lock`）。杀掉监督进程不影响代理——reactor 拥有一切，它就是那个实例（§13.2.2）。reactor 不在的那段时间，选中的应用面对的是它留下的地板，所以退避的第一档是一秒这件事对用户有意义。
+`/data/adb/service.d/flux-rs.sh` 薄启动器委托调用 `/data/adb/modules/flux-rs/service.sh`（模块关闭开机时 `fluxd` 同样在 `Disabled` 下静默监听 `disable` 开关），`service.sh` 把 stderr 指向 `run/service.log` 并只启动一个进程就退场。那个进程是**监督进程**：它全程持有 `run/supervisor.lock`（覆盖退避睡眠窗口，确保 `fluxd stop`/升级/卸载绝不与退避复活竞态），持锁后若 `run/service.log` 超过 64 KiB 则安全截断，在启动时打开自身二进制 inode（`O_RDONLY | O_CLOEXEC`）并通过 `execveat(AT_EMPTY_PATH)`（若被 OEM SELinux/seccomp 拒绝则回退 `execve("/proc/self/exe")`）重新执行为 **reactor**（原地升级替换二进制后仍可正常崩溃恢复），然后只做两件事——等它退出、转发信号。reactor 启动时调用 `prctl(PR_SET_NAME, "fluxd")` 保持 `/proc/<pid>/comm` 一致，持 `run/daemon.lock`、开控制 socket、拥有全部内核对象、跑水平触发对账循环。reactor 崩了，监督进程按 1/2/4/8/30 s 退避重启它；reactor 以 `0` 退出（`fluxd stop` 干净完成），监督进程跟着退出 `0`；reactor 以 `3` 退出（锁已被别的实例持有）或以 `4` 退出（`SHUTDOWN_INCOMPLETE_EXIT_CODE`，显式停止排空超时仍留待撤出策略），监督进程均**不重启**（后者以 `1` 退出并释放 `supervisor.lock`）。杀掉监督进程不影响代理——reactor 拥有一切，它就是那个实例（§13.2.2）。reactor 不在的那段时间，选中的应用面对的是它留下的地板，所以退避的第一档是一秒这件事对用户有意义。
 
 ## 失败语义
 
@@ -113,7 +113,7 @@ CLI 退出码把三件事拆开（`docs/spec/interaction.md` §27.3.4）：请�
 
 | 配置对这条流怎么说 | 它的结局 |
 |---|---|
-| 直连：未选中、目的在保留集或用户的直连名单里、`[capture]` 关掉了默认网络的类别 | **直连**——Android 原本怎么走就怎么走，Flux 不在路径上 |
+| 直连：未选中、目的在保留集或用户的直连名单里、`[network]` 关掉了默认网络的类别 | **直连**——Android 原本怎么走就怎么走，Flux 不在路径上 |
 | 走代理，且有一代引擎在收 | 被代理 |
 | 走代理，但没有引擎在收：启动中、换代中、引擎死了、配置被引擎拒绝 | **被留住**：交给本机，没有人接，丢弃或重置并计数。决不交给别的 socket，也决不回落到真实目的 |
 | 走代理，但连交给本机都做不到：daemon 死了、锚开不了、这个地址族没有上行 | **无路由**：内核当场拒绝 |
@@ -135,6 +135,6 @@ reactor 是单线程 epoll，没有周期性轮询。事件源：rtnetlink、ino
 
 **网络变化不是状态机的刺激。** 换网、断网、地址变化只让 `reconcile` 重新读一次事实并写入差异；`Active` 不因此离开。一个地址族没有上行，就没有它的捕获路由，地板作答——和没装 Flux 时应用在那个地址族上没有路由是同一件事。连着 `[ssid]` 列出的 Wi-Fi 时，Flux 走的是开关关掉时那一次转移，只是状态报 `Inactive` 并说明原因（§29.5）。
 
-`[capture]` 的 `wifi` / `cellular` 按该地址族**默认网络**的类别判定：默认网络是蜂窝而 `cellular = false`，这个地址族既不挂捕获路由也不放地板，选中的应用在那里直连，`status` 会写明。热点代理因 AOSP IPv6 tether offload 的永久边界已移出产品范围（`hotspot` 键解析拒绝，C17）。`self_addr` 同步严格按「先加新地址 → reconcile → 成功后删旧地址」三步执行，避免换网窗口误放。
+`[network]` 的 `wifi` / `cellular` 按该地址族**默认网络**的类别判定：默认网络是蜂窝而 `cellular = false`，这个地址族既不挂捕获路由也不放地板，选中的应用在那里直连，`status` 会写明。热点代理因 AOSP IPv6 tether offload 的永久边界已移出产品范围（`hotspot` 键解析拒绝，C17）。`self_addr` 同步严格按「先加新地址 → reconcile → 成功后删旧地址」三步执行，避免换网窗口误放。
 
 **定时计划也有唯一来源。** 用户配置派生出订阅刷新计划，timer 直接执行这份计划；抓取失败不取消计划，重设间隔不回读旧策略。路由恢复可额外触发一次抓取，但路由状态不等于校园认证或互联网可达性。`Active` 只描述本地机制就绪；网络策略与可达性证据见 [`network-policy.md`](network-policy.md)。

@@ -6,9 +6,10 @@
 
 use std::fs;
 
-use flux_core::config::ListMode;
+use flux_core::config::{CaptureConfig, ListMode};
 use flux_core::control_wire::{
     counter_hints, Counters, EngineStatus, PolicyCounts, Response, RootManagerStatus, Traffic,
+    UplinkStatus,
 };
 use flux_core::runtime::{CommittedView, DisplayKind};
 use flux_core::snapshot::Presence;
@@ -34,51 +35,142 @@ pub(crate) struct StatusInputs<'a> {
     pub withdraw_pending: bool,
 }
 
+fn traffic_word(traffic: Traffic) -> &'static str {
+    match traffic {
+        Traffic::Proxied => "proxied",
+        Traffic::Held => "held",
+        Traffic::Direct => "direct",
+    }
+}
+
+fn human_error(token: &str) -> std::borrow::Cow<'static, str> {
+    use std::borrow::Cow;
+    match token {
+        "flux_config_invalid" => Cow::Borrowed("invalid config"),
+        "flux_config_unreadable" => Cow::Borrowed("config unreadable"),
+        "engine_config_unfilled" => Cow::Borrowed("no nodes configured"),
+        "engine_config_invalid" => Cow::Borrowed("invalid template"),
+        "engine_check_failed" => Cow::Borrowed("engine check failed"),
+        "engine_check_timed_out" => Cow::Borrowed("engine check timed out"),
+        "engine_start_failed" => Cow::Borrowed("engine start failed"),
+        "engine_not_ready" => Cow::Borrowed("engine not ready"),
+        "subscription_empty" => Cow::Borrowed("no nodes in subscription"),
+        "subscription_cache_missing" => Cow::Borrowed("waiting for subscription"),
+        "withdraw_incomplete" => Cow::Borrowed("teardown incomplete"),
+        "capability_missing" => Cow::Borrowed("unsupported kernel"),
+        t if t == "engine_exited" || t.starts_with("engine_exited:") => {
+            Cow::Borrowed("engine exited")
+        }
+        t if t.starts_with("subscription_fetch_failed") => {
+            Cow::Borrowed("subscription fetch failed")
+        }
+        other => Cow::Owned(other.replace('_', " ")),
+    }
+}
+
+/// Counts user-visible warnings for `module.prop` (excluding `disabled:` info
+/// notices and error details).
+pub(crate) fn active_warning_count(
+    disabled: bool,
+    dataplane_warnings: usize,
+    diag: &DomainDiagnostics,
+    ssid_warnings: usize,
+    private_dns_warning: bool,
+) -> usize {
+    if disabled {
+        return 0;
+    }
+    dataplane_warnings
+        + diag.probe_warnings.len()
+        + diag.config_warnings.len()
+        + diag.source_warnings.len()
+        + ssid_warnings
+        + usize::from(private_dns_warning)
+}
+
 /// Renders the §27.1.3 `module.prop` `description=` live status suffix.
+///
+/// Strict invariant grammar on every state:
+/// `<emoji> [<STATE>] <traffic> · <detail>` (plus optional trailing
+/// ` · <note>` on `RUNNING`). `<traffic>` is always `proxied`, `held`, or
+/// `direct` in slot 1.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn module_prop_line(
     view: CommittedView,
     traffic: Traffic,
     withdraw_pending: bool,
     diag: &DomainDiagnostics,
-    engine: &EngineSupervisor,
     current_policy: Option<&PolicyCandidate>,
+    selected: u32,
+    capture: CaptureConfig,
+    uplinks: &[UplinkStatus],
+    warning_count: usize,
 ) -> String {
+    let t = traffic_word(traffic);
     let error = diag.status_error();
     match view.display {
-        // The wording is §27.1.3's, character for character.
         DisplayKind::Stopping => {
             if withdraw_pending && traffic == Traffic::Held {
                 let token = error.unwrap_or("withdraw_incomplete");
-                format!("🤯 [FAILED] {token} · 选中的应用已断网")
+                format!("🤯 [ERROR] held · {} (apps offline)", human_error(token))
             } else {
-                "🤔 [STOPPING] 正在停止".into()
+                format!("🤔 [STOPPING] {t} · shutting down")
             }
         }
-        DisplayKind::Stopped => "😴 [STOPPED] 已停用".into(),
-        DisplayKind::Paused => "😴 [PAUSED] 当前 Wi-Fi 不符合启用条件".into(),
+        DisplayKind::Stopped => format!("😴 [DISABLED] {t} · module disabled"),
+        DisplayKind::Paused => format!("😴 [PAUSED] {t} · Wi-Fi excluded"),
         DisplayKind::Failed => {
-            let token = error.expect("Failed implies token");
-            if traffic == Traffic::Held {
-                format!("🤯 [FAILED] {token} · 选中的应用已断网")
+            if traffic == Traffic::Direct && error == Some("engine_config_unfilled") {
+                "🥱 [IDLE] direct · no nodes configured".into()
             } else {
-                format!("🤯 [FAILED] {token}")
+                let token = error.expect("Failed implies token");
+                if traffic == Traffic::Held {
+                    format!("🤯 [ERROR] held · {} (apps offline)", human_error(token))
+                } else {
+                    format!("🤯 [ERROR] {t} · {}", human_error(token))
+                }
             }
         }
-        DisplayKind::Starting => "🤔 [STARTING] 正在应用配置".into(),
+        DisplayKind::Starting => {
+            if traffic == Traffic::Held {
+                "🤔 [STARTING] held · reloading".into()
+            } else {
+                format!("🤔 [STARTING] {t} · applying config")
+            }
+        }
         DisplayKind::Running => {
-            let child = engine.child().expect("Running implies engine");
-            let selection = current_policy
-                .map(|policy| {
-                    let (mode, list) = match policy.flux.apps_mode {
-                        ListMode::Whitelist => ("白名单", "选择清单"),
-                        ListMode::Blacklist => ("黑名单", "排除清单"),
-                    };
-                    format!("{mode} · {list} {} 项", policy.flux.apps.len())
-                })
-                .unwrap_or_default();
-            let mut line = format!("🥰 [RUNNING] PID: {} · {selection}", child.pid);
+            if !uplinks.is_empty() && uplinks.iter().all(|u| !u.admitted) {
+                let reason = if !capture.wifi && !capture.cellular {
+                    "network disabled"
+                } else if uplinks.iter().all(|u| u.class == "wifi") && !capture.wifi {
+                    "Wi-Fi disabled"
+                } else if uplinks.iter().all(|u| u.class == "cellular") && !capture.cellular {
+                    "cellular disabled"
+                } else {
+                    "no active uplink"
+                };
+                return format!("😴 [PAUSED] {t} · {reason}");
+            }
+            let app_word = if selected == 1 { "app" } else { "apps" };
+            let (mode, excl) = current_policy.map_or((ListMode::Blacklist, 0), |policy| {
+                (policy.flux.apps_mode, policy.flux.apps.len())
+            });
+            let selection = match mode {
+                ListMode::Whitelist => format!("whitelist ({selected} {app_word})"),
+                ListMode::Blacklist => {
+                    format!("blacklist ({excl} excluded, {selected} {app_word})")
+                }
+            };
+            let mut line = format!("🥰 [RUNNING] {t} · {selection}");
             if let Some(error) = error {
-                line.push_str(&format!(" · 上次更新: {error}"));
+                line.push_str(&format!(" · reload failed: {}", human_error(error)));
+            } else if warning_count > 0 {
+                let word = if warning_count == 1 {
+                    "warning"
+                } else {
+                    "warnings"
+                };
+                line.push_str(&format!(" · {warning_count} {word}"));
             }
             line
         }
@@ -116,7 +208,7 @@ pub(crate) fn build_status(
             running: true,
             pid: Some(child.pid as u32),
             sockets_verified: child.sockets_verified,
-            effective_config: Some(child.effective.display().to_string()),
+            effective_config: None,
         }
     } else {
         EngineStatus {
@@ -263,5 +355,307 @@ mod tests {
             clean_manager_value(Some("x".repeat(65)), "unknown"),
             "unknown"
         );
+    }
+
+    #[test]
+    fn module_prop_line_follows_strict_grammar_across_all_states() {
+        use flux_core::config::FluxConfig;
+        use flux_core::control_wire::State;
+
+        let view = |display| CommittedView {
+            state: State::Active,
+            display,
+            engine_running: matches!(display, DisplayKind::Running),
+        };
+        let policy_with = |toml_src: &[u8]| PolicyCandidate {
+            flux: FluxConfig::parse(toml_src).unwrap(),
+            desired: crate::dataplane::Policy {
+                uid_ranges: Vec::new(),
+                cidr_mode: ListMode::Blacklist,
+                cidrs_v4: Vec::new(),
+                cidrs_v6: Vec::new(),
+                capture: CaptureConfig::default(),
+            },
+            warnings: Vec::new(),
+        };
+        let uplink = |class: &str, admitted: bool| UplinkStatus {
+            family: "ipv4".into(),
+            ifindex: 1,
+            name: "wlan0".into(),
+            class: class.into(),
+            admitted,
+        };
+        let diag = DomainDiagnostics::default();
+        let bl = policy_with(b"[apps]\nmode = 'blacklist'\nlist = ['com.a']\n");
+        let wl = policy_with(b"[apps]\nmode = 'whitelist'\nlist = ['com.a']\n");
+        let on = CaptureConfig {
+            wifi: true,
+            cellular: true,
+        };
+
+        assert_eq!(
+            module_prop_line(
+                view(DisplayKind::Running),
+                Traffic::Proxied,
+                false,
+                &diag,
+                Some(&bl),
+                9999,
+                on,
+                &[],
+                0
+            ),
+            "🥰 [RUNNING] proxied · blacklist (1 excluded, 9999 apps)"
+        );
+        assert_eq!(
+            module_prop_line(
+                view(DisplayKind::Running),
+                Traffic::Proxied,
+                false,
+                &diag,
+                Some(&wl),
+                1,
+                on,
+                &[],
+                1
+            ),
+            "🥰 [RUNNING] proxied · whitelist (1 app) · 1 warning"
+        );
+        assert_eq!(
+            module_prop_line(
+                view(DisplayKind::Running),
+                Traffic::Proxied,
+                false,
+                &diag,
+                Some(&wl),
+                2,
+                on,
+                &[],
+                3
+            ),
+            "🥰 [RUNNING] proxied · whitelist (2 apps) · 3 warnings"
+        );
+        let diag_err = DomainDiagnostics {
+            policy_error: Some(("flux_config_invalid".into(), None)),
+            ..Default::default()
+        };
+        assert_eq!(
+            module_prop_line(
+                view(DisplayKind::Running),
+                Traffic::Proxied,
+                false,
+                &diag_err,
+                Some(&wl),
+                2,
+                on,
+                &[],
+                2
+            ),
+            "🥰 [RUNNING] proxied · whitelist (2 apps) · reload failed: invalid config"
+        );
+        assert_eq!(
+            module_prop_line(
+                view(DisplayKind::Running),
+                Traffic::Direct,
+                false,
+                &diag,
+                Some(&wl),
+                2,
+                CaptureConfig {
+                    wifi: false,
+                    cellular: false
+                },
+                &[uplink("wifi", false)],
+                0
+            ),
+            "😴 [PAUSED] direct · network disabled"
+        );
+        assert_eq!(
+            module_prop_line(
+                view(DisplayKind::Running),
+                Traffic::Direct,
+                false,
+                &diag,
+                Some(&wl),
+                2,
+                CaptureConfig {
+                    wifi: false,
+                    cellular: true
+                },
+                &[uplink("wifi", false)],
+                0
+            ),
+            "😴 [PAUSED] direct · Wi-Fi disabled"
+        );
+        assert_eq!(
+            module_prop_line(
+                view(DisplayKind::Running),
+                Traffic::Direct,
+                false,
+                &diag,
+                Some(&wl),
+                2,
+                CaptureConfig {
+                    wifi: true,
+                    cellular: false
+                },
+                &[uplink("cellular", false)],
+                0
+            ),
+            "😴 [PAUSED] direct · cellular disabled"
+        );
+        assert_eq!(
+            module_prop_line(
+                view(DisplayKind::Running),
+                Traffic::Direct,
+                false,
+                &diag,
+                Some(&wl),
+                2,
+                on,
+                &[uplink("other", false)],
+                0
+            ),
+            "😴 [PAUSED] direct · no active uplink"
+        );
+        let diag_unfilled = DomainDiagnostics {
+            engine_error: Some(("engine_config_unfilled".into(), None)),
+            ..Default::default()
+        };
+        assert_eq!(
+            module_prop_line(
+                view(DisplayKind::Failed),
+                Traffic::Direct,
+                false,
+                &diag_unfilled,
+                None,
+                0,
+                on,
+                &[],
+                0
+            ),
+            "🥱 [IDLE] direct · no nodes configured"
+        );
+        let diag_exit = DomainDiagnostics {
+            engine_error: Some(("engine_exited:signal=9".into(), None)),
+            ..Default::default()
+        };
+        assert_eq!(
+            module_prop_line(
+                view(DisplayKind::Failed),
+                Traffic::Held,
+                false,
+                &diag_exit,
+                None,
+                0,
+                on,
+                &[],
+                0
+            ),
+            "🤯 [ERROR] held · engine exited (apps offline)"
+        );
+        assert_eq!(
+            module_prop_line(
+                view(DisplayKind::Failed),
+                Traffic::Direct,
+                false,
+                &diag_err,
+                None,
+                0,
+                on,
+                &[],
+                0
+            ),
+            "🤯 [ERROR] direct · invalid config"
+        );
+        assert_eq!(
+            module_prop_line(
+                view(DisplayKind::Starting),
+                Traffic::Held,
+                false,
+                &diag,
+                None,
+                0,
+                on,
+                &[],
+                0
+            ),
+            "🤔 [STARTING] held · reloading"
+        );
+        assert_eq!(
+            module_prop_line(
+                view(DisplayKind::Starting),
+                Traffic::Direct,
+                false,
+                &diag,
+                None,
+                0,
+                on,
+                &[],
+                0
+            ),
+            "🤔 [STARTING] direct · applying config"
+        );
+        assert_eq!(
+            module_prop_line(
+                view(DisplayKind::Paused),
+                Traffic::Direct,
+                false,
+                &diag,
+                None,
+                0,
+                on,
+                &[],
+                0
+            ),
+            "😴 [PAUSED] direct · Wi-Fi excluded"
+        );
+        assert_eq!(
+            module_prop_line(
+                view(DisplayKind::Stopping),
+                Traffic::Held,
+                true,
+                &diag,
+                None,
+                0,
+                on,
+                &[],
+                0
+            ),
+            "🤯 [ERROR] held · teardown incomplete (apps offline)"
+        );
+        assert_eq!(
+            module_prop_line(
+                view(DisplayKind::Stopping),
+                Traffic::Direct,
+                false,
+                &diag,
+                None,
+                0,
+                on,
+                &[],
+                0
+            ),
+            "🤔 [STOPPING] direct · shutting down"
+        );
+        assert_eq!(
+            module_prop_line(
+                view(DisplayKind::Stopped),
+                Traffic::Direct,
+                false,
+                &diag,
+                None,
+                0,
+                on,
+                &[],
+                0
+            ),
+            "😴 [DISABLED] direct · module disabled"
+        );
+        assert_eq!(
+            human_error("subscription_fetch_failed:dns"),
+            "subscription fetch failed"
+        );
+        assert_eq!(human_error("some_custom_token"), "some custom token");
     }
 }

@@ -1,14 +1,19 @@
 #!/system/bin/sh
 # Flux-rs boot entry.
 #
-# service.sh is the ONLY boot script that runs on all three managers
+# Invoked either directly by the root manager (when enabled) or by the thin
+# launcher at /data/adb/service.d/flux-rs.sh (so disabled boots still watch the
+# manager toggle via inotify). Because both may fire concurrently on an enabled
+# boot, this script appends to run/service.log instead of truncating it; fluxd's
+# supervisor.lock guarantees a single live instance and caps the log size.
+#
+# service.sh / service.d is the ONLY boot stage that runs on all three managers
 # (docs/spec/blueprint.md §13.2.0):
 #   - post-fs-data.sh is skipped entirely by KernelSU in late-load mode
 #   - boot-completed.sh does not exist on Magisk
 #
-# We therefore do everything here and never depend on sys.boot_completed:
-# fluxd is event-driven and converges when rtnetlink tells it the network
-# exists (§11.3, §25).
+# We never depend on sys.boot_completed: fluxd is event-driven and converges
+# when rtnetlink tells it the network exists (§11.3, §25).
 
 MODDIR=${0%/*}
 
@@ -40,19 +45,21 @@ export FLUX_ROOT_MANAGER_MODE="$MANAGER_MODE"
 # FLUX_RUNTIME_ROOT is the daemon's existing integration-test seam. Root
 # managers never set it; production therefore always uses the fixed path.
 RUNTIME_ROOT=${FLUX_RUNTIME_ROOT:-/data/adb/flux-rs}
-LOG="$RUNTIME_ROOT/service.log"
+RUN_DIR="$RUNTIME_ROOT/run"
+LOG="$RUN_DIR/service.log"
 
 # The state root and its mode belong to fluxd, which restores root:0700 on
-# every start (§23.1). The script only needs the directory to exist so it can
-# write this boot's log lines before the daemon takes over.
+# every start (§23.1). The script only needs run/ to exist so it can append
+# this boot's header before the daemon takes over.
 [ -d "$RUNTIME_ROOT" ] || mkdir -m 0700 "$RUNTIME_ROOT"
+[ -d "$RUN_DIR" ] || mkdir -m 0700 "$RUN_DIR"
 
 {
 	echo "--- $(date '+%Y-%m-%d %H:%M:%S') boot"
 	echo "manager=$MANAGER version=$MANAGER_VER mode=$MANAGER_MODE"
 	echo "kernel=$(uname -r)"
-} >"$LOG" 2>&1
-chown 0:0 "$LOG"
+} >>"$LOG" 2>&1
+[ "$(id -u)" -eq 0 ] && chown 0:0 "$LOG"
 chmod 0600 "$LOG"
 
 exec "$MODDIR/bin/fluxd" daemon >>"$LOG" 2>&1

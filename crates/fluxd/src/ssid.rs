@@ -109,11 +109,11 @@ impl SsidMonitor {
             Ok(DrainResult::Quiet) => false,
             Ok(DrainResult::Changed) => true,
             Ok(DrainResult::Resync) => {
-                logger.log("nl80211 overrun: scheduling a fresh interface dump");
+                logger.warn("nl80211 overrun: scheduling a fresh interface dump");
                 true
             }
             Err(error) => {
-                logger.log(&format!("nl80211 event read failed: {error}"));
+                logger.error(&format!("nl80211 event read failed: {error}"));
                 true
             }
         };
@@ -190,7 +190,7 @@ impl SsidMonitor {
             let family = match requests.resolve_nl80211() {
                 Ok(Some(family)) => family,
                 Ok(None) => {
-                    logger.log("nl80211 is unavailable; the [ssid] list is not applied");
+                    logger.warn("nl80211 is unavailable; the [ssid] list is not applied");
                     self.setup_failure = Some(policy.clone());
                     self.mark_unreadable();
                     return (false, false);
@@ -211,7 +211,7 @@ impl SsidMonitor {
                 self.mark_setup_failed(policy, "cannot watch nl80211", &error, logger);
                 return (false, false);
             }
-            logger.log("nl80211 SSID event source joined before the initial dump");
+            logger.debug("nl80211 SSID event source joined before the initial dump");
             self.transport = Some(SsidTransport {
                 events,
                 requests,
@@ -227,7 +227,7 @@ impl SsidMonitor {
         let interfaces = match transport.requests.dump_interfaces(transport.family.id) {
             Ok(interfaces) => interfaces,
             Err(error) => {
-                logger.log(&format!("nl80211 interface dump failed: {error}"));
+                logger.error(&format!("nl80211 interface dump failed: {error}"));
                 self.mark_unreadable();
                 return (false, false);
             }
@@ -236,11 +236,11 @@ impl SsidMonitor {
             Ok(DrainResult::Quiet) => false,
             Ok(DrainResult::Changed) => true,
             Ok(DrainResult::Resync) => {
-                logger.log("nl80211 changed during the dump; scheduling a fresh snapshot");
+                logger.debug("nl80211 changed during the dump; scheduling a fresh snapshot");
                 true
             }
             Err(error) => {
-                logger.log(&format!("nl80211 post-dump drain failed: {error}"));
+                logger.error(&format!("nl80211 post-dump drain failed: {error}"));
                 true
             }
         };
@@ -308,7 +308,7 @@ impl SsidMonitor {
         error: &io::Error,
         logger: &mut Logger,
     ) {
-        logger.log(&format!("{context}: {error}"));
+        logger.error(&format!("{context}: {error}"));
         self.setup_failure = Some(policy.clone());
         self.mark_unreadable();
     }
@@ -328,7 +328,7 @@ impl SsidMonitor {
             return;
         };
         if let Err(error) = poller.del(transport.events.as_raw_fd()) {
-            logger.log(&format!("cannot remove nl80211 from epoll: {error}"));
+            logger.warn(&format!("cannot remove nl80211 from epoll: {error}"));
         }
         drop(transport);
     }

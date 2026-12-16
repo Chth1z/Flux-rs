@@ -34,7 +34,7 @@
       const message = document.getElementById("message");
       const statusBox = document.getElementById("status");
       const detail = document.getElementById("detail");
-      const fluxd = "/data/adb/modules/Flux-rs/bin/fluxd";
+      const fluxd = "/data/adb/modules/flux-rs/bin/fluxd";
       let lastStatus = null;
 
       function show(summary, explanation) {
@@ -116,7 +116,7 @@
               li.textContent =
                 (u.family ? u.family + ": " : "") +
                 (u.name || "?") + " (" + (u.class || "unknown") + ", " +
-                (u.admitted ? "captured" : "excluded") + ")";
+                (u.admitted ? "proxied" : "excluded") + ")";
               list.appendChild(li);
             }
             card.appendChild(list);
@@ -150,16 +150,18 @@
         renderStatus(null);
         show(
           "Flux is not running.",
-          "If you just installed or enabled the module in your root manager, reboot once. " +
-            "Then run " + fluxd + " status for details."
+          "If you just installed or upgraded the module, reboot once. " +
+            "Otherwise check the module toggle in your root manager and run " +
+            fluxd + " status for details."
         );
       }
 
-      function configUnavailable() {
+      function configUnavailable(reason) {
         renderStatus(lastStatus);
+        const note = reason ? String(reason).trim() + "\n" : "";
         show(
-          "The current engine configuration could not be read.",
-          "Run " + fluxd + " status for details, then reopen this page."
+          "The control-panel configuration could not be read.",
+          note + "Run " + fluxd + " status for details, then reopen this page."
         );
       }
 
@@ -172,25 +174,6 @@
             String(error) + "\nRun " + fluxd + " status in a terminal instead."
           );
         }
-      }
-
-      function shellQuote(value) {
-        return "'" + value.replace(/'/g, "'\"'\"'") + "'";
-      }
-
-      function splitController(value) {
-        if (value.startsWith(":")) {
-          const port = value.slice(1);
-          return /^\d+$/.test(port) ? { host: "0.0.0.0", port } : null;
-        }
-        const bracketed = value.match(/^\[([^\]]+)\]:(\d+)$/);
-        if (bracketed) return { host: bracketed[1], port: bracketed[2] };
-        const colon = value.lastIndexOf(":");
-        if (colon <= 0) return null;
-        const host = value.slice(0, colon);
-        const port = value.slice(colon + 1);
-        if (host.includes(":") || !/^\d+$/.test(port)) return null;
-        return { host, port };
       }
 
       function noController() {
@@ -215,63 +198,43 @@
         lastStatus = status;
 
         const engine = status.engine;
-        if (!engine || !engine.running || typeof engine.effective_config !== "string" ||
-            engine.effective_config.length === 0) {
+        if (!engine || !engine.running) {
           renderStatus(status);
           return show(
             "Flux is " + String(status.state || "Inactive") + " (" + String(status.traffic || "Direct") + ").",
             "Run " + fluxd + " check in a terminal for full diagnostics."
           );
         }
-        execute("cat " + shellQuote(engine.effective_config), "fluxConfigCallback");
+        execute(fluxd + " ui-url", "fluxUiUrlCallback");
       };
 
-      window.fluxConfigCallback = function (errno, stdout, _stderr) {
-        if (Number(errno) !== 0) return configUnavailable();
-        let config;
-        try {
-          config = JSON.parse(String(stdout));
-        } catch (_) {
+      window.fluxUiUrlCallback = function (errno, stdout, stderr) {
+        const code = Number(errno);
+        const info = String(stderr || "").trim();
+        if (code === 0) {
+          const url = String(stdout || "").trim();
+          if (url.startsWith("http://") || url.startsWith("https://")) {
+            window.location.replace(url);
+            return;
+          }
           return configUnavailable();
         }
-
-        const clash = config && config.experimental && config.experimental.clash_api;
-        const controller = clash && typeof clash.external_controller === "string"
-          ? clash.external_controller.trim() : "";
-        if (!controller) return noController();
-
-        const target = splitController(controller);
-        if (!target) {
+        if (code === 3) return noController();
+        if (code === 4) {
           renderStatus(lastStatus);
           return show(
             "The control-panel address is invalid.",
-            "Configured address: " + controller + "\nRun " + fluxd +
-              " check, correct external_controller, then reopen this page."
+            info + "\nRun " + fluxd + " check, correct external_controller, then reopen this page."
           );
         }
-
-        const secret = typeof clash.secret === "string" ? clash.secret : "";
-        if (typeof clash.external_ui !== "string" || clash.external_ui.length === 0) {
+        if (code === 5) {
           renderStatus(lastStatus);
           return show(
             "No panel is served at /ui/.",
-            "Controller: " + controller + "\nSecret: " + (secret || "(empty)") +
-              "\nPoint your own control panel at this controller."
+            info + "\nPoint your own control panel at this controller."
           );
         }
-
-        const host = target.host === "0.0.0.0" || target.host === "::"
-          ? "127.0.0.1" : target.host;
-        const authority = host.includes(":") ? "[" + host + "]" : host;
-        const hostname = encodeURIComponent(authority);
-        const port = encodeURIComponent(target.port);
-        const encodedSecret = encodeURIComponent(secret);
-        const parameters = "hostname=" + hostname + "&port=" + port +
-          "&secret=" + encodedSecret;
-        window.location.replace(
-          "http://" + authority + ":" + target.port + "/ui/?" + parameters +
-            "#/setup?" + parameters
-        );
+        configUnavailable(info);
       };
 
       if (typeof ksu === "undefined" || typeof ksu.exec !== "function") {
@@ -280,7 +243,7 @@
           "Magisk has no built-in entry for this page; use a launcher such as KsuWebUI."
         );
       } else {
-        execute("/data/adb/modules/Flux-rs/bin/fluxd status --json", "fluxStatusCallback");
+        execute(fluxd + " status --json", "fluxStatusCallback");
       }
     })();
   </script>

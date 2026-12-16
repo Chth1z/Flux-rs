@@ -1,7 +1,7 @@
 //! End-to-end 2-namespace `veth` proof of real `fluxd` + real unmodified
 //! official `sing-box` (`ns_phone` <-> `ns_wan`, zero internet, zero iptables).
 //!
-//! Proves all 7 production scenarios against the real Linux kernel and real
+//! Proves all 6 production scenarios against the real Linux kernel and real
 //! official `sing-box`:
 //!
 //! 1. Cold start: `sing-box check -c` -> `run` -> 4/4 `pidfd_getfd` +
@@ -20,12 +20,7 @@
 //!    omitting `path` so `sing-box` uses default `"cache.db"`): proves
 //!    `engine_fsm` stop-before-start hands off bbolt `cache.db` `flock`, and
 //!    Gen 2 unmaps Gen 1's FakeIPs without re-querying DNS.
-//! 6. `[nodes.fetch] proxy = "auto"`: direct fetch to
-//!    `http://203.0.113.80:8080/sub` rejected from `192.0.2.2` ->
-//!    `fetch_via_selected_uid` (`SYS_setresgid(3003)` + `SYS_setresuid`) ->
-//!    `sk_lookup` -> real `sing-box` -> SOCKS5 `203.0.113.20` -> `200 OK` ->
-//!    Gen 3 hot reload.
-//! 7. `fluxd stop` -> clean kernel (`flux0` + `proto 202` gone, zero zombie
+//! 6. `fluxd stop` -> clean kernel (`flux0` + `proto 202` gone, zero zombie
 //!    `sing-box`).
 //!
 //! Run as root (or under `sudo`):
@@ -216,15 +211,14 @@ mod linux {
                 singbox_bin,
                 events_log,
             };
-            env.write_flux_toml(false);
+            env.write_flux_toml();
             env.write_template("gen-1");
             env
         }
 
-        fn write_flux_toml(&self, with_remote_auto: bool) {
-            let content = if with_remote_auto {
-                format!(
-                    r#"[apps]
+        fn write_flux_toml(&self) {
+            let content = format!(
+                r#"[apps]
 mode = "whitelist"
 list = ["com.test.selected"]
 
@@ -233,38 +227,15 @@ mode = "blacklist"
 list = ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "fc00::/7"]
 
 [nodes]
-sources = [
-  "socks5://{SOCKS_V4}:{SOCKS_PORT}#HK-Initial",
-  "http://{SUB_HTTP_V4}:{SUB_HTTP_PORT}/sub"
-]
-
-[nodes.fetch]
-proxy = "auto"
-timeout = 3
-retries = 1
+list = ["socks5://{SOCKS_V4}:{SOCKS_PORT}#HK-Initial"]
 "#
-                )
-            } else {
-                format!(
-                    r#"[apps]
-mode = "whitelist"
-list = ["com.test.selected"]
-
-[cidr]
-mode = "blacklist"
-list = ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "fc00::/7"]
-
-[nodes]
-sources = ["socks5://{SOCKS_V4}:{SOCKS_PORT}#HK-Initial"]
-"#
-                )
-            };
+            );
             fs::write(self.root.join("config/flux.toml"), content).unwrap();
         }
 
         fn write_template(&self, marker: &str) {
             // Note: `experimental.cache_file` deliberately omits `path` so
-            // Flux completes `run/cache/sing-box.db` via `complete_cache_path`.
+            // Flux completes `cache/sing-box.db` via `complete_cache_path`.
             let tpl = format!(
                 r#"{{
   "log": {{
@@ -1615,7 +1586,7 @@ sources = ["socks5://{SOCKS_V4}:{SOCKS_PORT}#HK-Initial"]
         let gen1_pid = s1.engine.pid.expect("gen-1 sing-box pid");
         supervisor_guard.set_engine_pid(gen1_pid);
         assert_eq!(s1.engine.sockets_verified, 4);
-        println!("PASS [1/7] cold start with real official sing-box (pid {gen1_pid}, 4/4 transparent listeners)");
+        println!("PASS [1/6] cold start with real official sing-box (pid {gen1_pid}, 4/4 transparent listeners)");
 
         // ------------------------------------------------------------------
         // Scenario 2: LOOKUP_TABLE (:53 over bypassed CIDR 10.0.0.53:53) ->
@@ -1655,7 +1626,7 @@ sources = ["socks5://{SOCKS_V4}:{SOCKS_PORT}#HK-Initial"]
             !wan_after_s2.contains("DNS_TRAP:"),
             "selected UID :53 over bypassed 10.0.0.53 leaked past LOOKUP_TABLE:\n{wan_after_s2}"
         );
-        println!("PASS [2/7] LOOKUP_TABLE :53 over bypassed 10.0.0.53 -> hijack-dns FakeIP A={fake_v4} AAAA={fake_v6}");
+        println!("PASS [2/6] LOOKUP_TABLE :53 over bypassed 10.0.0.53 -> hijack-dns FakeIP A={fake_v4} AAAA={fake_v6}");
 
         // ------------------------------------------------------------------
         // Scenario 3: FakeIP TCP + UDP (IPv4 & IPv6) -> sk_lookup -> real
@@ -1747,7 +1718,7 @@ sources = ["socks5://{SOCKS_V4}:{SOCKS_PORT}#HK-Initial"]
             "expected >=2 SOCKS5 DOMAIN TCP and >=2 UDP unmappings for proxy.test, got tcp={socks_tcp_domain} udp={socks_udp_domain}\nwan:\n{wan_after_s3}"
         );
         println!(
-            "PASS [3/7] FakeIP TCP+UDP (v4+v6) unmapped to ATYP=0x03 proxy.test & TProxy write-back preserved original dst"
+            "PASS [3/6] FakeIP TCP+UDP (v4+v6) unmapped to ATYP=0x03 proxy.test & TProxy write-back preserved original dst"
         );
 
         // ------------------------------------------------------------------
@@ -1792,15 +1763,15 @@ sources = ["socks5://{SOCKS_V4}:{SOCKS_PORT}#HK-Initial"]
             counters_after_unselected, counters_before_unselected,
             "unselected UID {UNSELECTED_UID} must bypass BPF sk_lookup completely"
         );
-        println!("PASS [4/7] direct.test -> dns_direct -> DIRECT (peer={PHONE_V4}) & unselected UID {UNSELECTED_UID} bypassed sk_lookup");
+        println!("PASS [4/6] direct.test -> dns_direct -> DIRECT (peer={PHONE_V4}) & unselected UID {UNSELECTED_UID} bypassed sk_lookup");
 
         // ------------------------------------------------------------------
         // Scenario 5: fluxd reload + experimental.cache_file (store_fakeip:
-        // true, omitting path -> Flux completes default `run/cache/sing-box.db`):
+        // true, omitting path -> Flux completes default `cache/sing-box.db`):
         // stop-before-start hands off bbolt flock, and Gen 2 unmaps Gen 1's
         // FakeIPs with NO DNS re-query.
         // ------------------------------------------------------------------
-        let cache_db = root.join("run/cache/sing-box.db");
+        let cache_db = root.join("cache/sing-box.db");
         assert!(
             fs::metadata(&cache_db).is_ok_and(|m| m.is_file() && m.len() > 0),
             "default engine cache db must be populated by sing-box Gen 1 at {}\nlog:\n{}",
@@ -1858,70 +1829,11 @@ sources = ["socks5://{SOCKS_V4}:{SOCKS_PORT}#HK-Initial"]
             "unexpected Gen 2 cached FakeIP v6 reply: {udp6_g2_body}"
         );
         println!(
-            "PASS [5/7] fluxd reload handed off bbolt cache.db (pid {gen1_pid} -> {gen2_pid}) & Gen 2 unmapped Gen 1 FakeIPs without DNS"
+            "PASS [5/6] fluxd reload handed off bbolt cache.db (pid {gen1_pid} -> {gen2_pid}) & Gen 2 unmapped Gen 1 FakeIPs without DNS"
         );
 
         // ------------------------------------------------------------------
-        // Scenario 6: [nodes.fetch] proxy = "auto" -> direct fetch from
-        // 192.0.2.2 rejected (503) -> fetch_via_selected_uid (gid 3003 +
-        // selected UID 10050) -> sk_lookup -> real sing-box -> SOCKS5
-        // 203.0.113.20 -> 200 OK -> Gen 3 hot reload!
-        // ------------------------------------------------------------------
-        env.write_flux_toml(true);
-        let (code, stdout, stderr) = env.run(&["subscribe"]);
-        assert_eq!(
-            code,
-            0,
-            "fluxd subscribe (proxy = auto) failed: stdout={stdout} stderr={stderr}\nlog:\n{}\nwan:\n{}",
-            env.read_daemon_log(),
-            env.read_wan_events()
-        );
-        let s3 = wait_active(&env, 3, Duration::from_secs(15));
-        assert!(
-            s3.generation >= 3,
-            "expected Gen >= 3 after auto-proxied subscription fetch, got {}",
-            s3.generation
-        );
-        let gen3_pid = s3.engine.pid.expect("gen-3 sing-box pid");
-        supervisor_guard.set_engine_pid(gen3_pid);
-        assert_ne!(
-            gen3_pid, gen2_pid,
-            "Gen 3 must rotate sing-box with new node"
-        );
-
-        let wan_after_s6 = env.read_wan_events();
-        assert!(
-            wan_after_s6.contains(&format!("HTTP_SUB:DIRECT:{PHONE_V4}:503")),
-            "expected direct subscription probe to be rejected first:\n{wan_after_s6}"
-        );
-        assert!(
-            wan_after_s6.contains(&format!("HTTP_SUB:PROXIED:{SOCKS_V4}:200")),
-            "expected proxy=auto retry via selected UID through real sing-box -> SOCKS5 {SOCKS_V4}:\n{wan_after_s6}"
-        );
-        assert!(
-            wan_after_s6.contains(&format!("SOCKS_TCP:IPV4:{SUB_HTTP_V4}:{SUB_HTTP_PORT}")),
-            "expected SOCKS5 CONNECT to subscription server {SUB_HTTP_V4}:{SUB_HTTP_PORT}:\n{wan_after_s6}"
-        );
-        let effective_g3 = s3
-            .engine
-            .effective_config
-            .as_deref()
-            .and_then(|p| fs::read_to_string(p).ok())
-            .unwrap_or_default();
-        assert!(
-            effective_g3.contains("JP-AutoSub-Gen3"),
-            "Gen 3 effective config must contain fetched node JP-AutoSub-Gen3"
-        );
-        let tcp4_g3 = probe_tcp_echo_as_uid(SELECTED_UID, fake_v4_dst, "gen3-post-sub")
-            .expect("Gen 3 proxied traffic after auto subscription reload");
-        assert!(tcp4_g3.contains(&format!("peer={SOCKS_V4}")));
-        println!(
-            "PASS [6/7] [nodes.fetch] proxy=auto fell back through real sing-box -> SOCKS5 ({SOCKS_V4}) -> Gen {} (pid {gen3_pid})",
-            s3.generation
-        );
-
-        // ------------------------------------------------------------------
-        // Scenario 7: fluxd stop -> clean kernel (flux0 + proto 202 gone) +
+        // Scenario 6: fluxd stop -> clean kernel (flux0 + proto 202 gone) +
         // zero zombie sing-box.
         // ------------------------------------------------------------------
         let (code, stdout, stderr) = env.run(&["stop"]);
@@ -1933,10 +1845,10 @@ sources = ["socks5://{SOCKS_V4}:{SOCKS_PORT}#HK-Initial"]
         );
         let mut supervisor = supervisor_guard.take().expect("supervisor running");
         wait_child_exit(&mut supervisor, Duration::from_secs(10));
-        wait_pid_gone(gen3_pid, Duration::from_secs(5));
+        wait_pid_gone(gen2_pid, Duration::from_secs(5));
         assert_kernel_clean();
         println!(
-            "PASS [7/7] fluxd stop left kernel clean and zero zombie sing-box (total {:.2}s)",
+            "PASS [6/6] fluxd stop left kernel clean and zero zombie sing-box (total {:.2}s)",
             started.elapsed().as_secs_f64()
         );
 

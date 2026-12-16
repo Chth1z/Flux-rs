@@ -7,13 +7,13 @@
 ### 27.1.1 One source of truth
 
 ```text
-/data/adb/modules/Flux-rs/disable
+/data/adb/modules/flux-rs/disable
 present     = desired disabled (MAY briefly be Inactive during convergence; Disabled on completion)
 absent      = desired enabled (then MAY be Inactive or Active)
 unreadable  = not enabled: no policy is put or kept in force; `status` reports the observation failure
 ```
 
-**This is the same file that Magisk / KernelSU / APatch creates and deletes when you toggle the module switch.** Flux no longer maintains a second switch: `/data/adb/flux-rs/disable` does not exist, and `flux.toml` has no `enabled` key.
+**This is the same file that Magisk / KernelSU / APatch creates and deletes when you toggle the module switch.** Flux no longer maintains a second switch: `/data/adb/flux-rs/disable` does not exist, and `flux.toml` has no `enabled` key. Installation places a thin `0755` boot launcher at `/data/adb/service.d/flux-rs.sh` delegating to `/data/adb/modules/flux-rs/service.sh`, so even when `disable` is present at boot (where managers skip module `service.sh`), `fluxd` still starts passively in `Disabled` and watches `disable` via `inotify` — re-enabling the module later takes effect immediately without a second reboot.
 
 `fluxd` watches the module directory with the existing inotify source:
 
@@ -39,31 +39,36 @@ There is no `action.sh`—the switch is the manager's own switch, so there is no
 In exchange, `fluxd` writes the current state to `description=` in `module.prop`, turning the manager's module list into a status panel:
 
 ```text
-description=Seamlessly redirect your network Flux.\n🥰 [RUNNING] PID: 1234 · 黑名单 · 排除清单 3 项
+description=Seamlessly redirect your network Flux.\n🥰 [RUNNING] proxied · blacklist (0 excluded, 198 apps)
 ```
 
-`\n` is the literal two-character escape, which the manager renders as a line break; the first line is always the original description. That first line is written for the person reading a module list, not for a reviewer: it says what the module does for them and MUST NOT carry a positioning statement ("unmodified", "official", "eBPF") or overstate the failure semantics of §2.2. Rules:
+`\n` is the literal two-character escape, which the manager renders as a line break; the first line is always the original description. That first line is written for the person reading a module list, not for a reviewer: it says what the module does for them and MUST NOT carry a positioning statement ("unmodified", "official", "eBPF") or overstate the failure semantics of §2.2.
+
+Every rendered status line strictly obeys one English invariant grammar:
+`<emoji> [<STATE>] <traffic> · <detail>` (plus an optional trailing ` · <note>` on `RUNNING`), where `<traffic>` is ALWAYS `"proxied"`, `"held"`, or `"direct"` in slot 1, and internal error tokens are humanized (`no nodes configured`, `invalid config`, `engine exited`, `subscription fetch failed`, etc. — never raw `snake_case` tokens or a PID):
 
 | State | Display |
 |---|---|
-| Active | `🥰 [RUNNING] PID: N · <app mode and list meaning>` |
-| Inactive, with a concrete error | `🤯 [FAILED] <stable error token>`, followed by ` · 选中的应用已断网` when `traffic` is `held` (§24.1) |
-| Inactive, converging | `🤔 [STARTING] 正在应用配置` |
-| Inactive, paused by `[ssid]` on the current Wi-Fi network (§29.5) | `😴 [PAUSED] 当前 Wi-Fi 不符合启用条件` — never the network's name |
-| Disabled, engine stopped | `😴 [STOPPED] 已停用` |
-| Disabled, engine still terminating | `🤔 [STOPPING] 正在停止` |
+| Active, admitted uplink(s) | `🥰 [RUNNING] proxied · whitelist (<selected> app/apps)` or `🥰 [RUNNING] proxied · blacklist (<excl> excluded, <selected> app/apps)` (or `direct` when `selected == 0`), optionally followed by ` · reload failed: <reason>` or ` · <N> warning(s)` |
+| Active, all uplinks excluded by `[network]` | `😴 [PAUSED] direct · network disabled` / `Wi-Fi disabled` / `cellular disabled` |
+| Inactive, unconfigured cold start (`traffic == direct`, `engine_config_unfilled`) | `🥱 [IDLE] direct · no nodes configured` |
+| Inactive, concrete error | `🤯 [ERROR] held · <humanized reason> (apps offline)` when `traffic == held`, or `🤯 [ERROR] <traffic> · <humanized reason>` otherwise (§24.1) |
+| Inactive, converging / switching generation | `🤔 [STARTING] held · reloading` when `traffic == held`, or `🤔 [STARTING] <traffic> · applying config` |
+| Inactive, paused by `[ssid]` on the current Wi-Fi network (§29.5) | `😴 [PAUSED] <traffic> · Wi-Fi excluded` — never the network's name |
+| Stopping | `🤯 [ERROR] held · <humanized reason> (apps offline)` if `withdraw_pending && traffic == held`, else `🤔 [STOPPING] <traffic> · shutting down` |
+| Disabled, engine stopped | `😴 [DISABLED] direct · module disabled` |
 
 These labels project the existing three-state model; they do not create another
 state machine. RUNNING requires the Active evidence of §10.1, not merely a live
 PID, and makes no claim about Internet reachability. **A failure line says what
 it costs**: under §2.2 a failure with a policy in force means the selected apps
 are offline, and the manager's list is where a user who has just lost their
-network will look. The suffix is absent when the failure left no policy in force — including cold-start capability or unconfigured-bootstrap failures under C17 (§23.1) — because then the apps are direct and nothing needs saying. Whitelist mode renders
-`白名单 · 选择清单 N 项`; blacklist renders `黑名单 · 排除清单 N 项`. N counts
-expanded configuration entries, not selected UIDs or every package sharing a
-UID. The number of selected UIDs remains available from `status`.
-An Active generation with a rejected update keeps RUNNING and adds the update's
-stable error token. Generation identifiers belong in detailed diagnostics.
+network will look. The `(apps offline)` suffix is absent when the failure left no
+policy in force — including cold-start capability or unconfigured-bootstrap
+states under C17 (§23.1). `<excl>` counts entries in `flux.apps`; `<selected>`
+counts resolved selected UIDs. An Active generation with a rejected update keeps
+RUNNING and appends ` · reload failed: <reason>`. Generation identifiers belong
+in detailed diagnostics.
 
 Three implementation constraints: compare before writing and do not write when the state is unchanged; atomically replace the file using a temporary file in the same directory plus `rename`, so the manager always reads a complete file; rewriting MUST be idempotent, so repeated writes never cause `description=` to grow without bound. A write failure only removes the status display and MUST NOT affect the daemon—`module.prop` belongs to the manager.
 
@@ -74,70 +79,85 @@ Three implementation constraints: compare before writing and do not write when t
 ### 27.2.1 Paths and ownership
 
 ```text
-/data/adb/modules/Flux-rs/
+/data/adb/service.d/flux-rs.sh       0755 delegator to /data/adb/modules/flux-rs/service.sh
+
+/data/adb/modules/flux-rs/
 ├── disable                          Manager-owned; the only switch (§27.1.1)
 └── webroot/index.html               Redirect shell for the manager's button (§28.8)
 
 /data/adb/flux-rs/
 ├── config/                          User authority; the running daemon is read-only
-│   ├── flux.toml                    Single Flux configuration (policy, nodes, optional fetch/refine/groups/log)
+│   ├── flux.toml                    Single English Flux configuration (zero hidden keys)
 │   ├── template.json                sing-box configuration template
 │   └── *.txt                        List files referenced with @ (§27.2.2)
-└── run/                             Persistent machine-managed data
-    ├── fluxd.log                     Current log; numbered retained files beside it
+├── cache/                           Persistent machine-managed caches
+│   ├── sing-box.db                  Default engine cache
+│   └── sources/<source-id>.raw      Accepted remote responses
+└── run/                             Runtime locks, IPC, logs, and transient candidates
+    ├── fluxd.log                    Current log (4 MiB cap, 1 retained rotated file)
+    ├── service.log                  Supervisor stderr log (capped at 64 KiB on startup)
     ├── daemon.lock
+    ├── supervisor.lock
     ├── control.sock
-    ├── cache/
-    │   ├── sing-box.db               Default engine cache
-    │   └── sources/<source-id>.raw   Accepted remote responses
-    ├── migrations/                  Exact input backups when an upgrade changes schema
-    └── sing-box.<generation>.json
+    └── sing-box.<generation>.json   Transient during check/start/rollback; unlinked on commit
 ```
 
-**There is no `disable` under the state root.** There is exactly one switch, in the module directory, created and deleted by the root manager.
+**There is no `disable` under the state root, and `backups/` is not pre-created.** There is exactly one switch, in the module directory, created and deleted by the root manager.
 
-**Everything under `config/` is yours; nothing under `run/` is.** This boundary is the entire configuration model, with cleanly two user configuration files:
+**Everything under `config/` is yours; `cache/` and `run/` belong to the daemon.** This boundary is the entire configuration model, with cleanly two user configuration files:
 
-- `config/flux.toml`: which apps are selected, which destinations are Direct, where nodes come from, and optional `[nodes.fetch]`, `[nodes.refine]`, `[nodes.groups]`, and `[log]` tables (built-in defaults when omitted, §11.2.4). `[interfaces]` is not a key: its presence is a parse failure (§2.2.3(5)). `[capture]` is two role booleans (`wifi`, `cellular`); absence is on/on. Unknown keys, `hotspot` (permanent AOSP IPv6 tether-offload boundary, §1.3), and non-booleans fail to parse;
+- `config/flux.toml`: which apps are selected, which destinations are Direct, `[ssid]`, `[network]` (`wifi`, `cellular`), `[nodes]` (`subscriptions`, `list`, `refresh_interval`, `user_agent`, plus optional `[nodes.refine]` and `[nodes.groups]`), and `[log]` (`level`, §11.2.4). Unknown keys (including `[interfaces]`, `[capture]`, or `hotspot`, §2.2.3(5), §1.3) and non-booleans under `[network]` fail to parse;
 - `config/template.json`: the sing-box configuration template—the DNS, routing rules, and selector skeleton. **This is what you edit**, not the file the engine actually runs;
-- `run/sing-box.<gen>.json`: generated from the template + raw subscription, one read-only file per generation, deleted when the generation changes.
+- `run/sing-box.<gen>.json`: transient runtime file generated from the template + nodes during `sing-box check` and child startup, **unlinked immediately once the generation commits** (and re-materialized from memory only if a candidate rollback requires restarting the prior generation, §9.4).
 
-The running daemon MUST NOT write any file under `config/`. Installation copies
-missing bootstrap files and performs only the explicit schema migration of
-§13.2.3 (including folding any legacy `config/advanced.toml` into `config/flux.toml`).
-The template is always preserved. Missing main configuration is an error, distinct
-from an explicitly empty valid file.
+The running daemon MUST NOT write any file under `config/`. Installation seeds
+missing default `flux.toml` and `template.json` files (never overwriting existing
+user files) and validates any existing `flux.toml` without a TOML migration layer
+(§13.2.3). Missing main configuration is an error, distinct from an explicitly
+empty valid file.
 
-`run/` is not wiped at boot or upgrade. Its caches support offline reconstruction;
-its socket and lock must remain intact while the daemon is alive. Explicit
-user-supplied engine paths retain their native meaning (§9.6); Flux-managed
-default outputs stay under `run/`.
+`cache/` and `run/` are not wiped at boot or upgrade. `cache/` supports offline
+reconstruction; `run/` holds live locks, `control.sock`, and logs. Explicit
+user-supplied engine paths retain their native meaning (§9.6); an omitted or
+empty enabled `cache_file.path` is completed to `cache/sing-box.db`.
 
 See §28 for generation rules, the subscription pipeline, and failure handling; **this section describes only the boundary and does not repeat that algorithm**.
 
 ### 27.2.2 The only `flux.toml` schema
 
 Every traffic-selection dimension has the same shape: a mode and a list. The
-full schema (including optional `[nodes.fetch]`, `[nodes.refine]`,
+full schema (including `[network]`, `[nodes]`, optional `[nodes.refine]` and
 `[nodes.groups]`, and `[log]`) is §11.2 and §11.2.4; this section states the
-user-visible contract. The shipped main configuration starts with:
+user-visible contract. Every legal key is visible in the shipped English
+`flux.toml` (zero hidden schema):
 
 ```toml
 [apps]
 mode = "blacklist"
 list = [
-  "com.google.android.captiveportallogin",
-  "com.android.captiveportallogin",
+  # Uncomment on captive-portal Wi-Fi networks so the system login page stays direct:
+  # "com.google.android.captiveportallogin",
+  # "com.android.captiveportallogin",
 ]
 
+[network]
+wifi = true
+cellular = true
+
 [nodes]
-sources = []        # HTTP(S) subscriptions, sharing URIs and/or @nodes.txt
+subscriptions = []   # HTTP(S) subscription URLs only (direct fetch; no @file)
+list = []            # Manual proxy URIs (including http(s)://) and/or @nodes.txt
+refresh_interval = 86400
+user_agent = ""
+
+[log]
+level = "info"       # off | error | warn | info | debug
 ```
 
 Rules:
 
 - Unknown keys are rejected, with the closest valid key reported.
-- `[capture]` accepts only `wifi` and `cellular` as booleans. A missing table
+- `[network]` accepts only `wifi` and `cellular` as booleans. A missing table
   is `true` / `true`. A name (`wlan0`), `hotspot` (permanent AOSP IPv6
   tether-offload boundary, §1.3), or extra role (`vpn`) is a parse failure.
   `wifi` and `cellular` both false is not a parse failure: nothing is proxied
@@ -148,17 +168,17 @@ Rules:
   from each active user's `[10000, 19999]` application range.
 - Packages and CIDRs MUST be canonical, deduplicated and within capacity.
 - A missing package in `blacklist` mode produces a non-fatal
-  `app_not_installed:<pkg>` warning (suppressed for the absent default
-  captive-portal sibling when the other shipped captive-portal package is
-  installed) so cross-ROM defaults never emit permanent day-1 noise or break
-  startup. In `whitelist` mode, missing entries warn while valid entries stay
-  active; only a non-empty whitelist that resolves to zero installed UIDs is
-  rejected (§23.1). Shared-UID expansion is shown explicitly by `check` and
-  `status`.
-- A list entry beginning with `@` names a file inside `config/`, one entry per
-  line, `#` starting a comment. **Whether an entry is a path is decided by the
-  leading `@` alone** — never by testing whether it parses as a CIDR, which
-  would turn one mistyped CIDR into a silent filename.
+  `app_not_installed:<pkg>` warning (suppressed for an absent captive-portal
+  sibling when the other captive-portal package is installed). In `whitelist`
+  mode, missing entries warn while valid entries stay active; only a non-empty
+  whitelist that resolves to zero installed UIDs is rejected (§23.1). Shared-UID
+  expansion is shown explicitly by `check` and `status`.
+- A list entry beginning with `@` in `[apps]`, `[cidr]`, `[ssid]`, or
+  `[nodes] list` names a direct child file inside `config/`, one entry per line,
+  `#` starting a comment (`[nodes] subscriptions` rejects `@file` and non-HTTP(S)
+  entries). **Whether an entry is a path is decided by the leading `@` alone** —
+  never by testing whether it parses as a CIDR, which would turn one mistyped
+  CIDR into a silent filename.
 - `mode = "blacklist"` with an empty list is the automatic mode. There is no
   third enum value, because a state reachable two ways drifts.
 - `[cidr]` absent, or a blacklist with an empty list, sends every destination
@@ -166,10 +186,13 @@ Rules:
   included. The shipped file lists the four private prefixes as direct
   (§11.2.3); they are configuration, not a built-in. A name lookup — port 53 —
   enters the engine whatever the list says (§8.3).
+- `[log] level` accepts `"off"`, `"error"`, `"warn"`, `"info"` (default), or
+  `"debug"`. Rotation is fixed at 4 MiB with 1 retained file; `"off"` creates
+  and writes no `run/fluxd.log`.
 - **`status` MUST print the mode in force, not merely the entry count.** In
   whitelist mode a single mistyped entry sends everything Direct, silently.
-- There is no `apps`, `bypass_cidrs`, `bypass_v4`, `bypass_v6`, `bypass.files`
-  or `enabled` key.
+- There is no `apps`, `bypass_cidrs`, `bypass_v4`, `bypass_v6`, `bypass.files`,
+  `[capture]`, `[nodes] sources`, `[nodes.fetch]`, `{ node = ... }`, or `enabled` key.
 
 ### 27.2.3 Bootstrap engine configuration
 
@@ -194,21 +217,25 @@ without editing the template. Flux never rewrites the user's template during an
 upgrade.
 
 **The user edits this template; they do not replace it with a finished config.**
-Flux generates `run/sing-box.<generation>.json` from the template plus available
-manual and remote nodes (§28), filling empty selector groups and appending nodes.
-Everything else retains its JSON value; JSONC comments and formatting are not
-part of the generated JSON. The source template remains untouched.
+Flux generates a transient `run/sing-box.<generation>.json` from the template
+plus available remote and manual nodes (§28), filling empty selector groups and
+appending nodes, and unlinks that file immediately once the generation commits
+(inspectable on demand via `fluxd check --dump`). Everything else retains its
+JSON value; JSONC comments and formatting are not part of the generated JSON.
+The source template remains untouched.
 
 ### 27.2.4 Optional `clash_api`
 
 Flux packages no WebUI and manages no zashboard. `webroot/index.html` is a
 single self-contained page: opened from the manager's module list, it queries
-`fluxd status --json` and, when `clash_api` is configured, reads the controller
-address and secret and navigates there so neither has to be typed (§28.8); when
-no `clash_api` is configured (or the engine is not active yet), it renders the
-already-fetched read-only status summary (state, traffic, generation, uplinks,
-counters, warnings, and last error) with no write controls instead of redirecting
-into a connection failure.
+`fluxd status --json` and, when the engine is active, invokes `fluxd ui-url` to
+obtain the pre-encoded controller redirect URL from `config/template.json`
+without ever reading the full generated engine configuration or node secrets into
+WebView JavaScript (§28.8); when no `clash_api` or `external_ui` is configured
+(or the engine is not active yet), it renders the already-fetched read-only
+status summary (state, traffic, generation, uplinks, counters, warnings, and
+last error) with no write controls instead of redirecting into a connection
+failure. `clash_api.secret` never enters `status --json` or `bugreport`.
 
 The template carries the original's block, commented, at the end of `experimental`, with `secret` blank and both costs of enabling it stated in place: on Android every app holding INTERNET can reach `127.0.0.1`, so an empty secret hands any of them the proxy's controls; and `external_ui_download_url` has the engine fetch and unpack a zip at run time with no digest to check it against, through the proxy, into the engine's working directory (`/data/adb/flux-rs`). Commenting rather than omitting is what keeps "the shipped default is the original's template" true: the only difference is that this block is inert until the user acts.
 
@@ -232,9 +259,10 @@ make Flux the arbiter of a decision inside sing-box's own authority (§9.6).
 
 | Command | Behavior |
 |---|---|
-| `fluxd daemon` | Foreground supervisor that runs and, after a crash, restarts the reactor (§13.2.2); `start` and `run` are aliases |
+| `fluxd daemon` | Foreground supervisor that runs and, after a crash, restarts the reactor (§13.2.2; no `start` or `run` aliases) |
 | `fluxd status [--json]` | Human-readable or raw JSON status |
-| `fluxd check` | Read-only validation of configuration, package resolution, engine configuration and, as root, whether this kernel accepts the data plane |
+| `fluxd check [--dump]` | Read-only validation of configuration, package resolution, engine configuration and, as root, whether this kernel accepts the data plane; `--dump` writes diagnostics to stderr and prints the pretty-printed effective JSON (including node credentials) to stdout without leaving a file on disk |
+| `fluxd ui-url` | Reads `config/template.json`'s `experimental.clash_api` and prints only the RFC 3986 percent-encoded controller UI URL to stdout (exit `0`), or exits `3` (absent), `4` (invalid controller), `5` (no `external_ui`), or `1` (unreadable/invalid JSONC) |
 | `fluxd enable` | Delete the module-directory `disable` and request convergence |
 | `fluxd disable` | Create `disable`, take Flux out of the kernel, and stop the engine. With no daemon running, remove what a killed one left in the kernel (§8.8) |
 | `fluxd reload` | Process the policy and engine candidate separately. While disabled, report what `check` reports |
@@ -261,10 +289,10 @@ Human-readable output MUST include at least:
 - what a flow the policy sends to the proxy gets right now: `proxied`, `held` or `direct` (§24.1). `Inactive` alone does not say;
 - generation and backoff;
 - root manager/runtime mode;
-- engine PID, readiness of the 4 sockets, and effective file;
+- engine PID, readiness of the 4 sockets, and any transient effective file;
 - the modes in force and the counts: selected UIDs, the user's prefixes per family, the addresses of this device the steering program knows;
 - when `[ssid]` has entries: whether Wi-Fi is connected and whether the dimension is pausing Flux, without the network's name (§29.5);
-- the `[capture]` booleans and, per family, the engine's uplink — interface name and class, and "not proxied" when `[capture]` turned that class off — so a misclassified `rmnet_data0` is visible without becoming a writable key. A family with no uplink is absent, which is itself the information;
+- the `[network]` booleans and, per family, the engine's uplink — interface name and class, and "not proxied" when `[network]` turned that class off — so a misclassified `rmnet_data0` is visible without becoming a writable key. A family with no uplink is absent, which is itself the information;
 - the counters of §24.1 once anything has been counted: lookups steered per slot, and misses and errors;
 - current warnings, hints, and the first concrete error.
 
@@ -290,8 +318,8 @@ The process exit code is not `Response.ok`. Three outcomes stay distinct:
 
 By default, `fluxd bugreport` generates a redacted ZIP:
 
-- Includes status, version, root manager, a limited log tail, the rules, Flux's table, the anchor and the BPF links as the kernel lists them, and configuration shape;
-- Does not include raw `flux.toml`, legacy `advanced.toml`, node-list files, source caches, migration backups, `template.json`, or generated `sing-box.<gen>.json`;
+- Includes status, version, root manager, limited log tails of `run/fluxd.log` and `run/service.log` (`service.log.txt`), the rules, Flux's table, the anchor and the BPF links as the kernel lists them, and configuration shape;
+- Does not include raw `flux.toml`, node-list files, source caches, `template.json`, `clash_api.secret`, or generated `sing-box.<gen>.json`;
 - Applies stable redaction to sensitive address and interface values by default;
 - Excludes logcat by default; only `--with-logcat` explicitly includes it and emits a warning;
 - `--raw` disables address redaction and emits a warning;
@@ -308,11 +336,11 @@ The diagnostic bundle MUST NOT claim "cleaned" unless a fresh actual enumeration
 
 A fresh install follows this deterministic order:
 
-1. The installer creates the state root and the two missing bootstrap configuration files;
-2. Fresh installs stay enabled in the manager (upgrades preserve whatever `disable` switch the user already chose). Installation itself captures no traffic, and on boot with empty `[nodes] sources`, the Capability/Bootstrap Gate (§23.1, C17) reports `engine_config_unfilled` and keeps traffic **Direct** while watching `config/` via `inotify` — so one reboot after flashing is enough;
-3. After rebooting once, the user edits `config/flux.toml` to add node sources (`[nodes] sources`) and optionally customizes `config/template.json`; `fluxd` picks up the save automatically without a second reboot;
-4. The daemon verifies device capability, assembles the available manual and remote nodes, and validates the complete generated candidate before activation (§28.6). It fetches subscriptions directly by default (or falls back through the active proxy when `[nodes.fetch] proxy = "auto"` is explicitly opted in). On cold start with no valid candidate yet (or on an incompatible device), Flux stays `Inactive` and leaves traffic **Direct** with its concrete error token. Once capable and a valid non-empty candidate is ready (including on every subsequent reboot with cached/manual nodes), Flux arms the policy **before** starting `sing-box` and holds it fail-closed across engine crashes, reloads, and daemon crashes until the switch is turned off or `[ssid]` pauses it (§2.2);
-5. Use `fluxd status`, the manager description, or the read-only WebUI page to confirm the engine and, per family, the uplink being proxied; use `fluxd check` for configuration and capability diagnostics.
+1. The installer ensures `config/`, `run/`, and `cache/`, installs `/data/adb/service.d/flux-rs.sh`, and seeds missing default `flux.toml` and `template.json` files;
+2. Fresh installs preserve or leave the manager toggle as installed (upgrades stop the old daemon until reboot and preserve whatever `disable` switch and configuration files the user already has). Even when `disable` is present at boot, `/data/adb/service.d/flux-rs.sh` starts `fluxd` passively in `Disabled` watching `disable` via `inotify`; when enabled with empty `[nodes]`, the Capability/Bootstrap Gate (§23.1, C17) reports `engine_config_unfilled` (`🥱 [IDLE] direct · no nodes configured`) and keeps traffic **Direct** while watching `config/` via `inotify` — so one reboot after flashing is always enough;
+3. After rebooting once, the user edits `config/flux.toml` to add `[nodes]` `subscriptions` and/or `list` entries and optionally customizes `config/template.json`; `fluxd` picks up the save automatically without a second reboot;
+4. The daemon verifies device capability, assembles the available remote and manual nodes, and validates the complete generated candidate before activation (§28.6). It fetches subscriptions directly as `uid 0` (direct-only; no UID impersonation). On cold start with no valid candidate yet (or on an incompatible device), Flux stays `Inactive` and leaves traffic **Direct** with its concrete error token. Once capable and a valid non-empty candidate is ready (including on every subsequent reboot with cached/manual nodes), Flux arms the policy **before** starting `sing-box` and holds it fail-closed across engine crashes, reloads, and daemon crashes until the switch is turned off or `[ssid]` pauses it (§2.2);
+5. Use `fluxd status`, the manager description, or the read-only WebUI page to confirm the engine and, per family, the uplink being proxied; use `fluxd check` (or `fluxd check --dump`) for configuration and capability diagnostics.
 
 `check` is a diagnostic command, not a prerequisite for enabling: the activation
 transaction owns validation. It is read-only and cannot fetch a subscription.
@@ -327,9 +355,9 @@ immediately without another reboot.
 After flashing and completing that reboot:
 
 ```sh
-FLUXD=/data/adb/modules/Flux-rs/bin/fluxd
+FLUXD=/data/adb/modules/flux-rs/bin/fluxd
 $FLUXD status
-$FLUXD check       # Configuration and capability diagnostics, when needed
+$FLUXD check       # Configuration and capability diagnostics (--dump prints effective JSON)
 ```
 
 If there are no selected apps, the configuration MAY still be valid, but status MUST explicitly show selected=0; it MUST NOT describe the state as "proxied": `traffic` is `direct` then, whatever the engine is doing.

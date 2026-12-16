@@ -27,7 +27,6 @@ pub mod control_wire;
 pub mod egress;
 pub mod elf;
 pub mod engine_config;
-pub mod migration;
 pub mod runtime;
 pub mod selector;
 pub mod sha256;
