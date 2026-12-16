@@ -36,12 +36,15 @@ pub const CONTROL_CONVERGE_TIMEOUT: Duration = Duration::from_secs(20);
 pub const CONTROL_SUBSCRIBE_TIMEOUT: Duration = Duration::from_secs(120);
 /// Cap on simultaneous pending control clients.
 pub const MAX_CONTROL_CONNECTIONS: usize = 32;
+/// Cap on simultaneous parked `Converging`/`Subscribing` clients so long-lived
+/// waiters can never starve immediate `status`/`stop`/`disable` control calls.
+pub const MAX_WAITING_CONNECTIONS: usize = 24;
 
 /// Upper bound for one response frame. Responses carry per-interface tables
 /// and counters and may legitimately exceed the request cap.
-const MAX_RESPONSE_BYTES: usize = 256 * 1024;
+pub(crate) const MAX_RESPONSE_BYTES: usize = 256 * 1024;
 
-fn sockaddr_un(path: &Path) -> io::Result<(libc::sockaddr_un, libc::socklen_t)> {
+pub(crate) fn sockaddr_un(path: &Path) -> io::Result<(libc::sockaddr_un, libc::socklen_t)> {
     use std::os::unix::ffi::OsStrExt;
     // SAFETY: sockaddr_un is a plain-old-data struct; zeroing it is valid.
     let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
@@ -142,7 +145,25 @@ impl ControlServer {
         }
         // SAFETY: just returned by accept4, not owned elsewhere.
         let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+        raise_socket_buf(&fd, libc::SO_SNDBUF, MAX_RESPONSE_BYTES);
         Ok(Some(ControlConn { fd }))
+    }
+}
+
+/// Best-effort raise of `SO_SNDBUF` / `SO_RCVBUF` so large `Response` frames
+/// (up to `MAX_RESPONSE_BYTES` = 256 KiB) do not fail with `EMSGSIZE` on
+/// kernels whose default `wmem_default` is 212 KiB.
+fn raise_socket_buf(fd: &OwnedFd, opt: libc::c_int, bytes: usize) {
+    let val = bytes as libc::c_int;
+    // SAFETY: valid fd and initialized c_int option value.
+    unsafe {
+        libc::setsockopt(
+            fd.as_raw_fd(),
+            libc::SOL_SOCKET,
+            opt,
+            std::ptr::addr_of!(val).cast(),
+            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+        );
     }
 }
 
@@ -273,6 +294,14 @@ pub(crate) enum DispatchOutcome {
     WaitStop,
 }
 
+/// Kind of parked control client whose response budget expired.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TimeoutKind {
+    Converging,
+    Subscribing,
+    Stopping,
+}
+
 /// Event yielded by [`ControlPool::on_event`].
 pub(crate) enum ControlEvent {
     /// Connection stayed pending or closed cleanly.
@@ -357,6 +386,22 @@ impl ControlPool {
         })
     }
 
+    /// Whether another `Converging`/`Subscribing` client may park without
+    /// consuming the slots reserved for immediate `status`/`stop`/`disable`.
+    pub fn can_park_waiting(&self) -> bool {
+        let parked = self
+            .conns
+            .values()
+            .filter(|pending| {
+                matches!(
+                    pending,
+                    PendingControl::Converging { .. } | PendingControl::Subscribing { .. }
+                )
+            })
+            .count();
+        parked < MAX_WAITING_CONNECTIONS
+    }
+
     /// Accepts all queued peers, enforcing `SO_PEERCRED` and the connection cap,
     /// and attempts one immediate non-blocking read on each. Returns every
     /// request that arrived immediately.
@@ -400,7 +445,7 @@ impl ControlPool {
             // The client normally sends immediately after connect. Try once
             // now; EAGAIN simply leaves the connection registered in epoll.
             if let ControlEvent::Request { token, request } =
-                self.on_event(token, libc::EPOLLIN as u32)
+                self.on_event(token, libc::EPOLLIN as u32, logger)
             {
                 ready.push((token, request));
             }
@@ -410,8 +455,11 @@ impl ControlPool {
     }
 
     /// Advances one connection when epoll signals readiness or hangup on `token`.
-    pub fn on_event(&mut self, token: u64, events: u32) -> ControlEvent {
-        let hangup = events & (libc::EPOLLHUP | libc::EPOLLERR | libc::EPOLLRDHUP) as u32 != 0;
+    pub fn on_event(&mut self, token: u64, events: u32, logger: &mut Logger) -> ControlEvent {
+        // Only full peer close (`EPOLLHUP`) or socket error (`EPOLLERR`) drops
+        // a connection; peer half-close (`SHUT_WR` -> `EPOLLRDHUP`) keeps the
+        // client's read half open to receive our response.
+        let hangup = events & (libc::EPOLLHUP | libc::EPOLLERR) as u32 != 0;
         let Some(pending) = self.conns.remove(&token) else {
             return ControlEvent::None;
         };
@@ -464,7 +512,8 @@ impl ControlPool {
                             );
                             ControlEvent::None
                         }
-                        Err(_) => {
+                        Err(e) => {
+                            log_send_error(logger, &e);
                             if stop_after {
                                 ControlEvent::StopCompleted
                             } else {
@@ -474,9 +523,9 @@ impl ControlPool {
                     }
                 }
             }
-            // Parked waiting peers are monitored solely for peer disconnect
-            // (`EPOLLRDHUP | EPOLLHUP | EPOLLERR`). Drop immediately on hangup
-            // so a disconnected client can never spin level-triggered epoll.
+            // Parked waiting peers are registered with `events = 0` so epoll
+            // wakes solely on full peer disconnect (`EPOLLHUP | EPOLLERR`) —
+            // never on half-close (`EPOLLRDHUP`) and never spinning on `EPOLLIN`.
             PendingControl::Converging { conn, deadline } => {
                 if !hangup {
                     self.conns
@@ -517,10 +566,7 @@ impl ControlPool {
         };
         let stop_after = match outcome {
             DispatchOutcome::WaitConverge => {
-                if poller
-                    .mod_events(conn.as_raw_fd(), token, libc::EPOLLRDHUP as u32)
-                    .is_ok()
-                {
+                if poller.mod_events(conn.as_raw_fd(), token, 0).is_ok() {
                     self.conns.insert(
                         token,
                         PendingControl::Converging {
@@ -532,10 +578,7 @@ impl ControlPool {
                 false
             }
             DispatchOutcome::WaitSubscribe => {
-                if poller
-                    .mod_events(conn.as_raw_fd(), token, libc::EPOLLRDHUP as u32)
-                    .is_ok()
-                {
+                if poller.mod_events(conn.as_raw_fd(), token, 0).is_ok() {
                     self.conns.insert(
                         token,
                         PendingControl::Subscribing {
@@ -547,10 +590,7 @@ impl ControlPool {
                 false
             }
             DispatchOutcome::WaitStop => {
-                if poller
-                    .mod_events(conn.as_raw_fd(), token, libc::EPOLLRDHUP as u32)
-                    .is_ok()
-                {
+                if poller.mod_events(conn.as_raw_fd(), token, 0).is_ok() {
                     self.conns.insert(
                         token,
                         PendingControl::Stopping {
@@ -588,7 +628,7 @@ impl ControlPool {
         logger: &mut Logger,
         mut build_timeout_status: F,
     ) where
-        F: FnMut(bool) -> Response,
+        F: FnMut(TimeoutKind) -> Response,
     {
         self.timer.drain();
         let now = Instant::now();
@@ -601,14 +641,14 @@ impl ControlPool {
             let Some(pending) = self.conns.remove(&token) else {
                 continue;
             };
-            let (conn, subscribing, stop_after) = match pending {
-                PendingControl::Converging { conn, .. } => (conn, false, false),
-                PendingControl::Subscribing { conn, .. } => (conn, true, false),
-                PendingControl::Stopping { conn, .. } => (conn, false, true),
+            let (conn, kind, stop_after) = match pending {
+                PendingControl::Converging { conn, .. } => (conn, TimeoutKind::Converging, false),
+                PendingControl::Subscribing { conn, .. } => (conn, TimeoutKind::Subscribing, false),
+                PendingControl::Stopping { conn, .. } => (conn, TimeoutKind::Stopping, true),
                 _ => continue,
             };
             logger.log("control convergence response budget elapsed; returning current status");
-            let response = Box::new(build_timeout_status(subscribing));
+            let response = Box::new(build_timeout_status(kind));
             let _ = self.send_or_queue(
                 token,
                 PendingWrite {
@@ -748,7 +788,10 @@ impl ControlPool {
                 );
                 false
             }
-            Err(_) => stop_after,
+            Err(e) => {
+                log_send_error(logger, &e);
+                stop_after
+            }
         }
     }
 
@@ -759,6 +802,15 @@ impl ControlPool {
                 .arm(deadline.saturating_duration_since(Instant::now())),
             None => self.timer.disarm(),
         }
+    }
+}
+
+fn log_send_error(logger: &mut Logger, error: &io::Error) {
+    if !matches!(
+        error.kind(),
+        io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset
+    ) {
+        logger.log(&format!("control response send failed: {error}"));
     }
 }
 
@@ -846,6 +898,7 @@ fn send_once(fd: &OwnedFd, bytes: &[u8]) -> io::Result<()> {
 /// Client side: one request, one response, bounded by `timeout` end to end.
 pub fn request(path: &Path, request: &Request, timeout: Duration) -> io::Result<Response> {
     let fd = seqpacket_socket(false)?;
+    raise_socket_buf(&fd, libc::SO_RCVBUF, MAX_RESPONSE_BYTES);
     set_socket_timeouts(&fd, timeout)?;
     let (addr, len) = sockaddr_un(path)?;
     // SAFETY: addr is a valid sockaddr_un of the stated length.
@@ -981,7 +1034,7 @@ mod tests {
         for ev in &events[..n] {
             if ev.u64 == token {
                 saw_token = true;
-                pool.on_event(token, ev.events);
+                pool.on_event(token, ev.events, &mut logger);
             }
         }
         assert!(saw_token, "epoll must deliver hangup for parked peer");
@@ -990,6 +1043,146 @@ mod tests {
             "disconnected parked peer must be removed immediately (no busy-spin)"
         );
 
+        std::fs::remove_file(&path).unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn half_closed_parked_client_still_receives_reply() {
+        let path = tmp_socket("halfclose");
+        let root = std::env::temp_dir().join(format!("flux-ctl-halfclose-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let layout = crate::layout::Layout::at(root.clone());
+        layout.ensure().expect("layout");
+        let mut logger = Logger::open(&layout);
+        let poller = Poller::new().expect("poller");
+        let mut pool = ControlPool::bind(&path, 1024).expect("pool");
+        poller.add(pool.server_fd(), 1).expect("add server");
+
+        let client_fd = seqpacket_socket(false).expect("client sock");
+        let (addr, len) = sockaddr_un(&path).expect("sockaddr");
+        // SAFETY: valid sockaddr for connect.
+        let rc =
+            unsafe { libc::connect(client_fd.as_raw_fd(), std::ptr::addr_of!(addr).cast(), len) };
+        assert_eq!(rc, 0);
+        send_once(&client_fd, br#"{"op":"reload"}"#).expect("send reload");
+
+        let ready = pool.accept_ready(&poller, &mut logger);
+        assert_eq!(ready.len(), 1);
+        let (token, req) = ready[0];
+        assert_eq!(req, Request::Reload);
+        assert!(!pool.reply(token, DispatchOutcome::WaitConverge, &poller, &mut logger));
+        assert_eq!(pool.conns.len(), 1);
+
+        // Client half-closes its write side (`SHUT_WR`) while keeping its read
+        // side open to receive the daemon's reply.
+        // SAFETY: valid client socket fd.
+        let rc = unsafe { libc::shutdown(client_fd.as_raw_fd(), libc::SHUT_WR) };
+        assert_eq!(rc, 0);
+
+        // Drain any epoll event delivered for `SHUT_WR` (must NOT drop peer!).
+        // Arm a short one-shot sentinel timer so `poller.wait()` never blocks
+        // indefinitely once the fix stops waking epoll on `EPOLLRDHUP`.
+        let sentinel = Timer::new().expect("sentinel timer");
+        poller.add(sentinel.as_raw_fd(), 99).expect("add sentinel");
+        sentinel.arm(Duration::from_millis(50));
+        let mut events = [libc::epoll_event { events: 0, u64: 0 }; 8];
+        let n = poller.wait(&mut events).expect("wait");
+        for ev in &events[..n] {
+            if ev.u64 == token {
+                pool.on_event(token, ev.events, &mut logger);
+            }
+        }
+        sentinel.drain();
+        let _ = poller.del(sentinel.as_raw_fd());
+        assert_eq!(
+            pool.conns.len(),
+            1,
+            "half-closed client (SHUT_WR) must remain parked to receive its reply"
+        );
+
+        let expected = sample_response();
+        pool.complete_waiting(false, &poller, &mut logger, || expected.clone());
+
+        let mut buf = vec![0u8; MAX_RESPONSE_BYTES];
+        let n = recv_once(&client_fd, &mut buf).expect("client receives reply");
+        assert!(n > 0, "half-closed client must receive the response frame");
+        let got: Response = control_wire::from_line(std::str::from_utf8(&buf[..n]).unwrap())
+            .expect("decode response");
+        assert_eq!(got, expected);
+
+        std::fs::remove_file(&path).unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn waiting_pool_cap_preserves_headroom_for_immediate_control_requests() {
+        let path = tmp_socket("headroom");
+        let root = std::env::temp_dir().join(format!("flux-ctl-headroom-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let layout = crate::layout::Layout::at(root.clone());
+        layout.ensure().expect("layout");
+        let mut logger = Logger::open(&layout);
+        let poller = Poller::new().expect("poller");
+        let mut pool = ControlPool::bind(&path, 1024).expect("pool");
+        let (addr, len) = sockaddr_un(&path).expect("sockaddr");
+
+        let mut parked_clients = Vec::new();
+        for _ in 0..MAX_WAITING_CONNECTIONS {
+            assert!(pool.can_park_waiting());
+            let cfd = seqpacket_socket(false).expect("client sock");
+            // SAFETY: valid sockaddr for connect.
+            let rc =
+                unsafe { libc::connect(cfd.as_raw_fd(), std::ptr::addr_of!(addr).cast(), len) };
+            assert_eq!(rc, 0);
+            send_once(&cfd, br#"{"op":"subscribe"}"#).expect("send subscribe");
+            let ready = pool.accept_ready(&poller, &mut logger);
+            assert_eq!(ready.len(), 1);
+            assert!(!pool.reply(
+                ready[0].0,
+                DispatchOutcome::WaitSubscribe,
+                &poller,
+                &mut logger
+            ));
+            parked_clients.push(cfd);
+        }
+        assert!(
+            !pool.can_park_waiting(),
+            "parking MAX_WAITING_CONNECTIONS must saturate waiting pool"
+        );
+
+        // Even with the waiting pool full, an immediate `status` or `stop`
+        // client MUST still be accepted and answered without starvation.
+        let status_fd = seqpacket_socket(false).expect("status sock");
+        // SAFETY: valid sockaddr for connect.
+        let rc =
+            unsafe { libc::connect(status_fd.as_raw_fd(), std::ptr::addr_of!(addr).cast(), len) };
+        assert_eq!(rc, 0);
+        send_once(&status_fd, br#"{"op":"status"}"#).expect("send status");
+        let ready = pool.accept_ready(&poller, &mut logger);
+        assert_eq!(
+            ready.len(),
+            1,
+            "reserved control slots must still accept immediate requests when waiting pool is full"
+        );
+        assert_eq!(ready[0].1, Request::Status);
+        let expected = sample_response();
+        assert!(!pool.reply(
+            ready[0].0,
+            DispatchOutcome::Reply {
+                response: Box::new(expected.clone()),
+                stop_after: false,
+            },
+            &poller,
+            &mut logger,
+        ));
+        let mut buf = vec![0u8; MAX_RESPONSE_BYTES];
+        let n = recv_once(&status_fd, &mut buf).expect("status reply");
+        let got: Response = control_wire::from_line(std::str::from_utf8(&buf[..n]).unwrap())
+            .expect("decode status");
+        assert_eq!(got, expected);
+
+        drop(parked_clients);
         std::fs::remove_file(&path).unwrap();
         let _ = std::fs::remove_dir_all(&root);
     }

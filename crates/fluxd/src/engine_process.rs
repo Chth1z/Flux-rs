@@ -137,10 +137,83 @@ impl EngineCheck {
     /// Builds the stable timeout result from output captured so far.
     pub fn timeout_error(&mut self) -> EngineError {
         self.drain_output();
-        EngineError::CheckFailed {
-            exit: "timeout".to_string(),
+        EngineError::CheckTimedOut {
             output_head: head_lines(&self.captured, 8),
         }
+    }
+}
+
+/// Cap on a single buffered engine stdout/stderr line.
+const ENGINE_LINE_CAP: usize = 8 * 1024;
+
+/// Line-oriented non-blocking output buffer for a supervised engine child.
+#[derive(Debug, Default)]
+pub(crate) struct LineBuffer {
+    buf: Vec<u8>,
+}
+
+impl LineBuffer {
+    pub(crate) fn drain_child(&mut self, child: &EngineChild, log: &mut dyn FnMut(&str)) {
+        let mut chunk = [0u8; 4096];
+        loop {
+            // SAFETY: valid non-blocking pipe fd and buffer.
+            let n = unsafe {
+                libc::read(
+                    child.output.as_raw_fd(),
+                    chunk.as_mut_ptr().cast(),
+                    chunk.len(),
+                )
+            };
+            if n <= 0 {
+                break;
+            }
+            for byte in &chunk[..n as usize] {
+                if *byte == b'\n' {
+                    let line = String::from_utf8_lossy(&self.buf).into_owned();
+                    log(&format!("engine[{}]: {line}", child.pid));
+                    self.buf.clear();
+                } else if self.buf.len() < ENGINE_LINE_CAP {
+                    self.buf.push(*byte);
+                }
+            }
+        }
+    }
+
+    pub(crate) fn flush(&mut self, pid: i32, log: &mut dyn FnMut(&str)) {
+        if self.buf.is_empty() {
+            return;
+        }
+        let line = String::from_utf8_lossy(&self.buf).into_owned();
+        log(&format!("engine[{pid}]: {line}"));
+        self.buf.clear();
+    }
+}
+
+/// Returns [`COLD_RULE_SET_READY_DEADLINE`] when `user` declares remote rule
+/// sets and its cache database is not yet populated on disk, otherwise the
+/// tight warm [`READY_DEADLINE`].
+pub(crate) fn ready_deadline_for(user: &serde_json::Value, spec: &EngineSpec) -> Duration {
+    if !flux_core::engine_config::has_remote_rule_set(user) {
+        return READY_DEADLINE;
+    }
+    let cache_warm = user
+        .pointer("/experimental/cache_file")
+        .and_then(serde_json::Value::as_object)
+        .filter(|cache| cache.get("enabled").and_then(serde_json::Value::as_bool) == Some(true))
+        .and_then(|cache| cache.get("path").and_then(serde_json::Value::as_str))
+        .filter(|path| !path.is_empty())
+        .is_some_and(|path| {
+            let resolved = if PathBuf::from(path).is_absolute() {
+                PathBuf::from(path)
+            } else {
+                spec.workdir.join(path)
+            };
+            fs::metadata(resolved).is_ok_and(|meta| meta.is_file() && meta.len() > 0)
+        });
+    if cache_warm {
+        READY_DEADLINE
+    } else {
+        COLD_RULE_SET_READY_DEADLINE
     }
 }
 
@@ -277,6 +350,7 @@ pub enum EngineError {
     ConfigInvalid(EngineConfigError),
     WriteEffective(io::Error),
     CheckFailed { exit: String, output_head: String },
+    CheckTimedOut { output_head: String },
     SpawnFailed(String),
     Exited { exit: String, output_head: String },
     NotReady { verified: u8 },
@@ -292,6 +366,7 @@ impl EngineError {
             }
             EngineError::ConfigInvalid(_) => "engine_config_invalid".to_string(),
             EngineError::CheckFailed { .. } => "engine_check_failed".to_string(),
+            EngineError::CheckTimedOut { .. } => "engine_check_timeout".to_string(),
             EngineError::SpawnFailed(_) => "engine_spawn_failed".to_string(),
             EngineError::Exited { exit, .. } => format!("engine_exited:{exit}"),
             EngineError::NotReady { verified } => {
@@ -309,6 +384,11 @@ impl EngineError {
                 format!("check exited with {exit}")
             } else {
                 format!("check exited with {exit}: {output_head}")
+            }),
+            EngineError::CheckTimedOut { output_head } => Some(if output_head.is_empty() {
+                "check timed out".to_string()
+            } else {
+                format!("check timed out: {output_head}")
             }),
             EngineError::Exited { output_head, .. } => {
                 (!output_head.is_empty()).then(|| output_head.clone())
@@ -439,8 +519,13 @@ fn draw_port() -> io::Result<u16> {
 }
 
 /// §9.4 step 1: writes `run/sing-box.<generation>.json` with
-/// `O_CREAT|O_EXCL|O_NOFOLLOW`, mode 0600, and fsyncs both the file and its
-/// directory. The path is immutable for the life of the generation.
+/// `O_CREAT|O_EXCL|O_NOFOLLOW|O_CLOEXEC` and mode 0600. The path is immutable
+/// for the life of the generation.
+///
+/// No `fsync` is performed: effective files are purely ephemeral derived
+/// artifacts that cold start unconditionally deletes (`clean_stale_effective`),
+/// so flash-barrier syncs add stall latency to the single-threaded reactor
+/// without providing durability value.
 pub fn write_effective(
     layout: &Layout,
     effective: &serde_json::Value,
@@ -458,13 +543,7 @@ pub fn write_effective(
         .open(&path)
         .map_err(EngineError::WriteEffective)?;
 
-    let write_and_sync = (|| {
-        file.write_all(&bytes)?;
-        file.sync_all()?;
-        let dir = fs::File::open(layout.run_dir())?;
-        dir.sync_all()
-    })();
-    if let Err(e) = write_and_sync {
+    if let Err(e) = file.write_all(&bytes) {
         let _ = fs::remove_file(&path);
         return Err(EngineError::WriteEffective(e));
     }
@@ -473,23 +552,54 @@ pub fn write_effective(
 
 /// Starts §9.4 step 1's `sing-box check -c <exact path>` subprocess with a
 /// pidfd and one non-blocking merged output pipe. The child uses the same
-/// working directory as [`spawn`], so relative resources in the candidate
-/// resolve identically at check and at run.
+/// working directory as [`spawn`], resets the daemon's blocked signal mask,
+/// and binds its lifetime to the daemon via `PR_SET_PDEATHSIG(SIGKILL)`.
 pub fn spawn_check(spec: &EngineSpec, config: &Path) -> Result<EngineCheck, EngineError> {
+    use std::os::unix::process::CommandExt;
+
     if !spec.binary.exists() {
         return Err(EngineError::BinaryMissing(spec.binary.clone()));
     }
     let (output, writer) = pipe2_cloexec().map_err(EngineError::Io)?;
     let stdout = fs::File::from(writer);
     let stderr = stdout.try_clone().map_err(EngineError::Io)?;
-    let mut child = std::process::Command::new(&spec.binary)
+    // SAFETY: getpid has no preconditions and cannot fail.
+    let parent_pid = unsafe { libc::getpid() };
+
+    let mut command = std::process::Command::new(&spec.binary);
+    command
         .arg("check")
         .arg("-c")
         .arg(config)
         .current_dir(&spec.workdir)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::from(stdout))
-        .stderr(std::process::Stdio::from(stderr))
+        .stderr(std::process::Stdio::from(stderr));
+
+    // SAFETY: only async-signal-safe libc/prctl calls run between fork and exec.
+    unsafe {
+        command.pre_exec(move || {
+            for sig in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP, libc::SIGPIPE] {
+                libc::signal(sig, libc::SIG_DFL);
+            }
+            let mut empty: libc::sigset_t = std::mem::zeroed();
+            if libc::sigemptyset(&mut empty) != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            if libc::sigprocmask(libc::SIG_SETMASK, &empty, std::ptr::null_mut()) != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL, 0, 0, 0) != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            if libc::getppid() != parent_pid {
+                libc::_exit(124);
+            }
+            Ok(())
+        });
+    }
+
+    let mut child = command
         .spawn()
         .map_err(|e| EngineError::SpawnFailed(format!("{}: {e}", spec.binary.display())))?;
 
@@ -620,9 +730,9 @@ pub fn spawn(
     // SAFETY: getpid has no preconditions and cannot fail.
     let parent_pid = unsafe { libc::getpid() };
 
-    // SAFETY: fluxd is single-threaded (blueprint §10.4), so fork() does not
-    // strand any lock; the child calls only async-signal-safe functions plus
-    // execve, with all allocations done above.
+    // SAFETY: a subscription worker thread may be alive concurrently, so the
+    // post-fork child calls strictly async-signal-safe raw syscalls (no heap
+    // allocation, no stdio, no glibc `setxid` wrappers) until `execv`/`_exit`.
     let pid = unsafe { libc::fork() };
     if pid < 0 {
         return Err(EngineError::Io(io::Error::last_os_error()));
@@ -648,9 +758,12 @@ pub fn spawn(
                 report_exec_failure(out_write.as_raw_fd());
             }
 
-            // 3. Clear supplementary groups. EPERM (not root, e.g. host
-            //    tests) is tolerable: there is nothing to drop then.
-            if libc::setgroups(0, std::ptr::null()) != 0 && libc::geteuid() == 0 {
+            // 3. Clear supplementary groups via raw `SYS_setgroups` (bypasses
+            //    glibc's non-async-signal-safe `setxid` lock when worker
+            //    threads exist). EPERM (not root, e.g. host tests) is tolerable.
+            if libc::syscall(libc::SYS_setgroups, 0usize, std::ptr::null::<libc::gid_t>()) != 0
+                && libc::geteuid() == 0
+            {
                 report_exec_failure(out_write.as_raw_fd());
             }
 
@@ -666,19 +779,33 @@ pub fn spawn(
             }
 
             // 6. Prepare fds: stdin /dev/null, stdout+stderr into the pipe.
-            if libc::chdir(workdir.as_ptr()) != 0 {
-                report_exec_failure(out_write.as_raw_fd());
+            //    Relocate source fds above 2 first so `dup2(fd, fd)` can never
+            //    be a no-op that preserves `FD_CLOEXEC` when the daemon itself
+            //    was launched with fd 0/1/2 closed.
+            let mut out_fd = out_write.as_raw_fd();
+            if out_fd <= 2 {
+                out_fd = libc::fcntl(out_fd, libc::F_DUPFD_CLOEXEC, 3);
+                if out_fd < 0 {
+                    report_exec_failure(out_write.as_raw_fd());
+                }
             }
-            if libc::dup2(devnull.as_raw_fd(), 0) < 0
-                || libc::dup2(out_write.as_raw_fd(), 1) < 0
-                || libc::dup2(out_write.as_raw_fd(), 2) < 0
-            {
-                report_exec_failure(out_write.as_raw_fd());
+            let mut in_fd = devnull.as_raw_fd();
+            if in_fd <= 2 {
+                in_fd = libc::fcntl(in_fd, libc::F_DUPFD_CLOEXEC, 3);
+                if in_fd < 0 {
+                    report_exec_failure(out_fd);
+                }
+            }
+            if libc::chdir(workdir.as_ptr()) != 0 {
+                report_exec_failure(out_fd);
+            }
+            if libc::dup2(in_fd, 0) < 0 || libc::dup2(out_fd, 1) < 0 || libc::dup2(out_fd, 2) < 0 {
+                report_exec_failure(out_fd);
             }
 
-            // 7. execve. All our other fds are CLOEXEC.
+            // 7. execve. All our other fds (including `in_fd`/`out_fd`) are CLOEXEC.
             libc::execv(binary.as_ptr(), argv.as_ptr());
-            report_exec_failure(out_write.as_raw_fd());
+            report_exec_failure(out_fd);
         }
         // `report_exec_failure` never returns; this is unreachable.
     }
@@ -835,7 +962,21 @@ pub fn verify_process_identity(child: &mut EngineChild, spec: &EngineSpec) -> io
             ),
         ));
     }
-    let actual = fs::read_link(format!("/proc/{}/exe", child.pid))?;
+    let actual = match fs::read_link(format!("/proc/{}/exe", child.pid)) {
+        Ok(path) => path,
+        Err(err)
+            if matches!(
+                err.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::WouldBlock
+            ) =>
+        {
+            // During kernel `begin_new_exec`, `/proc/<pid>/exe` can briefly
+            // report ENOENT while `mm->exe_file` is swapped. Retry on the next
+            // readiness tick (exited children are caught via `has_exited`).
+            return Ok(false);
+        }
+        Err(err) => return Err(err),
+    };
     let expected = fs::canonicalize(&spec.binary)?;
     if actual != expected {
         // `spawn` intentionally returns before the child reaches execve. The
@@ -910,6 +1051,7 @@ pub(crate) fn is_retryable(e: &EngineError) -> bool {
     match e {
         EngineError::Exited { .. }
         | EngineError::NotReady { .. }
+        | EngineError::CheckTimedOut { .. }
         | EngineError::SpawnFailed(_)
         | EngineError::WriteEffective(_)
         | EngineError::Io(_) => true,
@@ -1034,5 +1176,70 @@ mod tests {
             workdir.canonicalize().unwrap()
         );
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn spawn_with_closed_stdio_preserves_stdout_and_stderr() {
+        use std::os::unix::fs::PermissionsExt;
+        let mut dir = std::env::temp_dir();
+        // SAFETY: getpid has no preconditions and cannot fail.
+        dir.push(format!("flux-engine-stdio-{}", unsafe { libc::getpid() }));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let script = dir.join("print-stdio.sh");
+        fs::write(
+            &script,
+            "#!/bin/sh\necho STDOUT_OK\necho STDERR_OK >&2\nexit 0\n",
+        )
+        .unwrap();
+        let mut perm = fs::metadata(&script).unwrap().permissions();
+        perm.set_mode(0o755);
+        fs::set_permissions(&script, perm).unwrap();
+        let cfg = dir.join("effective.json");
+        fs::write(&cfg, "{}").unwrap();
+        let out_file = dir.join("captured.txt");
+
+        // Fork an isolated helper so we can close fds 0, 1, 2 without
+        // disturbing the test runner's own stdio descriptors.
+        // SAFETY: single-purpose child writes captured output to `out_file` and exits.
+        let pid = unsafe { libc::fork() };
+        assert!(pid >= 0, "fork failed");
+        if pid == 0 {
+            // SAFETY: closing fds 0, 1, 2 in the isolated child process.
+            unsafe {
+                libc::close(0);
+                libc::close(1);
+                libc::close(2);
+            }
+            let spec = EngineSpec::for_binary(script.clone(), dir.clone());
+            let params = EngineParams {
+                generation: 1,
+                port_v4: 50011,
+                port_v6: 50012,
+            };
+            let result = match spawn(&spec, &cfg, params) {
+                Ok(mut child) => {
+                    let _ = poll_readable(child.pidfd.as_raw_fd(), Duration::from_secs(5));
+                    let head = drain_output_head(&mut child);
+                    let _ = terminate(&child, Duration::from_secs(1));
+                    head
+                }
+                Err(err) => format!("SPAWN_ERR:{err:?}"),
+            };
+            let _ = fs::write(&out_file, result.as_bytes());
+            // SAFETY: immediate exit without running parent destructors.
+            unsafe { libc::_exit(0) };
+        }
+        let mut status = 0;
+        // SAFETY: waitpid on our own child.
+        assert_eq!(unsafe { libc::waitpid(pid, &mut status, 0) }, pid);
+
+        let captured = fs::read_to_string(&out_file).expect("captured output file");
+        let _ = fs::remove_dir_all(&dir);
+        assert!(
+            captured.contains("STDOUT_OK") && captured.contains("STDERR_OK"),
+            "child spawned with closed stdio must keep both stdout and stderr open across exec; got: {captured:?}"
+        );
     }
 }

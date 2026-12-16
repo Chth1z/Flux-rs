@@ -41,6 +41,8 @@ mod configuration;
 #[cfg(any(target_os = "linux", target_os = "android"))]
 mod control;
 #[cfg(any(target_os = "linux", target_os = "android"))]
+mod converge;
+#[cfg(any(target_os = "linux", target_os = "android"))]
 mod engine_fsm;
 #[cfg(any(target_os = "linux", target_os = "android"))]
 mod engine_process;
@@ -60,6 +62,8 @@ mod netlink;
 mod reactor;
 #[cfg(any(target_os = "linux", target_os = "android"))]
 mod ssid;
+#[cfg(any(target_os = "linux", target_os = "android"))]
+mod status_view;
 #[cfg(any(target_os = "linux", target_os = "android"))]
 mod subscription;
 #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -448,29 +452,50 @@ fn dispatch(command: &str, rest: &[String]) -> ExitCode {
             }
         }
 
-        "stop" => match ask(&layout, Request::Stop) {
-            Ok(_) => {
-                // Wait briefly for both reactor and supervisor locks to release
-                // so callers like `uninstall.sh` never race a still-exiting tree.
-                let _ = layout.wait_locks_released(Duration::from_secs(5));
-                println!("fluxd: daemon stopping");
-                ExitCode::SUCCESS
+        "stop" => {
+            // Align lock-wait budget with `supervisor::STOP_GRACE` (10s) + margin.
+            let stop_wait = supervisor::STOP_GRACE + Duration::from_secs(2);
+            match ask(&layout, Request::Stop) {
+                Ok(response) => {
+                    let locks_released = layout.wait_locks_released(stop_wait);
+                    if response.ok && response.traffic == Traffic::Direct && locks_released {
+                        println!("fluxd: daemon stopping");
+                        return ExitCode::SUCCESS;
+                    }
+                    if !locks_released {
+                        layout.stop_backoff_supervisor(stop_wait);
+                    }
+                    let lock_held = layout.supervisor_lock_held() || layout.instance_lock_held();
+                    if lock_held {
+                        eprintln!(
+                            "fluxd: stop incomplete (ok={}, traffic={:?}); daemon lock still held",
+                            response.ok, response.traffic
+                        );
+                        ExitCode::FAILURE
+                    } else if sweep_leftovers() {
+                        println!("fluxd: daemon stopping");
+                        ExitCode::SUCCESS
+                    } else {
+                        ExitCode::FAILURE
+                    }
+                }
+                Err(message) => {
+                    // If the reactor crashed and the supervisor is sleeping in
+                    // restart backoff (or draining STOP_GRACE), wait up to
+                    // `stop_wait` before checking locks & sweeping.
+                    layout.stop_backoff_supervisor(stop_wait);
+                    let lock_held = layout.supervisor_lock_held() || layout.instance_lock_held();
+                    let swept = if lock_held {
+                        eprintln!("{message}");
+                        false
+                    } else {
+                        println!("fluxd: daemon is not running");
+                        sweep_leftovers()
+                    };
+                    ExitCode::from(stop_unreachable_exit(lock_held, swept))
+                }
             }
-            Err(message) => {
-                // If the reactor crashed and the supervisor is sleeping in
-                // restart backoff, terminate it before checking locks & sweeping.
-                layout.stop_backoff_supervisor(Duration::from_secs(5));
-                let lock_held = layout.supervisor_lock_held() || layout.instance_lock_held();
-                let swept = if lock_held {
-                    eprintln!("{message}");
-                    false
-                } else {
-                    println!("fluxd: daemon is not running");
-                    sweep_leftovers()
-                };
-                ExitCode::from(stop_unreachable_exit(lock_held, swept))
-            }
-        },
+        }
 
         // enable/disable are thin front-ends over the C9 disable file — the
         // ONLY switch truth (docs/spec/interaction.md §27.1.3). The daemon notices via inotify;
@@ -484,8 +509,16 @@ fn dispatch(command: &str, rest: &[String]) -> ExitCode {
             match ask(&layout, Request::Enable) {
                 Ok(response) => {
                     print_status(&response);
+                    // §27.3.4: `enable` exits 0 once the C9 switch file was
+                    // updated even when `response.ok` honestly reports an
+                    // immediate config/capability failure.
+                    let file_ok = !layout.disabled()
+                        && !response
+                            .warnings
+                            .iter()
+                            .any(|w| w.starts_with("enable failed:"));
                     let (code, warn) =
-                        authority_file_exit(response.ok, response.state == State::Active);
+                        authority_file_exit(file_ok, response.state == State::Active);
                     if warn {
                         eprintln!("fluxd: switch updated; runtime is not Active yet");
                     }
@@ -512,8 +545,21 @@ fn dispatch(command: &str, rest: &[String]) -> ExitCode {
             match ask(&layout, Request::Disable) {
                 Ok(response) => {
                     print_status(&response);
+                    if !response.ok && response.traffic == Traffic::Held {
+                        eprintln!(
+                            "fluxd: disable switch written, but kernel teardown is incomplete; selected apps remain held"
+                        );
+                        return ExitCode::FAILURE;
+                    }
+                    // §27.3.4: once teardown did not leave traffic Held, `disable`
+                    // exit status follows whether the C9 switch file persisted.
+                    let file_ok = layout.disabled()
+                        && !response
+                            .warnings
+                            .iter()
+                            .any(|w| w.starts_with("disable failed:"));
                     let (code, warn) =
-                        authority_file_exit(response.ok, response.state == State::Disabled);
+                        authority_file_exit(file_ok, response.state == State::Disabled);
                     if warn {
                         eprintln!("fluxd: switch updated; runtime has not reached Disabled yet");
                     }

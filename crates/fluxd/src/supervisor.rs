@@ -9,7 +9,10 @@
 //! §8.8), the next reactor reconciles from them, and when there is to be no
 //! next reactor it is `fluxd stop` that removes them, not this process.
 
+use std::ffi::CString;
 use std::io::{self, Write};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::process::CommandExt;
 use std::process::Command;
 use std::time::{Duration, Instant};
@@ -19,13 +22,18 @@ use crate::layout::{InstanceLock, Layout, LockError};
 /// A reactor that cannot acquire the single-instance lock must not restart.
 pub(crate) const LOCK_HELD_EXIT_CODE: u8 = 3;
 
+/// A reactor whose explicit graceful shutdown hit its drain deadline with
+/// incomplete teardown must not be respawned by the supervisor.
+pub(crate) const SHUTDOWN_INCOMPLETE_EXIT_CODE: u8 = 4;
+
 /// Crash-restart delays shared by the reactor's engine and its supervisor.
 pub(crate) const BACKOFF_STEPS: [u64; 5] = [1, 2, 4, 8, 30];
 
 /// Child uptime after which either crash counter resets.
 pub(crate) const BACKOFF_RESET_AFTER: Duration = Duration::from_secs(60);
 
-const STOP_GRACE: Duration = Duration::from_secs(10);
+/// Grace period the supervisor allows the reactor before escalating to SIGKILL.
+pub(crate) const STOP_GRACE: Duration = Duration::from_secs(10);
 const SUPERVISED_SIGNALS: [libc::c_int; 4] =
     [libc::SIGCHLD, libc::SIGTERM, libc::SIGINT, libc::SIGHUP];
 
@@ -68,6 +76,7 @@ fn decide_reactor_outcome(
     match outcome {
         ReactorOutcome::Exited(0) => Decision::Exit(0),
         ReactorOutcome::Exited(LOCK_HELD_EXIT_CODE) => Decision::DoNotRestart(LOCK_HELD_EXIT_CODE),
+        ReactorOutcome::Exited(SHUTDOWN_INCOMPLETE_EXIT_CODE) => Decision::DoNotRestart(1),
         ReactorOutcome::Exited(_) | ReactorOutcome::Signaled(_) => {
             let crash_count = if ran_for >= BACKOFF_RESET_AFTER {
                 0
@@ -132,10 +141,14 @@ pub(crate) fn run() -> u8 {
         ));
         return 1;
     }
+    // Pin our own executable inode at supervisor startup so an in-place module
+    // upgrade unlinking `bin/fluxd` (`/proc/self/exe` -> `... (deleted)`) never
+    // breaks reactor crash-restart with `ENOENT`.
+    let self_exe = open_self_exe();
     let mut crash_count = 0usize;
 
     loop {
-        let reactor_pid = match spawn_reactor() {
+        let reactor_pid = match spawn_reactor(self_exe.as_ref()) {
             Ok(pid) => pid,
             Err(error) => {
                 let Decision::Restart {
@@ -193,6 +206,12 @@ pub(crate) fn run() -> u8 {
                 if !stopping && outcome == ReactorOutcome::Exited(LOCK_HELD_EXIT_CODE) {
                     log(format_args!(
                         "another fluxd instance holds the lock; not restarting"
+                    ));
+                } else if !stopping
+                    && outcome == ReactorOutcome::Exited(SHUTDOWN_INCOMPLETE_EXIT_CODE)
+                {
+                    log(format_args!(
+                        "reactor exited after incomplete graceful shutdown; not restarting"
                     ));
                 } else {
                     log_outcome(outcome, "not restarting");
@@ -259,7 +278,22 @@ fn reset_supervised_dispositions() -> io::Result<()> {
     Ok(())
 }
 
-fn spawn_reactor() -> io::Result<libc::pid_t> {
+fn open_self_exe() -> Option<OwnedFd> {
+    // SAFETY: NUL-terminated static path; `O_RDONLY | O_CLOEXEC` pins the
+    // running binary inode without leaking the descriptor across exec.
+    let fd = unsafe { libc::open(c"/proc/self/exe".as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC) };
+    if fd < 0 {
+        None
+    } else {
+        // SAFETY: `fd` was just returned by `open` and has no other owner.
+        Some(unsafe { OwnedFd::from_raw_fd(fd) })
+    }
+}
+
+fn spawn_reactor(self_exe: Option<&OwnedFd>) -> io::Result<libc::pid_t> {
+    if let Some(exe_fd) = self_exe {
+        return spawn_from_fd(exe_fd, &[c"fluxd", c"daemon"]);
+    }
     let mut command = Command::new("/proc/self/exe");
     command
         .arg0("fluxd")
@@ -284,6 +318,64 @@ fn spawn_reactor() -> io::Result<libc::pid_t> {
 
     let child = command.spawn()?;
     let pid = child.id() as libc::pid_t;
+    Ok(pid)
+}
+
+/// Forks and re-executes the pinned binary descriptor via `execveat(AT_EMPTY_PATH)`,
+/// surviving in-place unlink/replacement of the binary on disk.
+fn spawn_from_fd(exe_fd: &OwnedFd, args: &[&std::ffi::CStr]) -> io::Result<libc::pid_t> {
+    let mut argv: Vec<*const libc::c_char> = args.iter().map(|s| s.as_ptr()).collect();
+    argv.push(std::ptr::null());
+
+    // Build `envp` before fork so the child performs zero allocations.
+    let mut env_strings: Vec<CString> = Vec::new();
+    for (k, v) in std::env::vars_os() {
+        if k == "FLUX_SUPERVISOR" {
+            continue;
+        }
+        let mut entry = Vec::with_capacity(k.len() + 1 + v.len());
+        entry.extend_from_slice(k.as_bytes());
+        entry.push(b'=');
+        entry.extend_from_slice(v.as_bytes());
+        if let Ok(cstr) = CString::new(entry) {
+            env_strings.push(cstr);
+        }
+    }
+    let sup_var = CString::new(format!("FLUX_SUPERVISOR={}", std::process::id()))
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "NUL in FLUX_SUPERVISOR"))?;
+    env_strings.push(sup_var);
+    let mut envp: Vec<*const libc::c_char> = env_strings.iter().map(|s| s.as_ptr()).collect();
+    envp.push(std::ptr::null());
+
+    // SAFETY: supervisor is single-threaded; child calls strictly async-signal-safe
+    // libc/syscall operations before `execveat` / `_exit`.
+    let pid = unsafe { libc::fork() };
+    if pid < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if pid == 0 {
+        // SAFETY: async-signal-safe signal reset + raw `SYS_execveat`.
+        unsafe {
+            for sig in SUPERVISED_SIGNALS {
+                libc::signal(sig, libc::SIG_DFL);
+            }
+            let mut empty: libc::sigset_t = std::mem::zeroed();
+            libc::sigemptyset(&mut empty);
+            libc::sigprocmask(libc::SIG_SETMASK, &empty, std::ptr::null_mut());
+            libc::syscall(
+                libc::SYS_execveat,
+                exe_fd.as_raw_fd() as libc::c_long,
+                c"".as_ptr(),
+                argv.as_ptr(),
+                envp.as_ptr(),
+                libc::AT_EMPTY_PATH as libc::c_long,
+            );
+            // Fallback if OEM SELinux/seccomp/LSM rejects `execveat(AT_EMPTY_PATH)`:
+            // async-signal-safe `execve("/proc/self/exe", ...)` prevents a boot loop.
+            libc::execve(c"/proc/self/exe".as_ptr(), argv.as_ptr(), envp.as_ptr());
+            libc::_exit(127);
+        }
+    }
     Ok(pid)
 }
 
@@ -609,5 +701,52 @@ mod tests {
             ),
             Decision::DoNotRestart(1)
         );
+    }
+
+    #[test]
+    fn shutdown_incomplete_exit_never_restarts_and_exits_one() {
+        assert_eq!(
+            decide_reactor_outcome(
+                ReactorOutcome::Exited(SHUTDOWN_INCOMPLETE_EXIT_CODE),
+                false,
+                Duration::from_secs(120),
+                0,
+            ),
+            Decision::DoNotRestart(1),
+            "incomplete graceful shutdown must stop supervision with exit 1 instead of respawning"
+        );
+    }
+
+    #[test]
+    fn execveat_from_pinned_fd_survives_binary_unlink() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("flux-sup-execveat-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let copy = dir.join("ephemeral-true");
+        std::fs::copy("/bin/true", &copy).expect("copy /bin/true");
+        let mut perm = std::fs::metadata(&copy).unwrap().permissions();
+        perm.set_mode(0o755);
+        std::fs::set_permissions(&copy, perm).unwrap();
+
+        let path_c = CString::new(copy.as_os_str().as_bytes()).unwrap();
+        // SAFETY: valid NUL-terminated path; owned immediately below.
+        let raw_fd = unsafe { libc::open(path_c.as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC) };
+        assert!(raw_fd >= 0);
+        // SAFETY: fresh fd from open(2).
+        let exe_fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
+
+        // Simulate in-place upgrade unlinking the old binary on disk.
+        std::fs::remove_file(&copy).unwrap();
+        assert!(!copy.exists());
+
+        let pid = spawn_from_fd(&exe_fd, &[c"ephemeral-true"]).expect("spawn_from_fd");
+        let status = reap_blocking(pid).expect("reap child");
+        assert_eq!(
+            decode_wait_status(status).expect("decode"),
+            ReactorOutcome::Exited(0),
+            "pinned binary fd must execute cleanly even after its path was unlinked"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

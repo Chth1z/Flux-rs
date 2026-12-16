@@ -438,6 +438,50 @@ impl Layout {
         Ok(removed)
     }
 
+    /// Removes stale PID-tagged atomic-replace temporary files left behind by a
+    /// crashed process (`.<name>.flux.<pid>.tmp` or legacy `.<name>.flux.<pid>`)
+    /// across Flux's owned directories. Strictly skips symlinks, foreign-owned
+    /// files, and temps belonging to a still-live PID.
+    pub fn clean_stale_atomic_temps(&self) -> io::Result<Vec<PathBuf>> {
+        // SAFETY: geteuid has no preconditions and cannot fail.
+        let own_uid = unsafe { libc::geteuid() };
+        let mut removed = Vec::new();
+        for dir in [
+            self.run_dir(),
+            self.source_cache_dir(),
+            self.config_dir(),
+            self.module_dir.clone(),
+        ] {
+            let entries = match fs::read_dir(&dir) {
+                Ok(entries) => entries,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e),
+            };
+            for entry in entries {
+                let entry = entry?;
+                let Some(pid) = stale_atomic_temp_pid(&entry.file_name()) else {
+                    continue;
+                };
+                if Path::new(&format!("/proc/{pid}")).exists() {
+                    continue;
+                }
+                let path = entry.path();
+                let meta = match fs::symlink_metadata(&path) {
+                    Ok(meta) => meta,
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                    Err(e) => return Err(e),
+                };
+                if meta.file_type().is_symlink() || !meta.is_file() || meta.uid() != own_uid {
+                    continue;
+                }
+                if fs::remove_file(&path).is_ok() {
+                    removed.push(path);
+                }
+            }
+        }
+        Ok(removed)
+    }
+
     /// The engine binary: the module ships `sing-box` next to `fluxd`
     /// (blueprint §13.1); tests override via [`ENGINE_BIN_ENV`].
     pub fn engine_binary(&self) -> PathBuf {
@@ -471,6 +515,20 @@ fn installed_module_dir() -> PathBuf {
                 .then(|| bin.parent().map(Path::to_path_buf))?
         })
         .unwrap_or_else(|| PathBuf::from(MODULE_DIR))
+}
+
+/// Matches PID-tagged atomic temporary files created by [`write_atomic`]
+/// (`".<name>.flux.<pid>.tmp"`) or legacy `write_replace` (`".<name>.flux.<pid>"`),
+/// returning the parsed PID.
+fn stale_atomic_temp_pid(name: &OsStr) -> Option<u32> {
+    let name = name.to_str()?;
+    let rest = name.strip_prefix('.')?;
+    let trimmed = rest.strip_suffix(".tmp").unwrap_or(rest);
+    let (_, pid_str) = trimmed.rsplit_once(".flux.")?;
+    if pid_str.is_empty() || !pid_str.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    pid_str.parse::<u32>().ok().filter(|&pid| pid > 0)
 }
 
 /// Strictly `sing-box.<u64>.json` or `check-<u64>.json`.
@@ -708,12 +766,17 @@ fn is_fluxd_exe(exe: &Path) -> bool {
     name == "fluxd" || name == "fluxd (deleted)"
 }
 
-/// Durable private same-directory replacement, shared by accepted caches and installation.
-pub fn write_private_replace(path: &Path, data: &[u8]) -> io::Result<()> {
+/// Atomic same-directory replacement using a PID-tagged temporary file
+/// (`.<name>.flux.<pid>.tmp`) so concurrent writers never collide, readers
+/// never observe half-written files, and failed writes leave the target intact.
+pub fn write_atomic(path: &Path, data: &[u8], mode: u32, sync_dir: bool) -> io::Result<()> {
     use std::io::Write;
+    use std::os::unix::fs::PermissionsExt;
     let dir = path.parent().unwrap_or(Path::new("."));
+    // SAFETY: getpid has no preconditions and cannot fail.
+    let pid = unsafe { libc::getpid() };
     let tmp = dir.join(format!(
-        ".{}.write.tmp",
+        ".{}.flux.{pid}.tmp",
         path.file_name()
             .and_then(|name| name.to_str())
             .unwrap_or("raw")
@@ -724,18 +787,30 @@ pub fn write_private_replace(path: &Path, data: &[u8]) -> io::Result<()> {
             .create(true)
             .truncate(true)
             .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-            .mode(0o600)
+            .mode(mode)
             .open(&tmp)?;
+        // Enforce exact mode via fchmod so process umask (e.g. 0077) cannot
+        // silently strip group/world read bits from `module.prop` (0644).
+        file.set_permissions(fs::Permissions::from_mode(mode))?;
         file.write_all(data)?;
         file.sync_all()?;
         drop(file);
         fs::rename(&tmp, path)?;
-        fs::File::open(dir)?.sync_all()
+        if sync_dir {
+            fs::File::open(dir)?.sync_all()?;
+        }
+        Ok(())
     })();
     if result.is_err() {
         let _ = fs::remove_file(&tmp);
     }
     result
+}
+
+/// Durable private (`0600` + directory `fsync`) same-directory replacement,
+/// shared by accepted caches and installation.
+pub fn write_private_replace(path: &Path, data: &[u8]) -> io::Result<()> {
+    write_atomic(path, data, 0o600, true)
 }
 
 #[cfg(test)]
@@ -958,5 +1033,36 @@ mod tests {
         assert!(!is_fluxd_exe(Path::new(
             "/data/adb/modules/Flux-rs/bin/sing-box"
         )));
+    }
+
+    #[test]
+    fn write_atomic_and_stale_temp_cleanup_preserve_live_files_and_remove_dead_temps() {
+        let layout = tmp_layout("atomic-clean");
+        layout.ensure().expect("create");
+        let target = layout.run_dir().join("sample.txt");
+        write_atomic(&target, b"hello", 0o644, true).expect("write_atomic");
+        assert_eq!(fs::read(&target).unwrap(), b"hello");
+
+        // Dead PID temp (u32::MAX cannot exist in /proc) must be removed;
+        // live own PID temp and normal files must survive.
+        let dead_tmp = layout.run_dir().join(".sample.txt.flux.4294967295.tmp");
+        let legacy_dead = layout.module_dir().join(".module.prop.flux.4294967295");
+        let live_tmp = layout
+            .run_dir()
+            .join(format!(".sample.txt.flux.{}.tmp", std::process::id()));
+        fs::write(&dead_tmp, b"old").unwrap();
+        fs::write(&legacy_dead, b"old").unwrap();
+        fs::write(&live_tmp, b"active").unwrap();
+
+        let removed = layout.clean_stale_atomic_temps().expect("clean");
+        assert!(!dead_tmp.exists(), "dead PID temp must be cleaned");
+        assert!(
+            !legacy_dead.exists(),
+            "legacy dead PID temp must be cleaned"
+        );
+        assert!(live_tmp.exists(), "live PID temp must not be removed");
+        assert!(target.exists());
+        assert_eq!(removed.len(), 2);
+        fs::remove_dir_all(layout.root()).unwrap();
     }
 }

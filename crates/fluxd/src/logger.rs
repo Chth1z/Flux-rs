@@ -76,7 +76,17 @@ impl Logger {
             return self.reopen();
         }
         let needs_reopen = match fs::symlink_metadata(&self.path) {
-            Ok(meta) => self.inode != Some((meta.dev(), meta.ino())),
+            Ok(meta) => {
+                if self.inode != Some((meta.dev(), meta.ino())) {
+                    true
+                } else {
+                    // Keep `self.bytes` synchronized with actual file size so
+                    // external truncation (`: > fluxd.log`) does not trigger
+                    // premature rotation of a tiny file.
+                    self.bytes = meta.len();
+                    false
+                }
+            }
             Err(err) if err.kind() == io::ErrorKind::NotFound => true,
             Err(_) => false,
         };
@@ -201,6 +211,37 @@ mod tests {
         fs::remove_file(layout.log_file()).unwrap();
         logger.append(b"after").unwrap();
         assert_eq!(fs::read(layout.log_file()).unwrap(), b"after");
+
+        drop(logger);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn external_truncation_syncs_byte_count_and_avoids_premature_rotation() {
+        let root = std::env::temp_dir().join(format!("flux-logger-trunc-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let layout = Layout::at(root.clone());
+        layout.ensure().unwrap();
+        let mut logger = Logger::open(&layout);
+        logger.configure(LogConfig {
+            max_bytes: 10,
+            retain: 2,
+        });
+        logger.append(b"1234567890").unwrap();
+        assert_eq!(fs::read(layout.log_file()).unwrap(), b"1234567890");
+
+        // External operator truncates `fluxd.log` in place (same dev/ino).
+        fs::OpenOptions::new()
+            .write(true)
+            .truncate(true)
+            .open(layout.log_file())
+            .unwrap();
+        logger.append(b"tiny").unwrap();
+        assert_eq!(fs::read(layout.log_file()).unwrap(), b"tiny");
+        assert!(
+            !logger.rotated(1).exists(),
+            "truncating fluxd.log in place must sync self.bytes and not prematurely rotate"
+        );
 
         drop(logger);
         fs::remove_dir_all(root).unwrap();

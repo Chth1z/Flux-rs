@@ -460,8 +460,16 @@ mod linux {
         assert!(b4_gen3.starts_with("FLUX_CAPTURED:"));
         println!("PASS [3/6] disable cleans kernel completely, enable restores capture");
 
-        // 4. Parked control peer disconnect causes zero epoll CPU busy-spin.
+        // 4. Parked control peer disconnect causes zero epoll CPU busy-spin,
+        //    and reactor `/proc/<pid>/comm` reports `"fluxd"` (not `"exe"`).
         let reactor_pid = read_lock_pid(&root.join("run/daemon.lock"));
+        let comm =
+            fs::read_to_string(format!("/proc/{reactor_pid}/comm")).expect("read reactor comm");
+        assert_eq!(
+            comm.trim(),
+            "fluxd",
+            "reactor process comm must be 'fluxd', got {comm:?}"
+        );
         {
             // Open a raw SEQPACKET client, send a reload, and drop the socket
             // immediately while the reactor is converging.

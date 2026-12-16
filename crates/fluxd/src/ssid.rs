@@ -38,9 +38,16 @@ pub struct SsidMonitor {
     status: Option<SsidStatus>,
     paused: bool,
     wifi_changed: bool,
+    #[cfg(test)]
+    simulated_ssids: Option<Vec<Vec<u8>>>,
 }
 
 impl SsidMonitor {
+    #[cfg(test)]
+    pub fn set_simulated_ssids(&mut self, ssids: Vec<Vec<u8>>) {
+        self.simulated_ssids = Some(ssids);
+    }
+
     /// Whether `[ssid]` currently holds Flux paused.
     pub fn is_paused(&self) -> bool {
         self.paused
@@ -78,10 +85,14 @@ impl SsidMonitor {
                     .is_some_and(|status| status.connected.is_none()))
     }
 
-    /// Clears the paused flag when the module switch disables Flux.
-    pub fn clear_pause_for_disable(&mut self) {
+    /// Clears the paused flag and closes the `nl80211` multicast socket when
+    /// the module switch disables Flux so a disabled daemon wakes zero times
+    /// on Wi-Fi roams (ENG-3).
+    pub fn clear_pause_for_disable(&mut self, poller: &Poller, logger: &mut Logger) {
+        self.close_transport(poller, logger);
         self.paused = false;
         self.evaluated = false;
+        self.wifi_changed = false;
         if let Some(status) = self.status.as_mut() {
             status.paused = false;
             status.matched_entry = None;
@@ -141,6 +152,19 @@ impl SsidMonitor {
         };
         self.last_policy = Some(policy.clone());
         self.evaluated = true;
+
+        #[cfg(test)]
+        if let Some(connected) = self.simulated_ssids.clone() {
+            let verdict = ssid_verdict(policy.mode, &policy.entries, &connected);
+            self.status = Some(SsidStatus {
+                connected: Some(!connected.is_empty()),
+                paused: verdict.paused,
+                matched_entry: verdict.matched_entry,
+            });
+            self.paused = verdict.paused;
+            self.wifi_changed = false;
+            return (verdict.paused, false);
+        }
 
         // A remembered setup failure is retried when the policy that failed
         // changes, or when a policy edit asks for another attempt; otherwise
