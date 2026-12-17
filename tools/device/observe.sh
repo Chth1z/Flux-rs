@@ -6,7 +6,7 @@
 # command either reads a file or asks the kernel to describe existing state.
 #
 # Usage:
-#   adb push tools/device/observe.sh scratch/device/fluxd /data/local/tmp/
+#   adb push tools/device/observe.sh /tmp/flux-device/fluxd /data/local/tmp/
 #   adb shell 'su -c "FLUX_REDACTOR=/data/local/tmp/fluxd sh /data/local/tmp/observe.sh"' > result.txt
 #
 # Output is REDACTED by default: host portions of addresses, MAC addresses and
@@ -25,17 +25,18 @@ have() { command -v "$1" >/dev/null 2>&1; }
 # Redaction is owned by fluxd so the manual probe and bugreport cannot drift.
 # The probe refuses to emit default-mode output when that shared implementation
 # is unavailable; FLUX_PROBE_RAW=1 remains the explicit escape hatch.
+REDACTOR=${FLUX_REDACTOR:-/data/local/tmp/fluxd}
+if [ "${FLUX_PROBE_RAW:-}" != "1" ] && [ ! -x "$REDACTOR" ]; then
+	echo "observe.sh: shared fluxd redactor missing at $REDACTOR" >&2
+	exit 78
+fi
+
 redact() {
-	if [ "$FLUX_PROBE_RAW" = "1" ]; then
+	if [ "${FLUX_PROBE_RAW:-}" = "1" ]; then
 		cat
 		return
 	fi
-	redactor=${FLUX_REDACTOR:-/data/local/tmp/fluxd}
-	if [ ! -x "$redactor" ]; then
-		echo "observe.sh: shared fluxd redactor missing at $redactor" >&2
-		return 78
-	fi
-	"$redactor" __redact-stdin
+	"$REDACTOR" __redact-stdin
 }
 
 main() {
@@ -52,16 +53,32 @@ main() {
 	for p in ro.build.version.release ro.build.version.sdk \
 		ro.build.version.security_patch ro.product.cpu.abi \
 		ro.soc.manufacturer ro.soc.model ro.board.platform ro.product.model; do
-		echo "$p: $(getprop $p)"
+		echo "$p: $(getprop "$p")"
 	done
-	if [ "$KSU" = true ]; then
-		root_manager=kernelsu
-	elif [ "$APATCH" = true ]; then
-		root_manager=apatch
-	else
-		root_manager=magisk-or-unknown
+	root_manager=""
+	lock_pid=$(cat /data/adb/flux-rs/run/daemon.lock 2>/dev/null || true)
+	case "$lock_pid" in
+	''|*[!0-9]*) lock_pid="" ;;
+	esac
+	if [ -n "$lock_pid" ] && kill -0 "$lock_pid" 2>/dev/null && [ -r "/proc/$lock_pid/environ" ]; then
+		if [ "$(cat "/proc/$lock_pid/comm" 2>/dev/null || true)" = "fluxd" ]; then
+			mgr=$(tr '\0' '\n' <"/proc/$lock_pid/environ" 2>/dev/null | sed -n 's/^FLUX_ROOT_MANAGER=//p' | head -n 1)
+			[ -n "$mgr" ] && root_manager="$mgr"
+		fi
+	fi
+	if [ -z "$root_manager" ]; then
+		if [ "${KSU:-}" = true ]; then
+			root_manager=kernelsu
+		elif [ "${APATCH:-}" = true ]; then
+			root_manager=apatch
+		else
+			root_manager=magisk-or-unknown
+		fi
 	fi
 	echo "root_manager: $root_manager"
+	doze_light=$(dumpsys deviceidle get light 2>/dev/null | tr -d '\r\n')
+	doze_deep=$(dumpsys deviceidle get deep 2>/dev/null | tr -d '\r\n')
+	echo "doze_light: ${doze_light:-unknown}  doze_deep: ${doze_deep:-unknown}"
 
 	# ------------------------------------------------------- kernel config
 	sec "1. kernel config and device nodes"
@@ -80,7 +97,7 @@ main() {
 			CONFIG_BPF_STREAM_PARSER CONFIG_CGROUP_BPF \
 			CONFIG_IP_ADVANCED_ROUTER CONFIG_IP_MULTIPLE_TABLES CONFIG_IPV6_MULTIPLE_TABLES \
 			CONFIG_INET_DIAG CONFIG_INET_UDP_DIAG CONFIG_INET_DIAG_DESTROY \
-			CONFIG_NET_NS CONFIG_CFG80211 CONFIG_TRIM_UNUSED_KSYMS; do
+			CONFIG_NET_NS CONFIG_CFG80211; do
 			v=$(echo "$CFG" | grep -E "^$k=" | head -1)
 			[ -z "$v" ] && v=$(echo "$CFG" | grep -E "^# $k is not set" | head -1)
 			[ -z "$v" ] && v="$k ABSENT"
@@ -101,9 +118,9 @@ main() {
 	ip -4 rule show 2>/dev/null | awk -F: '$1+0>0 && $1+0<10000'
 	ip -6 rule show 2>/dev/null | awk -F: '$1+0>0 && $1+0<10000'
 	echo "  (nothing listed means 1..9999 is entirely free)"
-	echo "--- Flux's priorities, 8990..8996 (FR_ACT_GOTO dispatcher; legacy 8999/9000 included)"
-	echo "  v4 rules: $(ip -4 rule show 2>/dev/null | grep -cE '^(899[0-69]|9000):')"
-	echo "  v6 rules: $(ip -6 rule show 2>/dev/null | grep -cE '^(899[0-69]|9000):')"
+	echo "--- Flux's priorities, 8990..8996 (FR_ACT_GOTO dispatcher)"
+	echo "  v4 rules: $(ip -4 rule show 2>/dev/null | grep -cE '^899[0-6]:')"
+	echo "  v6 rules: $(ip -6 rule show 2>/dev/null | grep -cE '^899[0-6]:')"
 	echo "--- Flux's tables, 20260 (traffic) and 20261 (name lookups)"
 	echo "  v4 routes: $(ip -4 route show table 20260 2>/dev/null | wc -l) and $(ip -4 route show table 20261 2>/dev/null | wc -l)"
 	echo "  v6 routes: $(ip -6 route show table 20260 2>/dev/null | wc -l) and $(ip -6 route show table 20261 2>/dev/null | wc -l)"
@@ -149,6 +166,9 @@ main() {
 	echo "--- interfaces carrying a global address"
 	ip -o addr show scope global 2>/dev/null | awk '{print "  "$2"  "$4}'
 	echo "--- what uid 0 would egress on (the question the daemon asks)"
+	ip -4 route get 192.0.2.1 uid 0 ipproto icmp 2>&1 | sed 's/^/  /'
+	ip -6 route get 2001:db8:ffff::1 uid 0 ipproto icmpv6 2>&1 | sed 's/^/  /'
+	echo "--- uid 0 route get (default proto, for comparison)"
 	ip -4 route get 192.0.2.1 uid 0 2>&1 | sed 's/^/  /'
 	ip -6 route get 2001:db8:ffff::1 uid 0 2>&1 | sed 's/^/  /'
 
@@ -214,9 +234,7 @@ main() {
 
 	# ----------------------------------------------- leftover / conflict check
 	sec "10. conflicting or leftover state"
-	for d in /data/adb/flux /data/adb/flux-rs; do
-		[ -e "$d" ] && echo "  PRESENT: $d" || echo "  absent:  $d"
-	done
+	[ -e /data/adb/flux-rs ] && echo "  PRESENT: /data/adb/flux-rs" || echo "  absent:  /data/adb/flux-rs"
 	echo "--- installed root modules"
 	ls /data/adb/modules/ 2>/dev/null | sed 's/^/  /'
 	echo "--- other proxies running?"

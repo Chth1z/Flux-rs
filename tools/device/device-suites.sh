@@ -28,13 +28,16 @@
 # Keep the device awake / out of Android Doze while running (Light/Deep Doze
 # FIREWALL_CHAIN_DOZABLE returns EPERM for probe UID 19990 before sk_lookup).
 #
-# Usage, after bash tools/device/build-android.sh:
+# Usage, after cargo xtask build-device (e.g. FLUX_DEVICE_OUT=/tmp/flux-device):
 #   adb shell mkdir -p /data/local/tmp/flux-suites
-#   adb push scratch/device/fluxd scratch/device/plane scratch/device/daemon_device \
+#   adb push /tmp/flux-device/fluxd /tmp/flux-device/plane /tmp/flux-device/daemon_device \
 #       tools/device/device-suites.sh /data/local/tmp/flux-suites/
 #   adb shell su -c 'sh /data/local/tmp/flux-suites/device-suites.sh'
 
-DIR=${0%/*}
+case "$0" in
+*/*) DIR=${0%/*} ;;
+*) DIR=. ;;
+esac
 MOD=/data/adb/modules/flux-rs
 PRODUCT="$MOD/bin/fluxd"
 ENGINE="$MOD/bin/sing-box"
@@ -66,7 +69,7 @@ restore() {
 	fi
 	restored=1
 	while IFS='=' read -r name value; do
-		export "$name=$value"
+		[ -n "$name" ] && export "$name=$value"
 	done <"$ENVFILE"
 	rm -f "$ENVFILE"
 	echo "--- $(date '+%Y-%m-%d %H:%M:%S') device-suites restore" >>"$LOG"
@@ -77,13 +80,22 @@ trap restore EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
-pid=$(pidof -s fluxd 2>/dev/null)
+product_pids() {
+	for p in $(pidof fluxd 2>/dev/null); do
+		exe=$(readlink "/proc/$p/exe" 2>/dev/null || true)
+		case "$exe" in
+		"$PRODUCT"|"$PRODUCT (deleted)") printf '%s\n' "$p" ;;
+		esac
+	done
+}
+
+pid=$(product_pids | head -n 1)
 if [ -n "$pid" ]; then
 	was_running=1
 	tr '\0' '\n' <"/proc/$pid/environ" | grep '^FLUX_ROOT_MANAGER' >"$ENVFILE"
 	"$PRODUCT" stop >/dev/null 2>&1
 	waited=0
-	while pidof fluxd >/dev/null 2>&1; do
+	while [ -n "$(product_pids)" ]; do
 		waited=$((waited + 1))
 		if [ "$waited" -gt 20 ]; then
 			echo "the product daemon did not stop"
@@ -108,7 +120,7 @@ run() {
 		cat "$OUT"
 		return 0
 	fi
-	if [ "$FLUX_PROBE_RAW" = "1" ]; then
+	if [ "${FLUX_PROBE_RAW:-}" = "1" ]; then
 		cat "$OUT"
 	else
 		"$DIR/fluxd" __redact-stdin <"$OUT"
