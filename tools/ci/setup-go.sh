@@ -147,11 +147,11 @@ EOF
       rm -f "$tmp_tar"
       rm -rf "$tmp_dir"
     }
-    trap cleanup EXIT
+    trap cleanup EXIT HUP INT TERM
 
     curl -fsSL --proto '=https' --tlsv1.2 --connect-timeout 30 --max-time 600 --retry 3 -o "$tmp_tar" "https://go.dev/dl/$filename"
     printf '%s  %s\n' "$sha256" "$tmp_tar" | sha256sum -c -
-    if tar -tzf "$tmp_tar" | grep -Eq '^/|^\.\./|/\.\./|/\.\.$|^\.\.$|^[^g]|^g[^o]|^go[^/]'; then
+    if ! tar -tzf "$tmp_tar" | awk 'index($0, "go/") != 1 || /(^|\/)\.\.(\/|$)/ { exit 1 } END { if (NR == 0) exit 1 }'; then
       printf 'Unexpected member path in Go archive %s\n' "$filename" >&2
       exit 1
     fi
@@ -165,7 +165,7 @@ EOF
     rm -rf "$install_dir"
     mv "$tmp_dir" "$install_dir"
     rm -f "$tmp_tar"
-    trap - EXIT
+    trap - EXIT HUP INT TERM
   fi
 fi
 

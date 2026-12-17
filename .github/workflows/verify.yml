@@ -13,6 +13,11 @@ on:
         required: false
         type: string
         default: ""
+      rust_version:
+        description: Frozen Rust release (e.g. 1.97.0); empty follows rust-toolchain.toml
+        required: false
+        type: string
+        default: ""
       use_freeze:
         description: Resolve sing-box from dist/freeze/ instead of /releases/latest
         required: false
@@ -29,7 +34,6 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
-  RUSTFLAGS: -D warnings
   FLUX_NDK_REVISION: ${{ inputs.ndk_revision }}
   FLUX_GO_VERSION: ${{ inputs.go_version }}
   FLUX_USE_FREEZE: ${{ inputs.use_freeze && '1' || '' }}
@@ -38,6 +42,8 @@ jobs:
   rust:
     name: fmt / clippy / test
     runs-on: ubuntu-latest
+    env:
+      RUSTFLAGS: -D warnings
     steps:
       - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # 2026-09-17
         with:
@@ -46,6 +52,15 @@ jobs:
       - name: Install frozen Cargo.lock
         if: ${{ inputs.use_freeze }}
         run: cp dist/freeze/Cargo.lock Cargo.lock
+
+      - name: Set up frozen Rust toolchain
+        if: ${{ inputs.rust_version != '' }}
+        env:
+          RUST_VERSION: ${{ inputs.rust_version }}
+        run: |
+          set -eu
+          rustup toolchain install "$RUST_VERSION" --profile minimal --component rustfmt --component clippy
+          printf 'RUSTUP_TOOLCHAIN=%s\n' "$RUST_VERSION" >> "$GITHUB_ENV"
 
       # The toolchain, including its components and the aarch64-linux-android
       # target, follows stable through rust-toolchain.toml.
@@ -76,23 +91,23 @@ jobs:
       # so nothing root-owned is left in the cache.
       - name: Data plane in a network namespace
         run: |
-          set -eu
+          set -euo pipefail
           bin=$(cargo test ${{ inputs.use_freeze && '--locked' || '' }} -p fluxd --test plane --no-run --message-format=json \
             | jq -r 'select(.reason == "compiler-artifact" and .target.name == "plane") | .executable // empty' \
             | tail -n 1)
           test -x "$bin"
-          sudo env FLUX_PLANE_TEST=netns RUST_BACKTRACE=1 "$bin" | tee plane.log
-          grep -qx PLANE_OK plane.log
+          sudo env FLUX_PLANE_TEST=netns RUST_BACKTRACE=1 "$bin" | tee "$RUNNER_TEMP/plane.log"
+          grep -qx PLANE_OK "$RUNNER_TEMP/plane.log"
 
       - name: Real daemon in a network namespace
         run: |
-          set -eu
+          set -euo pipefail
           bin=$(cargo test ${{ inputs.use_freeze && '--locked' || '' }} -p fluxd --test daemon_netns --no-run --message-format=json \
             | jq -r 'select(.reason == "compiler-artifact" and .target.name == "daemon_netns") | .executable // empty' \
             | tail -n 1)
           test -x "$bin"
-          sudo env FLUX_PLANE_TEST=netns RUST_BACKTRACE=1 "$bin" | tee daemon_netns.log
-          grep -qx DAEMON_NETNS_OK daemon_netns.log
+          sudo env FLUX_PLANE_TEST=netns RUST_BACKTRACE=1 "$bin" | tee "$RUNNER_TEMP/daemon_netns.log"
+          grep -qx DAEMON_NETNS_OK "$RUNNER_TEMP/daemon_netns.log"
 
       # Documentation checks: relative links, live xtask commands, and workflow
       # action SHA pins.
@@ -111,19 +126,19 @@ jobs:
         run: |
           set -euo pipefail
           export PATH="$GO_BIN:$PATH"
-          cargo run ${{ inputs.use_freeze && '--locked' || '' }} -p xtask -- engine-check | tee engine_check.log
+          cargo run ${{ inputs.use_freeze && '--locked' || '' }} -p xtask -- engine-check | tee "$RUNNER_TEMP/engine_check.log"
 
       - name: Real trimmed sing-box in 2-namespace veth
         run: |
           set -euo pipefail
-          singbox=$(sed -n 's/^engine-check: host-binary=//p' engine_check.log | tail -n 1)
+          singbox=$(sed -n 's/^engine-check: host-binary=//p' "$RUNNER_TEMP/engine_check.log" | tail -n 1)
           test -x "$singbox"
           bin=$(cargo test ${{ inputs.use_freeze && '--locked' || '' }} -p fluxd --test singbox_netns --no-run --message-format=json \
             | jq -r 'select(.reason == "compiler-artifact" and .target.name == "singbox_netns") | .executable // empty' \
             | tail -n 1)
           test -x "$bin"
-          sudo env FLUX_PLANE_TEST=netns FLUX_SING_BOX_BIN="$singbox" RUST_BACKTRACE=1 "$bin" | tee singbox_netns.log
-          grep -qx SINGBOX_NETNS_OK singbox_netns.log
+          sudo env FLUX_PLANE_TEST=netns FLUX_SING_BOX_BIN="$singbox" RUST_BACKTRACE=1 "$bin" | tee "$RUNNER_TEMP/singbox_netns.log"
+          grep -qx SINGBOX_NETNS_OK "$RUNNER_TEMP/singbox_netns.log"
 
   # Host-safe half of the verification gate matrix. flux-core is contractually
   # pure logic: no I/O, no unsafe,
@@ -134,6 +149,8 @@ jobs:
   windows:
     name: host-safe gate on Windows
     runs-on: windows-latest
+    env:
+      RUSTFLAGS: -D warnings
     steps:
       - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # 2026-09-17
         with:
@@ -141,6 +158,14 @@ jobs:
       - name: Install frozen Cargo.lock
         if: ${{ inputs.use_freeze }}
         run: Copy-Item -Path dist/freeze/Cargo.lock -Destination Cargo.lock
+      - name: Set up frozen Rust toolchain
+        if: ${{ inputs.rust_version != '' }}
+        env:
+          RUST_VERSION: ${{ inputs.rust_version }}
+        run: |
+          rustup toolchain install "$env:RUST_VERSION" --profile minimal
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Add-Content -Path $env:GITHUB_ENV -Value "RUSTUP_TOOLCHAIN=$env:RUST_VERSION"
       - uses: Swatinem/rust-cache@f0d9c3887740aee45f6153b24b3a6b815192ec16 # 2026-09-17
       - name: Test pure logic
         run: cargo test ${{ inputs.use_freeze && '--locked' || '' }} -p flux-core
@@ -161,6 +186,14 @@ jobs:
       - name: Install frozen Cargo.lock
         if: ${{ inputs.use_freeze }}
         run: cp dist/freeze/Cargo.lock Cargo.lock
+      - name: Set up frozen Rust toolchain
+        if: ${{ inputs.rust_version != '' }}
+        env:
+          RUST_VERSION: ${{ inputs.rust_version }}
+        run: |
+          set -eu
+          rustup toolchain install "$RUST_VERSION" --profile minimal --component clippy --target aarch64-linux-android
+          printf 'RUSTUP_TOOLCHAIN=%s\n' "$RUST_VERSION" >> "$GITHUB_ENV"
       - uses: Swatinem/rust-cache@f0d9c3887740aee45f6153b24b3a6b815192ec16 # 2026-09-17
 
       - name: Set up NDK
@@ -179,9 +212,10 @@ jobs:
       - name: Cross build
         env:
           ANDROID_NDK_HOME: ${{ steps.setup-ndk.outputs.ndk-path }}
+          NDK_BIN: ${{ steps.setup-ndk.outputs.ndk-bin }}
           GH_TOKEN: ${{ github.token }}
         run: |
-          export PATH="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin:$PATH"
+          export PATH="$NDK_BIN:$PATH"
           command -v aarch64-linux-android31-clang
           cargo build ${{ inputs.use_freeze && '--locked' || '' }} -p flux-core -p fluxd --target aarch64-linux-android
           cargo clippy ${{ inputs.use_freeze && '--locked' || '' }} -p fluxd --target aarch64-linux-android --all-targets -- -D warnings
@@ -239,12 +273,26 @@ jobs:
       - name: Install frozen Cargo.lock
         if: ${{ inputs.use_freeze }}
         run: cp dist/freeze/Cargo.lock Cargo.lock
+      - name: Set up frozen Rust toolchain
+        if: ${{ inputs.rust_version != '' }}
+        env:
+          RUST_VERSION: ${{ inputs.rust_version }}
+        run: |
+          set -eu
+          rustup toolchain install "$RUST_VERSION" --profile minimal
+          printf 'RUSTUP_TOOLCHAIN=%s\n' "$RUST_VERSION" >> "$GITHUB_ENV"
+      - uses: Swatinem/rust-cache@f0d9c3887740aee45f6153b24b3a6b815192ec16 # 2026-09-17
       - name: Check module scripts
         run: |
-          sudo apt-get update
-          sudo apt-get install -y shellcheck
+          set -eu
+          if ! command -v shellcheck >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y shellcheck
+          fi
           # Target POSIX sh (module scripts run under BusyBox ash).
           shellcheck --shell=sh --severity=warning module/*.sh tools/ci/*.sh tools/device/*.sh
 
       - name: Module lifecycle contract
+        env:
+          CARGO_TARGET_DIR: ${{ github.workspace }}/target
         run: sh tools/ci/module-lifecycle-test.sh

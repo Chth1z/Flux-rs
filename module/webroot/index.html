@@ -101,10 +101,10 @@
 
       function formatSsid(ssid) {
         if (ssid.connected === null || ssid.connected === undefined) {
-          return ssid.paused ? "paused · unreadable" : "unreadable";
+          return "unreadable";
         }
         if (!ssid.connected) {
-          return ssid.paused ? "paused · not connected" : "not connected";
+          return "not connected";
         }
         if (ssid.paused) {
           return ssid.matched_entry != null

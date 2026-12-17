@@ -98,6 +98,9 @@ pub fn write_bytes(path: &Path, data: &[u8]) -> Result<(), String> {
     std::fs::write(path, data).map_err(|e| format!("write {}: {e}", path.display()))
 }
 
+/// Android NDK API level shared by `fluxd`, trimmed `sing-box`, and freeze evidence.
+pub const ANDROID_API: u32 = 31;
+
 /// Android NDK API 31 clang driver name.
 pub const ANDROID_CLANG: &str = "aarch64-linux-android31-clang";
 
@@ -188,20 +191,17 @@ pub fn find_android_clang_in(ndk: &Path) -> Option<PathBuf> {
     };
     let preferred = ndk.join("toolchains/llvm/prebuilt").join(host).join("bin");
     let probe = |bin: &Path| {
-        let candidates = if cfg!(windows) {
+        if cfg!(windows) {
             [
                 bin.join(format!("{ANDROID_CLANG}.cmd")),
                 bin.join(ANDROID_CLANG),
             ]
-        } else {
-            [
-                bin.join(ANDROID_CLANG),
-                bin.join(format!("{ANDROID_CLANG}.cmd")),
-            ]
-        };
-        candidates
             .into_iter()
             .find(|candidate| is_executable_file(candidate))
+        } else {
+            let candidate = bin.join(ANDROID_CLANG);
+            is_executable_file(&candidate).then_some(candidate)
+        }
     };
     if let Some(found) = probe(&preferred) {
         return Some(found);
@@ -211,6 +211,45 @@ pub fn find_android_clang_in(ndk: &Path) -> Option<PathBuf> {
         .ok()?
         .flatten()
         .find_map(|entry| probe(&entry.path().join("bin")))
+}
+
+/// Resolves the Android API 31 clang driver with strict `ANDROID_NDK_HOME`
+/// precedence: when `ANDROID_NDK_HOME` is set and non-empty it must contain
+/// the driver (never silently falling back to an unrelated compiler on `PATH`).
+pub fn find_android_clang() -> Result<PathBuf, String> {
+    let ndk_env = std::env::var_os("ANDROID_NDK_HOME")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from);
+    find_android_clang_with(ndk_env.as_deref(), find_in_path)
+}
+
+fn find_android_clang_with(
+    ndk_env: Option<&Path>,
+    find_path: impl FnOnce(&str) -> Option<PathBuf>,
+) -> Result<PathBuf, String> {
+    if let Some(ndk) = ndk_env {
+        return find_android_clang_in(ndk).ok_or_else(|| {
+            format!(
+                "ANDROID_NDK_HOME ({}) has no `{ANDROID_CLANG}`",
+                ndk.display()
+            )
+        });
+    }
+    find_path(ANDROID_CLANG).ok_or_else(|| {
+        format!(
+            "`{ANDROID_CLANG}` is not on PATH and ANDROID_NDK_HOME is not set; configure an NDK with the API {ANDROID_API} driver"
+        )
+    })
+}
+
+/// Resolves the NDK `Pkg.Revision` for a located clang driver by walking up to
+/// `<ndk_root>/source.properties`.
+pub fn ndk_revision_for_clang(linker: &Path) -> Result<String, String> {
+    let ndk_root = linker
+        .ancestors()
+        .find(|path| path.join("source.properties").is_file())
+        .ok_or("cannot locate NDK root from its compiler path")?;
+    ndk_revision(ndk_root)
 }
 
 /// Runs `program` and captures stdout as text (lossy), failing on non-zero exit.
@@ -295,6 +334,71 @@ mod tests {
                 work.canonicalize().unwrap()
             );
         }
+        std::fs::remove_dir_all(&work).unwrap();
+    }
+
+    #[test]
+    fn android_clang_matches_api_and_ndk_home_takes_precedence() {
+        assert_eq!(
+            ANDROID_CLANG,
+            format!("aarch64-linux-android{ANDROID_API}-clang")
+        );
+        let work = work_dir(&std::env::temp_dir(), "flux-ndk-resolve-test").unwrap();
+        let host = if cfg!(target_os = "linux") {
+            "linux-x86_64"
+        } else if cfg!(target_os = "macos") {
+            "darwin-x86_64"
+        } else {
+            "windows-x86_64"
+        };
+        let bin = work.join("toolchains/llvm/prebuilt").join(host).join("bin");
+        let driver_name = if cfg!(windows) {
+            format!("{ANDROID_CLANG}.cmd")
+        } else {
+            ANDROID_CLANG.to_string()
+        };
+        let driver = bin.join(&driver_name);
+        write_bytes(&driver, b"#!/bin/sh\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&driver, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        // Explicit ANDROID_NDK_HOME wins over PATH.
+        let resolved =
+            find_android_clang_with(Some(&work), |_| Some(PathBuf::from("/wrong/path"))).unwrap();
+        assert_eq!(resolved, driver);
+
+        // Invalid explicit ANDROID_NDK_HOME errors instead of falling back to PATH.
+        let missing = work.join("missing-ndk");
+        assert!(
+            find_android_clang_with(Some(&missing), |_| Some(PathBuf::from("/wrong/path")))
+                .is_err()
+        );
+
+        // Unset ANDROID_NDK_HOME falls back to PATH.
+        let from_path =
+            find_android_clang_with(None, |_| Some(PathBuf::from("/from/path/clang"))).unwrap();
+        assert_eq!(from_path, PathBuf::from("/from/path/clang"));
+
+        #[cfg(not(windows))]
+        {
+            // Non-Windows must never select a Windows `.cmd` wrapper (e.g. WSL DrvFs).
+            let cmd_only = work.join("cmd-only-ndk");
+            let cmd_driver = cmd_only
+                .join("toolchains/llvm/prebuilt/windows-x86_64/bin")
+                .join(format!("{ANDROID_CLANG}.cmd"));
+            write_bytes(&cmd_driver, b"@echo off\r\n").unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&cmd_driver, std::fs::Permissions::from_mode(0o755))
+                    .unwrap();
+            }
+            assert!(find_android_clang_in(&cmd_only).is_none());
+        }
+
         std::fs::remove_dir_all(&work).unwrap();
     }
 }

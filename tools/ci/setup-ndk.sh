@@ -47,7 +47,8 @@ fi
 revision=${package#ndk;}
 validate_revision "$revision"
 ndk_path="$sdk/ndk/$revision"
-clang="$ndk_path/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android31-clang"
+ndk_bin="$ndk_path/toolchains/llvm/prebuilt/linux-x86_64/bin"
+clang="$ndk_bin/aarch64-linux-android31-clang"
 
 # A revision the image already carries needs no download, and a frozen one
 # then needs no sdkmanager at all.
@@ -58,5 +59,6 @@ fi
 test -x "$clang"
 if [ -n "${GITHUB_OUTPUT:-}" ]; then
   printf 'ndk-path=%s\n' "$ndk_path" >> "$GITHUB_OUTPUT"
+  printf 'ndk-bin=%s\n' "$ndk_bin" >> "$GITHUB_OUTPUT"
 fi
 printf 'NDK: %s\n' "$revision"

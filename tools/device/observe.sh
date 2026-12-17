@@ -165,10 +165,7 @@ main() {
 	done
 	echo "--- interfaces carrying a global address"
 	ip -o addr show scope global 2>/dev/null | awk '{print "  "$2"  "$4}'
-	echo "--- what uid 0 would egress on (the question the daemon asks)"
-	ip -4 route get 192.0.2.1 uid 0 ipproto icmp 2>&1 | sed 's/^/  /'
-	ip -6 route get 2001:db8:ffff::1 uid 0 ipproto icmpv6 2>&1 | sed 's/^/  /'
-	echo "--- uid 0 route get (default proto, for comparison)"
+	echo "--- what uid 0 would egress on (uid 0 is outside Flux rules; Android iproute2-ss171113 lacks ipproto)"
 	ip -4 route get 192.0.2.1 uid 0 2>&1 | sed 's/^/  /'
 	ip -6 route get 2001:db8:ffff::1 uid 0 2>&1 | sed 's/^/  /'
 

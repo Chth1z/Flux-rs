@@ -86,7 +86,7 @@ Flux 为本地 `sing-box` 监听器保留两个文档地址段的主机地址：
 
 1. **预检：** 在与 `run` 相同的工作目录（状态根目录）中运行 `sing-box check -c /proc/self/fd/3`，超时为 `CHECK_DEADLINE = 15 s`。失败时仅丢弃候选，保持当前活动代次不变。
 2. **保留快照：** 在内存中保留当前活动代次快照。整个切换期间，内核策略、规则、路由与 BPF 锚点保持生效。
-3. **停止旧子进程：** 因 `cache/sing-box.db`（`bbolt`）持有独占文件锁，任意时刻最多可存在一个 `sing-box run` 进程；`fluxd` **禁止**使用 `SIGHUP` 或并行运行双引擎。发送 `SIGTERM` 并最多等待 `TERMINATE_GRACE = 3 s`；随后发送 `SIGKILL` 并经 `pidfd` 最多等待 `ENGINE_KILL_WAIT = 2 s` 确认退出（总停止窗口上限 `5 s`）。若确认超时，保持 `EngineState::Stopping { overdue: true }`（`has_child() == false`），**禁止**将已发送 `SIGKILL` 的子进程恢复为 `Running`。
+3. **停止旧子进程：** 因 `cache/sing-box.db`（`bbolt`）持有独占文件锁，任意时刻最多可存在一个 `sing-box run` 进程；`fluxd` **禁止**使用 `SIGHUP` 或并行运行双引擎。发送 `SIGTERM` 并最多等待 `TERMINATE_GRACE = 3 s`；随后发送 `SIGKILL` 并经 `pidfd` 最多等待 `ENGINE_KILL_WAIT = 2 s` 确认退出（总停止窗口上限 `5 s`）。若确认超时，保持 `EngineState::Stopping`（`StopStage::Overdue`，`has_child() == false`），**禁止**将已发送 `SIGKILL` 的子进程恢复为 `Running`。
 4. **启动候选：** 使用新的密封 `memfd` 启动 `sing-box run -c /proc/self/fd/3`。在旧子进程停止与新监听器注册完成之间，选中应用的新建流量短暂保持隔离（`held`），**禁止**放行直连。
 5. **提交点：** 就绪验证通过后，将四个已验证监听套接字写入 `SOCKMAP`。
 6. **回滚（含提交后 `PostStart` 单次回滚）：** 若候选启动、就绪或 `SOCKMAP` 注册失败，停止候选并从内存中保留的上一代快照重启旧代次。此外，当候选替换了不同的已提交 `Some(U1)` 且在 `committed_at` 后 `3 s` 内以非 `SIGKILL`/`SIGTERM` 方式异常退出（例如 `clash_api` 端口冲突或出站 `PostStart` 失败）时，`fluxd` **必须**消费 `previous_user` 执行一次无定时器的单次回滚并保留新代次的错误信息（触发新代次、禁用、停机或 `[ssid]` 暂停时清空，防止循环回滚）。若恢复亦失败，则不运行引擎、保持内核策略生效（`held`），并在 `status` 中记录错误。
@@ -174,7 +174,7 @@ Go 编译**必须**启用 `GOTOOLCHAIN=local` 与 `-mod=readonly -trimpath -buil
 
 ## 模块归档白名单与薄脚本
 
-模块 ZIP **必须**严格按以下顺序与 UNIX 权限仅包含 16 个条目：
+模块 ZIP **必须**严格按单一白名单真源（`xtask/package-allowlist.txt`）规定的以下顺序与 UNIX 权限仅包含 16 个条目：
 
 | # | 路径 | 权限 | 说明 |
 | --- | --- | --- | --- |
@@ -214,7 +214,7 @@ Go 编译**必须**启用 `GOTOOLCHAIN=local` 与 `-mod=readonly -trimpath -buil
 **`customize.sh`：**
 
 - 设置 `SKIPUNZIP=1` 与 `SKIPMOUNT=true`；先解压并校验 `module.prop`，非 `ARCH = "arm64"` 立即中止。
-- 逐项解压其余载荷并校验非空（`skip_mount` 校验存在）；设置 `bin/*` 与 `service.sh` 为 `0755`。
+- 一次批量解压其余载荷并逐项校验非空（`skip_mount` 校验存在）；设置 `bin/*`、`service.sh` 与 `uninstall.sh` 为 `0755`。
 - 仅将 `etc/default-flux.toml` 解压到临时目录 `$MODPATH/.install-defaults`，调用 `fluxd install --root ... --defaults ...`，随后删除 `.install-defaults`。
 - 若既有模块目录存在 `disable`（含悬空符号链接），一律保留（即使 `flux.toml` 被删后的修复安装）；全新安装不创建 `disable`，使 `fluxd` 处于被动 `unconfigured_idle`（见 [`control.md`](control.md)）。
 - 原子写入 `/data/adb/service.d/flux-rs.sh`（`0:0 0755`）转发至 `$MODDIR/service.sh`（若存在 `remove` 则静默退出；若 `$MODDIR` 不存在则自我删除）。
@@ -269,6 +269,6 @@ Go 编译**必须**启用 `GOTOOLCHAIN=local` 与 `-mod=readonly -trimpath -buil
 - `cargo xtask freeze` 写入 `dist/freeze/`，仅包含 `manifest.toml` 与 `Cargo.lock`（不写出冗余旁路文本文件）。工作流中所有 `uses:` **必须**固定为 40 位 commit SHA。
 - `cargo xtask release` 要求 `<TAG> == v<version>`，加载 `dist/freeze/`，校验 `source_commit` 为 40 位小写 SHA-1、是 `HEAD` 的祖先且 `HEAD` 相对它仅改动 `dist/freeze/`（避免把自身清单纳入哈希的不可能不动点），校验 `[toolchain].rustc_verbose`（忽略 `host:` 行以支持跨宿主一致对比）、`[toolchain].go_version`、`[ndk].revision`、`[clang].android_version` 及工作流 pin 与 `[actions]` 一致，要求工作区干净，并基于冻结源码与 `dist/freeze/Cargo.lock`（`--locked`）执行双构建 `verify-package`。
 - 发布产物包括 `dist/flux-rs-v<version>-arm64.zip`、`dist/sing-box-v<version>-source.tar.gz`、`dist/update.json` 与 `dist/SHA256SUMS`（覆盖 ZIP、源码归档与 `update.json`）。
-- 发布工作流直接解析 `dist/freeze/manifest.toml` 中的 `ndk_revision` 与 `go_version`（校验非空单行安全字符），以 `use_freeze: true`（设置 `FLUX_USE_FREEZE=1`，使 `engine-check` 从 `dist/freeze/` 而非上游 `/releases/latest` 解析）、`skip_package: true`（跳过重复的 `verify-package`，由 `publish` 独立执行冻结双构建）、`ndk_revision` 与 `go_version` 调用校验工作流。仅 `publish` 任务持有 `contents: write`。发布**必须**使用已签名附注标签；含 `-rc.` 的版本以 `--prerelease` 发布。
+- 发布工作流直接解析 `dist/freeze/manifest.toml` 中的 `ndk_revision`、`go_version` 与 `[toolchain].rustc_verbose` 的 `release:` 版本号（校验非空单行安全字符），以 `use_freeze: true`（设置 `FLUX_USE_FREEZE=1`，使 `engine-check` 从 `dist/freeze/` 而非上游 `/releases/latest` 解析）、`skip_package: true`（跳过重复的 `verify-package`，由 `publish` 独立执行冻结双构建）、`ndk_revision`、`go_version` 与 `rust_version`（经 `RUSTUP_TOOLCHAIN` 固定编译器版本）调用校验工作流并在 `publish` 中安装同一冻结 Rust 工具链。仅 `publish` 任务持有 `contents: write`。发布**必须**使用已签名附注标签；含 `-rc.` 的版本以 `--prerelease` 发布。
 - `tools/ci/setup-go.sh` 与 `tools/ci/setup-ndk.sh` 负责准备 Go 与 Android NDK（固定版本时优先检查本地 `PATH` 与缓存）。
 - `tools/ci/module-lifecycle-test.sh` 验证安装、升级、卸载与 `service.d` 行为；`tools/device/` 存放真机验收脚本与记录结果。

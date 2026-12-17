@@ -91,7 +91,7 @@ else
 	(
 		cd "$ROOT"
 		set -- build -p fluxd --bin fluxd --target-dir "$TARGET_DIR"
-		[ -f "$ROOT/Cargo.lock" ] && set -- "$@" --locked
+		[ "${FLUX_USE_FREEZE:-}" = "1" ] && set -- "$@" --locked
 		cargo "$@"
 	)
 fi
@@ -109,27 +109,45 @@ import sys
 import zipfile
 
 root, binary, target, repacked = map(pathlib.Path, sys.argv[1:])
-with zipfile.ZipFile(target, "w", compression=zipfile.ZIP_DEFLATED) as archive:
-    archive.writestr("module.prop", "id=flux-rs\nname=Flux-rs\nversion=host-test\n")
-    archive.writestr("skip_mount", "", compress_type=zipfile.ZIP_STORED)
-    for path in ("customize.sh", "service.sh", "uninstall.sh", "webroot/index.html"):
-        archive.write(root / "module" / path, path)
-    archive.write(binary, "bin/fluxd")
+allowlist = [
+    line.strip()
+    for line in (root / "xtask" / "package-allowlist.txt")
+    .read_text(encoding="utf-8")
+    .splitlines()
+    if line.strip()
+]
+sources = {
+    "customize.sh": root / "module" / "customize.sh",
+    "service.sh": root / "module" / "service.sh",
+    "uninstall.sh": root / "module" / "uninstall.sh",
+    "webroot/index.html": root / "module" / "webroot/index.html",
+    "bin/fluxd": binary,
+    "etc/default-flux.toml": root / "module" / "flux.toml",
+    "etc/sing-box.example.json": root / "module" / "sing-box.example.json",
+    "etc/update-subscription.sh": root / "module" / "update-subscription.sh",
+}
+generated = {
+    "module.prop": ("id=flux-rs\nname=Flux-rs\nversion=host-test\n", zipfile.ZIP_DEFLATED),
+    "skip_mount": ("", zipfile.ZIP_STORED),
     # An attempted engine invocation fails; install must not use it.
-    archive.writestr("bin/sing-box", "#!/bin/sh\nexit 97\n")
-    for source, destination in (
-        ("flux.toml", "default-flux.toml"),
-        ("sing-box.example.json", "sing-box.example.json"),
-        ("update-subscription.sh", "update-subscription.sh"),
-    ):
-        archive.write(root / "module" / source, "etc/" + destination)
-    archive.writestr("build-info.toml", 'kind = "host lifecycle fixture"\n')
-    archive.writestr("LICENSE", "host fixture licence\n")
-    archive.writestr("THIRD_PARTY_NOTICES.md", "host fixture notices\n")
-    archive.writestr("licenses/sing-box-LICENSE", "host fixture engine licence\n")
-    archive.writestr("licenses/DEPENDENCIES.md", "host fixture inventory\n")
-    names = archive.namelist()
-    assert len(names) == 16, f"expected 16 allowlisted ZIP items, got {len(names)}: {names}"
+    "bin/sing-box": ("#!/bin/sh\nexit 97\n", zipfile.ZIP_DEFLATED),
+    "build-info.toml": ('kind = "host lifecycle fixture"\n', zipfile.ZIP_DEFLATED),
+    "LICENSE": ("host fixture licence\n", zipfile.ZIP_DEFLATED),
+    "THIRD_PARTY_NOTICES.md": ("host fixture notices\n", zipfile.ZIP_DEFLATED),
+    "licenses/sing-box-LICENSE": ("host fixture engine licence\n", zipfile.ZIP_DEFLATED),
+    "licenses/DEPENDENCIES.md": ("host fixture inventory\n", zipfile.ZIP_DEFLATED),
+}
+assert set(allowlist) == set(sources) | set(generated), (
+    f"lifecycle fixture mapping drifted from xtask/package-allowlist.txt: {allowlist}"
+)
+with zipfile.ZipFile(target, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+    for name in allowlist:
+        if name in sources:
+            archive.write(sources[name], name)
+        else:
+            body, method = generated[name]
+            archive.writestr(name, body, compress_type=method)
+    assert archive.namelist() == allowlist
 
 # A repacked archive may carry anything. Only what the installer names is
 # extracted; foreign entries must never land on the device.

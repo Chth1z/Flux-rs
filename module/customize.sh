@@ -46,26 +46,28 @@ fi
 # third-party repack can still leave a partial module. Refuse before touching
 # persistent state; booting a half-installed control plane is worse than a
 # loud install failure.
-for payload in \
-	customize.sh \
-	service.sh \
-	uninstall.sh \
-	webroot/index.html \
-	bin/fluxd \
-	bin/sing-box \
-	etc/sing-box.example.json \
-	etc/update-subscription.sh \
-	build-info.toml \
-	LICENSE \
-	THIRD_PARTY_NOTICES.md \
-	licenses/sing-box-LICENSE \
-	licenses/DEPENDENCIES.md; do
-	unzip -o "$ZIPFILE" "$payload" -d "$MODPATH" >/dev/null || abort "! Cannot extract $payload."
+PAYLOADS='
+	customize.sh
+	service.sh
+	uninstall.sh
+	webroot/index.html
+	bin/fluxd
+	bin/sing-box
+	etc/sing-box.example.json
+	etc/update-subscription.sh
+	build-info.toml
+	LICENSE
+	THIRD_PARTY_NOTICES.md
+	licenses/sing-box-LICENSE
+	licenses/DEPENDENCIES.md
+'
+# shellcheck disable=SC2086
+unzip -o "$ZIPFILE" $PAYLOADS skip_mount -d "$MODPATH" >/dev/null || abort "! Cannot extract module payload."
+for payload in $PAYLOADS; do
 	if [ ! -s "$MODPATH/$payload" ]; then
 		abort "! Incomplete module payload: $payload is missing or empty."
 	fi
 done
-unzip -o "$ZIPFILE" skip_mount -d "$MODPATH" >/dev/null || abort "! Cannot extract skip_mount."
 if [ ! -e "$MODPATH/skip_mount" ]; then
 	abort "! Incomplete module payload: skip_mount is missing."
 fi
@@ -136,7 +138,9 @@ fi
 exec sh "$MODDIR/service.sh"
 EOF
 chmod 0755 "$LAUNCHER_TMP" || { rm -f "$LAUNCHER_TMP"; abort "! Cannot set permissions on boot launcher."; }
-[ "$(id -u)" -eq 0 ] && chown 0:0 "$LAUNCHER_TMP"
+if [ "$(id -u)" -eq 0 ]; then
+	chown 0:0 "$LAUNCHER_TMP"
+fi
 mv -f "$LAUNCHER_TMP" "$LAUNCHER" || { rm -f "$LAUNCHER_TMP"; abort "! Cannot publish boot launcher."; }
 
 ui_print "- Runtime files initialized."

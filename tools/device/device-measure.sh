@@ -116,6 +116,9 @@ engine_pid() {
 
 switches() { awk '/^voluntary_ctxt/{v=$2} /^nonvoluntary_ctxt/{n=$2} END{print v, n}' "/proc/$1/status"; }
 
+# Split after the last `) ` so spaces or `)` in comm never shift field indices.
+stat_ticks() { awk -F') ' '{ split($NF, f, " "); print f[12], f[13] }' "/proc/$1/stat"; }
+
 # What carries Flux's tag: rules in its 8990..8996 dispatcher, the routes in
 # its two tables by kind, the anchor, the steering link, the engine.
 objects() {
@@ -130,10 +133,15 @@ objects() {
 		ip -6 route show table 20261
 	) 2>/dev/null)
 	kinds() { echo "$1" | awk '/^throw/{t++} /^local/{l++} /^unreachable/{u++} END{printf "%d throw, %d local, %d unreachable", t+0, l+0, u+0}'; }
+	if command -v bpftool >/dev/null 2>&1; then
+		links=$(bpftool link show 2>/dev/null | grep -c sk_lookup || true)
+	else
+		links=bpftool-absent
+	fi
 	echo "  rules v4/v6: $r4/$r6"
 	echo "  routes v4: $(kinds "$t4")"
 	echo "  routes v6: $(kinds "$t6")"
-	echo "  anchor: $(ip link show flux0 >/dev/null 2>&1 && echo present || echo absent)  sk_lookup links: $(bpftool link show 2>/dev/null | grep -c sk_lookup)  engine: $(engine_pid >/dev/null 2>&1 && echo running || echo gone)"
+	echo "  anchor: $(ip link show flux0 >/dev/null 2>&1 && echo present || echo absent)  sk_lookup links: $links  engine: $(engine_pid >/dev/null 2>&1 && echo running || echo gone)"
 }
 
 state() { "$F" status 2>/dev/null | grep -E '^(state|traffic|generation|last error)' | tr -s ' ' | tr '\n' ' '; }
@@ -143,12 +151,16 @@ selected_uid() {
 	ip -4 rule | grep -E '^8990:' | grep -oE 'uidrange [0-9]+' | head -n 1 | cut -d' ' -f2
 }
 
-# What the kernel answers a TCP flow of that UID to a public test address:
-# where it would be delivered, or why not. The source address is cut off.
+# What the kernel answers a flow of that UID to a public test address:
+# where it would be delivered, or why not. Android's /system/bin/ip
+# (iproute2-ss171113) rejects `ipproto`/`dport`, and default proto (UDP)
+# exercises Flux's table 20260 capture path. Strip source/gateway addresses
+# and pass through fluxd's shared redactor.
 answer() {
 	uid=$1
-	ip route get 192.0.2.1 uid "$uid" ipproto tcp dport 443 2>&1 | head -n 1 |
-		sed -E 's/ src [0-9a-f.:]+//; s/^192\.0\.2\.1 //; s/ uid [0-9]+//'
+	ip route get 192.0.2.1 uid "$uid" 2>&1 | head -n 1 |
+		sed -E 's/ (src|via) [0-9a-fA-F.:]+//g; s/(^| )192\.0\.2\.1 /\1/; s/ uid [0-9]+//' |
+		"$F" __redact-stdin
 }
 
 require_active() {
@@ -180,15 +192,15 @@ idle() {
 	set -- $(switches "$pid")
 	voluntary=$1
 	nonvoluntary=$2
-	ticks=$(cut -d' ' -f14,15 "/proc/$pid/stat")
-	(timeout "$seconds" ip monitor route rule address link 2>/dev/null | wc -l >"$TMP_EVENTS") &
+	ticks=$(stat_ticks "$pid")
+	timeout "$seconds" ip monitor route rule address link >"$TMP_EVENTS" 2>/dev/null &
 	BG_PIDS="$!"
 	# The mask a watch on these directories would have: closed after a write,
 	# created, deleted, moved in, moved out.
-	(timeout "$seconds" inotifyd - /data/system:wndym >"$TMP_FILES" 2>/dev/null) &
+	timeout "$seconds" inotifyd - /data/system:wndym >"$TMP_FILES" 2>/dev/null &
 	BG_PIDS="$BG_PIDS $!"
 	if [ -d /data/system/users/0 ]; then
-		(timeout "$seconds" inotifyd - /data/system/users/0:wndym >"$TMP_USER_FILES" 2>/dev/null) &
+		timeout "$seconds" inotifyd - /data/system/users/0:wndym >"$TMP_USER_FILES" 2>/dev/null &
 		BG_PIDS="$BG_PIDS $!"
 	fi
 	# shellcheck disable=SC2086
@@ -199,8 +211,13 @@ idle() {
 	echo "build: $("$F" version)"
 	echo "window: ${seconds}s"
 	echo "reactor voluntary switches: +$(($1 - voluntary))  nonvoluntary: +$(($2 - nonvoluntary))"
-	echo "reactor utime,stime ticks: $ticks -> $(cut -d' ' -f14,15 "/proc/$pid/stat")"
-	echo "rtnetlink events: $(cat "$TMP_EVENTS" 2>/dev/null || echo 0)"
+	echo "reactor utime,stime ticks: $ticks -> $(stat_ticks "$pid")"
+	if [ -r "$TMP_EVENTS" ]; then
+		ev_count=$(wc -l <"$TMP_EVENTS" | tr -d '[:space:]')
+	else
+		ev_count=0
+	fi
+	echo "rtnetlink events: $ev_count"
 	if [ -r "$RUN/fluxd.log" ]; then
 		lines_after=$(log_lines)
 		delta=$((lines_after - lines_before))
@@ -253,7 +270,7 @@ watches() {
 	echo old >"$TMP_VICTIM"
 	# e attributes changed, D deleted, x watch removed, w closed after a
 	# write, M moved.
-	(timeout 3 inotifyd - "$TMP_VICTIM:eDxwM" >"$TMP_FILES" 2>/dev/null) &
+	timeout 3 inotifyd - "$TMP_VICTIM:eDxwM" >"$TMP_FILES" 2>/dev/null &
 	BG_PIDS="$!"
 	sleep 1
 	echo new >"$TMP_NEWCOMER"
@@ -279,10 +296,22 @@ account() {
 	echo "active map: $(bpf_dump_json "$NETD/map_netd_configuration_map" | tr -d '\n ')"
 	echo "interfaces: $(ip -o link show | awk -F': ' '{printf "%s=%s ", $1, $2}')"
 	for map in A B; do
+		# Handles both `bpftool -j` (`{"key":[...],"formatted":{"key":{"uid":...},"value":{...}}}`)
+		# and plain BTF output (`{"key":{"uid":...},"value":{...}}`).
 		bpf_dump_json "$NETD/map_netd_stats_map_$map" | tr -d '\n ' |
-			sed 's/},{"key"/}\n{"key"/g' |
-			grep -E "\"uid\":($uid|0)," |
-			sed -E "s/^\[?\{\"key\":\{\"uid\":([0-9]+),\"tag\":([0-9]+),\"counterSet\":([0-9]+),\"ifaceIndex\":([0-9]+)\},\"value\":\{\"rxPackets\":([0-9]+),\"rxBytes\":([0-9]+),\"txPackets\":([0-9]+),\"txBytes\":([0-9]+)\}.*/$map uid=\1 tag=\2 set=\3 if=\4 rx=\6 tx=\8/"
+			awk -v map="$map" -v uid="$uid" '
+			{
+				s = $0
+				while (match(s, /"key":\{"uid":[0-9]+,"tag":[0-9]+,"counterSet":[0-9]+,"ifaceIndex":[0-9]+\},"value":\{"rxPackets":[0-9]+,"rxBytes":[0-9]+,"txPackets":[0-9]+,"txBytes":[0-9]+\}/)) {
+					rec = substr(s, RSTART, RLENGTH)
+					s = substr(s, RSTART + RLENGTH)
+					gsub(/[^0-9]+/, " ", rec)
+					split(rec, a)
+					if (a[1] == uid || a[1] == 0) {
+						printf "%s uid=%s tag=%s set=%s if=%s rx=%s tx=%s\n", map, a[1], a[2], a[3], a[4], a[6], a[8]
+					}
+				}
+			}'
 	done
 }
 

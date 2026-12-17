@@ -52,8 +52,8 @@ LOG="$RUN_DIR/service.log"
 # every start. The script only needs run/ to exist so it can append
 # this boot's header before the daemon takes over.
 umask 077
-[ -d "$RUNTIME_ROOT" ] || mkdir -m 0700 "$RUNTIME_ROOT"
-[ -d "$RUN_DIR" ] || mkdir -m 0700 "$RUN_DIR"
+[ -d "$RUNTIME_ROOT" ] || mkdir -m 0700 "$RUNTIME_ROOT" || exit 1
+[ -d "$RUN_DIR" ] || mkdir -m 0700 "$RUN_DIR" || exit 1
 if [ -L "$LOG" ]; then
 	echo "service.sh: refusing to follow symlink at $LOG" >&2
 	exit 1
@@ -64,7 +64,9 @@ fi
 	echo "manager=$MANAGER version=$MANAGER_VER mode=$MANAGER_MODE"
 	echo "kernel=$(uname -r)"
 } >>"$LOG" 2>&1
-[ "$(id -u)" -eq 0 ] && chown 0:0 "$LOG"
+if [ "$(id -u)" -eq 0 ]; then
+	chown 0:0 "$LOG"
+fi
 chmod 0600 "$LOG"
 
 exec "$MODDIR/bin/fluxd" daemon >>"$LOG" 2>&1

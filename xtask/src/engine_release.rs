@@ -28,7 +28,7 @@ pub const REQUIRED_TAGS: [&str; 4] = ["with_quic", "with_wireguard", "with_utls"
 pub const CONDITIONAL_TAGS: [&str; 3] = ["with_gvisor", "badlinkname", "tfogo_checklinkname0"];
 
 /// Android NDK API level matching `fluxd`.
-pub const ANDROID_API: u32 = 31;
+pub use crate::util::ANDROID_API;
 
 /// Pinned byte size and SHA-256 digest of the upstream source archive.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -244,9 +244,12 @@ impl Release {
         if commit.len() != 40 || !commit.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Err("freeze engine commit is not a 40-character SHA".into());
         }
+        let expected_url = source_url_for_commit(&commit);
         if let Some(url) = engine.get("source_url").and_then(toml::Value::as_str) {
-            if url.contains("/releases/latest") {
-                return Err("freeze engine source_url still names /releases/latest".into());
+            if url != expected_url {
+                return Err(format!(
+                    "freeze engine source_url `{url}` does not match commit archive `{expected_url}`"
+                ));
             }
         }
         let sha256 = freeze_string(engine, "source_sha256")?.to_ascii_lowercase();
@@ -295,10 +298,7 @@ impl Release {
     }
 
     pub fn source_url(&self) -> String {
-        format!(
-            "https://github.com/SagerNet/sing-box/archive/{}.tar.gz",
-            self.commit
-        )
+        source_url_for_commit(&self.commit)
     }
 
     /// Download (if uncached), verify, and extract the official upstream source
@@ -419,6 +419,7 @@ impl Release {
             .args([
                 "build",
                 "-mod=readonly",
+                "-modcacherw",
                 "-trimpath",
                 "-buildvcs=false",
                 "-tags",
@@ -503,6 +504,7 @@ impl Release {
             .args([
                 "build",
                 "-mod=readonly",
+                "-modcacherw",
                 "-trimpath",
                 "-buildvcs=false",
                 "-tags",
@@ -602,6 +604,10 @@ impl Release {
             ("host_check".into(), host.evidence()),
         ]))
     }
+}
+
+fn source_url_for_commit(commit: &str) -> String {
+    format!("https://github.com/SagerNet/sing-box/archive/{commit}.tar.gz")
 }
 
 fn build_ldflags(version: &str, upstream_ldflags: &str, extldflags: Option<&str>) -> String {
@@ -1041,6 +1047,11 @@ mod tests {
         latest["source_url"] =
             toml::Value::String("https://github.com/SagerNet/sing-box/releases/latest".into());
         assert!(Release::from_freeze(&latest).is_err());
+
+        let mut foreign_url = engine.clone();
+        foreign_url["source_url"] =
+            toml::Value::String("https://example.invalid/other.tar.gz".into());
+        assert!(Release::from_freeze(&foreign_url).is_err());
 
         let mut bad_sha = engine.clone();
         bad_sha["source_sha256"] = toml::Value::String("not-a-sha".into());

@@ -546,24 +546,25 @@ fn task_citation_problem(file: &str, name: &str) -> Option<&'static str> {
 }
 
 fn cited_xtask_tasks(line: &str) -> Vec<String> {
-    const MARKER: &str = "cargo xtask ";
     let mut found = Vec::new();
-    let mut rest = line;
-    while let Some(at) = rest.find(MARKER) {
-        let after = &rest[at + MARKER.len()..];
-        let name: String = after
-            .chars()
-            .take_while(|c| c.is_ascii_alphanumeric() || *c == '-')
-            .collect();
-        let name_len = name.len();
-        if !name.is_empty() {
-            found.push(name);
+    for marker in ["cargo xtask ", "-p xtask -- "] {
+        let mut rest = line;
+        while let Some(at) = rest.find(marker) {
+            let after = &rest[at + marker.len()..];
+            let name: String = after
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || *c == '-')
+                .collect();
+            let name_len = name.len();
+            if !name.is_empty() {
+                found.push(name);
+            }
+            let step = name_len.max(after.chars().next().map_or(0, char::len_utf8));
+            if step == 0 {
+                break;
+            }
+            rest = &after[step..];
         }
-        let step = name_len.max(after.chars().next().map_or(0, char::len_utf8));
-        if step == 0 {
-            break;
-        }
-        rest = &after[step..];
     }
     found
 }
@@ -723,7 +724,7 @@ fn has_personal_path(line: &str) -> bool {
         if preceded_by_ident {
             continue;
         }
-        // Windows: `<drive>:\Users\<seg>` or `<drive>:\Github\` (also `/` or `\\`).
+        // Windows: `<drive>:\Users\<seg>` (unless placeholder) or `<drive>:\<seg>` (any non-placeholder root segment).
         if bytes[i].is_ascii_alphabetic() && bytes.get(i + 1) == Some(&b':') {
             if let Some(after_sep) = match_win_sep(bytes, i + 2) {
                 if let Some(after_users) = match_ascii_ci(bytes, after_sep, b"Users")
@@ -732,16 +733,12 @@ fn has_personal_path(line: &str) -> bool {
                     if is_non_placeholder_user(path_segment(line, after_users)) {
                         return true;
                     }
-                }
-                if match_ascii_ci(bytes, after_sep, b"Github")
-                    .and_then(|pos| match_win_sep(bytes, pos))
-                    .is_some()
-                {
+                } else if is_non_placeholder_user(path_segment(line, after_sep)) {
                     return true;
                 }
             }
         }
-        // POSIX: `/Users/<seg>`, `/home/<seg>`, or WSL `/mnt/<drive>/(Users|Github)/`.
+        // POSIX: `/Users/<seg>`, `/home/<seg>`, or WSL `/mnt/<drive>/<seg>`.
         if bytes[i] == b'/' {
             let seg_start = match_exact(bytes, i + 1, b"Users/")
                 .or_else(|| match_exact(bytes, i + 1, b"home/"));
@@ -759,8 +756,7 @@ fn has_personal_path(line: &str) -> bool {
                         if is_non_placeholder_user(path_segment(line, after_users)) {
                             return true;
                         }
-                    }
-                    if match_ascii_ci(bytes, after_drive, b"Github/").is_some() {
+                    } else if is_non_placeholder_user(path_segment(line, after_drive)) {
                         return true;
                     }
                 }
@@ -868,11 +864,22 @@ mod tests {
     }
 
     #[test]
-    fn xtask_citation_scan_handles_cjk_after_blank_command() {
+    fn xtask_citation_scan_handles_cjk_and_workflow_invocations() {
         assert_eq!(
             cited_xtask_tasks("`cargo xtask `中文后接 cargo xtask bogus"),
             ["bogus"]
         );
+        assert_eq!(
+            cited_xtask_tasks(
+                "run: cargo run ${{ inputs.use_freeze && '--locked' || '' }} -p xtask -- verify-package"
+            ),
+            ["verify-package"]
+        );
+        assert_eq!(
+            cited_xtask_tasks("cargo run --locked -p xtask -- release \"$GITHUB_REF_NAME\""),
+            ["release"]
+        );
+        assert!(cited_xtask_tasks("cargo test -p xtask").is_empty());
     }
 
     #[test]
@@ -934,17 +941,17 @@ mod tests {
     fn personal_path_detection_catches_real_paths_and_allows_placeholders() {
         let positives = [
             concat!("see ", "file", ":///tmp/a"),
-            concat!("FILE", ":///C:/x"),
+            concat!("FILE", ":///", "C", ":/x"),
             concat!("C:", "\\", "Users", "\\", "jdoe", "\\", "file"),
             concat!("c:", "/", "users", "/", "jdoe"),
             concat!("C:", "\\\\", "Users", "\\\\", "jdoe"),
-            concat!("D:", "\\", "Github", "\\", "Flux-rs"),
-            concat!("d:", "/", "github", "/"),
-            concat!("D:", "\\\\", "Github", "\\\\"),
+            concat!("D:", "\\", "Projects", "\\", "Flux-rs"),
+            concat!("d:", "/", "work", "/repo"),
+            concat!("E:", "\\\\", "src", "\\\\"),
             concat!("/", "Users", "/", "jdoe", "/code"),
             concat!("=", "/", "home", "/", "jdoe", "/sdk"),
             concat!("/", "mnt", "/", "c", "/", "Users", "/", "jdoe", "/file"),
-            concat!("/", "mnt", "/", "d", "/", "Github", "/", "Flux-rs"),
+            concat!("/", "mnt", "/", "d", "/", "work", "/", "Flux-rs"),
             concat!("\\\\", "wsl$", "\\", "Ubuntu", "\\", "home"),
             concat!("\\\\", "wsl.localhost", "\\", "Ubuntu", "\\", "tmp"),
         ];
@@ -959,6 +966,8 @@ mod tests {
             concat!("C:", "\\", "Users", "\\", "Alice", "\\", "doc"),
             concat!("C:", "/", "Users", "/", "<user>", "/", "doc"),
             concat!("C:", "/", "Users", "/", "...", "/", "doc"),
+            concat!("D:", "\\", "<dir>", "\\", "repo"),
+            concat!("C:", "\\"),
             concat!("/", "home", "/", "public", "/x"),
             concat!("/", "home", "/", "bob"),
             concat!("/", "home", "/", "test"),
@@ -968,9 +977,11 @@ mod tests {
             concat!("/", "Users", "/", "..."),
             concat!("/", "home", "/"),
             concat!("C:", "\\", "Users", "\\"),
+            concat!("/", "mnt", "/", "d", " bare mount"),
             concat!("/", "mnt", "/", "c", "/", "Users", "/", "example", "/doc"),
             concat!("/", "mnt", "/", "c", "/", "Users", "/", "<user>"),
-            concat!("https://example.com/", "mnt", "/", "d", "/", "Github", "/"),
+            concat!("/", "mnt", "/", "d", "/", "example", "/", "repo"),
+            concat!("https://example.com/", "mnt", "/", "d", "/", "work", "/"),
         ];
         for sample in negatives {
             assert!(!has_personal_path(sample), "unexpected hit: {sample}");

@@ -205,7 +205,9 @@ if [ -f "$DEST" ]; then
 	BAK_TMP=$(mktemp "$DEST_DIR/.sing-box.json.bak.tmp.XXXXXX") || die "cannot create backup temp file"
 	cp "$DEST" "$BAK_TMP" || die "cannot stage backup"
 	chmod 0600 "$BAK_TMP"
-	[ "$(id -u)" -eq 0 ] && chown 0:0 "$BAK_TMP"
+	if [ "$(id -u)" -eq 0 ]; then
+		chown 0:0 "$BAK_TMP"
+	fi
 	mv -f "$BAK_TMP" "$DEST.bak" || die "cannot write backup $DEST.bak"
 	BAK_TMP=''
 fi
@@ -213,7 +215,9 @@ fi
 STAGE_TMP=$(mktemp "$DEST_DIR/.sing-box.json.tmp.XXXXXX") || die "cannot create staging temp file"
 cp "$TMP" "$STAGE_TMP" || die "cannot stage $DEST"
 chmod 0600 "$STAGE_TMP"
-[ "$(id -u)" -eq 0 ] && chown 0:0 "$STAGE_TMP"
+if [ "$(id -u)" -eq 0 ]; then
+	chown 0:0 "$STAGE_TMP"
+fi
 mv -f "$STAGE_TMP" "$DEST" || die "cannot replace $DEST"
 STAGE_TMP=''
 

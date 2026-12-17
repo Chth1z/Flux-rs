@@ -16,6 +16,7 @@ jobs:
     outputs:
       ndk_revision: ${{ steps.read.outputs.ndk_revision }}
       go_version: ${{ steps.read.outputs.go_version }}
+      rust_version: ${{ steps.read.outputs.rust_version }}
     steps:
       - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # 2026-09-17
         with:
@@ -31,9 +32,17 @@ jobs:
           with open("dist/freeze/manifest.toml", "rb") as f:
               manifest = tomllib.load(f)
           pattern = re.compile(r"\A[0-9A-Za-z._-]+\Z")
+          rustc_verbose = manifest.get("toolchain", {}).get("rustc_verbose")
+          rust_version = None
+          if isinstance(rustc_verbose, str):
+              for line in rustc_verbose.splitlines():
+                  if line.startswith("release:"):
+                      rust_version = line.split(":", 1)[1].strip()
+                      break
           fields = {
               "ndk_revision": manifest.get("ndk", {}).get("revision"),
               "go_version": manifest.get("toolchain", {}).get("go_version"),
+              "rust_version": rust_version,
           }
           for key, value in fields.items():
               if not isinstance(value, str) or not pattern.fullmatch(value):
@@ -49,6 +58,7 @@ jobs:
     with:
       ndk_revision: ${{ needs.freeze.outputs.ndk_revision }}
       go_version: ${{ needs.freeze.outputs.go_version }}
+      rust_version: ${{ needs.freeze.outputs.rust_version }}
       use_freeze: true
       skip_package: true
 
@@ -103,11 +113,19 @@ jobs:
           FLUX_GO_VERSION: ${{ needs.freeze.outputs.go_version }}
         run: sh tools/ci/setup-go.sh
 
+      - name: Set up frozen Rust toolchain
+        env:
+          RUST_VERSION: ${{ needs.freeze.outputs.rust_version }}
+        run: |
+          set -eu
+          rustup toolchain install "$RUST_VERSION" --profile minimal --target aarch64-linux-android
+
       - name: Build release and Corresponding Source
         env:
           ANDROID_NDK_HOME: ${{ steps.setup-ndk.outputs.ndk-path }}
           GO_BIN: ${{ steps.setup-go.outputs.go-bin }}
           GOMODCACHE: ${{ runner.temp }}/gomodcache
+          RUSTUP_TOOLCHAIN: ${{ needs.freeze.outputs.rust_version }}
         run: |
           set -eu
           export PATH="$GO_BIN:$PATH"

@@ -74,7 +74,7 @@ adb push tools/device/observe.sh /tmp/flux-device/fluxd /data/local/tmp/
 adb shell 'su -c "FLUX_REDACTOR=/data/local/tmp/fluxd sh /data/local/tmp/observe.sh"' > result.txt
 ```
 
-输出按 11 个分节逐一对齐设计规范中的前置假设（无法映射到具体规范假设的采集项不应塞入探针）。分节 `0` 额外记录 `doze_light`/`doze_deep` 状态，并优先通过 `daemon.lock` 对应运行中 `fluxd` 的 `/proc/<pid>/environ` 识别 `root_manager`（未运行时再回退到 `$KSU`/`$APATCH`）；分节 `5` 同时提供 `ipproto icmp`/`ipproto icmpv6` 中立路由查询：
+输出按 11 个分节逐一对齐设计规范中的前置假设（无法映射到具体规范假设的采集项不应塞入探针）。分节 `0` 额外记录 `doze_light`/`doze_deep` 状态，并优先通过 `daemon.lock` 对应运行中 `fluxd` 的 `/proc/<pid>/environ` 识别 `root_manager`（未运行时再回退到 `$KSU`/`$APATCH`）；分节 `5` 通过 `ip -4/-6 route get <dst> uid 0` 查询默认上行（UID `0` 位于 Flux `8990` `uidrange` 规则之外，且 Android 内置 `iproute2-ss171113` 不支持 `proto`/`ipproto`/`dport`）：
 
 | 分节 | 核验内容 |
 |---|---|
@@ -100,7 +100,7 @@ adb shell 'su -c "FLUX_REDACTOR=/data/local/tmp/fluxd sh /data/local/tmp/observe
 
 编写或解读真机探针时应注意以下五项实测陷阱：
 
-1. **未指定传输层协议的 `ip route get` 不是中立查询。** Linux 内核 `inet_rtm_getroute` 在未显式指定协议时默认代入 UDP，从而直接命中 Flux 自己的 UDP 捕获规则。若要提出与 Flux 无关的中立路由查询，必须显式指定 Flux 从不接管的 `ipproto icmp`（IPv6 为 `ipproto icmpv6`）。
+1. **Android 内置 `/system/bin/ip`（`iproute2-ss171113`）不支持 `proto`/`ipproto`/`dport` 参数，且未指定协议时内核默认代入 UDP。** Linux 内核 `inet_rtm_getroute` 未收到 `FRA_IP_PROTO` 时默认代入 UDP——对已被 Flux 选中的应用 UID 执行 `ip route get <dst> uid <UID>` 会直接命中 Flux 的表 `20260` UDP 捕获规则（`device-measure.sh` 正是利用这一点观测 `hold`/`orphan` 路由答案）；而对 `uid 0` 查询 `ip -4/-6 route get <dst> uid 0` 天然落在 Flux `8990` `uidrange` 规则之外，无需也不能传 `ipproto`。`fluxd` 自身不调用 `ip` 命令，而是经原始 netlink 显式携带 `FRA_IP_PROTO` 发送 `RTM_GETROUTE`。
 2. **Bionic 的 `connect()` 耗时不等于内核路由查找耗时。** Android Bionic `connect()` 会先经本地套接字请求 `netd` 为 socket 打 `fwmark`，该跨进程 RPC 开销比内核 FIB 规则查找高出两个数量级；微基准测量路由查找代价时必须直接调用原始系统调用。
 3. **`bpftool` 对携带 BTF 类型信息的 map 默认按结构体字段名输出 JSON，而非十六进制字节流。** 只按十六进制解析的脚本在 BTF map 上会静默读出空结果。
 4. **`bpftool` 显示的 `loaded_at` 不是挂载生效时间。** Android 开机数秒内 `bpfloader` 就会把所有系统 BPF 程序加载并 pin 入 `/sys/fs/bpf`，而实际挂载（attach）发生在后续独立阶段；切勿凭 `loaded_at` 推断某个钩子早已挂载在路径上。

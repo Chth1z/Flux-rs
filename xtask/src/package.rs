@@ -26,31 +26,23 @@ use flux_core::{elf, zip};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-/// Every file of the ZIP, in archive order.
-const ALLOWLIST: [&str; 16] = [
-    "module.prop",
-    "skip_mount",
-    "customize.sh",
-    "service.sh",
-    "uninstall.sh",
-    "webroot/index.html",
-    "bin/fluxd",
-    "bin/sing-box",
-    "etc/default-flux.toml",
-    "etc/sing-box.example.json",
-    "etc/update-subscription.sh",
-    "build-info.toml",
-    "LICENSE",
-    "THIRD_PARTY_NOTICES.md",
-    "licenses/sing-box-LICENSE",
-    "licenses/DEPENDENCIES.md",
-];
+/// Single source of truth for the module ZIP entries, in archive order.
+const RAW_ALLOWLIST: &str = include_str!("../package-allowlist.txt");
+
+fn allowlist() -> Vec<&'static str> {
+    RAW_ALLOWLIST
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect()
+}
 
 pub fn run() -> Result<(), String> {
     let root = util::repo_root();
     let target = util::target_dir(&root)?;
     let inputs = prepare_inputs(&root, &target)?;
-    let (zip_path, digest) = package_once(&root, &target, &inputs)?;
+    let (zip_name, archive, digest) = package_once(&root, &target, &inputs)?;
+    let zip_path = write_dist_package(&root, &zip_name, &archive, &digest)?;
     println!("package: OK — {}", zip_path.display());
     println!("package: sha256 {}", sha256::hex(&digest));
     Ok(())
@@ -61,12 +53,12 @@ pub fn run() -> Result<(), String> {
 pub fn build_device() -> Result<(), String> {
     let root = util::repo_root();
     let target = util::target_dir(&root)?;
-    let clang = find_android_clang()?;
+    let clang = util::find_android_clang()?;
     let out_dir = std::env::var_os("FLUX_DEVICE_OUT")
         .filter(|value| !value.is_empty())
         .map(PathBuf::from)
         .unwrap_or_else(|| target.join("xtask/device"));
-    let locked = root.join("Cargo.lock").is_file();
+    let locked = use_freeze_env();
     let provenance = git_provenance(&root)?;
     let encoded_flags = collect_encoded_rustflags(&root, &target)?;
 
@@ -137,31 +129,43 @@ pub fn verify() -> Result<(), String> {
     verify_with(&root, &target, &inputs)
 }
 
+fn write_dist_package(
+    root: &Path,
+    zip_name: &str,
+    archive: &[u8],
+    digest: &[u8; 32],
+) -> Result<PathBuf, String> {
+    let zip_path = root.join("dist").join(zip_name);
+    util::write_bytes(&zip_path, archive)?;
+    util::write_bytes(
+        &root.join("dist/SHA256SUMS"),
+        format!("{}  {}\n", sha256::hex(digest), zip_name).as_bytes(),
+    )?;
+    Ok(zip_path)
+}
+
 fn verify_with(root: &Path, target: &Path, inputs: &Inputs) -> Result<(), String> {
     let work = util::work_dir(&target.join("xtask"), "verify-package")?;
     println!("verify-package: clean build roots under {}", work.display());
-    let (zip_path, first) = package_once(root, &work.join("run1"), inputs)?;
-    let first_copy = zip_path.with_extension("zip.run1");
-    std::fs::copy(&zip_path, &first_copy)
-        .map_err(|e| format!("copy {}: {e}", zip_path.display()))?;
+    let (zip_name_1, archive_1, first) = package_once(root, &work.join("run1"), inputs)?;
+    let (zip_name_2, archive_2, second) = package_once(root, &work.join("run2"), inputs)?;
 
-    let (zip_path, second) = match package_once(root, &work.join("run2"), inputs) {
-        Ok(result) => result,
-        Err(error) => {
-            let _ = std::fs::remove_file(&first_copy);
-            return Err(error);
-        }
-    };
-
-    if first != second {
+    if zip_name_1 != zip_name_2 || first != second || archive_1 != archive_2 {
+        let first_copy = root
+            .join("dist")
+            .join(&zip_name_1)
+            .with_extension("zip.run1");
+        let second_copy = root.join("dist").join(&zip_name_2);
+        let _ = util::write_bytes(&first_copy, &archive_1);
+        let _ = util::write_bytes(&second_copy, &archive_2);
         return Err(format!(
-            "NOT reproducible: run 1 {} != run 2 {} (run 1 kept at {})",
+            "NOT reproducible: run 1 {} ({zip_name_1}) != run 2 {} ({zip_name_2}) (run 1 kept at {})",
             sha256::hex(&first),
             sha256::hex(&second),
             first_copy.display()
         ));
     }
-    std::fs::remove_file(&first_copy).map_err(|e| format!("remove run-1 copy: {e}"))?;
+    let zip_path = write_dist_package(root, &zip_name_2, &archive_2, &second)?;
     std::fs::remove_dir_all(&work).map_err(|e| {
         format!(
             "remove owned verification directory {}: {e}",
@@ -198,8 +202,8 @@ pub fn release(tag: &str) -> Result<(), String> {
     let actual_go = engine_release::parse_go_version_token(&engine_release::go_version_line()?)?;
     check_frozen_go_version(freeze.go_version()?, &actual_go)?;
     let actual_rustc = util::command_text(Path::new("rustc"), &["-vV"])?;
-    let clang = find_android_clang()?;
-    let actual_ndk = ndk_revision_for_clang(&clang)?;
+    let clang = util::find_android_clang()?;
+    let actual_ndk = util::ndk_revision_for_clang(&clang)?;
     let actual_clang = util::first_line(&util::command_text(&clang, &["--version"])?);
     check_frozen_manifest(
         freeze.manifest(),
@@ -268,7 +272,7 @@ fn package_once(
     root: &Path,
     target: &Path,
     inputs: &Inputs,
-) -> Result<(PathBuf, [u8; 32]), String> {
+) -> Result<(String, Vec<u8>, [u8; 32]), String> {
     // 1. Single version source.
     let version = workspace_version(root)?;
     let module_prop = flux_core::version::module_prop(&version)
@@ -344,19 +348,6 @@ fn package_once(
         return Err("ZIP names must be exactly the allowlist, in order".into());
     }
 
-    let stage = target.join("xtask/stage");
-    if stage.exists() {
-        std::fs::remove_dir_all(&stage).map_err(|e| format!("clear staging: {e}"))?;
-    }
-    for entry in &entries {
-        util::write_bytes(&stage.join(&entry.name), &entry.data)?;
-    }
-    println!(
-        "package: staged {} allowlisted files at {}",
-        entries.len(),
-        stage.display()
-    );
-
     let epoch = parse_source_date_epoch(std::env::var("SOURCE_DATE_EPOCH"))?;
     let (dos_date, dos_time) = zip::dos_datetime(epoch);
     let archive = zip::build_with_compressor(&entries, dos_date, dos_time, &[], |data| {
@@ -364,14 +355,7 @@ fn package_once(
     })
     .map_err(|e| format!("build ZIP archive: {e}"))?;
     let digest = sha256::digest(&archive);
-
-    let zip_path = root.join("dist").join(&zip_name);
-    util::write_bytes(&zip_path, &archive)?;
-    util::write_bytes(
-        &root.join("dist/SHA256SUMS"),
-        format!("{}  {}\n", sha256::hex(&digest), zip_name).as_bytes(),
-    )?;
-    Ok((zip_path, digest))
+    Ok((zip_name, archive, digest))
 }
 
 fn workspace_version(root: &Path) -> Result<String, String> {
@@ -418,8 +402,12 @@ fn prepare_inputs(root: &Path, base_target: &Path) -> Result<Inputs, String> {
     prepare_inputs_from(root, base_target, release, frozen)
 }
 
+fn use_freeze_env() -> bool {
+    std::env::var("FLUX_USE_FREEZE").is_ok_and(|value| value.trim() == "1")
+}
+
 fn resolve_engine(root: &Path) -> Result<(engine_release::Release, bool), String> {
-    if std::env::var("FLUX_USE_FREEZE").is_ok_and(|value| value.trim() == "1") {
+    if use_freeze_env() {
         Ok((freeze::load(root)?.engine()?, true))
     } else {
         Ok((engine_release::Release::resolve()?, false))
@@ -591,7 +579,7 @@ fn prepare_inputs_from(
         &release.version,
         &source.tags,
     )?;
-    let clang = find_android_clang()?;
+    let clang = util::find_android_clang()?;
     let tools = build_tools(&clang)?;
     Ok(Inputs {
         release_name: false,
@@ -605,33 +593,11 @@ fn prepare_inputs_from(
     })
 }
 
-fn find_android_clang() -> Result<PathBuf, String> {
-    util::find_in_path(util::ANDROID_CLANG)
-        .or_else(|| {
-            let ndk = PathBuf::from(std::env::var_os("ANDROID_NDK_HOME")?);
-            util::find_android_clang_in(&ndk)
-        })
-        .ok_or_else(|| {
-            format!(
-                "`{}` is not on PATH and ANDROID_NDK_HOME is not set; configure an NDK with the API 31 driver",
-                util::ANDROID_CLANG
-            )
-        })
-}
-
-fn ndk_revision_for_clang(linker: &Path) -> Result<String, String> {
-    let ndk_root = linker
-        .ancestors()
-        .find(|path| path.join("source.properties").is_file())
-        .ok_or("cannot locate NDK root from its compiler path")?;
-    util::ndk_revision(ndk_root)
-}
-
 fn build_tools(linker: &Path) -> Result<toml::Value, String> {
     let version = |tool: &Path| -> Result<toml::Value, String> {
         Ok(util::first_line(&util::command_text(tool, &["--version"])?).into())
     };
-    let revision = ndk_revision_for_clang(linker)?;
+    let revision = util::ndk_revision_for_clang(linker)?;
     Ok(toml::Value::Table(toml::Table::from_iter([
         ("rustc".into(), version(Path::new("rustc"))?),
         ("cargo".into(), version(Path::new(&util::cargo()))?),
@@ -647,21 +613,17 @@ fn build_tools(linker: &Path) -> Result<toml::Value, String> {
 
 // ------------------------------------------------------------------- fluxd
 
+/// Builds deterministic `CARGO_ENCODED_RUSTFLAGS` for Android cross-builds from
+/// `util::ANDROID_EXTLDFLAGS` and path remappings only (ambient host `RUSTFLAGS`
+/// and `CARGO_ENCODED_RUSTFLAGS` are deliberately scrubbed, matching
+/// `engine_release::sanitize_go_env`).
 fn encode_rustflags(
-    existing_encoded: Option<&str>,
-    existing_rustflags: Option<&str>,
     root: &Path,
     target: &Path,
     cargo_home: Option<&Path>,
     rustup_home: Option<&Path>,
 ) -> Result<String, String> {
-    let mut flags: Vec<String> = match existing_encoded {
-        Some(encoded) if !encoded.is_empty() => encoded.split('\x1f').map(str::to_string).collect(),
-        Some(_) => Vec::new(),
-        None => existing_rustflags
-            .map(|raw| raw.split_whitespace().map(str::to_string).collect())
-            .unwrap_or_default(),
-    };
+    let mut flags: Vec<String> = Vec::new();
     for flag in util::ANDROID_EXTLDFLAGS.split_whitespace() {
         flags.push("-C".to_string());
         flags.push(format!("link-arg={flag}"));
@@ -688,20 +650,6 @@ fn encode_rustflags(
 }
 
 fn collect_encoded_rustflags(root: &Path, target: &Path) -> Result<String, String> {
-    let existing_encoded = match std::env::var("CARGO_ENCODED_RUSTFLAGS") {
-        Ok(value) => Some(value),
-        Err(std::env::VarError::NotPresent) => None,
-        Err(std::env::VarError::NotUnicode(_)) => {
-            return Err("CARGO_ENCODED_RUSTFLAGS is not valid UTF-8".into());
-        }
-    };
-    let existing_rustflags = match std::env::var("RUSTFLAGS") {
-        Ok(value) => Some(value),
-        Err(std::env::VarError::NotPresent) => None,
-        Err(std::env::VarError::NotUnicode(_)) => {
-            return Err("RUSTFLAGS is not valid UTF-8".into());
-        }
-    };
     let home = std::env::var_os("HOME")
         .filter(|v| !v.is_empty())
         .or_else(|| std::env::var_os("USERPROFILE").filter(|v| !v.is_empty()))
@@ -719,14 +667,7 @@ fn collect_encoded_rustflags(root: &Path, target: &Path) -> Result<String, Strin
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
         .or_else(|| default_home_dir(".rustup"));
-    encode_rustflags(
-        existing_encoded.as_deref(),
-        existing_rustflags.as_deref(),
-        root,
-        target,
-        cargo_home.as_deref(),
-        rustup_home.as_deref(),
-    )
+    encode_rustflags(root, target, cargo_home.as_deref(), rustup_home.as_deref())
 }
 
 fn android_cargo_command(
@@ -940,7 +881,7 @@ fn validate_webroot_shape(root: &Path) -> Result<(), String> {
         };
         return Err(format!(
             "module/webroot must contain exactly one regular file, index.html; found {found}. \
-             Additional content would be the Flux WebUI deferred as C8; refusing to package"
+             Additional webroot assets are outside the shipped module contract; refusing to package"
         ));
     }
     Ok(())
@@ -1016,7 +957,7 @@ fn names_follow_allowlist(entries: &[zip::Entry]) -> bool {
     entries
         .iter()
         .map(|entry| entry.name.as_str())
-        .eq(ALLOWLIST)
+        .eq(allowlist())
 }
 
 /// The Rust dependency inventory shipped under `licenses/`, generated from
@@ -1055,56 +996,71 @@ fn dependencies_md(root: &Path) -> Result<String, String> {
     Ok(out)
 }
 
-/// Shape constraints on the shipped example `sing-box` configuration.
-fn validate_example_config_shape(example: &str) -> Result<(), String> {
+/// Shape constraints on the shipped example `sing-box` configuration,
+/// cross-checked against the shipped `module/flux.toml` policy.
+fn validate_example_config_shape(
+    example: &str,
+    flux: &flux_core::config::FluxConfig,
+) -> Result<(), String> {
+    use flux_core::engine_config::{get_field, iter_field};
+
     let user = flux_core::engine_config::parse_jsonc(example)
         .map_err(|e| format!("module/sing-box.example.json is invalid JSONC: {e}"))?;
     let top = user
         .as_object()
         .ok_or_else(|| "module/sing-box.example.json must be a JSON object".to_string())?;
 
-    if flux_core::engine_config::get_field(top, "inbounds").is_some() {
+    if get_field(top, "inbounds").is_some() {
         return Err(
             "module/sing-box.example.json must not declare inbounds: Flux injects its own".into(),
         );
     }
-    if flux_core::engine_config::iter_field(top, "experimental")
+    if iter_field(top, "experimental")
         .filter_map(serde_json::Value::as_object)
-        .any(|exp| flux_core::engine_config::get_field(exp, "clash_api").is_some())
+        .any(|exp| get_field(exp, "clash_api").is_some())
     {
         return Err(
             "module/sing-box.example.json must not ship active experimental.clash_api".into(),
         );
     }
 
-    let outbounds = user
-        .get("outbounds")
+    let outbounds = get_field(top, "outbounds")
         .and_then(|value| value.as_array())
         .filter(|arr| !arr.is_empty())
         .ok_or_else(|| {
             "module/sing-box.example.json outbounds must be a non-empty array".to_string()
         })?;
-    let has_direct = outbounds
-        .iter()
-        .any(|outbound| outbound.get("type").and_then(|value| value.as_str()) == Some("direct"));
+    let has_direct = outbounds.iter().any(|outbound| {
+        outbound
+            .as_object()
+            .and_then(|obj| get_field(obj, "type"))
+            .and_then(|value| value.as_str())
+            == Some("direct")
+    });
     if !has_direct {
         return Err("module/sing-box.example.json must contain an official direct outbound".into());
     }
     let tags: Vec<&str> = outbounds
         .iter()
-        .filter_map(|outbound| outbound.get("tag").and_then(|value| value.as_str()))
+        .filter_map(|outbound| {
+            outbound
+                .as_object()
+                .and_then(|obj| get_field(obj, "tag"))
+                .and_then(|value| value.as_str())
+        })
         .collect();
     for outbound in outbounds {
-        let kind = outbound.get("type").and_then(|value| value.as_str());
+        let Some(obj) = outbound.as_object() else {
+            continue;
+        };
+        let kind = get_field(obj, "type").and_then(|value| value.as_str());
         if !matches!(kind, Some("selector") | Some("urltest")) {
             continue;
         }
-        let group_tag = outbound
-            .get("tag")
+        let group_tag = get_field(obj, "tag")
             .and_then(|value| value.as_str())
             .unwrap_or("<untagged>");
-        let members = outbound
-            .get("outbounds")
+        let members = get_field(obj, "outbounds")
             .and_then(|value| value.as_array())
             .ok_or_else(|| {
                 format!("module/sing-box.example.json group '{group_tag}' has no outbounds array")
@@ -1129,9 +1085,9 @@ fn validate_example_config_shape(example: &str) -> Result<(), String> {
     }
 
     let route_field = |name: &str| {
-        flux_core::engine_config::iter_field(top, "route")
+        iter_field(top, "route")
             .filter_map(serde_json::Value::as_object)
-            .filter_map(|route| flux_core::engine_config::get_field(route, name))
+            .filter_map(|route| get_field(route, name))
             .last()
             .and_then(|value| value.as_array())
     };
@@ -1139,7 +1095,8 @@ fn validate_example_config_shape(example: &str) -> Result<(), String> {
         .ok_or_else(|| "module/sing-box.example.json route.rules must be an array".to_string())?;
     if rules
         .first()
-        .and_then(|rule| rule.get("action"))
+        .and_then(|rule| rule.as_object())
+        .and_then(|obj| get_field(obj, "action"))
         .and_then(|value| value.as_str())
         != Some("sniff")
     {
@@ -1152,7 +1109,11 @@ fn validate_example_config_shape(example: &str) -> Result<(), String> {
         "module/sing-box.example.json route.rule_set must be an array".to_string()
     })?;
     for entry in rule_sets {
-        let Some(url) = entry.get("url").and_then(|value| value.as_str()) else {
+        let Some(url) = entry
+            .as_object()
+            .and_then(|obj| get_field(obj, "url"))
+            .and_then(|value| value.as_str())
+        else {
             continue;
         };
         let valid = url
@@ -1173,33 +1134,24 @@ fn validate_example_config_shape(example: &str) -> Result<(), String> {
             ));
         }
     }
-    validate_fakeip_outside_reserved(&user)?;
+    validate_fakeip_outside_reserved(&user, flux)?;
 
     Ok(())
 }
 
-/// A fakeip range must not land inside a prefix the shipped configuration
-/// never proxies.
-fn validate_fakeip_outside_reserved(user: &flux_core::engine_config::Value) -> Result<(), String> {
-    use flux_core::cidr::{Ipv4Cidr, Ipv6Cidr, PRIVATE_PREFIXES};
-    use flux_core::config::ListMode;
+/// A fakeip range must not land inside a prefix the shipped `module/flux.toml`
+/// configuration never proxies.
+fn validate_fakeip_outside_reserved(
+    user: &flux_core::engine_config::Value,
+    flux: &flux_core::config::FluxConfig,
+) -> Result<(), String> {
     use flux_core::engine_config::{validate_fakeip_captured, FakeIpError, FakeIpMode};
-
-    let mut private_v4 = Vec::new();
-    let mut private_v6 = Vec::new();
-    for text in PRIVATE_PREFIXES {
-        match (Ipv4Cidr::parse(text), Ipv6Cidr::parse(text)) {
-            (Ok(prefix), _) => private_v4.push(prefix),
-            (_, Ok(prefix)) => private_v6.push(prefix),
-            _ => return Err(format!("private prefix `{text}` is not canonical")),
-        }
-    }
 
     validate_fakeip_captured(
         user,
-        ListMode::Blacklist,
-        &private_v4,
-        &private_v6,
+        flux.cidr_mode,
+        &flux.bypass_v4,
+        &flux.bypass_v6,
         FakeIpMode::Canonical,
     )
     .map_err(|err| match err {
@@ -1266,8 +1218,11 @@ fn check_example_with_binary(
     tags: &[String],
 ) -> Result<(), String> {
     let work = TempDir(util::work_dir(&base_target.join("xtask"), "engine-check")?);
+    let flux_bytes = util::read_bytes(&root.join("module/flux.toml"))?;
+    let flux = flux_core::config::FluxConfig::parse(&flux_bytes)
+        .map_err(|e| format!("parse module/flux.toml: {e:?}"))?;
     let example = util::read_text(&root.join("module/sing-box.example.json"))?;
-    validate_example_config_shape(&example)?;
+    validate_example_config_shape(&example, &flux)?;
     let user = flux_core::engine_config::parse_jsonc(&example)
         .map_err(|e| format!("module/sing-box.example.json is invalid JSONC: {e}"))?;
     let params = flux_core::engine_config::EngineParams {
@@ -1370,15 +1325,22 @@ mod tests {
         validate_webroot_shape(&util::repo_root()).unwrap();
     }
 
+    fn shipped_flux_config() -> flux_core::config::FluxConfig {
+        let root = util::repo_root();
+        let flux_bytes = util::read_bytes(&root.join("module/flux.toml")).unwrap();
+        flux_core::config::FluxConfig::parse(&flux_bytes).unwrap()
+    }
+
     #[test]
     fn the_archive_is_exactly_the_allowlist() {
-        assert_eq!(ALLOWLIST.len(), 16);
-        assert!(ALLOWLIST.contains(&"etc/default-flux.toml"));
-        assert!(ALLOWLIST.contains(&"etc/sing-box.example.json"));
-        assert!(ALLOWLIST.contains(&"etc/update-subscription.sh"));
-        assert!(!ALLOWLIST.contains(&"etc/default-template.json"));
-        assert!(!ALLOWLIST.contains(&"etc/default-advanced.toml"));
-        let mut entries: Vec<zip::Entry> = ALLOWLIST
+        let list = allowlist();
+        assert_eq!(list.len(), 16);
+        assert!(list.contains(&"etc/default-flux.toml"));
+        assert!(list.contains(&"etc/sing-box.example.json"));
+        assert!(list.contains(&"etc/update-subscription.sh"));
+        assert!(!list.contains(&"etc/default-template.json"));
+        assert!(!list.contains(&"etc/default-advanced.toml"));
+        let mut entries: Vec<zip::Entry> = list
             .iter()
             .map(|name| zip::Entry {
                 name: (*name).to_string(),
@@ -1406,29 +1368,37 @@ mod tests {
             !root.join("module/advanced.toml").exists(),
             "advanced.toml was retired into single-file flux.toml (Decision 4A)"
         );
-        let flux_bytes = util::read_bytes(&root.join("module/flux.toml")).unwrap();
-        let flux = flux_core::config::FluxConfig::parse(&flux_bytes).unwrap();
+        let flux = shipped_flux_config();
         assert_eq!(flux.apps_mode, flux_core::config::ListMode::Blacklist);
         assert!(flux.apps.is_empty());
         assert_eq!(flux.log.level, flux_core::config::LogLevel::Info);
 
         let example = util::read_text(&root.join("module/sing-box.example.json")).unwrap();
-        validate_example_config_shape(&example).unwrap();
+        validate_example_config_shape(&example, &flux).unwrap();
+        let mut overlapping_flux = flux.clone();
+        overlapping_flux
+            .bypass_v4
+            .push(flux_core::cidr::Ipv4Cidr::parse("198.18.0.0/15").unwrap());
+        assert!(
+            validate_example_config_shape(&example, &overlapping_flux).is_err(),
+            "example validation must cross-check module/flux.toml [cidr] directly"
+        );
         let mirror = example.replace(
             "https://raw.githubusercontent.com/SagerNet/",
             "https://ghfast.top/https://github.com/example/",
         );
         assert_ne!(mirror, example);
-        assert!(validate_example_config_shape(&mirror).is_err());
+        assert!(validate_example_config_shape(&mirror, &flux).is_err());
     }
 
     #[test]
     fn example_validator_rejects_empty_outbounds_and_empty_groups() {
+        let flux = flux_core::config::FluxConfig::default();
         let empty_outbounds = r#"{
             "outbounds": [],
             "route": {"rules": [{"action": "sniff"}, {"protocol": "dns", "action": "hijack-dns"}], "rule_set": []}
         }"#;
-        assert!(validate_example_config_shape(empty_outbounds).is_err());
+        assert!(validate_example_config_shape(empty_outbounds, &flux).is_err());
 
         let empty_group = r#"{
             "outbounds": [
@@ -1437,7 +1407,7 @@ mod tests {
             ],
             "route": {"rules": [{"action": "sniff"}, {"protocol": "dns", "action": "hijack-dns"}], "rule_set": []}
         }"#;
-        assert!(validate_example_config_shape(empty_group).is_err());
+        assert!(validate_example_config_shape(empty_group, &flux).is_err());
 
         assert!(contains_deprecated("WARN[0000] foo is deprecated"));
         assert!(contains_deprecated("DEPRECATED option"));
@@ -1455,13 +1425,14 @@ mod tests {
 
     #[test]
     fn fakeip_inside_what_the_shipped_configuration_sends_direct_is_rejected() {
-        let error = validate_example_config_shape(&example_with_fakeip_v6("fd00::/8"))
+        let flux = shipped_flux_config();
+        let error = validate_example_config_shape(&example_with_fakeip_v6("fd00::/8"), &flux)
             .expect_err("a fakeip range inside fc00::/7 must not pass");
         assert!(error.contains("never proxies"), "{error}");
-        let error = validate_example_config_shape(&example_with_fakeip_v6("fe80:1::/32"))
+        let error = validate_example_config_shape(&example_with_fakeip_v6("fe80:1::/32"), &flux)
             .expect_err("a fakeip range inside fe80::/10 must not pass");
         assert!(error.contains("fe80::/10"), "{error}");
-        let error = validate_example_config_shape(&example_with_fakeip_v6("fc00::/6"))
+        let error = validate_example_config_shape(&example_with_fakeip_v6("fc00::/6"), &flux)
             .expect_err("a wider fakeip range overlapping reserved/private must not pass");
         assert!(error.contains("overlaps"), "{error}");
     }
@@ -1486,7 +1457,8 @@ mod tests {
     fn a_non_canonical_fakeip_range_is_rejected_rather_than_ignored() {
         // The string test this replaced looked for a lowercase `fc`/`fd`
         // prefix, so uppercase walked straight past it.
-        let error = validate_example_config_shape(&example_with_fakeip_v6("FD00::/8"))
+        let flux = shipped_flux_config();
+        let error = validate_example_config_shape(&example_with_fakeip_v6("FD00::/8"), &flux)
             .expect_err("uppercase must not be a way around the check");
         assert!(error.contains("inet6_range"), "{error}");
     }
@@ -1546,6 +1518,7 @@ mod tests {
     #[test]
     fn rule_set_url_rejects_path_traversal() {
         let root = util::repo_root();
+        let flux = shipped_flux_config();
         let example = util::read_text(&root.join("module/sing-box.example.json")).unwrap();
         let prefix = "https://raw.githubusercontent.com/SagerNet/";
         for bad in [
@@ -1557,17 +1530,15 @@ mod tests {
         ] {
             let mutated = example.replacen(prefix, bad, 1);
             assert!(
-                validate_example_config_shape(&mutated).is_err(),
+                validate_example_config_shape(&mutated, &flux).is_err(),
                 "must reject {bad}"
             );
         }
     }
 
     #[test]
-    fn encode_rustflags_merges_and_preserves_spaces() {
+    fn encode_rustflags_is_deterministic_and_preserves_spaces() {
         let encoded = encode_rustflags(
-            None,
-            Some("-D warnings"),
             Path::new("/my repo"),
             Path::new("/my target"),
             Some(Path::new("/my cargo")),
@@ -1575,8 +1546,8 @@ mod tests {
         )
         .unwrap();
         let parts: Vec<&str> = encoded.split('\x1f').collect();
-        assert_eq!(parts[0], "-D");
-        assert_eq!(parts[1], "warnings");
+        assert!(parts.starts_with(&["-C"]));
+        assert!(!parts.iter().any(|p| p.is_empty()));
         for flag in util::ANDROID_EXTLDFLAGS.split_whitespace() {
             let expected = format!("link-arg={flag}");
             assert!(
@@ -1588,29 +1559,25 @@ mod tests {
         assert!(parts.contains(&"--remap-path-prefix=/my target=/flux-target"));
         assert!(parts.contains(&"--remap-path-prefix=/my cargo=/cargo"));
         assert!(parts.contains(&"--remap-path-prefix=/my rustup=/rustup"));
+    }
 
-        let from_empty_encoded = encode_rustflags(
-            Some(""),
-            Some("-D warnings"),
-            Path::new("/r"),
-            Path::new("/t"),
-            None,
-            None,
-        )
-        .unwrap();
-        assert!(from_empty_encoded.starts_with("-C\x1f"));
-        assert!(!from_empty_encoded.split('\x1f').any(str::is_empty));
-
-        let from_encoded = encode_rustflags(
-            Some("-C\x1fdebuginfo=0"),
-            Some("-D warnings"),
-            Path::new("/r"),
-            Path::new("/t"),
-            None,
-            None,
-        )
-        .unwrap();
-        assert!(from_encoded.starts_with("-C\x1fdebuginfo=0\x1f-C\x1f"));
+    #[test]
+    fn cargo_config_android_rustflags_match_android_extldflags() {
+        let root = util::repo_root();
+        let cfg: toml::Value =
+            toml::from_str(&util::read_text(&root.join(".cargo/config.toml")).unwrap()).unwrap();
+        let actual: Vec<&str> = cfg["target"]["aarch64-linux-android"]["rustflags"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|value| value.as_str().unwrap())
+            .collect();
+        let mut expected = Vec::new();
+        for flag in util::ANDROID_EXTLDFLAGS.split_whitespace() {
+            expected.push("-C".to_string());
+            expected.push(format!("link-arg={flag}"));
+        }
+        assert_eq!(actual, expected);
     }
 
     #[test]
@@ -1739,130 +1706,43 @@ mod tests {
         assert!(parse_cargo_artifact_executable(stdout, "daemon_device").is_err());
     }
 
-    fn double_quoted_strings(line: &str) -> Vec<&str> {
-        let mut out = Vec::new();
-        let mut rest = line;
-        while let Some(open) = rest.find('"') {
-            let after = &rest[open + 1..];
-            let Some(close) = after.find('"') else {
-                break;
-            };
-            out.push(&after[..close]);
-            rest = &after[close + 1..];
-        }
-        out
-    }
-
     #[test]
-    fn allowlist_matches_customize_and_lifecycle_scripts() {
+    fn allowlist_covered_by_customize_sh() {
         use std::collections::BTreeSet;
         let root = util::repo_root();
-        let expected: BTreeSet<&str> = ALLOWLIST.into_iter().collect();
-        assert_eq!(expected.len(), ALLOWLIST.len(), "duplicate in ALLOWLIST");
+        let list = allowlist();
+        let expected: BTreeSet<&str> = list.iter().copied().collect();
+        assert_eq!(
+            expected.len(),
+            list.len(),
+            "duplicate in package-allowlist.txt"
+        );
 
         let customize = util::read_text(&root.join("module/customize.sh")).unwrap();
-        let mut in_payload_loop = false;
-        let mut from_customize = Vec::new();
-        for line in customize.lines() {
-            let trimmed = line.trim();
-            if trimmed.starts_with('#') {
-                continue;
-            }
-            if in_payload_loop {
-                let done = trimmed.contains("; do");
-                let body = trimmed.split("; do").next().unwrap_or(trimmed);
-                for tok in body.split_whitespace() {
-                    let item = tok.trim_end_matches('\\').trim_matches('"');
-                    if !item.is_empty() {
-                        from_customize.push(item.to_string());
-                    }
-                }
-                if done {
-                    in_payload_loop = false;
-                }
-                continue;
-            }
-            if trimmed.starts_with("for payload in") {
-                in_payload_loop = true;
-                continue;
-            }
-            if trimmed.starts_with("unzip ") {
-                let tokens: Vec<&str> = trimmed.split_whitespace().collect();
-                if let Some(pos) = tokens.iter().position(|t| *t == "\"$ZIPFILE\"") {
-                    if let Some(arg) = tokens.get(pos + 1) {
-                        let item = arg.trim_matches('"');
-                        if item != "$payload" {
-                            from_customize.push(item.to_string());
-                        }
-                    }
-                }
-            }
+        let block = customize
+            .split_once("PAYLOADS='")
+            .and_then(|(_, rest)| rest.split_once('\''))
+            .expect("module/customize.sh must define PAYLOADS='...'")
+            .0;
+        let mut extracted: Vec<&str> = block.split_whitespace().collect();
+        for staged in ["module.prop", "skip_mount", "etc/default-flux.toml"] {
+            assert!(
+                customize
+                    .lines()
+                    .any(|line| line.trim_start().starts_with("unzip ") && line.contains(staged)),
+                "module/customize.sh does not unzip `{staged}`"
+            );
+            extracted.push(staged);
         }
-        let customize_set: BTreeSet<&str> = from_customize.iter().map(String::as_str).collect();
+        let customize_set: BTreeSet<&str> = extracted.iter().copied().collect();
         assert_eq!(
-            from_customize.len(),
+            extracted.len(),
             customize_set.len(),
-            "duplicate entry in module/customize.sh: {from_customize:?}"
+            "duplicate entry in module/customize.sh: {extracted:?}"
         );
         assert_eq!(
             customize_set, expected,
-            "module/customize.sh extraction list drifted from ALLOWLIST"
-        );
-
-        let lifecycle = util::read_text(&root.join("tools/ci/module-lifecycle-test.sh")).unwrap();
-        let mut in_zip = false;
-        let mut in_etc_tuples = false;
-        let mut from_lifecycle = Vec::new();
-        for line in lifecycle.lines() {
-            let trimmed = line.trim();
-            if !in_zip {
-                if trimmed.starts_with("with zipfile.ZipFile(target, \"w\"") {
-                    in_zip = true;
-                }
-                continue;
-            }
-            if trimmed.is_empty() {
-                break;
-            }
-            if trimmed.starts_with('#') {
-                continue;
-            }
-            if in_etc_tuples {
-                if trimmed.starts_with("):") {
-                    in_etc_tuples = false;
-                    continue;
-                }
-                let qs = double_quoted_strings(trimmed);
-                if qs.len() >= 2 {
-                    from_lifecycle.push(format!("etc/{}", qs[1]));
-                }
-                continue;
-            }
-            if trimmed.starts_with("for source, destination in (") {
-                in_etc_tuples = true;
-            } else if trimmed.starts_with("for path in (") {
-                from_lifecycle.extend(
-                    double_quoted_strings(trimmed)
-                        .into_iter()
-                        .map(str::to_string),
-                );
-            } else if trimmed.starts_with("archive.writestr(")
-                || (trimmed.starts_with("archive.write(") && !trimmed.contains("root / \"module\""))
-            {
-                if let Some(&first) = double_quoted_strings(trimmed).first() {
-                    from_lifecycle.push(first.to_string());
-                }
-            }
-        }
-        let lifecycle_set: BTreeSet<&str> = from_lifecycle.iter().map(String::as_str).collect();
-        assert_eq!(
-            from_lifecycle.len(),
-            lifecycle_set.len(),
-            "duplicate entry in tools/ci/module-lifecycle-test.sh: {from_lifecycle:?}"
-        );
-        assert_eq!(
-            lifecycle_set, expected,
-            "tools/ci/module-lifecycle-test.sh fixture drifted from ALLOWLIST"
+            "module/customize.sh extraction list drifted from xtask/package-allowlist.txt"
         );
     }
 }

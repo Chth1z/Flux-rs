@@ -10,12 +10,6 @@ use std::process::Command;
 use crate::{engine_release, util};
 
 const SCHEMA: i64 = 1;
-const REQUIRED_ACTIONS: [&str; 4] = [
-    "actions/checkout",
-    "Swatinem/rust-cache",
-    "actions/upload-artifact",
-    "taiki-e/install-action",
-];
 
 #[derive(Debug)]
 pub struct FreezeList {
@@ -120,8 +114,9 @@ pub fn run() -> Result<(), String> {
         let source_cache = util::target_dir(&root)?.join("xtask/engine");
         let source = release.acquire_source(&source_cache)?;
         let go_version = source.go_version.clone();
-        let ndk = probe_ndk()?;
-        let clang = probe_clang(&ndk.path)?;
+        let clang_path = util::find_android_clang()?;
+        let ndk_revision = util::ndk_revision_for_clang(&clang_path)?;
+        let clang_version = util::first_line(&util::command_text(&clang_path, &["--version"])?);
         let actions = collect_action_pins(&root)?;
         require_actions(&actions)?;
 
@@ -130,8 +125,8 @@ pub fn run() -> Result<(), String> {
             release.freeze_table(&source),
             &rustc_verbose,
             &go_version,
-            &ndk.revision,
-            &clang.android_version,
+            &ndk_revision,
+            &clang_version,
             &actions,
         );
         let rendered = toml::to_string_pretty(&manifest)
@@ -203,7 +198,7 @@ fn build_manifest(
             "ndk".into(),
             toml::Value::Table(toml::Table::from_iter([
                 ("revision".into(), ndk_revision.into()),
-                ("android_api".into(), 31i64.into()),
+                ("android_api".into(), (util::ANDROID_API as i64).into()),
             ])),
         ),
         (
@@ -276,12 +271,11 @@ pub fn collect_action_pins_from(
 }
 
 fn require_actions(pins: &BTreeMap<String, String>) -> Result<(), String> {
-    for action in REQUIRED_ACTIONS {
-        if !pins.contains_key(action) {
-            return Err(format!(
-                "freeze list is missing a pin for {action}; workflows must use a commit SHA"
-            ));
-        }
+    if pins.is_empty() {
+        return Err(
+            "freeze list has no pinned GitHub Actions; workflows must pin uses: to 40-character commit SHAs"
+                .into(),
+        );
     }
     Ok(())
 }
@@ -320,32 +314,6 @@ fn generate_lockfile(root: &Path) -> Result<(), String> {
             .args(["generate-lockfile"]),
         "cargo generate-lockfile",
     )
-}
-
-struct Ndk {
-    revision: String,
-    path: PathBuf,
-}
-
-fn probe_ndk() -> Result<Ndk, String> {
-    let path =
-        PathBuf::from(std::env::var("ANDROID_NDK_HOME").map_err(|_| "ANDROID_NDK_HOME is unset")?);
-    let revision = util::ndk_revision(&path)?;
-    Ok(Ndk { revision, path })
-}
-
-/// The one C compiler a build depends on: the NDK's, as linker for `fluxd` and
-/// CGo compiler/linker for the trimmed `sing-box` build. Flux compiles no C of
-/// its own.
-struct Clang {
-    android_version: String,
-}
-
-fn probe_clang(ndk: &Path) -> Result<Clang, String> {
-    let android =
-        util::find_android_clang_in(ndk).ok_or("NDK has no aarch64-linux-android31-clang")?;
-    let android_version = util::first_line(&util::command_text(&android, &["--version"])?);
-    Ok(Clang { android_version })
 }
 
 #[cfg(test)]
@@ -444,5 +412,18 @@ mod tests {
             manifest: toml::Table::new(),
         };
         assert!(empty.go_version().is_err());
+
+        // Empty [actions] is rejected; any non-empty SHA-pinned [actions] succeeds.
+        let mut with_empty_actions = toml::Table::new();
+        with_empty_actions.insert("actions".into(), toml::Value::Table(toml::Table::new()));
+        assert!(frozen_actions(&with_empty_actions).is_err());
+        let mut pinned = toml::Table::new();
+        pinned.insert(
+            "actions/checkout".into(),
+            "0123456789abcdef0123456789abcdef01234567".into(),
+        );
+        let mut with_pin = toml::Table::new();
+        with_pin.insert("actions".into(), toml::Value::Table(pinned));
+        assert_eq!(frozen_actions(&with_pin).unwrap().len(), 1);
     }
 }
