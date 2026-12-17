@@ -5,7 +5,8 @@
 ### sing-box
 
 The module distributes a **zero-patch trimmed** build compiled from the
-**unmodified** official upstream source archive (`sing-box-<commit>.tar.gz`)
+**unmodified** official upstream source archive (`archive/<commit>.tar.gz`,
+extracting to `sing-box-<commit>/`)
 using only official build tags and linker flags (no Go source patches; see
 `docs/spec/engine.md`). Each development build resolves the latest
 stable release (tagged releases consume `dist/freeze/`); `build-info.toml`

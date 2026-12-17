@@ -13,8 +13,8 @@ use std::process::{Command, Stdio};
 
 use serde_json::Value;
 
-use crate::util;
-use flux_core::{elf, sha256};
+use crate::{sha256, util};
+use flux_core::elf;
 
 const API: &str = "https://api.github.com/repos/SagerNet/sing-box";
 
@@ -29,11 +29,6 @@ pub const CONDITIONAL_TAGS: [&str; 3] = ["with_gvisor", "badlinkname", "tfogo_ch
 
 /// Android NDK API level matching `fluxd`.
 pub const ANDROID_API: u32 = 31;
-
-/// Linker flags for 16 KiB base-page alignment, packed RELR relocations, and
-/// deterministic output (no random ELF build-id).
-pub const ANDROID_EXTLDFLAGS: &str =
-    "-Wl,-z,max-page-size=16384 -Wl,-z,common-page-size=16384 -Wl,--pack-dyn-relocs=relr -Wl,--build-id=none";
 
 /// Pinned byte size and SHA-256 digest of the upstream source archive.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -484,7 +479,8 @@ impl Release {
         })
     }
 
-    /// Cross-build a trimmed 16 KiB-aligned Android arm64 `sing-box` binary.
+    /// Cross-build a trimmed 16 KiB-aligned Android arm64 `sing-box` binary,
+    /// returning both metadata and the verified binary bytes to avoid re-reading.
     pub fn build_android(
         &self,
         source: &PreparedSource,
@@ -492,7 +488,7 @@ impl Release {
         gocache: &Path,
         gomodcache: &Path,
         clang_path: &Path,
-    ) -> Result<BuiltBinary, String> {
+    ) -> Result<(BuiltBinary, Vec<u8>), String> {
         std::fs::create_dir_all(out_dir)
             .map_err(|error| format!("create {}: {error}", out_dir.display()))?;
         let path = out_dir.join("sing-box");
@@ -500,7 +496,7 @@ impl Release {
         let ldflags = build_ldflags(
             &self.version,
             &source.upstream_ldflags,
-            Some(ANDROID_EXTLDFLAGS),
+            Some(util::ANDROID_EXTLDFLAGS),
         );
         let mut cmd = Command::new("go");
         cmd.current_dir(&source.dir)
@@ -540,14 +536,17 @@ impl Release {
             "engine: android-arm64 built ({} B, sha256 {digest}), ELF LOAD alignments {load_alignments:x?}, max supported page size {max_page_size:#x}",
             bytes.len()
         );
-        Ok(BuiltBinary {
-            path,
-            sha256: digest,
-            size: bytes.len() as u64,
-            load_alignments,
-            max_page_size,
-            version_output: None,
-        })
+        Ok((
+            BuiltBinary {
+                path,
+                sha256: digest,
+                size: bytes.len() as u64,
+                load_alignments,
+                max_page_size,
+                version_output: None,
+            },
+            bytes,
+        ))
     }
 
     /// Copy the already-verified upstream source archive into `destination` as
@@ -596,7 +595,7 @@ impl Release {
                 "upstream_ldflags".into(),
                 source.upstream_ldflags.clone().into(),
             ),
-            ("android_extldflags".into(), ANDROID_EXTLDFLAGS.into()),
+            ("android_extldflags".into(), util::ANDROID_EXTLDFLAGS.into()),
             ("go_version".into(), source.go_version.clone().into()),
             ("android_api".into(), (ANDROID_API as i64).into()),
             ("android".into(), android.evidence()),

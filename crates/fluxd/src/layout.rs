@@ -139,7 +139,7 @@ impl Layout {
     }
 
     /// Supervisor-lifetime lock held across reactor restarts and backoff sleeps
-    /// so `stop` / `install` / `uninstall.sh` can never race a sleeping
+    /// so `stop` / `uninstall.sh` can never race a sleeping
     /// supervisor and get resurrected.
     pub fn supervisor_lock_path(&self) -> PathBuf {
         self.run_dir().join("supervisor.lock")
@@ -789,12 +789,6 @@ pub fn write_atomic(path: &Path, data: &[u8], mode: u32, sync_dir: bool) -> io::
         let _ = fs::remove_file(&tmp);
     }
     result
-}
-
-/// Durable private (`0600` + directory `fsync`) same-directory replacement,
-/// shared by accepted caches and installation.
-pub fn write_private_replace(path: &Path, data: &[u8]) -> io::Result<()> {
-    write_atomic(path, data, 0o600, true)
 }
 
 #[cfg(test)]

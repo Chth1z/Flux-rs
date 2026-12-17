@@ -19,9 +19,6 @@ pub const ENGINE_POLL_INTERVAL: Duration = Duration::from_millis(10);
 /// Poll interval used while waiting for a signalled engine child to be reaped.
 pub const ENGINE_REAP_POLL: Duration = Duration::from_millis(20);
 
-/// Poll interval used while `fluxd install` waits for daemon locks to clear.
-pub const INSTALL_POLL_INTERVAL: Duration = Duration::from_millis(250);
-
 /// Poll interval used while `fluxd bugreport` waits on external capture commands.
 pub const BUGREPORT_POLL_INTERVAL: Duration = Duration::from_millis(20);
 

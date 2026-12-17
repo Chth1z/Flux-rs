@@ -244,7 +244,7 @@ mod linux {
             // SAFETY: closing unused read end and setting UID in fresh child.
             unsafe {
                 libc::close(pipe_fds[0]);
-                if libc::setresuid(uid, uid, uid) != 0 {
+                if libc::setresgid(uid, uid, uid) != 0 || libc::setresuid(uid, uid, uid) != 0 {
                     libc::_exit(99);
                 }
             }

@@ -88,9 +88,9 @@ if [ -f "$RUNTIME_ROOT/config/flux.toml" ] || \
 	FRESH_INSTALL=0
 fi
 
-# The Rust installer stops any running daemon, sweeps leftover kernel state,
-# validates existing user config without overwriting it, and seeds a missing
-# flux.toml default.
+# The Rust installer keeps any running daemon untouched (preserving fail-closed
+# state until reboot), validates existing user config without overwriting it,
+# and atomically seeds a missing flux.toml default.
 DEFAULTS="$MODPATH/.install-defaults"
 mkdir -p "$DEFAULTS" || abort "! Cannot prepare installation defaults."
 unzip -jo "$ZIPFILE" "etc/default-flux.toml" -d "$DEFAULTS" >/dev/null || abort "! Cannot extract default-flux.toml."
@@ -149,6 +149,6 @@ if [ "$FRESH_INSTALL" = 1 ]; then
 	ui_print "-    fluxd validates and activates automatically on save; no second reboot needed."
 	ui_print "- 3. Check live status in your manager, or run /data/adb/modules/flux-rs/bin/fluxd status."
 else
-	ui_print "- Upgrade staged; the previous daemon was stopped (traffic is direct until reboot)."
+	ui_print "- Upgrade staged; any running daemon continues unchanged until reboot."
 	ui_print "- Reboot to activate the new version."
 fi

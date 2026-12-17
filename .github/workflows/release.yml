@@ -21,15 +21,25 @@ jobs:
         with:
           persist-credentials: false
       - id: read
-        name: Read freeze sidecars
+        name: Read freeze manifest
         run: |
           set -eu
           test -f dist/freeze/manifest.toml
           test -f dist/freeze/Cargo.lock
-          test -f dist/freeze/ndk-revision
-          test -f dist/freeze/go-version
-          printf 'ndk_revision=%s\n' "$(tr -d '\r\n' < dist/freeze/ndk-revision)" >> "$GITHUB_OUTPUT"
-          printf 'go_version=%s\n' "$(tr -d '\r\n' < dist/freeze/go-version)" >> "$GITHUB_OUTPUT"
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import re, tomllib
+          with open("dist/freeze/manifest.toml", "rb") as f:
+              manifest = tomllib.load(f)
+          pattern = re.compile(r"\A[0-9A-Za-z._-]+\Z")
+          fields = {
+              "ndk_revision": manifest.get("ndk", {}).get("revision"),
+              "go_version": manifest.get("toolchain", {}).get("go_version"),
+          }
+          for key, value in fields.items():
+              if not isinstance(value, str) or not pattern.fullmatch(value):
+                  raise SystemExit(f"invalid freeze manifest {key}: {value!r}")
+              print(f"{key}={value}")
+          PY
 
   verify:
     needs: freeze
@@ -40,6 +50,7 @@ jobs:
       ndk_revision: ${{ needs.freeze.outputs.ndk_revision }}
       go_version: ${{ needs.freeze.outputs.go_version }}
       use_freeze: true
+      skip_package: true
 
   publish:
     name: signed tag / reproducible release
@@ -96,6 +107,7 @@ jobs:
         env:
           ANDROID_NDK_HOME: ${{ steps.setup-ndk.outputs.ndk-path }}
           GO_BIN: ${{ steps.setup-go.outputs.go-bin }}
+          GOMODCACHE: ${{ runner.temp }}/gomodcache
         run: |
           set -eu
           export PATH="$GO_BIN:$PATH"

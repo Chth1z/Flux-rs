@@ -3,7 +3,15 @@ set -eu
 
 ROOT=$(CDPATH='' cd -- "$(dirname -- "$0")/../.." && pwd)
 WORK=$(mktemp -d)
-trap 'rm -rf "$WORK"' EXIT HUP INT TERM
+LOCK_PID=""
+cleanup() {
+	if [ -n "$LOCK_PID" ]; then
+		kill "$LOCK_PID" 2>/dev/null || true
+		wait "$LOCK_PID" 2>/dev/null || true
+	fi
+	rm -rf "$WORK"
+}
+trap cleanup EXIT HUP INT TERM
 
 fail() {
 	echo "module lifecycle test: $*" >&2
@@ -43,13 +51,28 @@ run_service apatch 'apatch|10800|n/a' \
 run_service magisk 'magisk|28.1|n/a' \
 	MAGISK_VER=28.1
 
+# service.log must be 0600, appended across boots (never truncated), and never follow a symlink.
+svc_log="$WORK/service-magisk/run/service.log"
+svc_mode=$(python3 -c 'import os,sys; print(oct(os.stat(sys.argv[1]).st_mode & 0o777)[2:])' "$svc_log")
+[ "$svc_mode" = '600' ] || fail "service.log mode: $svc_mode != 600"
+env FLUX_RUNTIME_ROOT="$WORK/service-magisk" MAGISK_VER=28.1 sh "$WORK/module/service.sh"
+boot_headers=$(grep -c '^--- ' "$svc_log")
+[ "$boot_headers" -eq 2 ] || fail "service.sh truncated service.log (expected 2 headers, got $boot_headers)"
+
+mkdir -p "$WORK/service-symlink/run"
+ln -s "$WORK/decoy-service.log" "$WORK/service-symlink/run/service.log"
+if env FLUX_RUNTIME_ROOT="$WORK/service-symlink" MAGISK_VER=28.1 sh "$WORK/module/service.sh" 2>/dev/null; then
+	fail 'service.sh followed symlinked service.log'
+fi
+[ ! -e "$WORK/decoy-service.log" ] || fail 'service.sh wrote through symlinked service.log'
+
 # Runtime supervision belongs to the Rust binary (docs/engineering.md), never this script.
 service_body=$(sed '/^[[:space:]]*#/d' "$ROOT/module/service.sh")
 printf '%s\n' "$service_body" | grep -Eq '(^|[[:space:]])(while|sleep)([[:space:]]|$)' && \
 	fail 'service.sh contains a shell supervision loop'
 
 # There is no action.sh: the manager's own module toggle is the switch, and
-# fluxd reacts to it through inotify (C9).
+# fluxd reacts to it through inotify.
 [ ! -e "$ROOT/module/action.sh" ] || fail 'action.sh is forbidden; the switch is the manager toggle'
 [ ! -e "$ROOT/module/advanced.toml" ] || fail 'module/advanced.toml was retired into single-file flux.toml'
 [ ! -e "$ROOT/module/template.json" ] || fail 'module/template.json was retired; use sing-box.example.json'
@@ -59,10 +82,18 @@ printf '%s\n' "$service_body" | grep -Eq '(^|[[:space:]])(while|sleep)([[:space:
 if [ -n "${FLUX_TEST_FLUXD:-}" ]; then
 	HOST_FLUXD=$FLUX_TEST_FLUXD
 else
-	TARGET_DIR=$(cd "$ROOT" && cargo metadata --no-deps --format-version 1 | \
-		python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')
+	TARGET_DIR=${CARGO_TARGET_DIR:-$WORK/target}
+	case "$TARGET_DIR" in
+	/*) ;;
+	*) TARGET_DIR="$ROOT/$TARGET_DIR" ;;
+	esac
 	HOST_FLUXD="$TARGET_DIR/debug/fluxd"
-	(cd "$ROOT" && cargo build -p fluxd --bin fluxd --target-dir "$TARGET_DIR")
+	(
+		cd "$ROOT"
+		set -- build -p fluxd --bin fluxd --target-dir "$TARGET_DIR"
+		[ -f "$ROOT/Cargo.lock" ] && set -- "$@" --locked
+		cargo "$@"
+	)
 fi
 [ -x "$HOST_FLUXD" ] || fail "host fluxd is not executable: $HOST_FLUXD"
 
@@ -123,9 +154,14 @@ install_module() {
 	cp "$ROOT/module/customize.sh" "$dest/customize.sh"
 
 	env FLUX_RUNTIME_ROOT="$runtime" FLUX_MODULES_ROOT="$MODULES_ROOT" FLUX_SERVICE_D="$SERVICE_D" \
+		FLUX_UI_LOG="${FLUX_UI_LOG:-}" \
 		MODPATH="$dest" ZIPFILE="$archive" ARCH="$arch" MAGISK_VER=28.1 \
 		sh -c '
-			ui_print() { :; }
+			ui_print() {
+				if [ -n "${FLUX_UI_LOG:-}" ]; then
+					printf "%s\n" "$*" >>"$FLUX_UI_LOG"
+				fi
+			}
 			abort() { echo "abort: $*" >&2; exit 1; }
 			grep_prop() {
 				case "$2" in "$MODPATH"/*|"$FLUX_MODULES_ROOT"/*) ;; *) return 0 ;; esac
@@ -152,6 +188,7 @@ install_module() {
 		[ "$mode_str" = '644' ] || fail "$ref_file mode: $mode_str != 644"
 	done
 	[ -x "$dest/service.sh" ] || fail 'service.sh is not executable'
+	[ -x "$dest/uninstall.sh" ] || fail 'uninstall.sh is not executable'
 	for absent in etc/default-flux.toml etc/default-advanced.toml kmod .install-defaults; do
 		[ ! -e "$dest/$absent" ] || fail "unexpected installed payload: $absent"
 	done
@@ -209,6 +246,46 @@ install_module "$WORK/disabled-current-upgrade" "$FRESH_RUNTIME"
 [ -f "$WORK/disabled-current-upgrade/disable" ] || fail 'upgrade lost existing flux-rs disable marker'
 rm -rf "$MODULES_ROOT/flux-rs"
 
+# Repair install (missing flux.toml) preserves disable even when it is a dangling symlink.
+REPAIR_RT="$WORK/repair-runtime"
+mkdir -p "$MODULES_ROOT/flux-rs"
+ln -s /nonexistent/disable-target "$MODULES_ROOT/flux-rs/disable"
+install_module "$WORK/dangling-disable-repair" "$REPAIR_RT"
+[ -f "$WORK/dangling-disable-repair/disable" ] || fail 'repair install lost dangling disable symlink'
+[ ! -L "$WORK/dangling-disable-repair/disable" ] || fail 'repair install copied symlink instead of regular disable file'
+[ -f "$REPAIR_RT/config/flux.toml" ] || fail 'repair install did not seed missing flux.toml'
+rm -rf "$MODULES_ROOT/flux-rs"
+
+# D1: upgrade install succeeds while supervisor.lock and daemon.lock are held and control.sock is absent.
+LIVE_RT="$WORK/live-runtime"
+install_module "$WORK/live-base" "$LIVE_RT"
+[ ! -e "$LIVE_RT/run/control.sock" ] || fail 'unexpected control.sock before D1 upgrade test'
+LOCK_READY="$WORK/lock-ready"
+LOCK_STOP="$WORK/lock-stop"
+mkfifo "$LOCK_READY" "$LOCK_STOP"
+python3 - "$LIVE_RT/run/supervisor.lock" "$LIVE_RT/run/daemon.lock" "$LOCK_READY" "$LOCK_STOP" <<'PY' &
+import fcntl, sys
+sup_path, dmn_path, ready_path, stop_path = sys.argv[1:5]
+f_sup = open(sup_path, "wb")
+f_dmn = open(dmn_path, "wb")
+fcntl.flock(f_sup.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+fcntl.flock(f_dmn.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+with open(ready_path, "w") as ready:
+    ready.write("ready\n")
+with open(stop_path, "r") as stop:
+    stop.read()
+PY
+LOCK_PID=$!
+read -r lock_state <"$LOCK_READY"
+[ "$lock_state" = 'ready' ] || fail "lock holder did not acquire locks: $lock_state"
+LIVE_UI_LOG="$WORK/live-ui.log"
+FLUX_UI_LOG="$LIVE_UI_LOG" install_module "$WORK/live-upgrade" "$LIVE_RT"
+[ ! -e "$LIVE_RT/run/control.sock" ] || fail 'D1 upgrade created control.sock'
+grep -Fq 'continues unchanged until reboot' "$LIVE_UI_LOG" || fail 'D1 upgrade did not report unchanged daemon'
+: >"$LOCK_STOP"
+wait "$LOCK_PID" || fail 'lock holder exited abnormally'
+LOCK_PID=""
+
 # A config-only installation preserves flux.toml and leaves sing-box.json absent.
 CONFIG_ONLY="$WORK/config-only-runtime"
 mkdir -p "$CONFIG_ONLY/config"
@@ -218,13 +295,15 @@ install_module "$WORK/config-only-module" "$CONFIG_ONLY"
 [ ! -e "$CONFIG_ONLY/config/sing-box.json" ] || fail 'config-only upgrade unexpectedly seeded sing-box.json'
 cmp "$WORK/expected-flux.toml" "$CONFIG_ONLY/config/flux.toml" || fail 'config-only upgrade rewrote main'
 
-# Invalid user input aborts without replacing it or seeding sibling files.
+# Invalid user input aborts without replacing it, surfacing fluxd install stderr via ui_print.
 INVALID="$WORK/invalid-runtime"
+INVALID_UI_LOG="$WORK/invalid-ui.log"
 mkdir -p "$INVALID/config"
 printf 'not valid TOML\n' >"$INVALID/config/flux.toml"
-if install_module "$WORK/invalid-module" "$INVALID"; then
+if FLUX_UI_LOG="$INVALID_UI_LOG" install_module "$WORK/invalid-module" "$INVALID"; then
 	fail 'invalid user configuration unexpectedly installed'
 fi
+grep -q '^! fluxd install:' "$INVALID_UI_LOG" || fail 'fluxd install stderr was not surfaced via ui_print'
 [ "$(cat "$INVALID/config/flux.toml")" = 'not valid TOML' ] || fail 'invalid input was replaced'
 [ ! -e "$INVALID/config/sing-box.json" ] || fail 'failed preparation published sing-box.json'
 
@@ -271,5 +350,92 @@ grep -q 'open-ui' "$WEBROOT/index.html" || fail 'webroot/index.html does not inv
 if grep -q 'window.location.replace' "$WEBROOT/index.html"; then
 	fail 'webroot/index.html must not auto-redirect WebView to external UI URL'
 fi
+
+# Optional update-subscription.sh helper with mock curl/sing-box/fluxd on PATH.
+SUB_BIN="$WORK/sub-bin"
+SUB_RT="$WORK/sub-runtime"
+SUB_MODS="$WORK/sub-modules"
+mkdir -p "$SUB_BIN" "$SUB_MODS/flux-rs/bin"
+cat >"$SUB_BIN/curl" <<'EOF'
+#!/bin/sh
+cfg=""
+prev=""
+for arg in "$@"; do
+	case "$arg" in
+	http://*|https://*)
+		echo "mock curl: URL leaked in argv" >&2
+		exit 91
+		;;
+	esac
+	if [ "$prev" = "--config" ]; then
+		cfg=$arg
+		prev=""
+		continue
+	fi
+	prev=$arg
+done
+[ -n "$cfg" ] || { echo "mock curl: missing --config" >&2; exit 92; }
+url=$(sed -n 's/^url = "\(.*\)"$/\1/p' "$cfg")
+case "$url" in
+https://ok.example/v1) printf '{"inbounds":[{"type":"mixed"}],"outbounds":[{"type":"direct","tag":"v1"}]}\n' ;;
+https://ok.example/v2) printf '{"outbounds":[{"type":"direct","tag":"v2"}]}\n' ;;
+https://fail.example/err) exit 22 ;;
+*) echo "mock curl: unexpected url $url" >&2; exit 93 ;;
+esac
+EOF
+cat >"$SUB_MODS/flux-rs/bin/sing-box" <<'EOF'
+#!/bin/sh
+[ "${MOCK_SINGBOX_FAIL:-0}" = "0" ]
+EOF
+cat >"$SUB_MODS/flux-rs/bin/fluxd" <<'EOF'
+#!/bin/sh
+printf '%s\n' "$*" >"${MOCK_FLUXD_LOG:?}"
+[ "${MOCK_FLUXD_FAIL:-0}" = "0" ]
+EOF
+chmod 0755 "$SUB_BIN/curl" "$SUB_MODS/flux-rs/bin/sing-box" "$SUB_MODS/flux-rs/bin/fluxd"
+
+run_sub() {
+	env PATH="$SUB_BIN:$PATH" FLUX_RUNTIME_ROOT="$SUB_RT" FLUX_MODULES_ROOT="$SUB_MODS" \
+		TMPDIR="$WORK" MOCK_FLUXD_LOG="$WORK/mock-fluxd.log" \
+		MOCK_SINGBOX_FAIL="${MOCK_SINGBOX_FAIL:-0}" MOCK_FLUXD_FAIL="${MOCK_FLUXD_FAIL:-0}" \
+		sh "$ROOT/module/update-subscription.sh" "$@"
+}
+
+run_sub 'https://ok.example/v1' >/dev/null 2>&1
+[ -f "$SUB_RT/config/sing-box.json" ] || fail 'update-subscription did not write sing-box.json'
+sub_mode=$(python3 -c 'import os,sys; print(oct(os.stat(sys.argv[1]).st_mode & 0o777)[2:])' "$SUB_RT/config/sing-box.json")
+[ "$sub_mode" = '600' ] || fail "update-subscription sing-box.json mode: $sub_mode != 600"
+grep -q '"v1"' "$SUB_RT/config/sing-box.json" || fail 'update-subscription missing v1 payload'
+if command -v jq >/dev/null 2>&1; then
+	grep -q '"inbounds"' "$SUB_RT/config/sing-box.json" && fail 'update-subscription did not strip top-level inbounds with jq'
+fi
+
+cp "$SUB_RT/config/sing-box.json" "$WORK/sub-v1-expected"
+run_sub --reload 'https://ok.example/v2' >/dev/null 2>&1
+grep -q '"v2"' "$SUB_RT/config/sing-box.json" || fail 'update-subscription did not update to v2'
+cmp "$WORK/sub-v1-expected" "$SUB_RT/config/sing-box.json.bak" || fail 'update-subscription backup mismatch'
+bak_mode=$(python3 -c 'import os,sys; print(oct(os.stat(sys.argv[1]).st_mode & 0o777)[2:])' "$SUB_RT/config/sing-box.json.bak")
+[ "$bak_mode" = '600' ] || fail "update-subscription backup mode: $bak_mode != 600"
+[ "$(cat "$WORK/mock-fluxd.log")" = 'reload' ] || fail 'update-subscription --reload did not invoke fluxd reload'
+
+if run_sub 'ftp://bad.example/sub' 2>/dev/null; then
+	fail 'update-subscription accepted ftp:// URL'
+fi
+if run_sub 'https://fail.example/err' 2>/dev/null; then
+	fail 'update-subscription succeeded on curl failure'
+fi
+if MOCK_SINGBOX_FAIL=1 run_sub 'https://ok.example/v1' 2>/dev/null; then
+	fail 'update-subscription succeeded when sing-box check failed'
+fi
+grep -q '"v2"' "$SUB_RT/config/sing-box.json" || fail 'failed update-subscription altered existing sing-box.json'
+
+SUB_SYM_RT="$WORK/sub-sym-runtime"
+mkdir -p "$SUB_SYM_RT/config"
+ln -s "$WORK/sub-sym-target" "$SUB_SYM_RT/config/sing-box.json"
+if FLUX_RUNTIME_ROOT="$SUB_SYM_RT" env PATH="$SUB_BIN:$PATH" FLUX_MODULES_ROOT="$SUB_MODS" \
+	TMPDIR="$WORK" sh "$ROOT/module/update-subscription.sh" 'https://ok.example/v1' >/dev/null 2>&1; then
+	fail 'update-subscription overwrote symlinked sing-box.json'
+fi
+[ ! -e "$WORK/sub-sym-target" ] || fail 'update-subscription wrote through symlink'
 
 echo 'module lifecycle test: OK'

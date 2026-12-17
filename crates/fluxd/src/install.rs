@@ -1,131 +1,112 @@
-//! One-shot installation with the daemon stopped (`docs/spec/engine.md`).
+//! One-shot offline installation without disturbing a running daemon (`docs/spec/engine.md`).
 
 use std::fs;
-use std::io;
+use std::io::{self, Write};
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::Path;
-use std::time::{Duration, Instant};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use flux_core::config::MAX_CONFIG_BYTES;
-use flux_core::control_wire::Request;
 
-use crate::layout::{read_capped, write_private_replace, InstanceLock, Layout, LockError};
+use crate::layout::{read_capped, Layout};
 
-/// Stops this runtime's daemon, holds its lock, sweeps any leftover kernel
-/// state, validates any existing `flux.toml`, and seeds a missing default
-/// `flux.toml` without ever overwriting existing user files. `sing-box.json`
-/// is intentionally never seeded on install (`docs/spec/engine.md`).
+/// Ensures private `0700` runtime directories exist, validates any existing
+/// `flux.toml` read-only (without following symlinks), and atomically seeds a
+/// missing default `flux.toml` without ever overwriting user files. Never stops
+/// a running daemon or sweeps kernel state so staged upgrades keep fail-closed
+/// policy intact until reboot. `sing-box.json` is intentionally never seeded on
+/// install (`docs/spec/engine.md`).
 pub fn run(layout: &Layout, defaults: &Path) -> Result<(), String> {
     layout.ensure().map_err(|error| error.to_string())?;
-    // Pre-validate any existing `flux.toml` read-only before stopping a running
-    // daemon so an invalid config rejects without taking traffic down.
-    if let Some(existing) = optional(&layout.flux_toml(), MAX_CONFIG_BYTES)? {
-        crate::configuration::parse(layout, &existing).map_err(|error| {
+    let dest = layout.flux_toml();
+    if let Some(existing) = read_optional(&dest, MAX_CONFIG_BYTES)? {
+        return validate(layout, &existing);
+    }
+    let default_bytes = read_optional(&defaults.join("default-flux.toml"), MAX_CONFIG_BYTES)?
+        .ok_or_else(|| "missing installation default: default-flux.toml".to_string())?;
+    validate(layout, &default_bytes)?;
+    if !seed_if_absent(&dest, &default_bytes)
+        .map_err(|error| format!("install flux.toml: {error}"))?
+    {
+        let existing = read_optional(&dest, MAX_CONFIG_BYTES)?
+            .ok_or_else(|| format!("{}: vanished after concurrent creation", dest.display()))?;
+        validate(layout, &existing)?;
+    }
+    Ok(())
+}
+
+fn validate(layout: &Layout, bytes: &[u8]) -> Result<(), String> {
+    crate::configuration::parse(layout, bytes)
+        .map(|_| ())
+        .map_err(|error| {
             format!(
                 "installation candidate: {}",
                 crate::configuration::describe_flux_error(&error)
             )
-        })?;
-    }
-    let _lock = stop_and_lock(layout)?;
-    // Installation runs with Flux stopped, and stopped means out of the
-    // kernel. A daemon that stopped on request took its policy with it; one
-    // that had been killed earlier left its floor in force. Failing to
-    // remove that is reported and does not fail the installation: the files
-    // are what this command is for, and a reboot clears the kernel.
-    if let Err(error) = crate::dataplane::sweep() {
-        eprintln!("fluxd install: cannot remove what was left in force: {error}");
-    }
-    install_locked(layout, defaults)
+        })
 }
 
-fn stop_and_lock(layout: &Layout) -> Result<(InstanceLock, InstanceLock), String> {
-    if let Ok(sup_lock) = InstanceLock::acquire_supervisor(layout) {
-        if let Ok(daemon_lock) = InstanceLock::acquire(layout) {
-            return Ok((sup_lock, daemon_lock));
-        }
-        drop(sup_lock);
-    }
-    let response = crate::control::request(
-        &layout.control_socket(),
-        &Request::Stop,
-        Duration::from_secs(10),
-    );
-    if response.is_err() {
-        // The reactor may be dead while its supervisor is sleeping in backoff;
-        // terminate that verified supervisor so it cannot resurrect mid-install.
-        layout.stop_backoff_supervisor(Duration::from_secs(5));
-    }
-    // A daemon can exit between observing its lock and contacting its socket.
-    // Acquiring both locks is the authority in both cases.
-    let deadline = Instant::now() + Duration::from_secs(15);
-    loop {
-        match InstanceLock::acquire_supervisor(layout) {
-            Ok(sup_lock) => match InstanceLock::acquire(layout) {
-                Ok(daemon_lock) => return Ok((sup_lock, daemon_lock)),
-                Err(LockError::Io(error)) => return Err(format!("installation lock: {error}")),
-                Err(LockError::Held(_)) => {}
-            },
-            Err(LockError::Io(error)) => return Err(format!("installation lock: {error}")),
-            Err(LockError::Held(_)) => {}
-        }
-        if response.as_ref().is_ok_and(|reply| !reply.ok) {
-            return Err("daemon refused the installation stop request".into());
-        }
-        if Instant::now() >= deadline {
-            return Err("daemon still holds its lock after installation stop request; no configuration was changed".into());
-        }
-        // Deadline-bounded shutdown wait, not a runtime polling mechanism.
-        std::thread::sleep(crate::limits::INSTALL_POLL_INTERVAL);
-    }
-}
-
-fn optional(path: &Path, cap: usize) -> Result<Option<Vec<u8>>, String> {
-    match fs::symlink_metadata(path) {
+fn read_optional(path: &Path, cap: usize) -> Result<Option<Vec<u8>>, String> {
+    let bytes = match read_capped(path, cap + 1) {
+        Ok(bytes) => bytes,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(format!("{}: {error}", path.display())),
-        Ok(metadata) if !metadata.is_file() => {
-            return Err(format!("{}: expected a regular file", path.display()));
-        }
-        Ok(_) => {}
-    }
-    let bytes =
-        read_capped(path, cap + 1).map_err(|error| format!("{}: {error}", path.display()))?;
+    };
     if bytes.len() > cap {
         return Err(format!("{}: exceeds {cap} bytes", path.display()));
     }
     Ok(Some(bytes))
 }
 
-fn required_default(defaults: &Path, name: &str) -> Result<Vec<u8>, String> {
-    optional(&defaults.join(name), MAX_CONFIG_BYTES)?
-        .ok_or_else(|| format!("missing installation default: {name}"))
-}
-
-fn install_locked(layout: &Layout, defaults: &Path) -> Result<(), String> {
-    let old_main = optional(&layout.flux_toml(), MAX_CONFIG_BYTES)?;
-    let main = match &old_main {
-        Some(bytes) => bytes.clone(),
-        None => required_default(defaults, "default-flux.toml")?,
+/// Atomically publishes `data` at `path` (`0600`, `fsync`ed file and parent dir)
+/// via a same-directory temp file and `hard_link`. Returns `Ok(true)` if seeded
+/// or `Ok(false)` if `path` already existed; never overwrites an existing entry.
+fn seed_if_absent(path: &Path, data: &[u8]) -> io::Result<bool> {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let dir = path.parent().unwrap_or(Path::new("."));
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("flux.toml");
+    let pid = std::process::id();
+    let (tmp, mut file) = loop {
+        let seq = NEXT.fetch_add(1, Ordering::Relaxed);
+        // Matches `layout::clean_stale_atomic_temps` (`rsplit_once(".flux.")`).
+        let candidate = dir.join(format!(".{name}.{seq}.flux.{pid}.tmp"));
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .mode(0o600)
+            .open(&candidate)
+        {
+            Ok(file) => break (candidate, file),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        }
     };
-    let _config = crate::configuration::parse(layout, &main).map_err(|error| {
-        format!(
-            "installation candidate: {}",
-            crate::configuration::describe_flux_error(&error)
-        )
-    })?;
-
-    if old_main.is_none() {
-        write_private_replace(&layout.flux_toml(), &main)
-            .map_err(|error| format!("install flux.toml: {error}"))?;
+    let result = (|| -> io::Result<bool> {
+        file.set_permissions(fs::Permissions::from_mode(0o600))?;
+        file.write_all(data)?;
+        file.sync_all()?;
+        drop(file);
+        match fs::hard_link(&tmp, path) {
+            Ok(()) => Ok(true),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Ok(false),
+            Err(error) => Err(error),
+        }
+    })();
+    let _ = fs::remove_file(&tmp);
+    if matches!(result, Ok(true)) {
+        fs::File::open(dir)?.sync_all()?;
     }
-    Ok(())
+    result
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::path::PathBuf;
-    use std::sync::atomic::{AtomicU64, Ordering};
 
     struct Fixture {
         base: PathBuf,
@@ -171,11 +152,20 @@ mod tests {
     fn fresh_install_seeds_only_flux_toml() {
         let f = Fixture::new();
         f.install().unwrap();
-        assert_eq!(
-            fs::read(f.layout.flux_toml()).unwrap(),
-            b"[apps]\nmode = 'blacklist'\n"
-        );
+        let dest = f.layout.flux_toml();
+        assert_eq!(fs::read(&dest).unwrap(), b"[apps]\nmode = 'blacklist'\n");
+        let mode = fs::metadata(&dest).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
         assert!(!f.layout.sing_box_json().exists());
+        let leftovers: Vec<_> = fs::read_dir(f.layout.config_dir())
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(
+            leftovers.len(),
+            1,
+            "unexpected config entries: {leftovers:?}"
+        );
     }
 
     #[test]
@@ -201,54 +191,34 @@ mod tests {
     }
 
     #[test]
-    fn held_lock_stop_refusal_leaves_configuration_and_socket_intact() {
-        use flux_core::control_wire::{
-            Counters, EngineStatus, PolicyCounts, Response, RootManagerStatus, State,
-        };
+    fn symlink_flux_toml_is_refused() {
+        let f = Fixture::new();
+        let outside = f.base.join("outside.toml");
+        fs::write(&outside, b"[apps]\nmode = 'blacklist'\n").unwrap();
+        std::os::unix::fs::symlink(&outside, f.layout.flux_toml()).unwrap();
+        assert!(f.install().is_err());
+        assert_eq!(fs::read(&outside).unwrap(), b"[apps]\nmode = 'blacklist'\n");
+    }
+
+    #[test]
+    fn install_succeeds_with_both_locks_held_without_touching_control_socket() {
+        use crate::layout::InstanceLock;
         let f = Fixture::new();
         let main = b"[apps]\nmode = 'blacklist'\n";
         fs::write(f.layout.flux_toml(), main).unwrap();
-        let _held = InstanceLock::acquire(&f.layout).unwrap();
+        let _sup = InstanceLock::acquire_supervisor(&f.layout).unwrap();
+        let _daemon = InstanceLock::acquire(&f.layout).unwrap();
         let server = crate::control::ControlServer::bind(&f.layout.control_socket()).unwrap();
-        let root = f.layout.root().to_path_buf();
-        let defaults = f.defaults.clone();
-        let installer = std::thread::spawn(move || run(&Layout::at(root), &defaults));
-        let deadline = Instant::now() + Duration::from_secs(5);
-        let connection = loop {
-            if let Some(connection) = server.accept().unwrap() {
-                break connection;
-            }
-            assert!(
-                Instant::now() < deadline,
-                "installer did not contact its control socket"
-            );
-            std::thread::sleep(Duration::from_millis(5));
-        };
-        assert_eq!(connection.recv_request().unwrap(), Request::Stop);
-        connection
-            .send_response(&Response {
-                ok: false,
-                version: flux_core::VERSION.into(),
-                state: State::Inactive,
-                traffic: flux_core::control_wire::Traffic::Direct,
-                generation: 0,
-                backoff_seconds: 0,
-                root_manager: RootManagerStatus::default(),
-                engine: EngineStatus::Stopped,
-                policy: PolicyCounts::default(),
-                ssid: None,
-                network: Default::default(),
-                uplinks: vec![],
-                counters: Counters::default(),
-                warnings: vec![],
-                hints: vec![],
-                last_error: Some("stop_refused".into()),
-            })
-            .unwrap();
-        assert!(installer.join().unwrap().unwrap_err().contains("refused"));
+
+        f.install().unwrap();
+        assert!(
+            server.accept().unwrap().is_none(),
+            "install must not contact the running daemon's control socket"
+        );
         assert_eq!(fs::read(f.layout.flux_toml()).unwrap(), main);
         assert!(!f.layout.sing_box_json().exists());
         assert!(f.layout.control_socket().exists());
         assert!(f.layout.lock_path().exists());
+        assert!(f.layout.supervisor_lock_path().exists());
     }
 }

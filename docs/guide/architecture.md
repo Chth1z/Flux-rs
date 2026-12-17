@@ -88,7 +88,7 @@ flowchart LR
 
 `fluxd` **不**内置订阅拉取、URI 解析、节点精修或模板空组填充。`config/flux.toml` 只含 5 张扁平表（`[apps]`、`[cidr]`、`[ssid]`、`[network]`、`[log]`）；`config/sing-box.json` 由用户直接提供（完整 `sing-box` JSONC、不含 `inbounds`、非空 `outbounds`）。需要订阅转换或定时更新的用户可使用外部工具或模块附带的可选独立示例脚本 `/data/adb/modules/flux-rs/etc/update-subscription.sh`（不被 `fluxd` 运行或调度）。
 
-`configuration` 是运行、诊断和安装共用的配置读取边界。`logger` 按 `[log] level`（`off | error | warn | info | debug`）过滤并在首次实际写入时惰性创建 `run/fluxd.log`（`off` 不创建或写入文件，固定 4 MiB 轮转并保留 1 份）。`layout` 统一私有路径（`/data/adb/modules/flux-rs`、`config/`、`cache/`、`run/`）和原子替换。安装器（`fluxd install`）停止旧进程并清扫内核标记对象、初始化目录、仅在缺失时写入默认 `flux.toml`（**不**预写 `sing-box.json`），并直接校验现有 `flux.toml`，不维护历史配置迁移层。
+`configuration` 是运行、诊断和安装共用的配置读取边界。`logger` 按 `[log] level`（`off | error | warn | info | debug`）过滤并在首次实际写入时惰性创建 `run/fluxd.log`（`off` 不创建或写入文件，固定 4 MiB 轮转并保留 1 份）。`layout` 统一私有路径（`/data/adb/modules/flux-rs`、`config/`、`cache/`、`run/`）和原子替换。安装器（`fluxd install`）不停止旧进程也不清扫内核标记对象，仅初始化目录、仅在缺失时经同目录临时文件 + `hard_link` 原子写入默认 `flux.toml`（**不**预写 `sing-box.json`），并以 `O_NOFOLLOW` 直接只读校验现有 `flux.toml`，不维护历史配置迁移层。
 
 `cache/` 与 `run/` 跨重启保留，分别存放持久化引擎缓存（`cache/sing-box.db` 与 rule-set 缓存，无 `cache/sources/`）与运行期锁/日志/IPC。
 
@@ -98,7 +98,7 @@ flowchart LR
 
 CLI 退出码把三件事拆开（见 [`../spec/interaction.md`](../spec/interaction.md)）：请求未送达、权威开关文件已写、运行态已达目标。`stop` 仅在 `daemon.lock` 未持有时把通信失败当成幂等成功，并在那时自己清掉被杀的 daemon 留在内核里的规则与路由。
 
-开发打包解析当前官方 `sing-box` 稳定版源码 tarball 并以白名单标签零补丁重编；候选/发行先 `cargo xtask freeze`（锁定 `source_sha256`、`go-version`、NDK 与 `Cargo.lock`）再构建，`release` 不在 job 里选 latest（见 [`../spec/engine.md`](../spec/engine.md)）。
+开发打包解析当前官方 `sing-box` 稳定版源码 tarball 并以白名单标签零补丁重编；候选/发行先 `cargo xtask freeze`（写入 `dist/freeze/manifest.toml` 与 `Cargo.lock`，锁定 `source_sha256`、`go_version`、NDK 与 Actions pin）再构建，`release` 不在 job 里选 latest（见 [`../spec/engine.md`](../spec/engine.md)）。
 
 ## 两个进程
 

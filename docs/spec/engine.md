@@ -130,7 +130,7 @@ Flux 为本地 `sing-box` 监听器保留两个文档地址段的主机地址：
 
 ## 零补丁裁剪引擎构建
 
-Flux 打包未经修改的上游 `SagerNet/sing-box` commit 归档（`sing-box-<commit>.tar.gz`），**禁止**对 Go 源码打任何补丁。
+Flux 打包未经修改的上游 `SagerNet/sing-box` commit 归档（`archive/<commit>.tar.gz`，解压目录为 `sing-box-<commit>/`），**禁止**对 Go 源码打任何补丁。
 
 归档校验**必须**：
 
@@ -236,8 +236,8 @@ Go 编译**必须**启用 `GOTOOLCHAIN=local` 与 `-mod=readonly -trimpath -buil
 
 - **必须**完全离线运行。
 - 创建 `0700` 状态根目录及子目录（不创建 `backups/`）。
-- 停止运行中的监督进程与反应器，并在持锁下清扫 `RTPROT_FLUX = 202` 残留。
-- 仅在 `config/flux.toml` 缺失时写入默认配置；**禁止**预置 `config/sing-box.json`；保留 `disable`、`cache/`、`run/` 与既有用户文件。
+- **禁止**停止运行中的监督进程或反应器，亦**禁止**清扫 `RTPROT_FLUX = 202` 残留（保留升级暂存至重启前的 fail-closed 状态，避免引入明文直连窗口及新二进制对旧控制套接字的 `Request::Stop` 耦合）。
+- 以 `O_NOFOLLOW` 只读校验既有的 `config/flux.toml`（非法或非常规文件直接失败且不改动任何文件）；仅在 `config/flux.toml` 缺失时，经同目录临时文件（`O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC`、`0600`）写完并 `fsync` 后通过 `hard_link` 原子发布，随后删除临时文件并 `fsync` 父目录（若遇 `AlreadyExists` 并发创建，则以 `O_NOFOLLOW` 重读并校验既有文件，永不覆盖）；**禁止**预置 `config/sing-box.json`；保留 `disable`、`cache/`、`run/` 与既有用户文件。
 
 ## 版本、打包、冻结与发布
 
@@ -251,13 +251,14 @@ Go 编译**必须**启用 `GOTOOLCHAIN=local` 与 `-mod=readonly -trimpath -buil
 
 ### 构建与发布自动化
 
-自动化入口提供七个 `cargo xtask` 子命令：
+自动化入口提供八个 `cargo xtask` 子命令：
 
 | 命令 | 用途 |
 | --- | --- |
 | `cargo xtask ci` | 运行格式检查、clippy（`-D warnings`）、工作区测试、`doc-check` 与 `cargo deny check` |
 | `cargo xtask engine-check` | 构建宿主机 `sing-box`，校验 `module/sing-box.example.json` 与 WireGuard 探针 |
 | `cargo xtask doc-check` | 检查相对 Markdown 链接与锚点、`docs/README.md` 覆盖、`docs/spec/` 禁用同义词、重复版本号、`cargo xtask` 引用、workflow SHA 固定及已跟踪文件卫生 |
+| `cargo xtask build-device` | 交叉构建 Android `fluxd` 与两套真机测试二进制（`plane`、`daemon_device`），校验三者 16 KiB `PT_LOAD` 对齐并输出至 `FLUX_DEVICE_OUT`（默认 `<target_dir>/xtask/device`） |
 | `cargo xtask package` | 构建并组装确定性 16 条目模块 ZIP 与 `build-info.toml` |
 | `cargo xtask verify-package` | 执行全部打包门禁，含双干净 `GOCACHE` 可复现构建 |
 | `cargo xtask freeze` | 将工具链、锁文件、Actions 与引擎 commit 快照至 `dist/freeze/` |
@@ -265,9 +266,9 @@ Go 编译**必须**启用 `GOTOOLCHAIN=local` 与 `-mod=readonly -trimpath -buil
 
 ### 冻结、发布与校验脚本
 
-- `cargo xtask freeze` 写入 `dist/freeze/`，包含 `manifest.toml`、`Cargo.lock`、`rustc-vv.txt`、`go-version`、`ndk-revision` 与 `source-commit`。工作流中所有 `uses:` **必须**固定为 40 位 commit SHA。
+- `cargo xtask freeze` 写入 `dist/freeze/`，仅包含 `manifest.toml` 与 `Cargo.lock`（不写出冗余旁路文本文件）。工作流中所有 `uses:` **必须**固定为 40 位 commit SHA。
 - `cargo xtask release` 要求 `<TAG> == v<version>`，加载 `dist/freeze/`，校验 `source_commit` 为 40 位小写 SHA-1、是 `HEAD` 的祖先且 `HEAD` 相对它仅改动 `dist/freeze/`（避免把自身清单纳入哈希的不可能不动点），校验 `[toolchain].rustc_verbose`（忽略 `host:` 行以支持跨宿主一致对比）、`[toolchain].go_version`、`[ndk].revision`、`[clang].android_version` 及工作流 pin 与 `[actions]` 一致，要求工作区干净，并基于冻结源码与 `dist/freeze/Cargo.lock`（`--locked`）执行双构建 `verify-package`。
 - 发布产物包括 `dist/flux-rs-v<version>-arm64.zip`、`dist/sing-box-v<version>-source.tar.gz`、`dist/update.json` 与 `dist/SHA256SUMS`（覆盖 ZIP、源码归档与 `update.json`）。
-- 发布工作流以 `use_freeze: true`（设置 `FLUX_USE_FREEZE=1`，使 `engine-check` 与 `verify-package` 从 `dist/freeze/` 而非上游 `/releases/latest` 解析）、`ndk_revision` 与 `go_version` 调用校验工作流。仅 `publish` 任务持有 `contents: write`。发布**必须**使用已签名附注标签；含 `-rc.` 的版本以 `--prerelease` 发布。
+- 发布工作流直接解析 `dist/freeze/manifest.toml` 中的 `ndk_revision` 与 `go_version`（校验非空单行安全字符），以 `use_freeze: true`（设置 `FLUX_USE_FREEZE=1`，使 `engine-check` 从 `dist/freeze/` 而非上游 `/releases/latest` 解析）、`skip_package: true`（跳过重复的 `verify-package`，由 `publish` 独立执行冻结双构建）、`ndk_revision` 与 `go_version` 调用校验工作流。仅 `publish` 任务持有 `contents: write`。发布**必须**使用已签名附注标签；含 `-rc.` 的版本以 `--prerelease` 发布。
 - `tools/ci/setup-go.sh` 与 `tools/ci/setup-ndk.sh` 负责准备 Go 与 Android NDK（固定版本时优先检查本地 `PATH` 与缓存）。
 - `tools/ci/module-lifecycle-test.sh` 验证安装、升级、卸载与 `service.d` 行为；`tools/device/` 存放真机验收脚本与记录结果。

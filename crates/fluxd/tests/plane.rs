@@ -188,10 +188,10 @@ fn cold_start_arm_failure_leaves_no_floor() {
     println!("# cold-start arm failure leaves no floor (Decision 1A)");
     let (mut reader, mut writer) = pipe();
     let pid = child(|| {
-        // SAFETY: drop root + capabilities in this child so `BPF_MAP_CREATE`
-        // fails with `EPERM` (`bpf_denied`) while `Rtnl::open()` still works.
-        let rc = unsafe { libc::setresuid(OTHER_UID, OTHER_UID, OTHER_UID) };
-        assert_eq!(rc, 0);
+        // Drop root, supplementary groups, and capabilities in this child so
+        // `BPF_MAP_CREATE` fails with `EPERM` (`bpf_denied`) while
+        // `Rtnl::open()` still works.
+        drop_to_uid(OTHER_UID);
         let mut manager = dataplane::Manager::open().expect("open non-root manager");
         let err = manager
             .enforce(&base_policy())
@@ -739,11 +739,8 @@ fn connected_udp_reset_on_capture_withdrawal(manager: &mut dataplane::Manager) {
     let (mut out_r, mut out_w) = pipe();
 
     let pid = child(|| {
-        // SAFETY: drop to PROBE_UID so the socket is captured by policy.
-        unsafe {
-            assert_eq!(libc::setgid(PROBE_UID), 0);
-            assert_eq!(libc::setuid(PROBE_UID), 0);
-        }
+        // Drop to PROBE_UID so the socket is captured by policy.
+        drop_to_uid(PROBE_UID);
         let dst: SocketAddr = DST_V4.parse().unwrap();
         let sock = UdpSocket::bind("0.0.0.0:0").expect("bind udp");
         sock.connect(dst).expect("connect udp");
@@ -1737,7 +1734,7 @@ fn a_killed_daemon_leaves_its_floor() {
 
     // SAFETY: killing this process's own child.
     unsafe { libc::kill(pid, libc::SIGKILL) };
-    reap(pid);
+    reap_any(pid);
     assert_eq!(if_index(ANCHOR), 0, "the anchor died with its holder");
     let left = rtnl.observed().expect("dump");
     assert!(
@@ -2052,10 +2049,64 @@ fn child(body: impl FnOnce()) -> i32 {
     pid
 }
 
+fn wait_child(pid: i32) -> io::Result<libc::c_int> {
+    let mut status: libc::c_int = 0;
+    loop {
+        // SAFETY: reaping this process's own child.
+        let rc = unsafe { libc::waitpid(pid, &mut status, 0) };
+        if rc >= 0 {
+            return Ok(status);
+        }
+        let err = io::Error::last_os_error();
+        if err.kind() != io::ErrorKind::Interrupted {
+            return Err(err);
+        }
+    }
+}
+
 fn reap(pid: i32) {
-    let mut status = 0;
-    // SAFETY: reaping this process's own child.
-    unsafe { libc::waitpid(pid, &mut status, 0) };
+    let status = wait_child(pid).unwrap_or_else(|e| panic!("waitpid({pid}): {e}"));
+    if libc::WIFEXITED(status) {
+        let code = libc::WEXITSTATUS(status);
+        assert_eq!(
+            code, 0,
+            "child {pid} exited with status {code} (raw {status:#x})"
+        );
+    } else if libc::WIFSIGNALED(status) {
+        let sig = libc::WTERMSIG(status);
+        panic!("child {pid} killed by signal {sig} (raw {status:#x})");
+    } else {
+        panic!("child {pid} ended unexpectedly (raw status {status:#x})");
+    }
+}
+
+fn reap_any(pid: i32) {
+    let _ = wait_child(pid);
+}
+
+fn drop_to_uid(uid: u32) {
+    // SAFETY: clearing supplementary groups and dropping GID/UID to an
+    // unprivileged identity in a freshly forked child process.
+    unsafe {
+        assert_eq!(
+            libc::syscall(libc::SYS_setgroups, 0usize, std::ptr::null::<libc::gid_t>()),
+            0,
+            "setgroups(0, null): {}",
+            io::Error::last_os_error()
+        );
+        assert_eq!(
+            libc::setresgid(uid, uid, uid),
+            0,
+            "setresgid({uid}): {}",
+            io::Error::last_os_error()
+        );
+        assert_eq!(
+            libc::setresuid(uid, uid, uid),
+            0,
+            "setresuid({uid}): {}",
+            io::Error::last_os_error()
+        );
+    }
 }
 
 /// A pipe as (read end, write end).
@@ -2073,6 +2124,7 @@ fn pipe() -> (File, File) {
 struct Working {
     pid: i32,
     reader: File,
+    reaped: bool,
 }
 
 impl Working {
@@ -2082,8 +2134,20 @@ impl Working {
         self.reader
             .read_to_string(&mut report)
             .expect("read report");
+        self.reaped = true;
         reap(self.pid);
         report
+    }
+}
+
+impl Drop for Working {
+    fn drop(&mut self) {
+        if !self.reaped {
+            // SAFETY: signalling this process's own uncollected child on drop.
+            unsafe { libc::kill(self.pid, libc::SIGKILL) };
+            reap_any(self.pid);
+            self.reaped = true;
+        }
     }
 }
 
@@ -2093,17 +2157,17 @@ fn spawn_as_uid(uid: u32, work: impl FnOnce() -> String) -> Working {
     let (reader, mut writer) = pipe();
     let pid = child(|| {
         if uid != 0 {
-            // SAFETY: dropping to an unprivileged identity in a child.
-            unsafe {
-                assert_eq!(libc::setgid(uid), 0);
-                assert_eq!(libc::setuid(uid), 0);
-            }
+            drop_to_uid(uid);
         }
         let report = work();
         writer.write_all(report.as_bytes()).expect("report");
     });
     drop(writer);
-    Working { pid, reader }
+    Working {
+        pid,
+        reader,
+        reaped: false,
+    }
 }
 
 /// Runs `work` in a child process that has taken `uid`, and returns what it
@@ -2341,7 +2405,7 @@ impl Drop for Engine {
     fn drop(&mut self) {
         // SAFETY: signalling this process's own child.
         unsafe { libc::kill(self.pid, libc::SIGKILL) };
-        reap(self.pid);
+        reap_any(self.pid);
     }
 }
 

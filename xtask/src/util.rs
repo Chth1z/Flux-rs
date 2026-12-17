@@ -101,6 +101,12 @@ pub fn write_bytes(path: &Path, data: &[u8]) -> Result<(), String> {
 /// Android NDK API 31 clang driver name.
 pub const ANDROID_CLANG: &str = "aarch64-linux-android31-clang";
 
+/// Shared Android NDK linker flags for 16 KiB base-page alignment, packed RELR
+/// relocations (Bionic API 30+), and omitted `NT_GNU_BUILD_ID` (note `ld.lld`'s
+/// default build-id is already deterministic, not random).
+pub const ANDROID_EXTLDFLAGS: &str =
+    "-Wl,-z,max-page-size=16384 -Wl,-z,common-page-size=16384 -Wl,--pack-dyn-relocs=relr -Wl,--build-id=none";
+
 /// Returns the 40-character lowercase hex commit SHA of `git rev-parse HEAD`.
 pub fn git_head(root: &Path) -> Result<String, String> {
     let output = Command::new("git")

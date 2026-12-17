@@ -1,4 +1,4 @@
-//! SHA-256 identity and artifact digests (FIPS 180-4), shared by runtime and tooling.
+//! SHA-256 identity and artifact digests (FIPS 180-4) for host build and packaging tooling.
 //! Standard vectors cover the one implementation. This is not an authentication primitive.
 
 const K: [u32; 64] = [

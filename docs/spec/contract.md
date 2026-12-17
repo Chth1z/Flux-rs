@@ -208,7 +208,7 @@ Flux **禁止**向 `config/sing-box.json` 自动注入 `route.rules`。但 `etc/
   `module/flux.toml` 默认 `list = []`，并在注释中提供 `com.google.android.captiveportallogin` 与 `com.android.captiveportallogin`。`sing-box` 的 `DIRECT` 出站仍新建 root 套接字；`type: local` DNS 不继承 Android 每网络 DNS。Flux 不添加门户模式或网关轮询，协议与 DNS 策略留在 `config/sing-box.json`。
 - **GKI、OEM、SELinux 与 Root 管理器**：不维护设备目录，无 KMI 依赖，**禁止**注入宽泛 sepolicy。激活前运行隔离能力探针（`unshare(CLONE_NEWNET)` 线程 + 跨进程 `fork()` `pidfd_getfd`，见 [`dataplane.md`](dataplane.md)）。
 - **4 KiB 与 16 KiB 页大小**：官方预编译 arm64 `sing-box`（`v1.14.9`、`v1.15.0-beta.1`，**Verified** 2026-12）仍为 `p_align = 0x1000`（3/4 段在 16 KiB 下不同余）。
-  `fluxd` 与 `bin/sing-box` 均以 `-Wl,-z,max-page-size=16384 -Wl,-z,common-page-size=16384` 构建（`sing-box` 另加 `--pack-dyn-relocs=relr --build-id=none`），打包期以 `flux_core::elf::supports_page_size(&bytes, 0x4000)` 校验，运行期按 `sysconf(_SC_PAGESIZE)` 校验；冷启动不兼容时显式报错直连，返回 `unsupported_page_size:<ps>`。
+  `fluxd` 与 `bin/sing-box` 均以同一组链接参数 `-Wl,-z,max-page-size=16384 -Wl,-z,common-page-size=16384 -Wl,--pack-dyn-relocs=relr -Wl,--build-id=none` 构建（`.cargo/config.toml` 提供裸 `cargo` 便捷默认值，但会被 `RUSTFLAGS`/`CARGO_ENCODED_RUSTFLAGS` 整体覆盖，仍以 `cargo xtask` 与 ELF 校验为准），打包期以 `flux_core::elf::supports_page_size(&bytes, 0x4000)` 校验，运行期按 `sysconf(_SC_PAGESIZE)` 校验；冷启动不兼容时显式报错直连，返回 `unsupported_page_size:<ps>`。
 - **网络命名空间**：`fluxd` 与 `sing-box` **必须**运行于初始 netns。启动时比对 `/proc/self/ns/net` 与 `/proc/1/ns/net` 的 inode；不一致则保持 `Inactive` 直连并报告 `netns_mismatch`（Magisk 挂载命名空间不是 netns）。
 
 ## 依赖的内核机制

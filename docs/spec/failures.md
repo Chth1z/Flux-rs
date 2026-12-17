@@ -91,7 +91,7 @@
 | 反应器收到 `SIGTERM` / `SIGINT` | 执行与 `fluxd stop` 相同的有界优雅退场 | **无残留** |
 | 反应器收到 `SIGKILL` | 内核自动注销 `flux0`（连带删除全部 `RTN_LOCAL dev flux0` 捕获路由）、释放 `sk_lookup` 链接/程序/map，并由 `PDEATHSIG=SIGKILL` 同步杀死 `sing-box` | 保留 `RTPROT_FLUX` 规则、`throw` 路由与 `RTN_UNREACHABLE` 地板：**被选应用无路由（fail-closed 不漏），未选应用保持 Direct**（见 [`dataplane.md`](dataplane.md)） |
 | 监督进程按 `1/2/4/8/30 s` 退避重启崩溃的反应器 | 首轮调和凭 `RTPROT_FLUX` 标记找回残留并收敛至目标规划（若 `disable` 在位则彻底清空）（见 [`control.md`](control.md)） | **无残留** |
-| 在守护进程被强杀后刷入或升级模块 | 安装器持有守护进程锁并在种子化前清扫全部 `RTPROT_FLUX` 规则与路由（见 [`engine.md`](engine.md)）；清扫报错仅告警不阻断刷机 | **无残留** |
+| 在守护进程被强杀后刷入或升级模块 | 安装器**禁止**停止守护进程或清扫 `RTPROT_FLUX` 规则与路由，仅初始化目录并只读校验或原子种子化 `flux.toml`（见 [`engine.md`](engine.md)） | 既有 fail-closed 地板保持在位，直至重启或显式执行 `fluxd stop` / `fluxd disable` |
 | 监督进程自身被 `SIGKILL` 而反应器存活 | 流量不受影响：反应器继续持锁运行（仅失去崩溃自动拉起）；后续重复执行 `fluxd daemon` 因锁冲突以退出码 `3` 拒绝 | **无残留** |
 | 设备重启 | Flux 创建的全部内核规则、路由、TAP 设备与 BPF 对象均为非持久化内存态对象 | **无残留** |
 | 卸载模块（`uninstall.sh`） | 移除 `/data/adb/service.d/flux-rs.sh`，尽力同步请求 `fluxd stop`，随后仅删除 `/data/adb/flux-rs` 以防节点凭据滞留磁盘；**卸载脚本自身禁止执行任何整表 flush** | `stop` 成功（或卸载后重启完成）后**无残留** |

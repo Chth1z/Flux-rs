@@ -51,6 +51,10 @@ pub fn load(root: &Path) -> Result<FreezeList, String> {
 }
 
 impl FreezeList {
+    pub fn manifest(&self) -> &toml::Table {
+        &self.manifest
+    }
+
     pub fn engine(&self) -> Result<engine_release::Release, String> {
         let engine = self
             .manifest
@@ -111,10 +115,6 @@ pub fn run() -> Result<(), String> {
             .map_err(|error| format!("copy Cargo.lock into freeze list: {error}"))?;
 
         let rustc_verbose = util::command_text(Path::new("rustc"), &["-vV"])?;
-        util::write_bytes(
-            staging.join("rustc-vv.txt").as_path(),
-            rustc_verbose.as_bytes(),
-        )?;
 
         let release = engine_release::Release::resolve()?;
         let source_cache = util::target_dir(&root)?.join("xtask/engine");
@@ -124,16 +124,6 @@ pub fn run() -> Result<(), String> {
         let clang = probe_clang(&ndk.path)?;
         let actions = collect_action_pins(&root)?;
         require_actions(&actions)?;
-
-        util::write_bytes(
-            staging.join("ndk-revision").as_path(),
-            ndk.revision.as_bytes(),
-        )?;
-        util::write_bytes(staging.join("go-version").as_path(), go_version.as_bytes())?;
-        util::write_bytes(
-            staging.join("source-commit").as_path(),
-            source_commit.as_bytes(),
-        )?;
 
         let manifest = build_manifest(
             &source_commit,

@@ -21,10 +21,10 @@
 //! `verify-package` runs the whole pipeline twice from clean cross-build
 //! state and asserts the two archives hash identically.
 
-use crate::{engine_release, freeze, util};
-use flux_core::{elf, sha256, zip};
+use crate::{engine_release, freeze, sha256, util};
+use flux_core::{elf, zip};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 /// Every file of the ZIP, in archive order.
 const ALLOWLIST: [&str; 16] = [
@@ -47,32 +47,105 @@ const ALLOWLIST: [&str; 16] = [
 ];
 
 pub fn run() -> Result<(), String> {
-    let target = util::target_dir(&util::repo_root())?;
-    let inputs = prepare_inputs(&util::repo_root())?;
-    let (zip_path, digest) = package_once(&target, &inputs)?;
+    let root = util::repo_root();
+    let target = util::target_dir(&root)?;
+    let inputs = prepare_inputs(&root, &target)?;
+    let (zip_path, digest) = package_once(&root, &target, &inputs)?;
     println!("package: OK — {}", zip_path.display());
     println!("package: sha256 {}", sha256::hex(&digest));
+    Ok(())
+}
+
+/// Cross-build Android `fluxd` and the two device integration test suites
+/// (`plane`, `daemon_device`), verifying 16 KiB `PT_LOAD` alignment on all three.
+pub fn build_device() -> Result<(), String> {
+    let root = util::repo_root();
+    let target = util::target_dir(&root)?;
+    let clang = find_android_clang()?;
+    let out_dir = std::env::var_os("FLUX_DEVICE_OUT")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| target.join("xtask/device"));
+    let locked = root.join("Cargo.lock").is_file();
+    let provenance = git_provenance(&root)?;
+    let encoded_flags = collect_encoded_rustflags(&root, &target)?;
+
+    let fluxd_bytes =
+        build_fluxd_with(&root, &target, &clang, &provenance, &encoded_flags, locked)?;
+    let fluxd_out = out_dir.join("fluxd");
+    util::write_bytes(&fluxd_out, &fluxd_bytes)?;
+    set_executable(&fluxd_out)?;
+    println!(
+        "build-device: {} ({} B)",
+        fluxd_out.display(),
+        fluxd_bytes.len()
+    );
+
+    for suite in ["plane", "daemon_device"] {
+        let mut cmd = android_cargo_command(&root, &clang, &provenance, &encoded_flags)?;
+        cmd.args([
+            "test",
+            "--release",
+            "-p",
+            "fluxd",
+            "--target",
+            "aarch64-linux-android",
+            "--test",
+            suite,
+            "--no-run",
+            "--message-format=json-render-diagnostics",
+        ]);
+        if locked {
+            cmd.arg("--locked");
+        }
+        cmd.arg("--target-dir")
+            .arg(&target)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit());
+        println!("build-device: cross-building {suite} (aarch64-linux-android)");
+        let output = cmd
+            .spawn()
+            .map_err(|error| format!("build {suite}: {error}"))?
+            .wait_with_output()
+            .map_err(|error| format!("wait for {suite} build: {error}"))?;
+        if !output.status.success() {
+            return Err(format!(
+                "build {suite}: cargo exited with {}",
+                output.status
+            ));
+        }
+        let stdout = String::from_utf8(output.stdout)
+            .map_err(|_| format!("build {suite}: cargo JSON output is not UTF-8"))?;
+        let exe = parse_cargo_artifact_executable(&stdout, suite)?;
+        let bytes = util::read_bytes(&exe)?;
+        verify_android_elf(suite, &bytes)?;
+        let dest = out_dir.join(suite);
+        util::write_bytes(&dest, &bytes)?;
+        set_executable(&dest)?;
+        println!("build-device: {} ({} B)", dest.display(), bytes.len());
+    }
+
+    println!("build-device: OK — {provenance} -> {}", out_dir.display());
     Ok(())
 }
 
 /// Two full runs from clean cross-build state must agree byte for byte.
 pub fn verify() -> Result<(), String> {
     let root = util::repo_root();
-    let inputs = prepare_inputs(&root)?;
-    verify_with(&inputs)
+    let target = util::target_dir(&root)?;
+    let inputs = prepare_inputs(&root, &target)?;
+    verify_with(&root, &target, &inputs)
 }
 
-fn verify_with(inputs: &Inputs) -> Result<(), String> {
-    let root = util::repo_root();
-    let target = util::target_dir(&root)?;
+fn verify_with(root: &Path, target: &Path, inputs: &Inputs) -> Result<(), String> {
     let work = util::work_dir(&target.join("xtask"), "verify-package")?;
     println!("verify-package: clean build roots under {}", work.display());
-    let (zip_path, first) = package_once(&work.join("run1"), inputs)?;
+    let (zip_path, first) = package_once(root, &work.join("run1"), inputs)?;
     let first_copy = zip_path.with_extension("zip.run1");
     std::fs::copy(&zip_path, &first_copy)
         .map_err(|e| format!("copy {}: {e}", zip_path.display()))?;
 
-    let (zip_path, second) = match package_once(&work.join("run2"), inputs) {
+    let (zip_path, second) = match package_once(root, &work.join("run2"), inputs) {
         Ok(result) => result,
         Err(error) => {
             let _ = std::fs::remove_file(&first_copy);
@@ -118,9 +191,6 @@ pub fn release(tag: &str) -> Result<(), String> {
         ));
     }
     let freeze = freeze::load(&root)?;
-    let manifest_path = freeze::dir(&root).join("manifest.toml");
-    let manifest: toml::Value = toml::from_str(&util::read_text(&manifest_path)?)
-        .map_err(|error| format!("parse {}: {error}", manifest_path.display()))?;
     let provenance = git_provenance_from_tree(&root)?;
     if provenance.ends_with("-dirty") {
         return Err("release requires a clean working tree".into());
@@ -132,19 +202,20 @@ pub fn release(tag: &str) -> Result<(), String> {
     let actual_ndk = ndk_revision_for_clang(&clang)?;
     let actual_clang = util::first_line(&util::command_text(&clang, &["--version"])?);
     check_frozen_manifest(
-        &manifest,
+        freeze.manifest(),
         &actual_rustc,
         &actual_ndk,
         &actual_clang,
         |expected_commit| verify_frozen_source_commit(&root, expected_commit),
     )?;
     freeze.install_lockfile(&root)?;
-    let inputs = prepare_inputs_from(&root, freeze.engine()?, true)?;
+    let target = util::target_dir(&root)?;
+    let inputs = prepare_inputs_from(&root, &target, freeze.engine()?, true)?;
     let inputs = Inputs {
         release_name: true,
         ..inputs
     };
-    verify_with(&inputs)?;
+    verify_with(&root, &target, &inputs)?;
     let (source, digest) = inputs
         .release
         .corresponding_source(&inputs.source, &root.join("dist"))?;
@@ -193,20 +264,22 @@ fn render_update_json(version: &str) -> Result<String, String> {
     Ok(rendered)
 }
 
-fn package_once(target: &Path, inputs: &Inputs) -> Result<(PathBuf, [u8; 32]), String> {
-    let root = util::repo_root();
-
+fn package_once(
+    root: &Path,
+    target: &Path,
+    inputs: &Inputs,
+) -> Result<(PathBuf, [u8; 32]), String> {
     // 1. Single version source.
-    let version = workspace_version(&root)?;
+    let version = workspace_version(root)?;
     let module_prop = flux_core::version::module_prop(&version)
         .ok_or_else(|| format!("workspace version `{version}` is not representable"))?;
     let zip_name = if inputs.release_name {
         flux_core::version::artifact_name(&version)
     } else {
         let provenance = if inputs.frozen {
-            git_provenance_from_tree(&root)?
+            git_provenance_from_tree(root)?
         } else {
-            git_provenance(&root)?
+            git_provenance(root)?
         };
         let revision = provenance.strip_suffix("-dirty").unwrap_or(&provenance);
         flux_core::version::development_artifact_name(
@@ -224,27 +297,18 @@ fn package_once(target: &Path, inputs: &Inputs) -> Result<(PathBuf, [u8; 32]), S
                 .into(),
         );
     }
-    validate_webroot_shape(&root)?;
+    validate_webroot_shape(root)?;
 
     // 2. Cross-built zero-patch trimmed sing-box using this run's own GOCACHE
     //    so `verify-package` compiles it twice from clean state.
-    let engine = inputs.release.build_android(
+    let (engine, engine_bytes) = inputs.release.build_android(
         &inputs.source,
         &target.join("xtask/sing-box-android"),
         &target.join("xtask/gocache"),
         &inputs.gomodcache,
         &inputs.clang,
     )?;
-    let engine_bytes = util::read_bytes(&engine.path)?;
-    if engine_bytes.get(18..20) != Some(&183u16.to_le_bytes()) {
-        return Err("built Android sing-box is not an AArch64 ELF".into());
-    }
-    if !elf::supports_page_size(&engine_bytes, 0x4000)? {
-        return Err(
-            "built Android sing-box fails 16 KiB page-size alignment and congruence (mod 0x4000)"
-                .into(),
-        );
-    }
+    verify_android_elf("sing-box", &engine_bytes)?;
     let info = toml::Value::Table(toml::Table::from_iter([
         (
             "engine".into(),
@@ -259,8 +323,8 @@ fn package_once(target: &Path, inputs: &Inputs) -> Result<(PathBuf, [u8; 32]), S
         .into_bytes();
 
     // 3. Cross-built daemon.
-    let fluxd = build_fluxd(
-        &root,
+    let fluxd_bytes = build_fluxd(
+        root,
         target,
         &inputs.clang,
         inputs.release_name,
@@ -269,11 +333,11 @@ fn package_once(target: &Path, inputs: &Inputs) -> Result<(PathBuf, [u8; 32]), S
 
     // 4 + 5. Stage the allowlist and write the archive.
     let entries = collect_entries(
-        &root,
+        root,
         &module_prop,
-        &engine.path,
+        engine_bytes,
         &inputs.source.license_path,
-        &fluxd,
+        fluxd_bytes,
         &build_info,
     )?;
     if !names_follow_allowlist(&entries) {
@@ -349,9 +413,9 @@ fn resolve_gomodcache(root: &Path, base_target: &Path) -> PathBuf {
     }
 }
 
-fn prepare_inputs(root: &Path) -> Result<Inputs, String> {
+fn prepare_inputs(root: &Path, base_target: &Path) -> Result<Inputs, String> {
     let (release, frozen) = resolve_engine(root)?;
-    prepare_inputs_from(root, release, frozen)
+    prepare_inputs_from(root, base_target, release, frozen)
 }
 
 fn resolve_engine(root: &Path) -> Result<(engine_release::Release, bool), String> {
@@ -453,15 +517,20 @@ fn normalize_rustc_verbose(text: &str) -> String {
 }
 
 fn check_frozen_manifest(
-    manifest: &toml::Value,
+    manifest: &toml::Table,
     rustc_verbose: &str,
     ndk_revision: &str,
     clang_android_version: &str,
     verify_commit: impl FnOnce(&str) -> Result<(), String>,
 ) -> Result<(), String> {
     let require_str = |path: &[&str]| -> Result<&str, String> {
-        let mut cursor = manifest;
-        for segment in path {
+        let (&first, rest) = path
+            .split_first()
+            .ok_or_else(|| "empty freeze manifest key".to_string())?;
+        let mut cursor = manifest
+            .get(first)
+            .ok_or_else(|| format!("freeze manifest is missing `{}`", path.join(".")))?;
+        for segment in rest {
             cursor = cursor
                 .get(*segment)
                 .ok_or_else(|| format!("freeze manifest is missing `{}`", path.join(".")))?;
@@ -502,12 +571,12 @@ fn check_frozen_manifest(
 
 fn prepare_inputs_from(
     root: &Path,
+    base_target: &Path,
     release: engine_release::Release,
     frozen: bool,
 ) -> Result<Inputs, String> {
-    let base_target = util::target_dir(root)?;
     let cache = base_target.join("xtask/engine");
-    let gomodcache = resolve_gomodcache(root, &base_target);
+    let gomodcache = resolve_gomodcache(root, base_target);
     let source = release.acquire_source(&cache)?;
     let host = release.build_host(
         &source,
@@ -515,7 +584,13 @@ fn prepare_inputs_from(
         &base_target.join("xtask/gocache"),
         &gomodcache,
     )?;
-    check_example_with_binary(root, &host.path, &release.version, &source.tags)?;
+    check_example_with_binary(
+        root,
+        base_target,
+        &host.path,
+        &release.version,
+        &source.tags,
+    )?;
     let clang = find_android_clang()?;
     let tools = build_tools(&clang)?;
     Ok(Inputs {
@@ -587,16 +662,10 @@ fn encode_rustflags(
             .map(|raw| raw.split_whitespace().map(str::to_string).collect())
             .unwrap_or_default(),
     };
-    flags.extend(
-        [
-            "-C",
-            "link-arg=-Wl,-z,max-page-size=16384",
-            "-C",
-            "link-arg=-Wl,-z,common-page-size=16384",
-        ]
-        .into_iter()
-        .map(str::to_string),
-    );
+    for flag in util::ANDROID_EXTLDFLAGS.split_whitespace() {
+        flags.push("-C".to_string());
+        flags.push(format!("link-arg={flag}"));
+    }
     let mut push_remap = |label: &str, path: &Path, dest: &str| -> Result<(), String> {
         let text = path
             .to_str()
@@ -618,21 +687,7 @@ fn encode_rustflags(
     Ok(flags.join("\x1f"))
 }
 
-/// Cross-build `fluxd` with the 16 KiB page-size link flags, then enforce
-/// 16 KiB `p_align` and `p_offset ≡ p_vaddr (mod 0x4000)` congruence on every
-/// LOAD segment.
-fn build_fluxd(
-    root: &Path,
-    target: &Path,
-    clang: &Path,
-    release_name: bool,
-    frozen: bool,
-) -> Result<PathBuf, String> {
-    let provenance = if release_name || frozen {
-        git_provenance_from_tree(root)?
-    } else {
-        git_provenance(root)?
-    };
+fn collect_encoded_rustflags(root: &Path, target: &Path) -> Result<String, String> {
     let existing_encoded = match std::env::var("CARGO_ENCODED_RUSTFLAGS") {
         Ok(value) => Some(value),
         Err(std::env::VarError::NotPresent) => None,
@@ -664,35 +719,32 @@ fn build_fluxd(
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
         .or_else(|| default_home_dir(".rustup"));
-    let encoded_flags = encode_rustflags(
+    encode_rustflags(
         existing_encoded.as_deref(),
         existing_rustflags.as_deref(),
         root,
         target,
         cargo_home.as_deref(),
         rustup_home.as_deref(),
-    )?;
+    )
+}
 
+fn android_cargo_command(
+    root: &Path,
+    clang: &Path,
+    provenance: &str,
+    encoded_flags: &str,
+) -> Result<Command, String> {
     let mut cmd = Command::new(util::cargo());
-    cmd.current_dir(root).args([
-        "build",
-        "--release",
-        "-p",
-        "fluxd",
-        "--target",
-        "aarch64-linux-android",
-    ]);
-    if frozen {
-        cmd.arg("--locked");
-    }
-    cmd.arg("--target-dir")
-        .arg(target)
-        .env("FLUX_COMMIT", &provenance)
+    cmd.current_dir(root)
+        .env("FLUX_COMMIT", provenance)
         // CARGO_ENCODED_RUSTFLAGS preserves spaces in paths safely. crt-static
         // is intentionally absent: a fully static binary cannot reach netd's resolver.
         .env_remove("RUSTFLAGS")
-        .env("CARGO_ENCODED_RUSTFLAGS", encoded_flags);
-
+        .env("CARGO_ENCODED_RUSTFLAGS", encoded_flags)
+        // Set the resolved linker path explicitly so Windows `.cmd` wrappers
+        // work despite the extensionless `linker` alias in `.cargo/config.toml`.
+        .env("CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER", clang);
     if let Some(ndk_bin) = clang.parent() {
         let path = std::env::var_os("PATH").unwrap_or_default();
         let mut parts = vec![ndk_bin.to_path_buf()];
@@ -700,28 +752,118 @@ fn build_fluxd(
         let joined = std::env::join_paths(parts).map_err(|e| format!("extend PATH: {e}"))?;
         cmd.env("PATH", joined);
     }
+    Ok(cmd)
+}
+
+fn verify_android_elf(label: &str, bytes: &[u8]) -> Result<usize, String> {
+    if !bytes.starts_with(b"\x7fELF") || bytes.get(18..20) != Some(&183u16.to_le_bytes()) {
+        return Err(format!("built Android {label} is not an AArch64 ELF"));
+    }
+    let segments = elf::load_segments(bytes)?;
+    if segments.is_empty() {
+        return Err(format!("built Android {label} has no PT_LOAD segments"));
+    }
+    for (index, segment) in segments.iter().enumerate() {
+        if !segment.supports_page_size(0x4000) {
+            return Err(format!(
+                "{label} PT_LOAD[{index}] (offset={:#x}, vaddr={:#x}, align={:#x}) fails 16 KiB \
+                 page-size alignment/congruence: the binary would break on 16 KiB base-page \
+                 devices",
+                segment.offset, segment.vaddr, segment.align
+            ));
+        }
+    }
+    Ok(segments.len())
+}
+
+fn parse_cargo_artifact_executable(stdout: &str, target_name: &str) -> Result<PathBuf, String> {
+    let mut found = None;
+    for line in stdout.lines() {
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(line) else {
+            continue;
+        };
+        if value.get("reason").and_then(|v| v.as_str()) == Some("compiler-artifact")
+            && value
+                .get("target")
+                .and_then(|t| t.get("name"))
+                .and_then(|v| v.as_str())
+                == Some(target_name)
+        {
+            if let Some(exe) = value
+                .get("executable")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+            {
+                found = Some(PathBuf::from(exe));
+            }
+        }
+    }
+    found.ok_or_else(|| format!("cargo did not emit an executable path for `{target_name}`"))
+}
+
+fn set_executable(path: &Path) -> Result<(), String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755))
+            .map_err(|error| format!("chmod 0755 {}: {error}", path.display()))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        Ok(())
+    }
+}
+
+/// Cross-build `fluxd` with `util::ANDROID_EXTLDFLAGS`, enforce 16 KiB
+/// `p_align` and `p_offset ≡ p_vaddr (mod 0x4000)` congruence on every LOAD
+/// segment, and return the verified binary bytes to avoid re-reading.
+fn build_fluxd(
+    root: &Path,
+    target: &Path,
+    clang: &Path,
+    release_name: bool,
+    frozen: bool,
+) -> Result<Vec<u8>, String> {
+    let provenance = if release_name || frozen {
+        git_provenance_from_tree(root)?
+    } else {
+        git_provenance(root)?
+    };
+    let encoded_flags = collect_encoded_rustflags(root, target)?;
+    build_fluxd_with(root, target, clang, &provenance, &encoded_flags, frozen)
+}
+
+fn build_fluxd_with(
+    root: &Path,
+    target: &Path,
+    clang: &Path,
+    provenance: &str,
+    encoded_flags: &str,
+    locked: bool,
+) -> Result<Vec<u8>, String> {
+    let mut cmd = android_cargo_command(root, clang, provenance, encoded_flags)?;
+    cmd.args([
+        "build",
+        "--release",
+        "-p",
+        "fluxd",
+        "--target",
+        "aarch64-linux-android",
+    ]);
+    if locked {
+        cmd.arg("--locked");
+    }
+    cmd.arg("--target-dir").arg(target);
 
     println!("package: cross-building fluxd (aarch64-linux-android, commit {provenance})");
     util::run(&mut cmd, "fluxd cross build")?;
 
     let fluxd = target.join("aarch64-linux-android/release/fluxd");
     let bytes = util::read_bytes(&fluxd)?;
-    let segments = elf::load_segments(&bytes)?;
-    for (index, segment) in segments.iter().enumerate() {
-        if !segment.supports_page_size(0x4000) {
-            return Err(format!(
-                "fluxd PT_LOAD[{index}] (offset={:#x}, vaddr={:#x}, align={:#x}) fails 16 KiB \
-                 page-size alignment/congruence: the module would break on 16 KiB base-page \
-                 devices",
-                segment.offset, segment.vaddr, segment.align
-            ));
-        }
-    }
-    println!(
-        "package: fluxd built — {} LOAD segments all 16 KiB aligned and congruent",
-        segments.len()
-    );
-    Ok(fluxd)
+    let segments = verify_android_elf("fluxd", &bytes)?;
+    println!("package: fluxd built — {segments} LOAD segments all 16 KiB aligned and congruent");
+    Ok(bytes)
 }
 
 fn git_provenance(root: &Path) -> Result<String, String> {
@@ -807,9 +949,9 @@ fn validate_webroot_shape(root: &Path) -> Result<(), String> {
 fn collect_entries(
     root: &Path,
     module_prop: &str,
-    engine_binary: &Path,
+    engine_bytes: Vec<u8>,
     engine_license: &Path,
-    fluxd: &Path,
+    fluxd_bytes: Vec<u8>,
     build_info: &[u8],
 ) -> Result<Vec<zip::Entry>, String> {
     let text = |rel: &str| -> Result<Vec<u8>, String> {
@@ -837,8 +979,8 @@ fn collect_entries(
         0o644,
         text("module/webroot/index.html")?,
     );
-    push("bin/fluxd", 0o755, util::read_bytes(fluxd)?);
-    push("bin/sing-box", 0o755, util::read_bytes(engine_binary)?);
+    push("bin/fluxd", 0o755, fluxd_bytes);
+    push("bin/sing-box", 0o755, engine_bytes);
     push("etc/default-flux.toml", 0o644, text("module/flux.toml")?);
     push(
         "etc/sing-box.example.json",
@@ -1097,7 +1239,13 @@ pub fn engine_check() -> Result<(), String> {
         &base_target.join("xtask/gocache"),
         &gomodcache,
     )?;
-    check_example_with_binary(&root, &host.path, &release.version, &source.tags)?;
+    check_example_with_binary(
+        &root,
+        &base_target,
+        &host.path,
+        &release.version,
+        &source.tags,
+    )?;
     println!("engine-check: host-binary={}", host.path.display());
     Ok(())
 }
@@ -1112,14 +1260,12 @@ impl Drop for TempDir {
 
 fn check_example_with_binary(
     root: &Path,
+    base_target: &Path,
     binary: &Path,
     version: &str,
     tags: &[String],
 ) -> Result<(), String> {
-    let work = TempDir(util::work_dir(
-        &util::target_dir(root)?.join("xtask"),
-        "engine-check",
-    )?);
+    let work = TempDir(util::work_dir(&base_target.join("xtask"), "engine-check")?);
     let example = util::read_text(&root.join("module/sing-box.example.json"))?;
     validate_example_config_shape(&example)?;
     let user = flux_core::engine_config::parse_jsonc(&example)
@@ -1431,6 +1577,13 @@ mod tests {
         let parts: Vec<&str> = encoded.split('\x1f').collect();
         assert_eq!(parts[0], "-D");
         assert_eq!(parts[1], "warnings");
+        for flag in util::ANDROID_EXTLDFLAGS.split_whitespace() {
+            let expected = format!("link-arg={flag}");
+            assert!(
+                parts.contains(&expected.as_str()),
+                "missing {expected} in {parts:?}"
+            );
+        }
         assert!(parts.contains(&"--remap-path-prefix=/my repo=/flux-rs"));
         assert!(parts.contains(&"--remap-path-prefix=/my target=/flux-target"));
         assert!(parts.contains(&"--remap-path-prefix=/my cargo=/cargo"));
@@ -1467,7 +1620,7 @@ mod tests {
             "rustc 1.97.0\ncommit-hash: abcdef\nhost: x86_64-unknown-linux-gnu\nrelease: 1.97.0\n";
         let rustc_win =
             "rustc 1.97.0\r\ncommit-hash: abcdef\r\nhost: x86_64-pc-windows-msvc\r\nrelease: 1.97.0\r\n";
-        let manifest: toml::Value = toml::from_str(&format!(
+        let manifest: toml::Table = toml::from_str(&format!(
             "source_commit = \"{sha}\"\n\
              [toolchain]\nrustc_verbose = {rustc:?}\n\
              [ndk]\nrevision = \"27.3.13750724\"\n\
@@ -1566,5 +1719,150 @@ mod tests {
         git(&["commit", "-m", "post-freeze code edit"]);
         assert!(verify_frozen_source_commit(&repo, &base_sha).is_err());
         let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn parse_cargo_artifact_executable_extracts_matching_target() {
+        let stdout = concat!(
+            "not json\n",
+            r#"{"reason":"compiler-artifact","target":{"name":"fluxd"},"executable":"/tmp/fluxd"}"#,
+            "\n",
+            r#"{"reason":"compiler-artifact","target":{"name":"plane"},"executable":null}"#,
+            "\n",
+            r#"{"reason":"compiler-artifact","target":{"name":"plane"},"executable":"/tmp/deps/plane-abc"}"#,
+            "\n",
+        );
+        assert_eq!(
+            parse_cargo_artifact_executable(stdout, "plane").unwrap(),
+            PathBuf::from("/tmp/deps/plane-abc")
+        );
+        assert!(parse_cargo_artifact_executable(stdout, "daemon_device").is_err());
+    }
+
+    fn double_quoted_strings(line: &str) -> Vec<&str> {
+        let mut out = Vec::new();
+        let mut rest = line;
+        while let Some(open) = rest.find('"') {
+            let after = &rest[open + 1..];
+            let Some(close) = after.find('"') else {
+                break;
+            };
+            out.push(&after[..close]);
+            rest = &after[close + 1..];
+        }
+        out
+    }
+
+    #[test]
+    fn allowlist_matches_customize_and_lifecycle_scripts() {
+        use std::collections::BTreeSet;
+        let root = util::repo_root();
+        let expected: BTreeSet<&str> = ALLOWLIST.into_iter().collect();
+        assert_eq!(expected.len(), ALLOWLIST.len(), "duplicate in ALLOWLIST");
+
+        let customize = util::read_text(&root.join("module/customize.sh")).unwrap();
+        let mut in_payload_loop = false;
+        let mut from_customize = Vec::new();
+        for line in customize.lines() {
+            let trimmed = line.trim();
+            if trimmed.starts_with('#') {
+                continue;
+            }
+            if in_payload_loop {
+                let done = trimmed.contains("; do");
+                let body = trimmed.split("; do").next().unwrap_or(trimmed);
+                for tok in body.split_whitespace() {
+                    let item = tok.trim_end_matches('\\').trim_matches('"');
+                    if !item.is_empty() {
+                        from_customize.push(item.to_string());
+                    }
+                }
+                if done {
+                    in_payload_loop = false;
+                }
+                continue;
+            }
+            if trimmed.starts_with("for payload in") {
+                in_payload_loop = true;
+                continue;
+            }
+            if trimmed.starts_with("unzip ") {
+                let tokens: Vec<&str> = trimmed.split_whitespace().collect();
+                if let Some(pos) = tokens.iter().position(|t| *t == "\"$ZIPFILE\"") {
+                    if let Some(arg) = tokens.get(pos + 1) {
+                        let item = arg.trim_matches('"');
+                        if item != "$payload" {
+                            from_customize.push(item.to_string());
+                        }
+                    }
+                }
+            }
+        }
+        let customize_set: BTreeSet<&str> = from_customize.iter().map(String::as_str).collect();
+        assert_eq!(
+            from_customize.len(),
+            customize_set.len(),
+            "duplicate entry in module/customize.sh: {from_customize:?}"
+        );
+        assert_eq!(
+            customize_set, expected,
+            "module/customize.sh extraction list drifted from ALLOWLIST"
+        );
+
+        let lifecycle = util::read_text(&root.join("tools/ci/module-lifecycle-test.sh")).unwrap();
+        let mut in_zip = false;
+        let mut in_etc_tuples = false;
+        let mut from_lifecycle = Vec::new();
+        for line in lifecycle.lines() {
+            let trimmed = line.trim();
+            if !in_zip {
+                if trimmed.starts_with("with zipfile.ZipFile(target, \"w\"") {
+                    in_zip = true;
+                }
+                continue;
+            }
+            if trimmed.is_empty() {
+                break;
+            }
+            if trimmed.starts_with('#') {
+                continue;
+            }
+            if in_etc_tuples {
+                if trimmed.starts_with("):") {
+                    in_etc_tuples = false;
+                    continue;
+                }
+                let qs = double_quoted_strings(trimmed);
+                if qs.len() >= 2 {
+                    from_lifecycle.push(format!("etc/{}", qs[1]));
+                }
+                continue;
+            }
+            if trimmed.starts_with("for source, destination in (") {
+                in_etc_tuples = true;
+            } else if trimmed.starts_with("for path in (") {
+                from_lifecycle.extend(
+                    double_quoted_strings(trimmed)
+                        .into_iter()
+                        .map(str::to_string),
+                );
+            } else if trimmed.starts_with("archive.writestr(")
+                || (trimmed.starts_with("archive.write(") && !trimmed.contains("root / \"module\""))
+            {
+                if let Some(&first) = double_quoted_strings(trimmed).first() {
+                    from_lifecycle.push(first.to_string());
+                }
+            }
+        }
+        let lifecycle_set: BTreeSet<&str> = from_lifecycle.iter().map(String::as_str).collect();
+        assert_eq!(
+            from_lifecycle.len(),
+            lifecycle_set.len(),
+            "duplicate entry in tools/ci/module-lifecycle-test.sh: {from_lifecycle:?}"
+        );
+        assert_eq!(
+            lifecycle_set, expected,
+            "tools/ci/module-lifecycle-test.sh fixture drifted from ALLOWLIST"
+        );
     }
 }

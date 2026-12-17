@@ -126,7 +126,7 @@ supervisor 在 `sigwaitinfo` / `sigtimedwait` 上阻塞等待 `{SIGCHLD, SIGTERM
 
 单实例通过非阻塞 `flock(LOCK_EX | LOCK_NB)` 分别锁定 `run/supervisor.lock`（supervisor）与 `run/daemon.lock`（reactor）。获取锁失败的进程**必须**以 `3` 退出，**禁止** unlink `control.sock` 或修改任何内核对象；仅有持锁者可清理陈旧套接字。
 
-`fluxd stop` 与 `fluxd install` 等待两把锁全部释放（`INSTALL_POLL_INTERVAL = 250 ms`）；对不可达的 supervisor，仅在校验 `/proc/<pid>/exe` 后通过 `pidfd_send_signal` 发送信号。
+`fluxd stop` 等待两把锁全部释放；对不可达的 supervisor，仅在校验 `/proc/<pid>/exe` 后通过 `pidfd_send_signal` 发送信号（`fluxd install` 不停止运行中的守护进程，也不等待或获取这两把锁，见 [`engine.md`](engine.md)）。
 
 控制端点为 `run/control.sock`：`AF_UNIX`、`SOCK_SEQPACKET`、权限 `0600`。反应器**必须**拒绝任何 `SO_PEERCRED.uid != 0` 的对端。每条消息为单行 JSON 数据报，最大 `64 KiB`。CLI 调用强制超时 `CLI_REQUEST_TIMEOUT = 30 s`。
 

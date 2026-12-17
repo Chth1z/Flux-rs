@@ -47,7 +47,7 @@ sh tools/ci/setup-go.sh
 
 **`fluxd` 不需要 clang、libbpf 或 bpftool。** `fluxd` 构建里没有 C（不再依赖 `ring`）：导向程序是 `flux-core` 用 Rust 逐条指令组出来的（见 [`../spec/dataplane.md`](../spec/dataplane.md)），宿主测试用同一个 crate 里的解释器检查它，真实内核里的 verifier 由 `plane` 套件去碰。`engine-check` 与 `verify-package` 使用 `tools/ci/setup-go.sh` 提供的 Go 工具链从官方 `sing-box` 源码 tarball 零补丁编译（`GOTOOLCHAIN=local`）。
 
-**NDK**：Android 交叉构建使用 `ANDROID_NDK_HOME` 指向的安装，需提供 API 31 的 arm64 编译器/链接器（`fluxd` 用作 linker，`sing-box` Android `CGO_ENABLED=1` 交叉编译用作 `CC` 并传入 16 KiB 对齐与 `DT_RELR` 链接参数）；不检查固定修订号。开发 CI 获取最新稳定版；发行 CI 使用 freeze 清单里的修订。本机使用自己安装的版本。例如本机已有目录如下，按实际安装路径修改：
+**NDK**：Android 交叉构建使用 `ANDROID_NDK_HOME` 指向的安装，需提供 API 31 的 arm64 编译器/链接器（`fluxd` 与 `sing-box` 均传入 16 KiB 对齐、`DT_RELR` 与 `--build-id=none` 链接参数；`sing-box` 以 `CGO_ENABLED=1` 交叉编译用作 `CC`）；不检查固定修订号。开发 CI 获取最新稳定版；发行 CI 使用 freeze 清单里的修订。本机使用自己安装的版本。例如本机已有目录如下，按实际安装路径修改：
 
 ```sh
 export ANDROID_NDK_HOME=$HOME/Android/Sdk/ndk/27.3.13750724
@@ -89,7 +89,8 @@ sudo env FLUX_PLANE_TEST=netns /tmp/flux-linux/debug/deps/daemon_netns-<hash>
 
 ```sh
 cargo xtask engine-check     # 零补丁编译宿主 sing-box 并校验 module/sing-box.example.json（零弃用警告）
-cargo xtask freeze           # 写出 dist/freeze/（含 source_sha256、go-version、NDK）；发行重建只消费这份清单
+cargo xtask build-device     # 交叉构建 Android fluxd、plane 与 daemon_device 并校验 16 KiB 对齐
+cargo xtask freeze           # 写出 dist/freeze/{manifest.toml,Cargo.lock}；发行重建只消费这份清单
 cargo xtask verify-package   # 两次干净交叉构建（fluxd + 16 KiB sing-box），字节一致才算过；产物在 dist/
 ```
 
@@ -103,13 +104,13 @@ cargo xtask verify-package   # 两次干净交叉构建（fluxd + 16 KiB sing-bo
 - 两个设备套件的构建与运行：
 
   ```sh
-  # WSL：交叉构建 fluxd 与两个套件，产物在 scratch/device/
-  bash tools/device/build-android.sh
+  # WSL/Linux（或已配 NDK 的 Windows）：交叉构建 fluxd 与两个套件，默认输出到 <target_dir>/xtask/device/（可用 FLUX_DEVICE_OUT 覆盖）
+  CARGO_TARGET_DIR=/tmp/flux-android cargo xtask build-device
   ```
 
   ```sh
   adb shell mkdir -p /data/local/tmp/flux-suites
-  adb push scratch/device/fluxd scratch/device/plane scratch/device/daemon_device tools/device/device-suites.sh /data/local/tmp/flux-suites/
+  adb push /tmp/flux-android/xtask/device/fluxd /tmp/flux-android/xtask/device/plane /tmp/flux-android/xtask/device/daemon_device tools/device/device-suites.sh /data/local/tmp/flux-suites/
   adb shell su -c 'sh /data/local/tmp/flux-suites/device-suites.sh'
   ```
 
@@ -120,7 +121,7 @@ cargo xtask verify-package   # 两次干净交叉构建（fluxd + 16 KiB sing-bo
 
 ## `scratch/`
 
-仓库根下的 `scratch/` 被 gitignore：存订阅链接、含凭据的设备配置、一次性脚本、交叉构建出的设备二进制。**永远不要 `git add` 它，不要把它的内容引进任何文档。**
+仓库根下的 `scratch/` 被 gitignore：存订阅链接、含凭据的设备配置与一次性脚本。**永远不要 `git add` 它，不要把它的内容引进任何文档。**
 
 ## 发布
 

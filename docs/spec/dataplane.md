@@ -28,7 +28,6 @@ Flux-rs/
 │   │   ├── engine_config.rs       # JSONC 解析、入站/缓存注入、FakeIP 与 outbounds 校验
 │   │   ├── runtime.rs             # DesiredMode、Phase::observe、ArmGate、CommittedView
 │   │   ├── selector.rs            # 多用户包名/UID 区间减法
-│   │   ├── sha256.rs              # 纯 SHA-256 辅助实现
 │   │   ├── snapshot.rs            # TrustedSnapshot + Presence（不完整 != 不存在）
 │   │   ├── ssid.rs                # [ssid] 判定（线协议不携带 SSID 字节）
 │   │   ├── steer.rs               # flux_steer sk_lookup 程序与 map 规格
@@ -55,7 +54,7 @@ Flux-rs/
 │       │   ├── engine_process.rs  # 密封 memfd 配置、端口抽取、check、fork/exec、pidfd
 │       │   ├── engine_fsm.rs      # 代数化 EngineState FSM
 │       │   ├── configuration.rs   # 封装 flux-core 解析器的路径 I/O
-│       │   ├── install.rs         # stop/清扫、目录初始化、默认文件投放与 flux.toml 校验
+│       │   ├── install.rs         # 目录初始化、只读校验与原子种子化默认 flux.toml（不停止守护进程）
 │       │   ├── supervisor.rs      # 持有 run/supervisor.lock 的 fork/execveat/重启监督
 │       │   ├── logger.rs          # 写时日志保留与已 unlink inode 恢复
 │       │   ├── bugreport/         # 诊断归档（mod.rs）与共享脱敏器（redact.rs）
@@ -64,7 +63,7 @@ Flux-rs/
 ├── docs/                          # README.md、philosophy.md、engineering.md、decisions.md、roadmap.md、spec/、guide/
 ├── module/                        # flux.toml、sing-box.example.json、customize/service/uninstall/update-subscription.sh、webroot/
 ├── tools/                         # ci/（module-lifecycle-test.sh、setup-go.sh、setup-ndk.sh）、device/
-└── xtask/src/                     # doc_check、engine_release、freeze、main、package、util（仅宿主机）
+└── xtask/src/                     # doc_check、engine_release、freeze、main、package、sha256、util（仅宿主机）
 ```
 
 - `fluxd` **必须**零 C 编译，且**禁止**携带内嵌 BPF 对象文件或 HTTP/TLS 依赖。
@@ -274,7 +273,7 @@ withdraw():
 
 ### 崩溃残留
 
-异常退出（`SIGKILL`）时，内核自动移除 `flux0`（及全部 `local` 路由）、释放 BPF link/程序/map，并经 `PR_SET_PDEATHSIG = SIGKILL` 终止 `sing-box`。带标记规则、`throw` 与 `unreachable` 地板保留，使代理流保持离线而直连/未选流正常通过。监督进程重启后基于带标记状态增量调和；无守护进程时由 `fluxd stop`、`fluxd disable`、模块安装或重启清扫残留。
+异常退出（`SIGKILL`）时，内核自动移除 `flux0`（及全部 `local` 路由）、释放 BPF link/程序/map，并经 `PR_SET_PDEATHSIG = SIGKILL` 终止 `sing-box`。带标记规则、`throw` 与 `unreachable` 地板保留，使代理流保持离线而直连/未选流正常通过。监督进程重启后基于带标记状态增量调和；无守护进程时由 `fluxd stop`、`fluxd disable` 或重启清扫残留。
 
 ### Netlink 线格式编码
 

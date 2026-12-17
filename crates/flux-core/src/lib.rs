@@ -31,7 +31,6 @@ pub mod elf;
 pub mod engine_config;
 pub mod runtime;
 pub mod selector;
-pub mod sha256;
 pub mod snapshot;
 pub mod ssid;
 pub mod steer;

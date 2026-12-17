@@ -19,6 +19,7 @@ mod doc_check;
 mod engine_release;
 mod freeze;
 mod package;
+mod sha256;
 mod util;
 
 use std::process::{Command, ExitCode};
@@ -27,10 +28,11 @@ use std::process::{Command, ExitCode};
 ///
 /// Exists so `doc-check` can reject any `cargo xtask <sub>` cited in a
 /// document or workflow that no longer resolves.
-pub const TASKS: [&str; 7] = [
+pub const TASKS: [&str; 8] = [
     "ci",
     "engine-check",
     "doc-check",
+    "build-device",
     "package",
     "verify-package",
     "freeze",
@@ -45,6 +47,7 @@ TASKS:
     ci             fmt --check, clippy -D warnings, test, deny, doc-check
     engine-check   build trimmed host sing-box and validate the shipped example config
     doc-check      doc checks (links, xtask commands, workflow SHA pins, file hygiene)
+    build-device   cross-build Android fluxd and device test suites (plane, daemon_device)
     package        build the module ZIP from the allowlist
     verify-package package twice from clean cross-build state, assert equal hashes
     freeze         record candidate identity under dist/freeze/
@@ -127,6 +130,7 @@ fn main() -> ExitCode {
         "ci" => ci(),
         "engine-check" => package::engine_check(),
         "doc-check" => doc_check::run(),
+        "build-device" => package::build_device(),
         "package" => package::run(),
         "verify-package" => package::verify(),
         "freeze" => freeze::run(),
