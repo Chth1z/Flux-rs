@@ -261,13 +261,13 @@ Go 编译**必须**启用 `GOTOOLCHAIN=local` 与 `-mod=readonly -trimpath -buil
 | `cargo xtask build-device` | 交叉构建 Android `fluxd` 与两套真机测试二进制（`plane`、`daemon_device`），校验三者 16 KiB `PT_LOAD` 对齐并输出至 `FLUX_DEVICE_OUT`（默认 `<target_dir>/xtask/device`） |
 | `cargo xtask package` | 构建并组装确定性 16 条目模块 ZIP 与 `build-info.toml` |
 | `cargo xtask verify-package` | 执行全部打包门禁，含双干净 `GOCACHE` 可复现构建 |
-| `cargo xtask freeze` | 将工具链、锁文件、Actions 与引擎 commit 快照至 `dist/freeze/` |
+| `cargo xtask freeze` | 将工具链、Actions 与引擎 commit 快照至 `dist/freeze/manifest.toml` |
 | `cargo xtask release` | 对照 `dist/freeze/` 校验发布标签并产出全部正式发布产物 |
 
 ### 冻结、发布与校验脚本
 
-- `cargo xtask freeze` 写入 `dist/freeze/`，仅包含 `manifest.toml` 与 `Cargo.lock`（不写出冗余旁路文本文件）。工作流中所有 `uses:` **必须**固定为 40 位 commit SHA。
-- `cargo xtask release` 要求 `<TAG> == v<version>`，加载 `dist/freeze/`，校验 `source_commit` 为 40 位小写 SHA-1、是 `HEAD` 的祖先且 `HEAD` 相对它仅改动 `dist/freeze/`（避免把自身清单纳入哈希的不可能不动点），校验 `[toolchain].rustc_verbose`（忽略 `host:` 行以支持跨宿主一致对比）、`[toolchain].go_version`、`[ndk].revision`、`[clang].android_version` 及工作流 pin 与 `[actions]` 一致，要求工作区干净，并基于冻结源码与 `dist/freeze/Cargo.lock`（`--locked`）执行双构建 `verify-package`。
+- `cargo xtask freeze` 写入 `dist/freeze/manifest.toml`（不写出冗余旁路文件；工作区根目录已提交单一 `/Cargo.lock` 真相源，所有 Cargo 构建、校验与测试均无条件传入 `--locked`）。工作流中所有 `uses:` **必须**固定为 40 位 commit SHA。
+- `cargo xtask release` 要求 `<TAG> == v<version>`，加载 `dist/freeze/manifest.toml`，校验 `source_commit` 为 40 位小写 SHA-1、是 `HEAD` 的祖先且 `HEAD` 相对它仅改动 `dist/freeze/`（避免把自身清单纳入哈希的不可能不动点），校验 `[toolchain].rustc_verbose`（忽略 `host:` 行以支持跨宿主一致对比）、`[toolchain].go_version`、`[ndk].revision`、`[clang].android_version` 及工作流 pin 与 `[actions]` 一致，要求工作区干净，并基于冻结源码与仓库根 `/Cargo.lock`（`--locked`）执行双构建 `verify-package`。
 - 发布产物包括 `dist/flux-rs-v<version>-arm64.zip`、`dist/sing-box-v<version>-source.tar.gz`、`dist/update.json` 与 `dist/SHA256SUMS`（覆盖 ZIP、源码归档与 `update.json`）。
 - 发布工作流直接解析 `dist/freeze/manifest.toml` 中的 `ndk_revision`、`go_version` 与 `[toolchain].rustc_verbose` 的 `release:` 版本号（校验非空单行安全字符），以 `use_freeze: true`（设置 `FLUX_USE_FREEZE=1`，使 `engine-check` 从 `dist/freeze/` 而非上游 `/releases/latest` 解析）、`skip_package: true`（跳过重复的 `verify-package`，由 `publish` 独立执行冻结双构建）、`ndk_revision`、`go_version` 与 `rust_version`（经 `RUSTUP_TOOLCHAIN` 固定编译器版本）调用校验工作流并在 `publish` 中安装同一冻结 Rust 工具链。仅 `publish` 任务持有 `contents: write`。发布**必须**使用已签名附注标签；含 `-rc.` 的版本以 `--prerelease` 发布。
 - `tools/ci/setup-go.sh` 与 `tools/ci/setup-ndk.sh` 负责准备 Go 与 Android NDK（固定版本时优先检查本地 `PATH` 与缓存）。

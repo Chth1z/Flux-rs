@@ -62,13 +62,14 @@ fn ci() -> Result<(), String> {
         &["fmt", "--all", "--", "--check"],
         &[
             "clippy",
+            "--locked",
             "--workspace",
             "--all-targets",
             "--",
             "-D",
             "warnings",
         ],
-        &["test", "--workspace"],
+        &["test", "--locked", "--workspace"],
     ];
     for step in steps {
         util::run(
@@ -82,8 +83,10 @@ fn ci() -> Result<(), String> {
     // rather than returning `NotFound` when the subcommand is absent.
     if let Some(cargo_deny) = util::find_in_path("cargo-deny") {
         util::run(
-            Command::new(cargo_deny).arg("check").current_dir(&root),
-            "cargo-deny check",
+            Command::new(cargo_deny)
+                .args(["--locked", "check"])
+                .current_dir(&root),
+            "cargo-deny --locked check",
         )?;
     } else {
         println!("ci: cargo-deny not installed, skipping (CI's supply-chain job runs it)");

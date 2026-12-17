@@ -3,7 +3,6 @@
 /dist/*
 !/dist/freeze/
 !/dist/freeze/**
-/Cargo.lock
 
 # Local scratch (scratch/ holds private test data)
 *.log

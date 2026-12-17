@@ -16,7 +16,7 @@
 
 ## Windows 主机
 
-1. 装 rustup。`rust-toolchain.toml` 跟随 `stable` 通道，包含 `rustfmt`、`clippy`、`aarch64-linux-android` target；不固定 Rust 版本。用 `rustup update stable` 更新已安装的通道。Cargo 依赖采用主版本脱字符约束（如 `"1"`、`"0.2"`、`"0.9"`，拒绝 `"*"` 通配符），开发期次版本与补丁滚动更新，`Cargo.lock` 是不提交的本地解析结果（发布期消费 `dist/freeze/Cargo.lock` 并加 `--locked`）；已有工作区用 `cargo update` 更新依赖。
+1. 装 rustup。`rust-toolchain.toml` 跟随 `stable` 通道，包含 `rustfmt`、`clippy`、`aarch64-linux-android` target；不固定 Rust 版本。用 `rustup update stable` 更新已安装的通道。Cargo 依赖采用主版本脱字符约束（如 `"1"`、`"0.2"`、`"0.9"`，拒绝 `"*"` 通配符），仓库根提交单一 `Cargo.lock` 作为唯一依赖锁文件真相源，CI 与 `xtask` 全部无条件使用 `--locked`；需要升级依赖时显式运行 `cargo update` 并连同 `Cargo.lock` 一起提交。
 2. 装 Git。仓库文件一律 **LF、无 BOM、UTF-8**；`.gitattributes` 已对全部文本强制 `eol=lf`。
 3. 装 `rg`（ripgrep）用于快速检索文档与代码。
 4. **不要用 Windows PowerShell 5.1 读写含中文的文件**——5.1 版按 GBK 解释无 BOM 文件，写会毁字、读会数错行。用编辑器、`rg` 或 UTF-8 Python 脚本；PowerShell 5.1 不支持 `&&`/`||`（请用 `;` 并检查 `$LASTEXITCODE`）也没有 heredoc，提交说明请用 `git commit -F <file>`。
@@ -90,7 +90,7 @@ sudo env FLUX_PLANE_TEST=netns /tmp/flux-linux/debug/deps/daemon_netns-<hash>
 ```sh
 cargo xtask engine-check     # 零补丁编译宿主 sing-box 并校验 module/sing-box.example.json（零弃用警告）
 cargo xtask build-device     # 交叉构建 Android fluxd、plane 与 daemon_device 并校验 16 KiB 对齐
-cargo xtask freeze           # 写出 dist/freeze/{manifest.toml,Cargo.lock}；发行重建只消费这份清单
+cargo xtask freeze           # 写出 dist/freeze/manifest.toml；配合根 Cargo.lock 供发行重建消费
 cargo xtask verify-package   # 两次干净交叉构建（fluxd + 16 KiB sing-box），字节一致才算过；产物在 dist/
 ```
 

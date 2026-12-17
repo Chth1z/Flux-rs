@@ -90,9 +90,7 @@ else
 	HOST_FLUXD="$TARGET_DIR/debug/fluxd"
 	(
 		cd "$ROOT"
-		set -- build -p fluxd --bin fluxd --target-dir "$TARGET_DIR"
-		[ "${FLUX_USE_FREEZE:-}" = "1" ] && set -- "$@" --locked
-		cargo "$@"
+		cargo build --locked -p fluxd --bin fluxd --target-dir "$TARGET_DIR"
 	)
 fi
 [ -x "$HOST_FLUXD" ] || fail "host fluxd is not executable: $HOST_FLUXD"
@@ -156,6 +154,15 @@ with zipfile.ZipFile(repacked, "a") as archive:
     archive.writestr("kmod/fluxrs-android13-5.15.ko", b"foreign payload\n")
     archive.writestr("etc/default-advanced.toml", b"[log]\nlevel = 'debug'\n")
 PY
+
+# Optional BusyBox unzip smoke check (matches Magisk/KernelSU/APatch applet).
+if command -v busybox >/dev/null 2>&1 && busybox --list 2>/dev/null | grep -qx unzip; then
+	mkdir -p "$WORK/bb-extract"
+	busybox unzip -o "$ZIPFILE" module.prop skip_mount bin/fluxd webroot/index.html -d "$WORK/bb-extract" >/dev/null || \
+		fail 'busybox unzip failed to extract module archive'
+	[ -f "$WORK/bb-extract/module.prop" ] && [ -f "$WORK/bb-extract/skip_mount" ] && [ -f "$WORK/bb-extract/webroot/index.html" ] || \
+		fail 'busybox unzip missed expected archive entries'
+fi
 
 # Stub only root-manager helpers. No unzip, installer, or filesystem writes
 # performed by fluxd are mocked. All products live in this test's temp directory.
@@ -369,11 +376,102 @@ if grep -q 'window.location.replace' "$WEBROOT/index.html"; then
 	fail 'webroot/index.html must not auto-redirect WebView to external UI URL'
 fi
 
+# Verify webroot/index.html JS syntax (via node when available) and wire-schema
+# parity against flux-core::control_wire / selector / config Rust definitions.
+WEBROOT_JS="$WORK/webroot.js"
+python3 - "$ROOT" "$WEBROOT/index.html" "$WEBROOT_JS" <<'PY'
+import pathlib
+import re
+import sys
+
+root = pathlib.Path(sys.argv[1])
+html = pathlib.Path(sys.argv[2]).read_text(encoding="utf-8")
+js_out = pathlib.Path(sys.argv[3])
+
+scripts = re.findall(r"<script>(.*?)</script>", html, flags=re.S)
+assert len(scripts) == 1, f"expected exactly 1 <script> block in webroot/index.html, got {len(scripts)}"
+js = scripts[0]
+js_out.write_text(js, encoding="utf-8")
+
+def extract_block(text, marker):
+    idx = text.find(marker)
+    assert idx >= 0, f"missing Rust definition: {marker}"
+    brace = text.find("{", idx)
+    assert brace >= 0, f"missing opening brace for: {marker}"
+    depth = 0
+    for pos in range(brace, len(text)):
+        ch = text[pos]
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                return text[brace + 1 : pos]
+    raise AssertionError(f"unterminated block for: {marker}")
+
+def struct_fields(text, name):
+    body = extract_block(text, f"pub struct {name}")
+    return set(re.findall(r"\bpub\s+([a-z_][a-z0-9_]*)\s*:", body))
+
+def enum_fields(text, name, tag):
+    body = extract_block(text, f"pub enum {name}")
+    fields = {tag}
+    for m in re.finditer(r"\{([^{}]*)\}", body):
+        fields.update(re.findall(r"\b([a-z_][a-z0-9_]*)\s*:", m.group(1)))
+    return fields
+
+cw = (root / "crates/flux-core/src/control_wire.rs").read_text(encoding="utf-8")
+sel_src = (root / "crates/flux-core/src/selector.rs").read_text(encoding="utf-8")
+cfg_src = (root / "crates/flux-core/src/config.rs").read_text(encoding="utf-8")
+
+schemas = {
+    "status": struct_fields(cw, "Response"),
+    "eng": enum_fields(cw, "EngineStatus", "state"),
+    "policy": struct_fields(cw, "PolicyCounts"),
+    "sel": enum_fields(sel_src, "AppSelectionSummary", "mode"),
+    "ssid": struct_fields(cw, "SsidStatus"),
+    "net": struct_fields(cfg_src, "NetworkPolicy"),
+    "counters": struct_fields(cw, "Counters"),
+    "slots": struct_fields(cw, "SlotCounts"),
+    "u": struct_fields(cw, "UplinkStatus"),
+}
+
+assert "ui_available" in schemas["status"], "Response missing ui_available field"
+assert re.search(r"openUiBtn\.hidden\s*=\s*!Boolean\(status\.ui_available\)", js), (
+    "webroot/index.html must gate openUiBtn.hidden on status.ui_available"
+)
+assert not re.search(r"openUiBtn\.hidden\s*=\s*!running\b", js), (
+    "webroot/index.html must not gate openUiBtn.hidden on !running"
+)
+
+def check_props(var_pattern, allowed, label):
+    used = set(re.findall(var_pattern, js))
+    assert used, f"webroot/index.html had zero matches for {label}"
+    unknown = sorted(used - allowed)
+    assert not unknown, f"webroot/index.html references unknown {label} fields: {unknown} (allowed: {sorted(allowed)})"
+
+check_props(r"\bstatus\.([a-zA-Z_][a-zA-Z0-9_]*)", schemas["status"], "Response")
+check_props(r"\beng\.([a-zA-Z_][a-zA-Z0-9_]*)", schemas["eng"], "EngineStatus")
+check_props(r"\bpolicy\.([a-zA-Z_][a-zA-Z0-9_]*)", schemas["policy"], "PolicyCounts")
+check_props(r"\bsel\.([a-zA-Z_][a-zA-Z0-9_]*)", schemas["sel"], "AppSelectionSummary")
+check_props(r"\bssid\.([a-zA-Z_][a-zA-Z0-9_]*)", schemas["ssid"], "SsidStatus")
+check_props(r"\bnet\.([a-zA-Z_][a-zA-Z0-9_]*)", schemas["net"], "NetworkPolicy")
+check_props(r"\bstatus\.counters\.([a-zA-Z_][a-zA-Z0-9_]*)", schemas["counters"], "Counters")
+check_props(r"\bslots\.([a-zA-Z_][a-zA-Z0-9_]*)", schemas["slots"], "SlotCounts")
+check_props(r"\bu\.([a-zA-Z_][a-zA-Z0-9_]*)", schemas["u"], "UplinkStatus")
+PY
+if command -v node >/dev/null 2>&1; then
+	node --check "$WEBROOT_JS" || fail 'webroot/index.html script failed node --check'
+fi
+
 # Optional update-subscription.sh helper with mock curl/sing-box/fluxd on PATH.
 SUB_BIN="$WORK/sub-bin"
+SUB_NOJQ_BIN="$WORK/sub-nojq-bin"
 SUB_RT="$WORK/sub-runtime"
+SUB_FALLBACK_RT="$WORK/sub-fallback-runtime"
 SUB_MODS="$WORK/sub-modules"
-mkdir -p "$SUB_BIN" "$SUB_MODS/flux-rs/bin"
+mkdir -p "$SUB_BIN" "$SUB_NOJQ_BIN" "$SUB_RT/config" "$SUB_MODS/flux-rs/bin"
+cp "$ROOT/module/flux.toml" "$SUB_RT/config/flux.toml"
 cat >"$SUB_BIN/curl" <<'EOF'
 #!/bin/sh
 cfg=""
@@ -397,44 +495,113 @@ url=$(sed -n 's/^url = "\(.*\)"$/\1/p' "$cfg")
 case "$url" in
 https://ok.example/v1) printf '{"inbounds":[{"type":"mixed"}],"outbounds":[{"type":"direct","tag":"v1"}]}\n' ;;
 https://ok.example/v2) printf '{"outbounds":[{"type":"direct","tag":"v2"}]}\n' ;;
+https://ok.example/v3) printf '{"outbounds":[{"type":"direct","tag":"v3"}]}\n' ;;
 https://fail.example/err) exit 22 ;;
 *) echo "mock curl: unexpected url $url" >&2; exit 93 ;;
 esac
 EOF
 cat >"$SUB_MODS/flux-rs/bin/sing-box" <<'EOF'
 #!/bin/sh
+if [ -n "${MOCK_SINGBOX_LOG:-}" ]; then
+	printf '%s\n' "$*" >"$MOCK_SINGBOX_LOG"
+fi
 [ "${MOCK_SINGBOX_FAIL:-0}" = "0" ]
 EOF
 cat >"$SUB_MODS/flux-rs/bin/fluxd" <<'EOF'
 #!/bin/sh
+if [ "${1:-}" = "check" ]; then
+	if [ -n "${MOCK_FLUXD_CHECK_LOG:-}" ]; then
+		printf '%s\n' "$*" >"$MOCK_FLUXD_CHECK_LOG"
+	fi
+	[ "${MOCK_FLUXD_FAIL:-0}" = "0" ] || exit 1
+	cand=""
+	prev=""
+	for arg in "$@"; do
+		if [ "$prev" = "--sing-box" ]; then
+			cand=$arg
+			prev=""
+			continue
+		fi
+		prev=$arg
+	done
+	[ -n "$cand" ] && [ -f "$cand" ] || { echo "mock fluxd check: missing --sing-box file" >&2; exit 94; }
+	if grep -q '"inbounds"' "$cand"; then
+		echo "mock fluxd check: rejected top-level inbounds" >&2
+		exit 1
+	fi
+	exit 0
+fi
 printf '%s\n' "$*" >"${MOCK_FLUXD_LOG:?}"
 [ "${MOCK_FLUXD_FAIL:-0}" = "0" ]
 EOF
 chmod 0755 "$SUB_BIN/curl" "$SUB_MODS/flux-rs/bin/sing-box" "$SUB_MODS/flux-rs/bin/fluxd"
 
+# Build a clean PATH without jq so we can prove fluxd check --sing-box rejects
+# raw provider JSON containing top-level "inbounds" even on stock Android.
+ln -s "$SUB_BIN/curl" "$SUB_NOJQ_BIN/curl"
+for tool in cat chmod chown cp grep head id mkdir mktemp mv rm sed sh tr wc; do
+	tool_path=$(command -v "$tool") || fail "missing POSIX tool for no-jq PATH: $tool"
+	ln -s "$tool_path" "$SUB_NOJQ_BIN/$tool"
+done
+if PATH="$SUB_NOJQ_BIN" command -v jq >/dev/null 2>&1; then
+	fail 'no-jq PATH unexpectedly resolved jq'
+fi
+
 run_sub() {
-	env PATH="$SUB_BIN:$PATH" FLUX_RUNTIME_ROOT="$SUB_RT" FLUX_MODULES_ROOT="$SUB_MODS" \
-		TMPDIR="$WORK" MOCK_FLUXD_LOG="$WORK/mock-fluxd.log" \
-		MOCK_SINGBOX_FAIL="${MOCK_SINGBOX_FAIL:-0}" MOCK_FLUXD_FAIL="${MOCK_FLUXD_FAIL:-0}" \
+	env PATH="${SUB_PATH_OVERRIDE:-$SUB_BIN:$PATH}" \
+		FLUX_RUNTIME_ROOT="${SUB_RT_OVERRIDE:-$SUB_RT}" \
+		FLUX_MODULES_ROOT="$SUB_MODS" \
+		TMPDIR="$WORK" \
+		MOCK_FLUXD_LOG="$WORK/mock-fluxd.log" \
+		MOCK_FLUXD_CHECK_LOG="$WORK/mock-fluxd-check.log" \
+		MOCK_SINGBOX_LOG="$WORK/mock-singbox.log" \
+		MOCK_SINGBOX_FAIL="${MOCK_SINGBOX_FAIL:-0}" \
+		MOCK_FLUXD_FAIL="${MOCK_FLUXD_FAIL:-0}" \
 		sh "$ROOT/module/update-subscription.sh" "$@"
 }
 
-run_sub 'https://ok.example/v1' >/dev/null 2>&1
+# Path 1: fluxd + flux.toml present -> uses `fluxd check --root ... --sing-box ...`
+# and rejects top-level "inbounds" BEFORE writing sing-box.json even without jq.
+rm -f "$WORK/mock-fluxd-check.log" "$WORK/mock-singbox.log"
+if SUB_PATH_OVERRIDE="$SUB_NOJQ_BIN" run_sub 'https://ok.example/v1' >/dev/null 2>&1; then
+	fail 'update-subscription accepted inbounds payload without jq when fluxd check was available'
+fi
+[ ! -e "$SUB_RT/config/sing-box.json" ] || fail 'failed no-jq update-subscription created sing-box.json'
+case "$(cat "$WORK/mock-fluxd-check.log" 2>/dev/null || true)" in
+"check --root $SUB_RT --sing-box "*) ;;
+*) fail "update-subscription did not invoke fluxd check --root --sing-box" ;;
+esac
+[ ! -e "$WORK/mock-singbox.log" ] || fail 'update-subscription fell back to sing-box check when fluxd + flux.toml existed'
+
+# Clean payload (v2) succeeds without jq via fluxd check --sing-box.
+rm -f "$WORK/mock-fluxd-check.log" "$WORK/mock-singbox.log"
+SUB_PATH_OVERRIDE="$SUB_NOJQ_BIN" run_sub 'https://ok.example/v2' >/dev/null 2>&1
 [ -f "$SUB_RT/config/sing-box.json" ] || fail 'update-subscription did not write sing-box.json'
 sub_mode=$(python3 -c 'import os,sys; print(oct(os.stat(sys.argv[1]).st_mode & 0o777)[2:])' "$SUB_RT/config/sing-box.json")
 [ "$sub_mode" = '600' ] || fail "update-subscription sing-box.json mode: $sub_mode != 600"
-grep -q '"v1"' "$SUB_RT/config/sing-box.json" || fail 'update-subscription missing v1 payload'
-if command -v jq >/dev/null 2>&1; then
-	grep -q '"inbounds"' "$SUB_RT/config/sing-box.json" && fail 'update-subscription did not strip top-level inbounds with jq'
-fi
+grep -q '"v2"' "$SUB_RT/config/sing-box.json" || fail 'update-subscription missing v2 payload'
+case "$(cat "$WORK/mock-fluxd-check.log" 2>/dev/null || true)" in
+"check --root $SUB_RT --sing-box "*) ;;
+*) fail 'update-subscription did not validate v2 with fluxd check --sing-box' ;;
+esac
+[ ! -e "$WORK/mock-singbox.log" ] || fail 'update-subscription invoked sing-box check instead of fluxd check'
 
-cp "$SUB_RT/config/sing-box.json" "$WORK/sub-v1-expected"
-run_sub --reload 'https://ok.example/v2' >/dev/null 2>&1
-grep -q '"v2"' "$SUB_RT/config/sing-box.json" || fail 'update-subscription did not update to v2'
-cmp "$WORK/sub-v1-expected" "$SUB_RT/config/sing-box.json.bak" || fail 'update-subscription backup mismatch'
+# Backup + --reload path (always exercised regardless of whether host has jq).
+cp "$SUB_RT/config/sing-box.json" "$WORK/sub-v2-expected"
+SUB_PATH_OVERRIDE="$SUB_NOJQ_BIN" run_sub --reload 'https://ok.example/v3' >/dev/null 2>&1
+grep -q '"v3"' "$SUB_RT/config/sing-box.json" || fail 'update-subscription did not update to v3'
+cmp "$WORK/sub-v2-expected" "$SUB_RT/config/sing-box.json.bak" || fail 'update-subscription backup mismatch'
 bak_mode=$(python3 -c 'import os,sys; print(oct(os.stat(sys.argv[1]).st_mode & 0o777)[2:])' "$SUB_RT/config/sing-box.json.bak")
 [ "$bak_mode" = '600' ] || fail "update-subscription backup mode: $bak_mode != 600"
 [ "$(cat "$WORK/mock-fluxd.log")" = 'reload' ] || fail 'update-subscription --reload did not invoke fluxd reload'
+
+# When jq is available, top-level "inbounds" is stripped before fluxd check.
+if command -v jq >/dev/null 2>&1; then
+	run_sub 'https://ok.example/v1' >/dev/null 2>&1
+	grep -q '"v1"' "$SUB_RT/config/sing-box.json" || fail 'update-subscription with jq missing v1 payload'
+	grep -q '"inbounds"' "$SUB_RT/config/sing-box.json" && fail 'update-subscription did not strip top-level inbounds with jq'
+	run_sub 'https://ok.example/v3' >/dev/null 2>&1
+fi
 
 if run_sub 'ftp://bad.example/sub' 2>/dev/null; then
 	fail 'update-subscription accepted ftp:// URL'
@@ -442,16 +609,29 @@ fi
 if run_sub 'https://fail.example/err' 2>/dev/null; then
 	fail 'update-subscription succeeded on curl failure'
 fi
-if MOCK_SINGBOX_FAIL=1 run_sub 'https://ok.example/v1' 2>/dev/null; then
-	fail 'update-subscription succeeded when sing-box check failed'
+if MOCK_FLUXD_FAIL=1 SUB_PATH_OVERRIDE="$SUB_NOJQ_BIN" run_sub 'https://ok.example/v2' 2>/dev/null; then
+	fail 'update-subscription succeeded when fluxd check failed'
 fi
-grep -q '"v2"' "$SUB_RT/config/sing-box.json" || fail 'failed update-subscription altered existing sing-box.json'
+grep -q '"v3"' "$SUB_RT/config/sing-box.json" || fail 'failed update-subscription altered existing sing-box.json'
+
+# Path 2: flux.toml absent -> falls back to `sing-box check`.
+rm -f "$WORK/mock-fluxd-check.log" "$WORK/mock-singbox.log"
+SUB_PATH_OVERRIDE="$SUB_NOJQ_BIN" SUB_RT_OVERRIDE="$SUB_FALLBACK_RT" run_sub 'https://ok.example/v2' >/dev/null 2>&1
+[ -f "$SUB_FALLBACK_RT/config/sing-box.json" ] || fail 'fallback update-subscription did not write sing-box.json'
+fb_mode=$(python3 -c 'import os,sys; print(oct(os.stat(sys.argv[1]).st_mode & 0o777)[2:])' "$SUB_FALLBACK_RT/config/sing-box.json")
+[ "$fb_mode" = '600' ] || fail "fallback update-subscription sing-box.json mode: $fb_mode != 600"
+grep -q '"v2"' "$SUB_FALLBACK_RT/config/sing-box.json" || fail 'fallback update-subscription missing v2 payload'
+[ ! -e "$WORK/mock-fluxd-check.log" ] || fail 'fallback update-subscription unexpectedly ran fluxd check without flux.toml'
+grep -q '^check ' "$WORK/mock-singbox.log" || fail 'fallback update-subscription did not invoke sing-box check'
+if MOCK_SINGBOX_FAIL=1 SUB_PATH_OVERRIDE="$SUB_NOJQ_BIN" SUB_RT_OVERRIDE="$SUB_FALLBACK_RT" run_sub 'https://ok.example/v3' 2>/dev/null; then
+	fail 'fallback update-subscription succeeded when sing-box check failed'
+fi
+grep -q '"v2"' "$SUB_FALLBACK_RT/config/sing-box.json" || fail 'failed fallback update-subscription altered existing sing-box.json'
 
 SUB_SYM_RT="$WORK/sub-sym-runtime"
 mkdir -p "$SUB_SYM_RT/config"
 ln -s "$WORK/sub-sym-target" "$SUB_SYM_RT/config/sing-box.json"
-if FLUX_RUNTIME_ROOT="$SUB_SYM_RT" env PATH="$SUB_BIN:$PATH" FLUX_MODULES_ROOT="$SUB_MODS" \
-	TMPDIR="$WORK" sh "$ROOT/module/update-subscription.sh" 'https://ok.example/v1' >/dev/null 2>&1; then
+if SUB_RT_OVERRIDE="$SUB_SYM_RT" SUB_PATH_OVERRIDE="$SUB_NOJQ_BIN" run_sub 'https://ok.example/v2' >/dev/null 2>&1; then
 	fail 'update-subscription overwrote symlinked sing-box.json'
 fi
 [ ! -e "$WORK/sub-sym-target" ] || fail 'update-subscription wrote through symlink'

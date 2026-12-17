@@ -98,7 +98,7 @@ flowchart LR
 
 CLI 退出码把三件事拆开（见 [`../spec/interaction.md`](../spec/interaction.md)）：请求未送达、权威开关文件已写、运行态已达目标。`stop` 仅在 `daemon.lock` 未持有时把通信失败当成幂等成功，并在那时自己清掉被杀的 daemon 留在内核里的规则与路由。
 
-开发打包解析当前官方 `sing-box` 稳定版源码 tarball 并以白名单标签零补丁重编；候选/发行先 `cargo xtask freeze`（写入 `dist/freeze/manifest.toml` 与 `Cargo.lock`，锁定 `source_sha256`、`go_version`、NDK 与 Actions pin）再构建，`release` 不在 job 里选 latest（见 [`../spec/engine.md`](../spec/engine.md)）。
+开发打包解析当前官方 `sing-box` 稳定版源码 tarball 并以白名单标签零补丁重编；仓库根已提交单一 `/Cargo.lock` 并对全部 Cargo 构建启用 `--locked`，候选/发行再通过 `cargo xtask freeze` 写入 `dist/freeze/manifest.toml`（锁定 `source_sha256`、`go_version`、NDK 与 Actions pin），`release` 不在 job 里选 latest（见 [`../spec/engine.md`](../spec/engine.md)）。
 
 ## 两个进程
 

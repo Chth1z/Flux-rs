@@ -5,7 +5,6 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 use crate::{engine_release, util};
 
@@ -13,7 +12,6 @@ const SCHEMA: i64 = 1;
 
 #[derive(Debug)]
 pub struct FreezeList {
-    dir: PathBuf,
     manifest: toml::Table,
 }
 
@@ -39,7 +37,7 @@ pub fn load(root: &Path) -> Result<FreezeList, String> {
     if manifest.get("schema").and_then(|value| value.as_integer()) != Some(SCHEMA) {
         return Err("freeze manifest schema is not 1".into());
     }
-    let list = FreezeList { dir, manifest };
+    let list = FreezeList { manifest };
     list.verify_actions(root)?;
     Ok(list)
 }
@@ -67,23 +65,6 @@ impl FreezeList {
             .ok_or_else(|| "freeze manifest [toolchain] has no valid string go_version".into())
     }
 
-    pub fn install_lockfile(&self, root: &Path) -> Result<(), String> {
-        let source = self.dir.join("Cargo.lock");
-        if !source.is_file() {
-            return Err(format!(
-                "freeze list is missing the Cargo.lock copy at {}",
-                source.display()
-            ));
-        }
-        std::fs::copy(&source, root.join("Cargo.lock")).map_err(|error| {
-            format!(
-                "install frozen Cargo.lock from {}: {error}",
-                source.display()
-            )
-        })?;
-        Ok(())
-    }
-
     fn verify_actions(&self, root: &Path) -> Result<(), String> {
         let frozen = frozen_actions(&self.manifest)?;
         let live = collect_action_pins(root)?;
@@ -104,10 +85,6 @@ pub fn run() -> Result<(), String> {
 
     let build = (|| -> Result<(), String> {
         let source_commit = util::git_head(&root)?;
-        generate_lockfile(&root)?;
-        std::fs::copy(root.join("Cargo.lock"), staging.join("Cargo.lock"))
-            .map_err(|error| format!("copy Cargo.lock into freeze list: {error}"))?;
-
         let rustc_verbose = util::command_text(Path::new("rustc"), &["-vV"])?;
 
         let release = engine_release::Release::resolve()?;
@@ -307,15 +284,6 @@ fn actions_table(pins: &BTreeMap<String, String>) -> toml::Value {
     )
 }
 
-fn generate_lockfile(root: &Path) -> Result<(), String> {
-    util::run(
-        Command::new(util::cargo())
-            .current_dir(root)
-            .args(["generate-lockfile"]),
-        "cargo generate-lockfile",
-    )
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -402,13 +370,9 @@ mod tests {
         let toml::Value::Table(table) = manifest else {
             panic!("manifest must be a table");
         };
-        let list = FreezeList {
-            dir: PathBuf::new(),
-            manifest: table,
-        };
+        let list = FreezeList { manifest: table };
         assert_eq!(list.go_version().unwrap(), "go1.26.11");
         let empty = FreezeList {
-            dir: PathBuf::new(),
             manifest: toml::Table::new(),
         };
         assert!(empty.go_version().is_err());

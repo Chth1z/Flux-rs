@@ -10,7 +10,7 @@
 ```text
 Flux-rs/
 ├── Cargo.toml                     # members = ["crates/flux-core", "crates/fluxd", "xtask"]
-├── Cargo.lock                     # 本地生成，gitignored
+├── Cargo.lock                     # 提交于仓库根，单一依赖锁文件真相源（构建与门禁均用 --locked）
 ├── deny.toml                      # 许可证与依赖策略
 ├── rust-toolchain.toml            # stable 通道；targets = ["aarch64-linux-android"]
 ├── LICENSE / README.md / README.en.md / CHANGELOG.md / THIRD_PARTY_NOTICES.md

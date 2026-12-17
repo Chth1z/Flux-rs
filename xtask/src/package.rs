@@ -58,12 +58,10 @@ pub fn build_device() -> Result<(), String> {
         .filter(|value| !value.is_empty())
         .map(PathBuf::from)
         .unwrap_or_else(|| target.join("xtask/device"));
-    let locked = use_freeze_env();
     let provenance = git_provenance(&root)?;
     let encoded_flags = collect_encoded_rustflags(&root, &target)?;
 
-    let fluxd_bytes =
-        build_fluxd_with(&root, &target, &clang, &provenance, &encoded_flags, locked)?;
+    let fluxd_bytes = build_fluxd_with(&root, &target, &clang, &provenance, &encoded_flags)?;
     let fluxd_out = out_dir.join("fluxd");
     util::write_bytes(&fluxd_out, &fluxd_bytes)?;
     set_executable(&fluxd_out)?;
@@ -77,6 +75,7 @@ pub fn build_device() -> Result<(), String> {
         let mut cmd = android_cargo_command(&root, &clang, &provenance, &encoded_flags)?;
         cmd.args([
             "test",
+            "--locked",
             "--release",
             "-p",
             "fluxd",
@@ -87,9 +86,6 @@ pub fn build_device() -> Result<(), String> {
             "--no-run",
             "--message-format=json-render-diagnostics",
         ]);
-        if locked {
-            cmd.arg("--locked");
-        }
         cmd.arg("--target-dir")
             .arg(&target)
             .stdout(Stdio::piped())
@@ -212,7 +208,6 @@ pub fn release(tag: &str) -> Result<(), String> {
         &actual_clang,
         |expected_commit| verify_frozen_source_commit(&root, expected_commit),
     )?;
-    freeze.install_lockfile(&root)?;
     let target = util::target_dir(&root)?;
     let inputs = prepare_inputs_from(&root, &target, freeze.engine()?, true)?;
     let inputs = Inputs {
@@ -772,7 +767,7 @@ fn build_fluxd(
         git_provenance(root)?
     };
     let encoded_flags = collect_encoded_rustflags(root, target)?;
-    build_fluxd_with(root, target, clang, &provenance, &encoded_flags, frozen)
+    build_fluxd_with(root, target, clang, &provenance, &encoded_flags)
 }
 
 fn build_fluxd_with(
@@ -781,20 +776,17 @@ fn build_fluxd_with(
     clang: &Path,
     provenance: &str,
     encoded_flags: &str,
-    locked: bool,
 ) -> Result<Vec<u8>, String> {
     let mut cmd = android_cargo_command(root, clang, provenance, encoded_flags)?;
     cmd.args([
         "build",
+        "--locked",
         "--release",
         "-p",
         "fluxd",
         "--target",
         "aarch64-linux-android",
     ]);
-    if locked {
-        cmd.arg("--locked");
-    }
     cmd.arg("--target-dir").arg(target);
 
     println!("package: cross-building fluxd (aarch64-linux-android, commit {provenance})");
