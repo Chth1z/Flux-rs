@@ -16,8 +16,9 @@ use flux_core::cidr::{Ipv4Cidr, Ipv6Cidr};
 
 use super::wire::{
     as_bytes, attr_cstr, attr_iter, attr_u32, read_struct, DrainResult, FibRuleHdr, IfAddrMsg,
-    IfInfoMsg, MessageBuilder, NonblockingSocket, RequestSocket, RtMsg, SlabMessage, DUMP_ATTEMPTS,
-    NLM_F_ACK, NLM_F_CREATE, NLM_F_EXCL, NLM_F_REPLACE, NLM_F_REQUEST, REQUEST_RCVBUF,
+    IfInfoMsg, MessageBuilder, NlMsgHdr, NonblockingSocket, RequestSocket, RtMsg, SlabMessage,
+    DUMP_ATTEMPTS, NLM_F_ACK, NLM_F_CREATE, NLM_F_EXCL, NLM_F_REPLACE, NLM_F_REQUEST,
+    REQUEST_RCVBUF,
 };
 
 const RTM_NEWLINK: u16 = 16;
@@ -76,8 +77,11 @@ const FRA_DSCP_MASK: u16 = 30;
 const RT_SCOPE_UNIVERSE: u8 = 0;
 const RT_SCOPE_HOST: u8 = 254;
 const RT_SCOPE_NOWHERE: u8 = 255;
+const RT_TABLE_LOCAL: u8 = 255;
+const RTPROT_KERNEL: u8 = 2;
 const RTN_UNICAST: u8 = 1;
 const RTN_LOCAL: u8 = 2;
+const RTN_MULTICAST: u8 = 5;
 const RTN_UNREACHABLE: u8 = 7;
 const RTN_THROW: u8 = 9;
 const FR_ACT_TO_TBL: u8 = 1;
@@ -167,7 +171,7 @@ impl EventSocket {
     /// Drains pending notifications, ignoring self-echoes carrying
     /// `ignore_pid` (the daemon's own `Rtnl` port id).
     pub fn drain_ignoring(&self, ignore_pid: Option<u32>) -> io::Result<DrainResult> {
-        self.socket.drain_ignoring(ignore_pid, None)
+        self.socket.drain_ignoring(ignore_pid, |_, _, _| false)
     }
 
     /// Drains pending notifications right after creating or re-upping the
@@ -180,8 +184,67 @@ impl EventSocket {
         ignore_pid: Option<u32>,
         anchor_ifindex: u32,
     ) -> io::Result<DrainResult> {
-        self.socket.drain_ignoring(ignore_pid, Some(anchor_ifindex))
+        self.socket
+            .drain_ignoring(ignore_pid, |header, payload, complete| {
+                is_anchor_up_notification(anchor_ifindex, header, payload, complete)
+            })
     }
+}
+
+/// Whether a single kernel-originated (`pid == 0`) RTNL notification is one of
+/// the two synchronous side effects of creating or bringing `flux0` `IFF_UP`:
+/// an `RTM_NEWLINK` for `anchor_ifindex`, or IPv6 `addrconf_add_mroute()`
+/// (`ff00::/8 dev flux0 table local proto kernel multicast`).
+fn is_anchor_up_notification(
+    anchor_ifindex: u32,
+    header: NlMsgHdr,
+    payload: &[u8],
+    payload_complete: bool,
+) -> bool {
+    if header.pid != 0 {
+        return false;
+    }
+    if header.kind == RTM_NEWLINK {
+        if let Ok(info) = read_struct::<IfInfoMsg>(payload) {
+            return info.index == anchor_ifindex as i32;
+        }
+        return false;
+    }
+    if header.kind == RTM_NEWROUTE && payload_complete {
+        let rtm_len = std::mem::size_of::<RtMsg>();
+        let Ok(rtm) = read_struct::<RtMsg>(payload) else {
+            return false;
+        };
+        if rtm.family == af(Family::V6)
+            && rtm.dst_len == 8
+            && rtm.table == RT_TABLE_LOCAL
+            && rtm.protocol == RTPROT_KERNEL
+            && rtm.kind == RTN_MULTICAST
+        {
+            let mut oif_matches = false;
+            let mut dst_is_ff00 = false;
+            for attr in attr_iter(&payload[rtm_len..]) {
+                let Ok(attr) = attr else {
+                    return false;
+                };
+                match attr.kind {
+                    RTA_OIF if attr.payload.len() == 4 => {
+                        let Ok(idx) = attr_u32(attr) else {
+                            return false;
+                        };
+                        oif_matches = idx == anchor_ifindex;
+                    }
+                    RTA_DST if attr.payload.len() == 16 => {
+                        dst_is_ff00 =
+                            attr.payload[0] == 0xff && attr.payload[1..].iter().all(|&b| b == 0);
+                    }
+                    _ => {}
+                }
+            }
+            return oif_matches && dst_is_ff00;
+        }
+    }
+    false
 }
 
 /// The request side.
@@ -1396,5 +1459,83 @@ mod tests {
                 kind: Some("tun".to_string()),
             }
         );
+    }
+
+    #[test]
+    fn anchor_up_notification_filter_matches_only_anchor_newlink_and_ipv6_mroute() {
+        use super::super::wire::{is_single_ignorable_datagram, DRAIN_PREFIX_BYTES};
+
+        let make_link = |kind: u16, pid: u32, len: u32, ifindex: i32| -> [u8; DRAIN_PREFIX_BYTES] {
+            let hdr = NlMsgHdr {
+                len,
+                kind,
+                flags: 0,
+                seq: 1,
+                pid,
+            };
+            let info = IfInfoMsg {
+                index: ifindex,
+                ..IfInfoMsg::default()
+            };
+            let mut out = [0u8; DRAIN_PREFIX_BYTES];
+            out[..size_of::<NlMsgHdr>()].copy_from_slice(as_bytes(&hdr));
+            out[size_of::<NlMsgHdr>()..size_of::<NlMsgHdr>() + size_of::<IfInfoMsg>()]
+                .copy_from_slice(as_bytes(&info));
+            out
+        };
+        let make_mroute = |kind: u16,
+                           pid: u32,
+                           oif: u32,
+                           dst: [u8; 16],
+                           rtm_kind: u8|
+         -> ([u8; DRAIN_PREFIX_BYTES], usize) {
+            let rtm = RtMsg {
+                family: af(Family::V6),
+                dst_len: 8,
+                table: RT_TABLE_LOCAL,
+                protocol: RTPROT_KERNEL,
+                kind: rtm_kind,
+                ..RtMsg::default()
+            };
+            let mut msg = MessageBuilder::new(kind, 0, 0, as_bytes(&rtm));
+            msg.attr(RTA_DST, &dst);
+            msg.attr_u32(RTA_OIF, oif);
+            let mut bytes = msg.finish();
+            let len = bytes.len();
+            bytes[12..16].copy_from_slice(&pid.to_ne_bytes());
+            let mut out = [0u8; DRAIN_PREFIX_BYTES];
+            out[..len].copy_from_slice(&bytes[..len]);
+            (out, len)
+        };
+        let check = |prefix: &[u8; DRAIN_PREFIX_BYTES], full_len: usize, anchor: u32| {
+            is_single_ignorable_datagram(prefix, full_len, Some(4242), |hdr, payload, complete| {
+                is_anchor_up_notification(anchor, hdr, payload, complete)
+            })
+        };
+
+        let anchor_newlink = make_link(RTM_NEWLINK, 0, 64, 77);
+        let anchor_dellink = make_link(RTM_NEWLINK + 1, 0, 64, 77);
+        let wlan_newlink = make_link(RTM_NEWLINK, 0, 64, 78);
+        assert!(check(&anchor_newlink, 64, 77));
+        assert!(!check(&anchor_dellink, 64, 77));
+        assert!(!check(&wlan_newlink, 64, 77));
+        assert!(!check(&anchor_newlink, 128, 77));
+
+        let mut ff00 = [0u8; 16];
+        ff00[0] = 0xff;
+        let (anchor_mroute, mlen) = make_mroute(RTM_NEWROUTE, 0, 77, ff00, RTN_MULTICAST);
+        let (anchor_delroute, dlen) = make_mroute(RTM_DELROUTE, 0, 77, ff00, RTN_MULTICAST);
+        let (wlan_mroute, wlen) = make_mroute(RTM_NEWROUTE, 0, 78, ff00, RTN_MULTICAST);
+        let (unicast_route, ulen) = make_mroute(
+            RTM_NEWROUTE,
+            0,
+            77,
+            [0x20, 0x01, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+            RTN_UNICAST,
+        );
+        assert!(check(&anchor_mroute, mlen, 77));
+        assert!(!check(&anchor_delroute, dlen, 77));
+        assert!(!check(&wlan_mroute, wlen, 77));
+        assert!(!check(&unicast_route, ulen, 77));
     }
 }

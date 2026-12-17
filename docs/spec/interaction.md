@@ -146,7 +146,7 @@ level = "info"       # off | error | warn | info | debug
 - `[network]` **必须**仅接受布尔类型的 `wifi` 与 `cellular`；整表省略时默认为 `true` / `true`。填写接口名（`wlan0`）、`hotspot`（因 AOSP IPv6 tether offload 永久划出范围，见 [`contract.md`](contract.md)）或额外角色（`vpn`）**必须**判定为解析失败。`wifi` 与 `cellular` 同时为 `false` 合法：此时不准入任何上行类别，`status` 产出 `capture_all_off` 告警。
 - `[apps]` 中的裸包名 `packageName` **必须**作用于**全部活跃 Android 用户**（`0`、Work Profile、Private Space、双开应用）；显式 `userId:packageName` 仅作用于指定用户（见 [`control.md`](control.md)）。第三方应用（`appId ∈ [10000, 19999]`）同步镜像 Android 13+ SDK Sandbox UID（`appId + 10000`）；`blacklist` 模式从各活跃用户的 `[10000, 29999]` 区间中减去排除项及其镜像。
 - 包选择器与 CIDR **必须**规范化、去重且不超过容量上限。
-- `blacklist` 模式下未安装的包仅产生非致命告警 `app_not_installed:<pkg>`（若标准认证门户包中另一个已安装，则缺席兄弟包静默免警）。`whitelist` 模式下未安装包产生告警而其余有效项照常生效；仅当非空 `whitelist` 解析后命中零个已安装 UID 时**必须**拒绝该候选配置（见 [`failures.md`](failures.md)）。共享 UID（`sharedUserId`）连带命中的兄弟包**必须**在 `check` 与 `status` 中显式列出。
+- `blacklist` 模式下未安装的包仅产生非致命告警 `app_not_installed:<pkg>`。`whitelist` 模式下未安装包产生告警而其余有效项照常生效；仅当非空 `whitelist` 解析后命中零个已安装 UID 时**必须**拒绝该候选配置（见 [`failures.md`](failures.md)）。共享 UID（`sharedUserId`）连带命中的兄弟包**必须**在 `check` 与 `status` 中显式列出。
 - `[apps]`、`[cidr]` 或 `[ssid]` 中以 `@` 开头的条目表示 `config/` 下的直接子文件名（每行一项，`#` 开头为注释）。**是否按文件引用解析必须仅由前导 `@` 决定**，**禁止**在 CIDR 解析失败后回退尝试文件名。
 - `mode = "blacklist"` 配空 `list` 即自动全选模式，不设第三种 `mode` 枚举值。
 - 省略 `[cidr]` 或 `mode = "blacklist"` 配空 `list` 时，除机制保留前缀外的全部目的地址（含私网地址段）均进入引擎。出厂 `default-flux.toml` 将四段私网前缀（`10.0.0.0/8`、`172.16.0.0/12`、`192.168.0.0/16`、`fc00::/7`）列为直连配置而非硬编码后门（见 [`control.md`](control.md)）。目的端口 `53`（TCP/UDP DNS）无论 `[cidr]` 如何配置**必须**一律进入引擎（见 [`dataplane.md`](dataplane.md)）。

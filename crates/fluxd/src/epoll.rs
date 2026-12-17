@@ -6,7 +6,7 @@
 
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Maximum events harvested per `epoll_wait` wakeup.
 pub const MAX_EVENTS: usize = 16;
@@ -295,6 +295,96 @@ pub fn mark_fds_cloexec_from(first_fd: libc::c_int) {
 /// the executed child inherits strictly stdio (`0`, `1`, `2`).
 pub(crate) fn mark_high_fds_cloexec() {
     mark_fds_cloexec_from(3);
+}
+
+/// Opens a `pidfd` referring to `pid` (`pidfd_open(2)`).
+///
+/// The kernel sets `O_CLOEXEC` on the returned descriptor. Available since
+/// Linux 5.3; Flux's kernel floor is 5.15 (`docs/spec/contract.md`).
+pub(crate) fn pidfd_open(pid: libc::pid_t) -> io::Result<OwnedFd> {
+    // SAFETY: raw syscall with valid arguments; the fd is immediately owned.
+    let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0u32) };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: just returned by the kernel, not owned elsewhere.
+    Ok(unsafe { OwnedFd::from_raw_fd(fd as RawFd) })
+}
+
+/// Polls `fds` until at least one entry reports readiness or `deadline` elapses.
+///
+/// Retries transparently on `EINTR` against the same `deadline`. Returns
+/// `Ok(())` when `poll(2)` reports one or more ready descriptors and
+/// `Err(TimedOut)` when `deadline` passes with no readiness.
+pub(crate) fn poll_fds_until(fds: &mut [libc::pollfd], deadline: Instant) -> io::Result<()> {
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(io::Error::new(io::ErrorKind::TimedOut, "poll timed out"));
+        }
+        let timeout_ms = remaining.as_millis().clamp(1, i32::MAX as u128) as libc::c_int;
+        for pfd in fds.iter_mut() {
+            pfd.revents = 0;
+        }
+        // SAFETY: `fds` is a valid mutable slice of `pollfd` structs.
+        let rc = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, timeout_ms) };
+        if rc > 0 {
+            return Ok(());
+        }
+        if rc == 0 {
+            if Instant::now() >= deadline {
+                return Err(io::Error::new(io::ErrorKind::TimedOut, "poll timed out"));
+            }
+            continue;
+        }
+        let err = io::Error::last_os_error();
+        if err.kind() == io::ErrorKind::Interrupted {
+            continue;
+        }
+        return Err(err);
+    }
+}
+
+/// Waits for `events` on a single `fd` until `deadline`, returning the kernel
+/// `revents` mask or `TimedOut`.
+pub(crate) fn wait_fd_until(
+    fd: RawFd,
+    events: libc::c_short,
+    deadline: Instant,
+) -> io::Result<libc::c_short> {
+    let mut pfd = [libc::pollfd {
+        fd,
+        events,
+        revents: 0,
+    }];
+    poll_fds_until(&mut pfd, deadline)?;
+    Ok(pfd[0].revents)
+}
+
+/// Returns `true` if `fd` becomes readable (`POLLIN`) within `timeout`.
+///
+/// A zero `timeout` performs an immediate non-blocking check (`poll(..., 0)`).
+pub(crate) fn poll_readable(fd: RawFd, timeout: Duration) -> bool {
+    if timeout.is_zero() {
+        loop {
+            let mut pfd = libc::pollfd {
+                fd,
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            // SAFETY: valid single-element `pollfd`.
+            let rc = unsafe { libc::poll(&mut pfd, 1, 0) };
+            if rc < 0 {
+                if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return false;
+            }
+            return rc > 0 && (pfd.revents & libc::POLLIN) != 0;
+        }
+    }
+    wait_fd_until(fd, libc::POLLIN, Instant::now() + timeout)
+        .is_ok_and(|revents| (revents & libc::POLLIN) != 0)
 }
 
 #[cfg(test)]

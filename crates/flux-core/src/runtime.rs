@@ -269,24 +269,36 @@ impl Generations {
 /// (fail-loud Direct) from armed runtime failures (fail-closed).
 ///
 /// Before the data plane has entered force for the current enabled session
-/// (`ever_armed == false`), every prerequisite must pass before writing any
-/// policy rule into the kernel. Once armed (`ever_armed == true`), fail-closed
-/// holds across engine crashes and bad reloads until `disable`, `stop` or
-/// `[ssid]` pause withdraws the policy and resets `ever_armed`.
+/// ([`Self::Cold`]), every prerequisite must pass before writing any policy
+/// rule into the kernel; if every prerequisite except `sing-box check` has
+/// passed, [`ArmDecision::DeferUntilChecked`] keeps the kernel Direct while
+/// the check runs. Once armed ([`Self::Armed`]), fail-closed holds across
+/// engine crashes and bad reloads until `disable`, `stop` or `[ssid]` pause
+/// withdraws the policy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ArmGate {
-    /// Whether the data plane has already entered force in this enabled session.
-    pub ever_armed: bool,
-    /// `fluxd` is running in the root network namespace (PID 1 netns).
-    pub in_init_netns: bool,
-    /// `flux.toml` and app selection resolved cleanly into a policy.
-    pub policy_valid: bool,
-    /// The `sing-box` binary exists and passes the host page-size ELF check.
-    pub engine_binary_ready: bool,
-    /// A complete, non-empty engine configuration candidate was generated.
-    pub engine_candidate_ready: bool,
-    /// The kernel data-plane capability probe succeeded.
-    pub dataplane_capable: bool,
+pub enum ArmGate {
+    /// Before the data plane has entered force in this enabled session.
+    Cold {
+        /// `fluxd` is running in the root network namespace (PID 1 netns).
+        in_init_netns: bool,
+        /// `flux.toml` and app selection resolved cleanly into a policy.
+        policy_valid: bool,
+        /// The `sing-box` binary exists and passes the host page-size ELF check.
+        engine_binary_ready: bool,
+        /// A complete, non-empty engine configuration candidate was generated.
+        engine_candidate_ready: bool,
+        /// `sing-box check` has validated the candidate configuration.
+        engine_checked: bool,
+        /// The kernel data-plane capability probe succeeded.
+        dataplane_capable: bool,
+    },
+    /// After the data plane has already entered force in this enabled session.
+    Armed {
+        /// `fluxd` is running in the root network namespace (PID 1 netns).
+        in_init_netns: bool,
+        /// `flux.toml` and app selection resolved cleanly into a policy.
+        policy_valid: bool,
+    },
 }
 
 /// Decision returned by [`ArmGate::decide`].
@@ -294,6 +306,9 @@ pub struct ArmGate {
 pub enum ArmDecision {
     /// Enforce (or update) the resolved policy in the kernel data plane.
     EnforcePolicy,
+    /// All cold-start prerequisites except `sing-box check` passed; keep the
+    /// kernel Direct until the check succeeds.
+    DeferUntilChecked,
     /// Hold the already-enforced policy unchanged; do not withdraw.
     HoldExistingPolicy,
     /// Leave the kernel untouched (Direct) until all bootstrap prerequisites pass.
@@ -301,24 +316,44 @@ pub enum ArmDecision {
 }
 
 impl ArmGate {
-    /// Evaluates whether the daemon should enforce a new policy, hold the
-    /// already-armed floor, or stay Direct.
+    /// Evaluates whether the daemon should enforce a new policy, defer cold
+    /// arming until `sing-box check` passes, hold the already-armed floor, or
+    /// stay Direct.
     pub const fn decide(self) -> ArmDecision {
-        if self.ever_armed {
-            if self.in_init_netns && self.policy_valid {
-                ArmDecision::EnforcePolicy
-            } else {
-                ArmDecision::HoldExistingPolicy
+        match self {
+            Self::Armed {
+                in_init_netns,
+                policy_valid,
+            } => {
+                if in_init_netns && policy_valid {
+                    ArmDecision::EnforcePolicy
+                } else {
+                    ArmDecision::HoldExistingPolicy
+                }
             }
-        } else if self.in_init_netns
-            && self.policy_valid
-            && self.engine_binary_ready
-            && self.engine_candidate_ready
-            && self.dataplane_capable
-        {
-            ArmDecision::EnforcePolicy
-        } else {
-            ArmDecision::StayDirect
+            Self::Cold {
+                in_init_netns,
+                policy_valid,
+                engine_binary_ready,
+                engine_candidate_ready,
+                engine_checked,
+                dataplane_capable,
+            } => {
+                if in_init_netns
+                    && policy_valid
+                    && engine_binary_ready
+                    && engine_candidate_ready
+                    && dataplane_capable
+                {
+                    if engine_checked {
+                        ArmDecision::EnforcePolicy
+                    } else {
+                        ArmDecision::DeferUntilChecked
+                    }
+                } else {
+                    ArmDecision::StayDirect
+                }
+            }
         }
     }
 
@@ -576,63 +611,94 @@ mod tests {
 
     #[test]
     fn arm_gate_separates_bootstrap_direct_from_armed_c15() {
-        let ready = ArmGate {
-            ever_armed: false,
+        let ready = ArmGate::Cold {
             in_init_netns: true,
             policy_valid: true,
             engine_binary_ready: true,
             engine_candidate_ready: true,
+            engine_checked: true,
             dataplane_capable: true,
         };
         assert_eq!(ready.decide(), ArmDecision::EnforcePolicy);
         assert!(ready.should_enforce());
 
-        for blocked in [
-            ArmGate {
-                in_init_netns: false,
-                ..ready
-            },
-            ArmGate {
-                policy_valid: false,
-                ..ready
-            },
-            ArmGate {
-                engine_binary_ready: false,
-                ..ready
-            },
-            ArmGate {
-                engine_candidate_ready: false,
-                ..ready
-            },
-            ArmGate {
-                dataplane_capable: false,
-                ..ready
-            },
-        ] {
-            assert_eq!(blocked.decide(), ArmDecision::StayDirect);
-            assert!(!blocked.should_enforce());
+        let unchecked = ArmGate::Cold {
+            in_init_netns: true,
+            policy_valid: true,
+            engine_binary_ready: true,
+            engine_candidate_ready: true,
+            engine_checked: false,
+            dataplane_capable: true,
+        };
+        assert_eq!(unchecked.decide(), ArmDecision::DeferUntilChecked);
+        assert!(!unchecked.should_enforce());
+
+        for engine_checked in [false, true] {
+            for blocked in [
+                ArmGate::Cold {
+                    in_init_netns: false,
+                    policy_valid: true,
+                    engine_binary_ready: true,
+                    engine_candidate_ready: true,
+                    engine_checked,
+                    dataplane_capable: true,
+                },
+                ArmGate::Cold {
+                    in_init_netns: true,
+                    policy_valid: false,
+                    engine_binary_ready: true,
+                    engine_candidate_ready: true,
+                    engine_checked,
+                    dataplane_capable: true,
+                },
+                ArmGate::Cold {
+                    in_init_netns: true,
+                    policy_valid: true,
+                    engine_binary_ready: false,
+                    engine_candidate_ready: true,
+                    engine_checked,
+                    dataplane_capable: true,
+                },
+                ArmGate::Cold {
+                    in_init_netns: true,
+                    policy_valid: true,
+                    engine_binary_ready: true,
+                    engine_candidate_ready: false,
+                    engine_checked,
+                    dataplane_capable: true,
+                },
+                ArmGate::Cold {
+                    in_init_netns: true,
+                    policy_valid: true,
+                    engine_binary_ready: true,
+                    engine_candidate_ready: true,
+                    engine_checked,
+                    dataplane_capable: false,
+                },
+            ] {
+                assert_eq!(blocked.decide(), ArmDecision::StayDirect);
+                assert!(!blocked.should_enforce());
+            }
         }
 
-        let armed = ArmGate {
-            ever_armed: true,
-            engine_binary_ready: false,
-            engine_candidate_ready: false,
-            dataplane_capable: false,
-            ..ready
+        let armed = ArmGate::Armed {
+            in_init_netns: true,
+            policy_valid: true,
         };
         assert_eq!(armed.decide(), ArmDecision::EnforcePolicy);
+        assert!(armed.should_enforce());
         assert_eq!(
-            ArmGate {
+            ArmGate::Armed {
+                in_init_netns: true,
                 policy_valid: false,
-                ..armed
             }
             .decide(),
             ArmDecision::HoldExistingPolicy
         );
         assert_eq!(
-            ArmGate {
+            ArmGate::Armed {
                 in_init_netns: false,
-                ..armed
+                policy_valid: true,
             }
             .decide(),
             ArmDecision::HoldExistingPolicy
@@ -684,6 +750,7 @@ mod tests {
             let mut convergence_busy = false;
             let mut policy_valid = rng.coin();
             let mut engine_candidate_ready = rng.coin();
+            let mut engine_checked = rng.coin();
             let mut dataplane_capable = true;
 
             for step in 0..32 {
@@ -695,6 +762,7 @@ mod tests {
                     4 => {
                         policy_valid = rng.coin();
                         engine_candidate_ready = rng.coin();
+                        engine_checked = engine_candidate_ready && rng.coin();
                         dataplane_capable = rng.coin() || ever_armed;
                     }
                     5 => {
@@ -707,10 +775,14 @@ mod tests {
                     }
                     6 => {
                         if convergence_busy && !stopping && !shutdown && !disabled && !ssid_paused {
-                            engine_present = true;
-                            awaiting_commit = false;
-                            steering = in_force;
-                            convergence_busy = false;
+                            if !ever_armed && !engine_checked {
+                                engine_checked = true;
+                            } else {
+                                engine_present = true;
+                                awaiting_commit = false;
+                                steering = in_force;
+                                convergence_busy = false;
+                            }
                         }
                     }
                     7 => {
@@ -751,13 +823,20 @@ mod tests {
                         stopping = true;
                     }
                 } else if !stopping {
-                    let gate = ArmGate {
-                        ever_armed,
-                        in_init_netns: true,
-                        policy_valid,
-                        engine_binary_ready: true,
-                        engine_candidate_ready,
-                        dataplane_capable,
+                    let gate = if ever_armed {
+                        ArmGate::Armed {
+                            in_init_netns: true,
+                            policy_valid,
+                        }
+                    } else {
+                        ArmGate::Cold {
+                            in_init_netns: true,
+                            policy_valid,
+                            engine_binary_ready: true,
+                            engine_candidate_ready,
+                            engine_checked,
+                            dataplane_capable,
+                        }
                     };
                     match gate.decide() {
                         ArmDecision::EnforcePolicy => {
@@ -767,6 +846,11 @@ mod tests {
                             if engine_candidate_ready && !engine_present {
                                 convergence_busy = true;
                             }
+                        }
+                        ArmDecision::DeferUntilChecked => {
+                            assert!(!ever_armed);
+                            assert!(!in_force);
+                            convergence_busy = true;
                         }
                         ArmDecision::HoldExistingPolicy => {
                             assert!(ever_armed && in_force);
@@ -791,7 +875,7 @@ mod tests {
                 };
                 let phase = Phase::observe(obs);
                 let view = project(phase, (!policy_valid).then_some("config_invalid"));
-                let traffic = Traffic::of(view.state, in_force, 10, &uplink_on);
+                let traffic = Traffic::of(view.state, in_force, Some(10), &uplink_on);
 
                 // Invariant 1: Disabled / Shutdown / Paused never reported while engine or teardown remains.
                 if matches!(phase, Phase::Disabled | Phase::Shutdown | Phase::Paused) {

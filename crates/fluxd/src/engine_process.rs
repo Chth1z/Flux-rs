@@ -20,9 +20,48 @@ use flux_core::engine_config::{
     EngineConfigError, EngineParams, LISTEN_PORT_MAX, LISTEN_PORT_MIN, LISTEN_V4, LISTEN_V6,
 };
 
+use crate::epoll::{pidfd_open, poll_fds_until, poll_readable};
 use crate::layout::Layout;
-use crate::limits::{ENGINE_KILL_WAIT, ENGINE_POLL_INTERVAL, ENGINE_REAP_POLL};
+use crate::limits::{ENGINE_KILL_WAIT, ENGINE_POLL_INTERVAL};
 use crate::listeners::SocketExpectation;
+
+/// Structured process exit status decoded from `waitpid(2)`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EngineExit {
+    Code(i32),
+    Signal(i32),
+    Unknown,
+}
+
+impl EngineExit {
+    /// Decodes a raw `waitpid(2)` status word.
+    pub fn from_wait_status(status: libc::c_int) -> Self {
+        if libc::WIFEXITED(status) {
+            Self::Code(libc::WEXITSTATUS(status))
+        } else if libc::WIFSIGNALED(status) {
+            Self::Signal(libc::WTERMSIG(status))
+        } else {
+            Self::Unknown
+        }
+    }
+
+    /// True when the process was terminated by an external `SIGTERM` or
+    /// `SIGKILL` (e.g. LMKD or operator kill), which should not trigger
+    /// post-start rollback.
+    pub fn is_external_stop(self) -> bool {
+        matches!(self, Self::Signal(libc::SIGKILL | libc::SIGTERM))
+    }
+}
+
+impl std::fmt::Display for EngineExit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Code(code) => write!(f, "code={code}"),
+            Self::Signal(sig) => write!(f, "signal={sig}"),
+            Self::Unknown => f.write_str("unknown"),
+        }
+    }
+}
 
 /// Grace period between `SIGTERM` and `SIGKILL` on a normal stop (`docs/spec/engine.md`).
 pub const TERMINATE_GRACE: Duration = Duration::from_secs(3);
@@ -133,7 +172,7 @@ impl EngineCheck {
             Ok(Some(Ok(())))
         } else {
             Ok(Some(Err(EngineError::CheckFailed {
-                exit: format_wait_status(status),
+                exit: EngineExit::from_wait_status(status),
                 output_head: tail_lines(&self.captured, 8),
             })))
         }
@@ -363,11 +402,21 @@ pub enum EngineError {
     BinaryMissing(PathBuf),
     ConfigInvalid(EngineConfigError),
     WriteEffective(io::Error),
-    CheckFailed { exit: String, output_head: String },
-    CheckTimedOut { output_head: String },
+    CheckFailed {
+        exit: EngineExit,
+        output_head: String,
+    },
+    CheckTimedOut {
+        output_head: String,
+    },
     SpawnFailed(String),
-    Exited { exit: String, output_head: String },
-    NotReady { verified: u8 },
+    Exited {
+        exit: EngineExit,
+        output_head: String,
+    },
+    NotReady {
+        verified: u8,
+    },
     Io(io::Error),
 }
 
@@ -636,30 +685,34 @@ pub fn spawn_check(spec: &EngineSpec, config_bytes: &[u8]) -> Result<EngineCheck
 pub fn run_check_bytes(spec: &EngineSpec, config_bytes: &[u8]) -> Result<(), EngineError> {
     let mut check = spawn_check(spec, config_bytes)?;
     let deadline = Instant::now() + CHECK_DEADLINE;
+    let mut output_eof = false;
     loop {
+        if !output_eof && check.drain_output() {
+            output_eof = true;
+        }
         if let Some(result) = check.finish()? {
             return result;
         }
         if Instant::now() >= deadline {
             let timeout = check.timeout_error();
             check.kill().map_err(EngineError::Io)?;
-            let kill_deadline = Instant::now() + ENGINE_KILL_WAIT;
-            while check.finish()?.is_none() && Instant::now() < kill_deadline {
-                std::thread::sleep(Duration::from_millis(1));
-            }
+            let _ = poll_readable(check.pidfd(), ENGINE_KILL_WAIT);
+            let _ = check.finish();
             return Err(timeout);
         }
-        std::thread::sleep(ENGINE_REAP_POLL);
-    }
-}
-
-fn format_wait_status(status: libc::c_int) -> String {
-    if libc::WIFEXITED(status) {
-        format!("code={}", libc::WEXITSTATUS(status))
-    } else if libc::WIFSIGNALED(status) {
-        format!("signal={}", libc::WTERMSIG(status))
-    } else {
-        "unknown".to_string()
+        let mut pfds = [
+            libc::pollfd {
+                fd: check.pidfd(),
+                events: libc::POLLIN,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: if output_eof { -1 } else { check.output_fd() },
+                events: libc::POLLIN,
+                revents: 0,
+            },
+        ];
+        let _ = poll_fds_until(&mut pfds, deadline);
     }
 }
 
@@ -889,7 +942,8 @@ pub fn spawn(
                 return Err(EngineError::Exited { exit, output_head });
             }
             let _ = pidfd_kill(&pidfd, libc::SIGKILL);
-            reap_and_ignore(pid);
+            let _ = poll_readable(pidfd.as_raw_fd(), ENGINE_KILL_WAIT);
+            let _ = reap_exited(&pidfd, pid);
             return Err(EngineError::SpawnFailed(
                 "child has no usable /proc starttime".to_string(),
             ));
@@ -940,17 +994,6 @@ fn reap_and_ignore(pid: i32) {
     }
 }
 
-/// pidfd_open(2). Available since 5.3; the kernel floor is 5.15 (`docs/spec/contract.md`).
-fn pidfd_open(pid: i32) -> io::Result<OwnedFd> {
-    // SAFETY: raw syscall with valid arguments; the fd is immediately owned.
-    let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0u32) };
-    if fd < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    // SAFETY: just returned by the kernel, not owned elsewhere.
-    Ok(unsafe { OwnedFd::from_raw_fd(fd as RawFd) })
-}
-
 /// pidfd_send_signal(2): signals the exact process the fd refers to, so pid
 /// reuse can never make us kill a stranger (`docs/spec/engine.md`).
 fn pidfd_kill(pidfd: &OwnedFd, signal: i32) -> io::Result<()> {
@@ -983,36 +1026,6 @@ pub fn signal(child: &EngineChild, signal: i32) -> io::Result<()> {
 /// Whether the pidfd reports the process as exited (readable).
 pub fn has_exited(pidfd: &OwnedFd) -> bool {
     poll_readable(pidfd.as_raw_fd(), Duration::ZERO)
-}
-
-fn poll_readable(fd: RawFd, timeout: Duration) -> bool {
-    let deadline = (!timeout.is_zero()).then(|| Instant::now() + timeout);
-    loop {
-        let wait_ms = match deadline {
-            None => 0,
-            Some(d) => d
-                .saturating_duration_since(Instant::now())
-                .as_millis()
-                .min(i32::MAX as u128) as i32,
-        };
-        let mut pfd = libc::pollfd {
-            fd,
-            events: libc::POLLIN,
-            revents: 0,
-        };
-        // SAFETY: pfd is valid for the duration of the call.
-        let rc = unsafe { libc::poll(&mut pfd, 1, wait_ms) };
-        if rc < 0 {
-            if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
-                if deadline.is_some_and(|d| Instant::now() >= d) {
-                    return false;
-                }
-                continue;
-            }
-            return false;
-        }
-        return rc > 0 && (pfd.revents & libc::POLLIN) != 0;
-    }
 }
 
 /// `starttime` (field 22) from `/proc/<pid>/stat`, located from the LAST `)`
@@ -1101,7 +1114,7 @@ fn drain_fd_head(fd: RawFd) -> String {
 /// Non-blocking reap of an already-exited child (`waitpid(WNOHANG)` with
 /// `EINTR` retry). Returns `None` if the child has not exited yet (so callers
 /// on exit paths never accidentally signal or block on a live process).
-pub fn reap_exited(pidfd: &OwnedFd, pid: libc::pid_t) -> Option<String> {
+pub fn reap_exited(pidfd: &OwnedFd, pid: libc::pid_t) -> Option<EngineExit> {
     if !has_exited(pidfd) {
         return None;
     }
@@ -1110,7 +1123,7 @@ pub fn reap_exited(pidfd: &OwnedFd, pid: libc::pid_t) -> Option<String> {
         // SAFETY: `pid` is our own child whose exit `pidfd` confirmed; `WNOHANG` never blocks.
         let rc = unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) };
         if rc == pid {
-            return Some(format_wait_status(status));
+            return Some(EngineExit::from_wait_status(status));
         }
         if rc == 0 {
             return None;
@@ -1122,30 +1135,30 @@ pub fn reap_exited(pidfd: &OwnedFd, pid: libc::pid_t) -> Option<String> {
     }
 }
 
-fn reap_pid(pid: libc::pid_t) -> String {
+fn reap_pid(pid: libc::pid_t) -> EngineExit {
     loop {
         let mut status = 0;
         // SAFETY: waitpid on our own child after pidfd reported exit.
         let rc = unsafe { libc::waitpid(pid, &mut status, 0) };
         if rc == pid {
-            return format_wait_status(status);
+            return EngineExit::from_wait_status(status);
         }
         if rc < 0 && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
             continue;
         }
-        return "unknown".to_string();
+        return EngineExit::Unknown;
     }
 }
 
 #[cfg(test)]
-fn reap(child: &EngineChild) -> String {
+fn reap(child: &EngineChild) -> EngineExit {
     reap_pid(child.pid)
 }
 
 /// Normal termination: `SIGTERM` → grace deadline → `SIGKILL`, exit confirmed
 /// via pidfd, child reaped (`docs/spec/engine.md`). Returns the exit description.
 #[cfg(test)]
-pub fn terminate(child: &EngineChild, grace: Duration) -> io::Result<String> {
+pub fn terminate(child: &EngineChild, grace: Duration) -> io::Result<EngineExit> {
     if !has_exited(&child.pidfd) {
         pidfd_kill(&child.pidfd, libc::SIGTERM)?;
         if !poll_readable(child.pidfd.as_raw_fd(), grace) {
@@ -1289,7 +1302,8 @@ mod tests {
         let fake_spec = EngineSpec::for_binary(fake, dir.clone());
         match run_check_bytes(&fake_spec, b"") {
             Err(EngineError::CheckFailed { exit, output_head }) => {
-                assert_eq!(exit, "code=1");
+                assert_eq!(exit, EngineExit::Code(1));
+                assert_eq!(exit.to_string(), "code=1");
                 assert!(output_head.contains("bad config"));
             }
             other => panic!("expected CheckFailed, got {other:?}"),

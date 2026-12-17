@@ -473,23 +473,32 @@ fn capture_command(program: &str, args: &[&str], deadline: Duration) -> io::Resu
     }
     let mut child = command.spawn()?;
     let pgid = libc::pid_t::try_from(child.id()).unwrap_or(0);
+    let pidfd = (pgid > 0)
+        .then(|| crate::epoll::pidfd_open(pgid).ok())
+        .flatten();
     let stdout = child.stdout.take().expect("stdout piped");
     let mut guard = CaptureGuard {
         child: Some(child),
         reader: None,
         pgid,
     };
-    let start = std::time::Instant::now();
     // The reader thread lets the deadline hold even when the pipe stalls.
     guard.reader =
         Some(std::thread::Builder::new().spawn(move || read_tail(stdout, MAX_CAPTURE_BYTES))?);
-    if pgid > 0 {
+    if let Some(pidfd) = pidfd {
+        use std::os::fd::AsRawFd;
+        // Event-driven wait on `pidfd` leaves the child unreaped until
+        // `CaptureGuard::finish` signals `-pgid`, preventing PID reuse while
+        // avoiding any polling sleep loop.
+        let _ = crate::epoll::poll_readable(pidfd.as_raw_fd(), deadline);
+    } else if pgid > 0 {
+        let start = std::time::Instant::now();
         let child_id = pgid as libc::id_t;
         loop {
             match child_exited_unreaped(child_id) {
                 Ok(true) => break,
                 Ok(false) if start.elapsed() >= deadline => break,
-                Ok(false) => std::thread::sleep(crate::limits::BUGREPORT_POLL_INTERVAL),
+                Ok(false) => std::thread::sleep(crate::limits::ENGINE_POLL_INTERVAL),
                 Err(err) => {
                     if err.raw_os_error() == Some(libc::ECHILD) {
                         guard.child = None;
@@ -504,6 +513,9 @@ fn capture_command(program: &str, args: &[&str], deadline: Duration) -> io::Resu
 }
 
 fn capture_network_observation() -> String {
+    let table = flux_core::admission::TABLE.to_string();
+    let lookup_table = flux_core::admission::LOOKUP_TABLE.to_string();
+    let anchor = flux_core::admission::ANCHOR;
     let mut output = String::new();
     for (heading, program, args) in [
         ("ip-address", "ip", &["-details", "address", "show"][..]),
@@ -512,27 +524,27 @@ fn capture_network_observation() -> String {
         (
             "route-table-v4",
             "ip",
-            &["-4", "route", "show", "table", "20260"][..],
+            &["-4", "route", "show", "table", table.as_str()][..],
         ),
         (
             "route-table-v6",
             "ip",
-            &["-6", "route", "show", "table", "20260"][..],
+            &["-6", "route", "show", "table", table.as_str()][..],
         ),
         (
             "lookup-table-v4",
             "ip",
-            &["-4", "route", "show", "table", "20261"][..],
+            &["-4", "route", "show", "table", lookup_table.as_str()][..],
         ),
         (
             "lookup-table-v6",
             "ip",
-            &["-6", "route", "show", "table", "20261"][..],
+            &["-6", "route", "show", "table", lookup_table.as_str()][..],
         ),
         (
             "link-anchor",
             "ip",
-            &["-details", "link", "show", "flux0"][..],
+            &["-details", "link", "show", anchor][..],
         ),
         // A netns sk_lookup attachment is a link; `bpftool net` does not
         // list it.
@@ -556,7 +568,8 @@ fn capture_network_observation() -> String {
 fn filter_flux_lines(text: &str) -> String {
     let mut out = String::new();
     for line in text.lines() {
-        if line.to_ascii_lowercase().contains("flux") {
+        let lower = line.to_ascii_lowercase();
+        if lower.contains("flux") || lower.contains("sing-box") {
             out.push_str(line);
             out.push('\n');
         }
@@ -571,7 +584,7 @@ fn filter_kernel_lines(text: &str) -> String {
     let mut out = String::new();
     for line in text.lines() {
         let lower = line.to_ascii_lowercase();
-        if ["flux", "bpf", "verifier", "sk_lookup"]
+        if ["flux", "sing-box", "bpf", "verifier", "sk_lookup"]
             .iter()
             .any(|needle| lower.contains(needle))
         {
@@ -838,11 +851,12 @@ mod tests {
     #[test]
     fn default_kernel_filter_excludes_unrelated_activity() {
         let filtered = filter_kernel_lines(
-            "audit: unrelated app launch\nBPF: verifier rejected flx_cap_l2\nfluxd denied\n",
+            "audit: unrelated app launch\nBPF: verifier rejected flx_cap_l2\nfluxd denied\nOut of memory: Killed process 1234 (sing-box)\n",
         );
         assert!(!filtered.contains("app launch"));
         assert!(filtered.contains("verifier rejected"));
         assert!(filtered.contains("fluxd denied"));
+        assert!(filtered.contains("sing-box"));
     }
 
     #[test]

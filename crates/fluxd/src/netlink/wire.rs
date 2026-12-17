@@ -34,14 +34,6 @@ pub(crate) const NLMSG_NOOP: u16 = 1;
 pub(crate) const NLMSG_ERROR: u16 = 2;
 pub(crate) const NLMSG_DONE: u16 = 3;
 pub(crate) const NLMSG_OVERRUN: u16 = 4;
-const RTM_NEWLINK_KIND: u16 = 16;
-const RTM_NEWROUTE_KIND: u16 = 24;
-const LINUX_AF_INET6: u8 = 10;
-const RT_TABLE_LOCAL_ID: u8 = 255;
-const RTPROT_KERNEL_ID: u8 = 2;
-const RTN_MULTICAST_ID: u8 = 5;
-const RTA_DST_KIND: u16 = 1;
-const RTA_OIF_KIND: u16 = 4;
 
 pub(crate) const NLM_F_REQUEST: u16 = 0x0001;
 pub(crate) const NLM_F_ACK: u16 = 0x0004;
@@ -928,8 +920,9 @@ impl RequestSocket {
     }
 
     /// Streams a complete netlink dump directly out of `self.recv_buf`,
-    /// retrying up to `attempts` times on `NLM_F_DUMP_INTR` (`Interrupted`)
-    /// and truncating `out` back to its starting length before each retry.
+    /// retrying up to `attempts` times on `NLM_F_DUMP_INTR` (`Interrupted`) or
+    /// after `MSG_TRUNC` grows `self.recv_buf`, truncating `out` back to its
+    /// starting length before each retry.
     pub fn dump_retry<T>(
         &mut self,
         kind: u16,
@@ -945,8 +938,14 @@ impl RequestSocket {
             let request =
                 MessageBuilder::new(kind, NLM_F_REQUEST | NLM_F_DUMP, seq, header).finish();
             attempts_left -= 1;
+            let buf_before = self.recv_buf.len();
             match self.dump_with(&request, seq, |k, p| on_msg(k, p, out)) {
-                Err(err) if err.kind() == io::ErrorKind::Interrupted && attempts_left > 0 => {
+                Err(err)
+                    if attempts_left > 0
+                        && (err.kind() == io::ErrorKind::Interrupted
+                            || (err.kind() == io::ErrorKind::UnexpectedEof
+                                && self.recv_buf.len() > buf_before)) =>
+                {
                     out.truncate(start);
                 }
                 result => return result,
@@ -1140,22 +1139,15 @@ impl NonblockingSocket {
     /// Empties the queue using batched 256-byte `recvmmsg(MSG_TRUNC)` prefix
     /// reads and reports whether any non-ignorable notification arrived.
     ///
-    /// Notifications whose sole message covers the full datagram and either:
-    /// * carry `nlmsg_pid == ignore_pid` (non-zero, echo of this daemon's own
-    ///   `Rtnl` writes), OR
-    /// * are kernel-originated (`pid == 0`) `RTM_NEWLINK` or IPv6
-    ///   `addrconf_add_mroute` (`ff00::/8 table local proto kernel multicast`)
-    ///   `RTM_NEWROUTE` for `ignore_anchor_ifindex` (used strictly right after
-    ///   `Anchor::open()` / re-up so creating `flux0` does not cause a
-    ///   redundant cold-start reconciliation)
-    ///
-    /// are treated as quiet. Kernel events for other links, `RTM_DELLINK`,
-    /// `RTM_DELROUTE`, foreign writers, multi-message datagrams, and `ENOBUFS`
-    /// all trigger change/resync, and the queue is always drained to `EAGAIN`.
+    /// Single-message datagrams whose `nlmsg_pid == ignore_pid` (non-zero,
+    /// echo of this daemon's own writes) or whose `(header, payload,
+    /// payload_complete)` matches `ignore_extra` are treated as quiet.
+    /// Multi-message datagrams, unignored notifications, and `ENOBUFS` all
+    /// trigger change/resync, and the queue is always drained to `EAGAIN`.
     pub fn drain_ignoring(
         &self,
         ignore_pid: Option<u32>,
-        ignore_anchor_ifindex: Option<u32>,
+        mut ignore_extra: impl FnMut(NlMsgHdr, &[u8], bool) -> bool,
     ) -> io::Result<DrainResult> {
         const DRAIN_BATCH: usize = 64;
         let mut result = DrainResult::Quiet;
@@ -1200,8 +1192,12 @@ impl NonblockingSocket {
                         // SAFETY: `i < count <= DRAIN_BATCH`; read through the
                         // same `hdrs_ptr` provenance handed to `recvmmsg`.
                         let prefix = unsafe { &*hdrs_ptr.add(i) };
-                        if !header_is_ignorable(prefix, full_len, ignore_pid, ignore_anchor_ifindex)
-                        {
+                        if !is_single_ignorable_datagram(
+                            prefix,
+                            full_len,
+                            ignore_pid,
+                            &mut ignore_extra,
+                        ) {
                             result = DrainResult::Changed;
                         }
                     }
@@ -1310,28 +1306,28 @@ impl NonblockingSocket {
     }
 }
 
-const DRAIN_PREFIX_BYTES: usize = 256;
+pub(crate) const DRAIN_PREFIX_BYTES: usize = 256;
 
 /// Whether a `MSG_TRUNC` prefix proves the datagram holds exactly one ignorable
-/// notification: either our own non-zero `ignore_pid` RTNL echo, or (only right
-/// after opening/re-upping `flux0`) a kernel-originated (`pid == 0`)
-/// `RTM_NEWLINK` or IPv6 `addrconf_add_mroute` (`ff00::/8 table local proto
-/// kernel multicast`) `RTM_NEWROUTE` for `ignore_anchor_ifindex`. Multi-message
-/// datagrams, `RTM_DELLINK`, `RTM_DELROUTE`, and unrelated events return `false`.
-pub(crate) fn header_is_ignorable(
+/// netlink message: either our own non-zero `ignore_pid` self-echo, or a
+/// message accepted by the protocol-specific `ignore_extra(header, payload,
+/// payload_complete)` predicate. Multi-message datagrams and truncated headers
+/// conservatively return `false`.
+pub(crate) fn is_single_ignorable_datagram(
     prefix: &[u8; DRAIN_PREFIX_BYTES],
     full_len: usize,
     ignore_pid: Option<u32>,
-    ignore_anchor_ifindex: Option<u32>,
+    mut ignore_extra: impl FnMut(NlMsgHdr, &[u8], bool) -> bool,
 ) -> bool {
-    if full_len < size_of::<NlMsgHdr>() {
+    let hdr_len = size_of::<NlMsgHdr>();
+    if full_len < hdr_len {
         return false;
     }
-    let Ok(header) = read_struct::<NlMsgHdr>(&prefix[..size_of::<NlMsgHdr>()]) else {
+    let Ok(header) = read_struct::<NlMsgHdr>(&prefix[..hdr_len]) else {
         return false;
     };
     let msg_len = header.len as usize;
-    if msg_len < size_of::<NlMsgHdr>() {
+    if msg_len < hdr_len {
         return false;
     }
     let single_msg = msg_len == full_len || align4(msg_len) == full_len;
@@ -1341,66 +1337,10 @@ pub(crate) fn header_is_ignorable(
     if ignore_pid.is_some_and(|own_pid| own_pid != 0 && header.pid == own_pid) {
         return true;
     }
-    if let Some(target_ifindex) = ignore_anchor_ifindex {
-        let min_link = size_of::<NlMsgHdr>() + size_of::<IfInfoMsg>();
-        if header.pid == 0
-            && header.kind == RTM_NEWLINK_KIND
-            && msg_len >= min_link
-            && full_len >= min_link
-        {
-            if let Ok(info) = read_struct::<IfInfoMsg>(&prefix[size_of::<NlMsgHdr>()..min_link]) {
-                if info.index == target_ifindex as i32 {
-                    return true;
-                }
-            }
-        }
-        // Bringing `flux0` `IFF_UP` on an IPv6 kernel synchronously runs
-        // `addrconf_add_mroute()`, emitting a kernel-originated `RTM_NEWROUTE`
-        // for `ff00::/8 dev flux0 table local proto kernel` (~116 bytes).
-        let min_route = size_of::<NlMsgHdr>() + size_of::<RtMsg>();
-        if header.pid == 0
-            && header.kind == RTM_NEWROUTE_KIND
-            && msg_len >= min_route
-            && msg_len <= prefix.len()
-        {
-            if let Ok(rtm) = read_struct::<RtMsg>(&prefix[size_of::<NlMsgHdr>()..min_route]) {
-                if rtm.family == LINUX_AF_INET6
-                    && rtm.dst_len == 8
-                    && rtm.table == RT_TABLE_LOCAL_ID
-                    && rtm.protocol == RTPROT_KERNEL_ID
-                    && rtm.kind == RTN_MULTICAST_ID
-                {
-                    let mut oif_matches = false;
-                    let mut dst_is_ff00 = false;
-                    for attr in attr_iter(&prefix[min_route..msg_len]) {
-                        let Ok(attr) = attr else {
-                            return false;
-                        };
-                        match attr.kind {
-                            RTA_OIF_KIND if attr.payload.len() == 4 => {
-                                let idx = u32::from_ne_bytes([
-                                    attr.payload[0],
-                                    attr.payload[1],
-                                    attr.payload[2],
-                                    attr.payload[3],
-                                ]);
-                                oif_matches = idx == target_ifindex;
-                            }
-                            RTA_DST_KIND if attr.payload.len() == 16 => {
-                                dst_is_ff00 = attr.payload[0] == 0xff
-                                    && attr.payload[1..].iter().all(|&b| b == 0);
-                            }
-                            _ => {}
-                        }
-                    }
-                    if oif_matches && dst_is_ff00 {
-                        return true;
-                    }
-                }
-            }
-        }
-    }
-    false
+    let copied = full_len.min(prefix.len());
+    let payload_end = msg_len.min(copied);
+    let payload_complete = msg_len <= copied;
+    ignore_extra(header, &prefix[hdr_len..payload_end], payload_complete)
 }
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -1628,9 +1568,8 @@ impl DumpState {
 }
 
 fn validate_dump_completion(interrupted: bool, done_status: i32) -> io::Result<()> {
-    flux_core::snapshot::TrustedSnapshot::try_from_parts((), interrupted, false, false, done_status)
-        .map(|_| ())
-        .map_err(|incomplete| {
+    flux_core::snapshot::check_dump_complete(interrupted, false, false, done_status).map_err(
+        |incomplete| {
             let kind = if incomplete.interrupted
                 && !incomplete.truncated
                 && !incomplete.overrun
@@ -1641,7 +1580,8 @@ fn validate_dump_completion(interrupted: bool, done_status: i32) -> io::Result<(
                 io::ErrorKind::InvalidData
             };
             io::Error::new(kind, incomplete.to_string())
-        })
+        },
+    )
 }
 
 fn unexpected_port() -> io::Error {
@@ -1846,135 +1786,65 @@ mod tests {
     }
 
     #[test]
-    fn self_echo_filter_ignores_only_own_nonzero_port_id_and_matching_anchor_newlink() {
-        let make_prefix =
-            |kind: u16, pid: u32, len: u32, ifindex: i32| -> [u8; DRAIN_PREFIX_BYTES] {
-                let hdr = NlMsgHdr {
-                    len,
-                    kind,
-                    flags: 0,
-                    seq: 1,
-                    pid,
-                };
-                let info = IfInfoMsg {
-                    index: ifindex,
-                    ..IfInfoMsg::default()
-                };
-                let mut out = [0u8; DRAIN_PREFIX_BYTES];
-                out[..size_of::<NlMsgHdr>()].copy_from_slice(as_bytes(&hdr));
-                out[size_of::<NlMsgHdr>()..size_of::<NlMsgHdr>() + size_of::<IfInfoMsg>()]
-                    .copy_from_slice(as_bytes(&info));
-                out
+    fn self_echo_filter_ignores_only_own_nonzero_port_id_and_extra_predicate() {
+        let make_prefix = |kind: u16, pid: u32, len: u32| -> [u8; DRAIN_PREFIX_BYTES] {
+            let hdr = NlMsgHdr {
+                len,
+                kind,
+                flags: 0,
+                seq: 1,
+                pid,
             };
-        let make_mroute = |kind: u16,
-                           pid: u32,
-                           oif: u32,
-                           dst: [u8; 16],
-                           rtm_kind: u8|
-         -> ([u8; DRAIN_PREFIX_BYTES], usize) {
-            let rtm = RtMsg {
-                family: LINUX_AF_INET6,
-                dst_len: 8,
-                table: RT_TABLE_LOCAL_ID,
-                protocol: RTPROT_KERNEL_ID,
-                kind: rtm_kind,
-                ..RtMsg::default()
-            };
-            let mut msg = MessageBuilder::new(kind, 0, 0, as_bytes(&rtm));
-            msg.attr(RTA_DST_KIND, &dst);
-            msg.attr_u32(RTA_OIF_KIND, oif);
-            let mut bytes = msg.finish();
-            let len = bytes.len();
-            // Override `pid` in the header to test kernel (`pid == 0`) vs foreign.
-            bytes[12..16].copy_from_slice(&pid.to_ne_bytes());
             let mut out = [0u8; DRAIN_PREFIX_BYTES];
-            out[..len].copy_from_slice(&bytes[..len]);
-            (out, len)
+            out[..size_of::<NlMsgHdr>()].copy_from_slice(as_bytes(&hdr));
+            out
         };
-        let own = make_prefix(24, 4242, 52, 0);
-        let kernel_route = make_prefix(24, 0, 52, 0);
-        let foreign = make_prefix(24, 9999, 52, 0);
+        let own = make_prefix(24, 4242, 52);
+        let kernel_route = make_prefix(24, 0, 52);
+        let foreign = make_prefix(24, 9999, 52);
+        let never = |_: NlMsgHdr, _: &[u8], _: bool| false;
 
-        assert!(header_is_ignorable(&own, 52, Some(4242), None));
-        assert!(!header_is_ignorable(&own, 52, Some(1111), None));
-        assert!(!header_is_ignorable(&own, 52, None, None));
-        // Kernel-originated events (`pid == 0`) are never ignored without anchor match.
-        assert!(!header_is_ignorable(&kernel_route, 52, Some(0), None));
-        assert!(!header_is_ignorable(&kernel_route, 52, Some(4242), None));
-        assert!(!header_is_ignorable(&foreign, 52, Some(4242), None));
-        // Multi-message datagram (full_len > align4(msg_len)) is conservatively foreign.
-        assert!(!header_is_ignorable(&own, 104, Some(4242), None));
-
-        // Anchor RTM_NEWLINK (`kind == 16`) with matching ifindex is ignored ONLY
-        // when `ignore_newlink_ifindex == Some(77)`. `RTM_DELLINK` (`kind == 17`),
-        // another link's ifindex, or multi-message datagrams are NEVER ignored.
-        let anchor_newlink = make_prefix(16, 0, 64, 77);
-        let anchor_dellink = make_prefix(17, 0, 64, 77);
-        let wlan_newlink = make_prefix(16, 0, 64, 78);
-        assert!(header_is_ignorable(
-            &anchor_newlink,
-            64,
-            Some(4242),
-            Some(77)
+        assert!(is_single_ignorable_datagram(&own, 52, Some(4242), never));
+        assert!(!is_single_ignorable_datagram(&own, 52, Some(1111), never));
+        assert!(!is_single_ignorable_datagram(&own, 52, None, never));
+        // Kernel-originated events (`pid == 0`) are never ignored without extra predicate.
+        assert!(!is_single_ignorable_datagram(
+            &kernel_route,
+            52,
+            Some(0),
+            never
         ));
-        assert!(!header_is_ignorable(&anchor_newlink, 64, Some(4242), None));
-        assert!(!header_is_ignorable(
-            &anchor_dellink,
-            64,
+        assert!(!is_single_ignorable_datagram(
+            &kernel_route,
+            52,
             Some(4242),
-            Some(77)
+            never
         ));
-        assert!(!header_is_ignorable(
-            &wlan_newlink,
-            64,
+        assert!(!is_single_ignorable_datagram(
+            &foreign,
+            52,
             Some(4242),
-            Some(77)
+            never
         ));
-        assert!(!header_is_ignorable(
-            &anchor_newlink,
-            128,
+        // Multi-message datagram (full_len > align4(msg_len)) is conservatively foreign,
+        // even if `ignore_extra` would return true.
+        assert!(!is_single_ignorable_datagram(
+            &own,
+            104,
             Some(4242),
-            Some(77)
+            |_, _, _| true
         ));
-
-        // Kernel-originated IPv6 `addrconf_add_mroute` (`ff00::/8` on anchor)
-        // is ignored ONLY when matching anchor ifindex and `RTM_NEWROUTE`.
-        let mut ff00 = [0u8; 16];
-        ff00[0] = 0xff;
-        let (anchor_mroute, mlen) = make_mroute(24, 0, 77, ff00, RTN_MULTICAST_ID);
-        let (anchor_delroute, dlen) = make_mroute(25, 0, 77, ff00, RTN_MULTICAST_ID);
-        let (wlan_mroute, wlen) = make_mroute(24, 0, 78, ff00, RTN_MULTICAST_ID);
-        let (unicast_route, ulen) = make_mroute(
-            24,
-            0,
-            77,
-            [0x20, 0x01, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
-            1,
-        );
-        assert!(header_is_ignorable(
-            &anchor_mroute,
-            mlen,
+        // Truncated single message passes `payload_complete = false` to predicate.
+        let large_kernel = make_prefix(16, 0, 512);
+        assert!(is_single_ignorable_datagram(
+            &large_kernel,
+            512,
             Some(4242),
-            Some(77)
-        ));
-        assert!(!header_is_ignorable(&anchor_mroute, mlen, Some(4242), None));
-        assert!(!header_is_ignorable(
-            &anchor_delroute,
-            dlen,
-            Some(4242),
-            Some(77)
-        ));
-        assert!(!header_is_ignorable(
-            &wlan_mroute,
-            wlen,
-            Some(4242),
-            Some(77)
-        ));
-        assert!(!header_is_ignorable(
-            &unicast_route,
-            ulen,
-            Some(4242),
-            Some(77)
+            |hdr, payload, complete| {
+                hdr.kind == 16
+                    && !complete
+                    && payload.len() == DRAIN_PREFIX_BYTES - size_of::<NlMsgHdr>()
+            }
         ));
     }
 }

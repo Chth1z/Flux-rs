@@ -32,14 +32,6 @@ pub const MAX_LIST_FILES: usize = 64;
 /// Maximum cumulative raw bytes read across all `@file` expansions in one `flux.toml`.
 pub const MAX_EXPANDED_LIST_BYTES: usize = 8 * 1024 * 1024;
 
-/// Known GMS and AOSP/LineageOS captive-portal login packages (Decision 2A).
-/// Used to suppress a duplicate `NotInstalled` warning when a user excludes
-/// both and only one variant exists on the device.
-const DEFAULT_CAPTIVE_PORTAL_PACKAGES: [&str; 2] = [
-    "com.google.android.captiveportallogin",
-    "com.android.captiveportallogin",
-];
-
 const TOP_LEVEL_KEYS: &[&str] = &["apps", "cidr", "ssid", "network", "log"];
 const NETWORK_KEYS: &[&str] = &["wifi", "cellular"];
 const DIMENSION_KEYS: &[&str] = &["mode", "list"];
@@ -365,30 +357,15 @@ impl FluxConfig {
             }
         }
 
-        // When a user excludes both GMS and AOSP captive-portal packages
-        // (documented in module/flux.toml), suppress the missing-package
-        // warning for the absent sibling if the other is installed.
-        let has_installed_captive_sibling = self.apps_mode == ListMode::Blacklist
-            && self.apps.iter().any(|selector| {
-                selector.scope() == UserScope::AllActive
-                    && DEFAULT_CAPTIVE_PORTAL_PACKAGES.contains(&selector.package())
-                    && packages.app_id(selector.package()).is_some()
-            });
-
         let mut listed_uids = BTreeSet::new();
         let mut summary_app_ids = BTreeSet::new();
         let mut warnings = Vec::new();
         for selector in &self.apps {
             let Some(app_id) = packages.app_id(selector.package()) else {
-                let suppress_captive_sibling = has_installed_captive_sibling
-                    && selector.scope() == UserScope::AllActive
-                    && DEFAULT_CAPTIVE_PORTAL_PACKAGES.contains(&selector.package());
-                if !suppress_captive_sibling {
-                    warnings.push(SelectionWarning::NotInstalled {
-                        selector: selector.canonical(),
-                        package: selector.package().to_string(),
-                    });
-                }
+                warnings.push(SelectionWarning::NotInstalled {
+                    selector: selector.canonical(),
+                    package: selector.package().to_string(),
+                });
                 continue;
             };
 
@@ -1033,9 +1010,14 @@ level = "warn"
                 uid_slots: 39_996,
             }
         );
-        // The absent captive-portal sibling is suppressed because the device
-        // already has the GMS captive-portal package installed.
-        assert!(resolved.warnings.is_empty(), "{:?}", resolved.warnings);
+        // Every absent package emits NotInstalled uniformly without special cases.
+        assert_eq!(
+            resolved.warnings,
+            vec![SelectionWarning::NotInstalled {
+                selector: "com.android.captiveportallogin".to_string(),
+                package: "com.android.captiveportallogin".to_string(),
+            }]
+        );
 
         // An explicit missing user app still emits NotInstalled, and an
         // explicit `userId:pkg` for an inactive user must NOT fabricate a

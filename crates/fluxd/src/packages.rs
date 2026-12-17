@@ -414,11 +414,15 @@ const MAX_VPN_QUERY_BYTES: usize = 512 * 1024;
 pub fn query_vpn_service_packages(users: &[u32]) -> BTreeSet<(u32, String)> {
     let deadline = std::time::Instant::now() + VPN_QUERY_TOTAL_BUDGET;
     let mut found = BTreeSet::new();
+    const ANDROID_CMD: &str = "/system/bin/cmd";
     let test_cmd = if cfg!(debug_assertions) {
         std::env::var_os("FLUX_TEST_CMD_PACKAGE")
     } else {
         None
     };
+    if test_cmd.is_none() && !Path::new(ANDROID_CMD).is_file() {
+        return found;
+    }
     for &user_id in users {
         let remaining = deadline.saturating_duration_since(std::time::Instant::now());
         if remaining.is_zero() {
@@ -440,13 +444,8 @@ pub fn query_vpn_service_packages(users: &[u32]) -> BTreeSet<(u32, String)> {
                 budget,
             )
         } else {
-            let cmd_bin = if Path::new("/system/bin/cmd").exists() {
-                "/system/bin/cmd"
-            } else {
-                "cmd"
-            };
             query_vpn_service_packages_with(
-                cmd_bin,
+                ANDROID_CMD,
                 &[
                     "package",
                     "query-services",
@@ -499,6 +498,7 @@ pub(crate) fn query_vpn_service_packages_with(
         }
     }
 
+    let pidfd = crate::epoll::pidfd_open(child.id() as libc::pid_t).ok();
     let mut out = Vec::new();
     let mut buf = [0u8; 4096];
     let mut eof = false;
@@ -559,11 +559,25 @@ pub(crate) fn query_vpn_service_packages_with(
                     let _ = child.wait();
                     break None;
                 }
-                if eof {
-                    std::thread::sleep(crate::limits::VPN_QUERY_POLL_INTERVAL);
+                if let Some(ref pidfd) = pidfd {
+                    let mut pfds = [
+                        libc::pollfd {
+                            fd: pidfd.as_raw_fd(),
+                            events: libc::POLLIN,
+                            revents: 0,
+                        },
+                        libc::pollfd {
+                            fd: if eof { -1 } else { stdout.as_raw_fd() },
+                            events: libc::POLLIN,
+                            revents: 0,
+                        },
+                    ];
+                    let _ = crate::epoll::poll_fds_until(&mut pfds, until);
+                } else if eof {
+                    std::thread::sleep(crate::limits::ENGINE_POLL_INTERVAL);
                 } else {
-                    let slice = until.min(Instant::now() + crate::limits::VPN_QUERY_POLL_INTERVAL);
-                    let _ = crate::netlink::wait_fd_until(stdout.as_raw_fd(), libc::POLLIN, slice);
+                    let slice = until.min(Instant::now() + crate::limits::ENGINE_POLL_INTERVAL);
+                    let _ = crate::epoll::wait_fd_until(stdout.as_raw_fd(), libc::POLLIN, slice);
                 }
             }
             Err(_) => {

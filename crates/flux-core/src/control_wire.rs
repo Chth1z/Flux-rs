@@ -48,22 +48,40 @@ pub enum Traffic {
 
 impl Traffic {
     /// The projection from the lifecycle state, whether a policy is in
-    /// force, how many UIDs it selects, and the uplinks the kernel reported.
+    /// force, the known selected UID count (`None` when coverage is orphaned,
+    /// partially withdrawn, or unverified), and the uplinks the kernel
+    /// reported.
     ///
-    /// A policy that selects nobody sends nothing to the proxy, and
-    /// `[network]` can switch every network the device is on off. Both are
-    /// direct by configuration whatever the lifecycle says. When no uplink is
-    /// present at all (e.g. airplane mode), no capture routes are installed and
-    /// only the unreachable floor remains, so an active policy reports
-    /// [`Self::Held`].
-    pub fn of(state: State, in_force: bool, selected: u32, uplinks: &[UplinkStatus]) -> Self {
-        let switched_off = !uplinks.is_empty() && uplinks.iter().all(|uplink| !uplink.admitted);
-        if !in_force || selected == 0 || switched_off {
-            Self::Direct
-        } else if state == State::Active && !uplinks.is_empty() {
-            Self::Proxied
-        } else {
-            Self::Held
+    /// Unknown coverage while a policy is in force always reports
+    /// [`Self::Held`], never [`Self::Direct`] or [`Self::Proxied`]. A known
+    /// empty policy (`Some(0)`) sends nothing to the proxy, and `[network]`
+    /// can switch every network the device is on off; both are direct by
+    /// configuration whatever the lifecycle says. When no uplink is present at
+    /// all (e.g. airplane mode), no capture routes are installed and only the
+    /// unreachable floor remains, so an active policy reports [`Self::Held`].
+    pub fn of(
+        state: State,
+        in_force: bool,
+        selected: Option<u32>,
+        uplinks: &[UplinkStatus],
+    ) -> Self {
+        if !in_force {
+            return Self::Direct;
+        }
+        match selected {
+            None => Self::Held,
+            Some(0) => Self::Direct,
+            Some(_) => {
+                let switched_off =
+                    !uplinks.is_empty() && uplinks.iter().all(|uplink| !uplink.admitted);
+                if switched_off {
+                    Self::Direct
+                } else if state == State::Active && !uplinks.is_empty() {
+                    Self::Proxied
+                } else {
+                    Self::Held
+                }
+            }
         }
     }
 
@@ -517,41 +535,65 @@ mod tests {
             class: "wifi".to_string(),
             admitted,
         };
-        // Nothing in force is direct, whatever the state.
+        // Nothing in force is direct, whatever the state or coverage.
         for state in [State::Disabled, State::Inactive, State::Active] {
+            for selected in [None, Some(0), Some(3)] {
+                assert_eq!(
+                    Traffic::of(state, false, selected, &[uplink(true)]),
+                    Traffic::Direct
+                );
+            }
+            // A known empty policy has nothing to proxy or to hold.
             assert_eq!(
-                Traffic::of(state, false, 3, &[uplink(true)]),
+                Traffic::of(state, true, Some(0), &[uplink(true)]),
                 Traffic::Direct
             );
-            // A policy that selects nobody has nothing to proxy or to hold.
+            // Unknown / orphaned / unverified coverage in force always holds,
+            // never Direct or Proxied regardless of state or uplink flags.
+            assert_eq!(Traffic::of(state, true, None, &[]), Traffic::Held);
             assert_eq!(
-                Traffic::of(state, true, 0, &[uplink(true)]),
-                Traffic::Direct
+                Traffic::of(state, true, None, &[uplink(true)]),
+                Traffic::Held
+            );
+            assert_eq!(
+                Traffic::of(state, true, None, &[uplink(false)]),
+                Traffic::Held
             );
         }
         // In force: proxied with a committed engine and at least one uplink,
         // held without one (including airplane mode where only floors exist).
         assert_eq!(
-            Traffic::of(State::Active, true, 3, &[uplink(true)]),
+            Traffic::of(State::Active, true, Some(3), &[uplink(true)]),
             Traffic::Proxied
         );
-        assert_eq!(Traffic::of(State::Active, true, 3, &[]), Traffic::Held);
         assert_eq!(
-            Traffic::of(State::Inactive, true, 3, &[uplink(true)]),
+            Traffic::of(State::Active, true, Some(3), &[]),
             Traffic::Held
         );
-        assert_eq!(Traffic::of(State::Inactive, true, 3, &[]), Traffic::Held);
+        assert_eq!(
+            Traffic::of(State::Inactive, true, Some(3), &[uplink(true)]),
+            Traffic::Held
+        );
+        assert_eq!(
+            Traffic::of(State::Inactive, true, Some(3), &[]),
+            Traffic::Held
+        );
         // `[network]` switched off every network the device is on.
         assert_eq!(
-            Traffic::of(State::Active, true, 3, &[uplink(false), uplink(false)]),
+            Traffic::of(
+                State::Active,
+                true,
+                Some(3),
+                &[uplink(false), uplink(false)]
+            ),
             Traffic::Direct
         );
         assert_eq!(
-            Traffic::of(State::Inactive, true, 3, &[uplink(false)]),
+            Traffic::of(State::Inactive, true, Some(3), &[uplink(false)]),
             Traffic::Direct
         );
         assert_eq!(
-            Traffic::of(State::Active, true, 3, &[uplink(false), uplink(true)]),
+            Traffic::of(State::Active, true, Some(3), &[uplink(false), uplink(true)]),
             Traffic::Proxied
         );
 

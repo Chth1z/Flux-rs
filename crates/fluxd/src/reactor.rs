@@ -21,14 +21,17 @@ use flux_core::runtime::{
     project, ArmDecision, ArmGate, CommittedView, DesiredMode, Observation, Phase,
 };
 
-use crate::checks;
+use crate::checks::{self, CompileError, CompileErrorKind};
 use crate::control::{ControlEvent, ControlPool, DispatchOutcome, TimeoutKind};
 use crate::converge::{self, DirtyFlags, DomainDiagnostics, PolicyCandidate, ShutdownPhase};
-use crate::engine_fsm::{EngineEvent, EngineSupervisor, EngineTokens};
+use crate::engine_fsm::{EngineEvent, EngineSupervisor, EngineTokens, RecoveryTarget};
 use crate::engine_process::{EngineError, EngineSpec};
 use crate::epoll::{Poller, SignalFd, Timer, MAX_EVENTS};
 use crate::layout::{InstanceLock, Layout, LockError};
-use crate::limits::{DEBOUNCE_MAX_WAIT, SSID_RETRY_DELAY, WITHDRAW_RETRY_DELAY};
+use crate::limits::{
+    DEBOUNCE_MAX_WAIT, PRUNE_RETRY_STEPS, SSID_RETRY_STEPS, WATCH_REBUILD_STEPS,
+    WITHDRAW_RETRY_DELAY,
+};
 use crate::logger::Logger;
 use crate::packages::{PackagesCache, PrivateDnsCache};
 use crate::ssid::SsidMonitor;
@@ -46,7 +49,7 @@ const SHUTDOWN_DRAIN_BUDGET: Duration = Duration::from_secs(6);
 /// Exponential retry delays (ms) for incomplete kernel policy withdrawal outside shutdown.
 const WITHDRAW_RETRY_STEPS_MS: [u64; 7] = [250, 500, 1_000, 2_000, 4_000, 8_000, 30_000];
 
-// Stable epoll tokens (1..=17 contiguous), never raw fd numbers.
+// Stable epoll tokens (1..=20 contiguous), never raw fd numbers.
 const TOK_SIGNAL: u64 = 1;
 const TOK_CONTROL: u64 = 2;
 const TOK_INOTIFY: u64 = 3;
@@ -64,6 +67,9 @@ const TOK_RTNETLINK: u64 = 14;
 const TOK_WITHDRAW_RETRY: u64 = 15;
 const TOK_SSID_RETRY: u64 = 16;
 const TOK_NL80211: u64 = 17;
+const TOK_SHUTDOWN: u64 = 18;
+const TOK_PRUNE_RETRY: u64 = 19;
+const TOK_WATCH_REBUILD: u64 = 20;
 const TOK_CONTROL_CONN_BASE: u64 = 1_024;
 
 /// Event-loop descriptors, timers, and logging sink owned by [`Reactor`].
@@ -76,6 +82,9 @@ struct IoHandles {
     withdraw_timer: Timer,
     backoff_timer: Timer,
     ssid_retry_timer: Timer,
+    shutdown_timer: Timer,
+    prune_timer: Timer,
+    watch_rebuild_timer: Timer,
     controls: ControlPool,
 }
 
@@ -90,16 +99,20 @@ struct RuntimeState {
     current_policy: Option<PolicyCandidate>,
     counter_baseline: Counters,
     debounce_first_armed: Option<Instant>,
-    recover_committed_user: Option<(String, Option<String>)>,
-    retained_reload_error: Option<(String, Option<String>)>,
+    /// Unified pending recovery target (`U1` + original replacement error)
+    /// across immediate reload recovery, `<3s` post-start rollback, and
+    /// active-lost-during-check backoff retries.
+    pending_recovery: Option<RecoveryTarget>,
     ever_armed: bool,
     unconfigured_idle: bool,
-    disable_swept: bool,
-    watch_rebuild_pending: bool,
     shutdown: ShutdownPhase,
     dirty: DirtyFlags,
     crash_count: u32,
     withdraw_failures: u32,
+    ssid_retry_failures: u32,
+    ssid_retry_armed: bool,
+    prune_failures: u32,
+    watch_rebuild_failures: u32,
     backoff_until: Option<Instant>,
     module_prop_status: Option<String>,
 }
@@ -212,6 +225,9 @@ impl Reactor {
         let withdraw_timer = Timer::new()?;
         let backoff_timer = Timer::new()?;
         let ssid_retry_timer = Timer::new()?;
+        let shutdown_timer = Timer::new()?;
+        let prune_timer = Timer::new()?;
+        let watch_rebuild_timer = Timer::new()?;
         let controls = ControlPool::bind(&layout.control_socket(), TOK_CONTROL_CONN_BASE)?;
         let engine = EngineSupervisor::new(EngineTokens {
             pidfd: TOK_ENGINE_PIDFD,
@@ -244,7 +260,7 @@ impl Reactor {
         }
 
         let foreign_netns = in_foreign_netns();
-        let ever_armed = dataplane.status().in_force;
+        let ever_armed = dataplane.in_force();
         poller.add(signals.as_raw_fd(), TOK_SIGNAL)?;
         poller.add(controls.server_fd(), TOK_CONTROL)?;
         poller.add(controls.timer_fd(), TOK_CONTROL_TIMEOUT)?;
@@ -253,6 +269,9 @@ impl Reactor {
         poller.add(withdraw_timer.as_raw_fd(), TOK_WITHDRAW_RETRY)?;
         poller.add(backoff_timer.as_raw_fd(), TOK_BACKOFF)?;
         poller.add(ssid_retry_timer.as_raw_fd(), TOK_SSID_RETRY)?;
+        poller.add(shutdown_timer.as_raw_fd(), TOK_SHUTDOWN)?;
+        poller.add(prune_timer.as_raw_fd(), TOK_PRUNE_RETRY)?;
+        poller.add(watch_rebuild_timer.as_raw_fd(), TOK_WATCH_REBUILD)?;
         poller.add(engine.timer_fd(), TOK_ENGINE_TIMER)?;
         poller.add(dataplane.event_fd(), TOK_RTNETLINK)?;
 
@@ -270,6 +289,9 @@ impl Reactor {
                 withdraw_timer,
                 backoff_timer,
                 ssid_retry_timer,
+                shutdown_timer,
+                prune_timer,
+                watch_rebuild_timer,
                 controls,
             },
             state: RuntimeState {
@@ -282,16 +304,17 @@ impl Reactor {
                 current_policy: None,
                 counter_baseline: Counters::default(),
                 debounce_first_armed: None,
-                recover_committed_user: None,
-                retained_reload_error: None,
+                pending_recovery: None,
                 ever_armed,
                 unconfigured_idle: false,
-                disable_swept: false,
-                watch_rebuild_pending: false,
                 shutdown: ShutdownPhase::Running,
                 dirty: DirtyFlags::default(),
                 crash_count: 0,
                 withdraw_failures: 0,
+                ssid_retry_failures: 0,
+                ssid_retry_armed: false,
+                prune_failures: 0,
+                watch_rebuild_failures: 0,
                 backoff_until: None,
                 module_prop_status: None,
             },
@@ -352,13 +375,19 @@ impl Reactor {
         if clean && controls_done {
             return Some(0);
         }
-        if expired && (controls_done || now >= deadline + Duration::from_secs(2)) {
+        let flush_deadline = deadline + Duration::from_secs(2);
+        if expired && (controls_done || now >= flush_deadline) {
             self.io.logger.log(&format!(
                 "shutdown drain budget elapsed (engine_idle={}, withdraw_pending={}); exiting with SHUTDOWN_INCOMPLETE_EXIT_CODE",
                 self.state.engine.is_idle(),
                 self.withdraw_pending()
             ));
             return Some(crate::supervisor::SHUTDOWN_INCOMPLETE_EXIT_CODE);
+        }
+        if expired && !controls_done {
+            self.io
+                .shutdown_timer
+                .arm(flush_deadline.saturating_duration_since(now));
         }
         None
     }
@@ -372,6 +401,9 @@ impl Reactor {
             TOK_WITHDRAW_RETRY => self.handle_withdraw_retry(),
             TOK_BACKOFF => self.handle_backoff(),
             TOK_SSID_RETRY => self.handle_ssid_retry(),
+            TOK_SHUTDOWN => self.handle_shutdown_timer(),
+            TOK_PRUNE_RETRY => self.handle_prune_retry(),
+            TOK_WATCH_REBUILD => self.handle_watch_rebuild_retry(),
             TOK_ENGINE_PIDFD => {
                 let logger = &mut self.io.logger;
                 let ev = self
@@ -429,11 +461,8 @@ impl Reactor {
                 if changed {
                     if was_paused {
                         // Leaving an excluded Wi-Fi resumes immediately (0 debounce)
-                        // to avoid leaking traffic on the new network. Preserve any
-                        // armed debounce timer if an inotify rebuild retry is pending.
-                        if !self.state.watch_rebuild_pending {
-                            self.disarm_debounce();
-                        }
+                        // to avoid leaking traffic on the new network.
+                        self.disarm_debounce();
                         self.reconcile("nl80211 resume check");
                         if !self.state.engine.is_busy() {
                             self.complete_convergence_controls();
@@ -476,12 +505,17 @@ impl Reactor {
         self.stopping_reason_with(self.layout.disabled())
     }
 
-    fn withdraw_pending(&self) -> bool {
+    fn withdraw_pending_with(&self, disable_present: bool) -> bool {
         #[cfg(test)]
         if self.test_fail_withdraw {
             return true;
         }
-        self.state.dataplane.withdraw_pending()
+        self.desired_mode_with(disable_present).withdraws_policy()
+            && self.state.dataplane.in_force()
+    }
+
+    fn withdraw_pending(&self) -> bool {
+        self.withdraw_pending_with(self.layout.disabled())
     }
 
     fn steering(&self) -> bool {
@@ -499,7 +533,7 @@ impl Reactor {
             shutdown: self.state.shutdown.is_shutting_down(),
             ssid_paused: self.state.ssid.is_paused(),
             stopping: self.state.engine.is_stopping_to_idle(),
-            withdraw_pending: self.withdraw_pending(),
+            withdraw_pending: self.withdraw_pending_with(disable_present),
             engine_present: self.state.engine.has_child(),
             steering: self.steering(),
             awaiting_commit: self.state.engine.awaiting_commit(),
@@ -523,20 +557,26 @@ impl Reactor {
         self.committed_view_with(self.layout.disabled())
     }
 
-    fn traffic_with(&self, state: State) -> Traffic {
+    fn traffic_with(&self, state: State, disable_present: bool) -> Traffic {
         let dataplane = self.state.dataplane.status();
-        let pending = self.withdraw_pending();
+        let pending = self.withdraw_pending_with(disable_present);
+        let selected = if pending {
+            None
+        } else {
+            dataplane.selected_coverage()
+        };
         Traffic::of(
             state,
             dataplane.in_force || pending,
-            dataplane.selected.max(u32::from(pending)),
+            selected,
             &dataplane.uplinks,
         )
     }
 
     #[cfg(test)]
     fn traffic(&self) -> Traffic {
-        self.traffic_with(self.committed_view().state)
+        let disabled = self.layout.disabled();
+        self.traffic_with(self.committed_view_with(disabled).state, disabled)
     }
 
     fn ssid_eval_pending(&self) -> bool {
@@ -571,11 +611,9 @@ impl Reactor {
                 None => DEBOUNCE,
             }
         };
-        // `timerfd_settime` treats `it_value == 0` as disarm; clamp to >= 1ms
-        // so an elapsed `DEBOUNCE_MAX_WAIT` wakes `epoll_wait` immediately.
-        self.io
-            .debounce_timer
-            .arm(delay.max(Duration::from_millis(1)));
+        // `Timer::arm` clamps zero durations to 1ns so an elapsed
+        // `DEBOUNCE_MAX_WAIT` wakes `epoll_wait` immediately.
+        self.io.debounce_timer.arm(delay);
     }
 
     fn disarm_debounce(&mut self) {
@@ -600,10 +638,44 @@ impl Reactor {
             && !self.state.shutdown.is_shutting_down()
             && (self.state.ssid.needs_retry() || self.state.ssid.event_fd_broken())
         {
-            self.io.ssid_retry_timer.arm(SSID_RETRY_DELAY);
+            if !self.state.ssid_retry_armed {
+                let idx = (self.state.ssid_retry_failures as usize).min(SSID_RETRY_STEPS.len() - 1);
+                self.io.ssid_retry_timer.arm(SSID_RETRY_STEPS[idx]);
+                self.state.ssid_retry_armed = true;
+            }
         } else {
-            self.io.ssid_retry_timer.disarm();
+            self.disarm_ssid_retry();
         }
+    }
+
+    fn disarm_ssid_retry(&mut self) {
+        self.state.ssid_retry_failures = 0;
+        self.state.ssid_retry_armed = false;
+        self.io.ssid_retry_timer.disarm();
+    }
+
+    fn sync_prune_retry_timer(&mut self) {
+        if self.state.dataplane.needs_prune() && !self.state.shutdown.is_shutting_down() {
+            let idx = (self.state.prune_failures as usize).min(PRUNE_RETRY_STEPS.len() - 1);
+            self.io.prune_timer.arm(PRUNE_RETRY_STEPS[idx]);
+        } else {
+            self.state.prune_failures = 0;
+            self.io.prune_timer.disarm();
+        }
+    }
+
+    fn arm_watch_rebuild_retry(&mut self) {
+        if self.state.shutdown.is_shutting_down() {
+            return;
+        }
+        let idx = (self.state.watch_rebuild_failures as usize).min(WATCH_REBUILD_STEPS.len() - 1);
+        self.state.watch_rebuild_failures = self.state.watch_rebuild_failures.saturating_add(1);
+        self.io.watch_rebuild_timer.arm(WATCH_REBUILD_STEPS[idx]);
+    }
+
+    fn clear_watch_rebuild_retry(&mut self) {
+        self.state.watch_rebuild_failures = 0;
+        self.io.watch_rebuild_timer.disarm();
     }
 
     fn arm_withdraw_retry(&mut self) {
@@ -644,9 +716,9 @@ impl Reactor {
                 self.io.withdraw_timer.disarm();
                 self.state.withdraw_failures = 0;
                 self.state.diag.dataplane_error = None;
-                self.state.disable_swept = true;
                 self.state.ever_armed = false;
                 self.state.counter_baseline = Counters::default();
+                self.sync_prune_retry_timer();
             }
             Err(error) => {
                 if !self.state.dataplane.is_steer_attached() {
@@ -659,10 +731,7 @@ impl Reactor {
     }
 
     fn apply_disable_teardown(&mut self) {
-        if self.state.dataplane.status().in_force
-            || self.withdraw_pending()
-            || !self.state.disable_swept
-        {
+        if self.state.dataplane.in_force() || self.withdraw_pending() {
             self.withdraw_policy("data-plane teardown");
         }
         if !self.withdraw_pending() {
@@ -671,11 +740,10 @@ impl Reactor {
         self.state
             .ssid
             .clear_pause_for_disable(&self.io.poller, &mut self.io.logger);
-        self.io.ssid_retry_timer.disarm();
+        self.disarm_ssid_retry();
         self.state.unconfigured_idle = false;
         self.state.crash_count = 0;
-        self.state.recover_committed_user = None;
-        self.state.retained_reload_error = None;
+        self.state.pending_recovery = None;
         {
             let logger = &mut self.io.logger;
             self.state
@@ -690,7 +758,7 @@ impl Reactor {
     }
 
     fn apply_ssid_pause_teardown(&mut self) {
-        if self.state.dataplane.status().in_force || self.withdraw_pending() {
+        if self.state.dataplane.in_force() || self.withdraw_pending() {
             self.withdraw_policy("data-plane teardown");
         }
         if !self.withdraw_pending() {
@@ -698,8 +766,7 @@ impl Reactor {
         }
         self.state.unconfigured_idle = false;
         self.state.crash_count = 0;
-        self.state.recover_committed_user = None;
-        self.state.retained_reload_error = None;
+        self.state.pending_recovery = None;
         {
             let logger = &mut self.io.logger;
             self.state
@@ -714,13 +781,16 @@ impl Reactor {
     fn request_shutdown(&mut self, why: &str) {
         if self.state.shutdown.begin(SHUTDOWN_DRAIN_BUDGET) {
             self.io.logger.log(&format!("shutting down ({why})"));
+            self.io.shutdown_timer.arm(SHUTDOWN_DRAIN_BUDGET);
         }
         self.disarm_debounce();
-        self.io.ssid_retry_timer.disarm();
+        self.disarm_ssid_retry();
+        self.clear_watch_rebuild_retry();
+        self.io.prune_timer.disarm();
+        self.state.prune_failures = 0;
         self.state.unconfigured_idle = false;
-        self.state.recover_committed_user = None;
-        self.state.retained_reload_error = None;
-        if self.state.dataplane.status().in_force || self.withdraw_pending() {
+        self.state.pending_recovery = None;
+        if self.state.dataplane.in_force() || self.withdraw_pending() {
             self.withdraw_policy("cannot take the policy out of the kernel during shutdown");
         }
         if !self.withdraw_pending() {
@@ -745,10 +815,6 @@ impl Reactor {
             self.io
                 .withdraw_timer
                 .arm(WITHDRAW_RETRY_DELAY.min(self.state.shutdown.remaining()));
-        } else if !self.state.engine.is_idle() && !self.state.shutdown.is_expired() {
-            // Guarantees wakeup at the shutdown drain deadline even if the
-            // engine survives `SIGKILL` (`StopConfirmationFailed`).
-            self.io.withdraw_timer.arm(self.state.shutdown.remaining());
         }
     }
 
@@ -766,8 +832,7 @@ impl Reactor {
                     self.io.logger.log("SIGHUP: reload");
                     if !self.layout.disabled() && !self.state.shutdown.is_shutting_down() {
                         self.state.crash_count = 0;
-                        self.state.recover_committed_user = None;
-                        self.state.retained_reload_error = None;
+                        self.state.pending_recovery = None;
                         self.state.dirty.reload = true;
                         self.state.dirty.policy_retry_available = true;
                         self.reconcile("SIGHUP");
@@ -803,12 +868,12 @@ impl Reactor {
         let engine_config_changed = events.config || rebuild;
         if rebuild {
             if let Err(error) = self.io.watches.rebuild(&self.layout) {
-                self.state.watch_rebuild_pending = true;
                 self.io
                     .logger
                     .error(&format!("inotify rebuild failed: {error}"));
+                self.arm_watch_rebuild_retry();
             } else {
-                self.state.watch_rebuild_pending = false;
+                self.clear_watch_rebuild_retry();
             }
         }
         if events.private_dns {
@@ -826,8 +891,7 @@ impl Reactor {
         if policy_changed || engine_config_changed {
             if engine_config_changed {
                 self.state.crash_count = 0;
-                self.state.recover_committed_user = None;
-                self.state.retained_reload_error = None;
+                self.state.pending_recovery = None;
             }
             self.state.dirty.policy |= policy_changed;
             self.state.dirty.engine_config |= engine_config_changed;
@@ -838,23 +902,32 @@ impl Reactor {
         }
     }
 
+    fn handle_watch_rebuild_retry(&mut self) {
+        self.io.watch_rebuild_timer.drain();
+        if self.state.shutdown.is_shutting_down() {
+            return;
+        }
+        match self.io.watches.rebuild(&self.layout) {
+            Ok(()) => {
+                self.clear_watch_rebuild_retry();
+                self.state.dirty.policy = true;
+                self.state.dirty.engine_config = true;
+                self.arm_debounce();
+            }
+            Err(error) => {
+                self.io
+                    .logger
+                    .error(&format!("inotify rebuild retry failed: {error}"));
+                self.arm_watch_rebuild_retry();
+            }
+        }
+    }
+
     fn handle_debounce(&mut self) {
         self.io.debounce_timer.drain();
         self.state.debounce_first_armed = None;
         if self.state.shutdown.is_shutting_down() {
             return;
-        }
-        if self.state.watch_rebuild_pending {
-            if let Err(error) = self.io.watches.rebuild(&self.layout) {
-                self.io
-                    .logger
-                    .error(&format!("inotify rebuild retry failed: {error}"));
-                self.arm_debounce();
-            } else {
-                self.state.watch_rebuild_pending = false;
-                self.state.dirty.policy = true;
-                self.state.dirty.engine_config = true;
-            }
         }
         let ran_reconcile = self
             .state
@@ -864,6 +937,38 @@ impl Reactor {
             self.reconcile("debounced filesystem/Wi-Fi change");
             if !self.state.engine.is_busy() {
                 self.complete_convergence_controls();
+            }
+        }
+    }
+
+    fn handle_shutdown_timer(&mut self) {
+        self.io.shutdown_timer.drain();
+        if self.state.shutdown.is_expired() && self.io.controls.has_stopping_peers() {
+            self.complete_stopping_controls(false);
+        }
+    }
+
+    fn handle_prune_retry(&mut self) {
+        self.io.prune_timer.drain();
+        if self.state.shutdown.is_shutting_down() || !self.state.dataplane.needs_prune() {
+            self.state.prune_failures = 0;
+            return;
+        }
+        match self.state.dataplane.retry_prune_vanished() {
+            Ok(true) => {
+                self.state.prune_failures = 0;
+                self.io.prune_timer.disarm();
+            }
+            Ok(false) => {
+                self.state.prune_failures = self.state.prune_failures.saturating_add(1);
+                self.sync_prune_retry_timer();
+            }
+            Err(error) => {
+                self.io.logger.warn(&format!(
+                    "vanished-uplink table prune retry failed: {error}"
+                ));
+                self.state.prune_failures = self.state.prune_failures.saturating_add(1);
+                self.sync_prune_retry_timer();
             }
         }
     }
@@ -882,8 +987,6 @@ impl Reactor {
                 self.io
                     .withdraw_timer
                     .arm(WITHDRAW_RETRY_DELAY.min(self.state.shutdown.remaining()));
-            } else {
-                self.io.withdraw_timer.arm(self.state.shutdown.remaining());
             }
             return;
         }
@@ -905,29 +1008,25 @@ impl Reactor {
     fn handle_backoff(&mut self) {
         self.io.backoff_timer.drain();
         self.state.backoff_until = None;
-        if let Some(preserved_error) = self.state.recover_committed_user.take() {
+        if let Some(target) = self.state.pending_recovery.take() {
             if self.desired_mode() == DesiredMode::Run && self.state.engine.is_idle() {
-                if let Some(user) = self.state.engine.current_user().cloned() {
-                    let generation = self.state.engine.generations.allocate();
-                    self.state.retained_reload_error = Some(preserved_error);
-                    self.io.logger.log(&format!(
-                        "generation {generation}: recovering last committed engine after failed replacement check"
-                    ));
-                    let logger = &mut self.io.logger;
-                    let ev = self.state.engine.start_generation(
-                        &self.spec,
-                        &self.io.poller,
-                        user,
-                        generation,
-                        false,
-                        &mut |m| logger.log(m),
-                    );
-                    self.handle_engine_event(ev);
-                    if !self.state.engine.is_busy() {
-                        self.complete_convergence_controls();
-                    }
-                    return;
+                let generation = self.state.engine.generations.allocate();
+                self.io.logger.log(&format!(
+                    "generation {generation}: recovering prior committed engine config"
+                ));
+                let logger = &mut self.io.logger;
+                let ev = self.state.engine.start_recovery_generation(
+                    &self.spec,
+                    &self.io.poller,
+                    target,
+                    generation,
+                    &mut |m| logger.log(m),
+                );
+                self.handle_engine_event(ev);
+                if !self.state.engine.is_busy() {
+                    self.complete_convergence_controls();
                 }
+                return;
             }
         }
         self.reconcile("backoff retry");
@@ -938,62 +1037,79 @@ impl Reactor {
 
     fn handle_ssid_retry(&mut self) {
         self.io.ssid_retry_timer.drain();
+        self.state.ssid_retry_armed = false;
         self.state.ssid.clear_retry();
         if self.layout.disabled() || self.state.shutdown.is_shutting_down() {
+            self.disarm_ssid_retry();
             return;
         }
         let ssid_policy = converge::current_ssid_policy(None, self.state.current_policy.as_ref());
-        let (_, follow_up) = self.state.ssid.evaluate(
+        let outcome = self.state.ssid.evaluate(
             &self.io.poller,
             TOK_NL80211,
             ssid_policy.as_ref(),
             true,
             &mut self.io.logger,
         );
+        if self.state.ssid.needs_retry() || self.state.ssid.event_fd_broken() {
+            self.state.ssid_retry_failures = self.state.ssid_retry_failures.saturating_add(1);
+        } else {
+            self.state.ssid_retry_failures = 0;
+        }
         self.sync_ssid_retry_timer();
-        if follow_up {
+        if outcome.follow_up {
             self.arm_debounce();
         }
-        self.reconcile("nl80211 retry");
-        if !self.state.engine.is_busy() {
-            self.complete_convergence_controls();
+        if outcome.paused_changed {
+            self.reconcile("nl80211 retry");
+            if !self.state.engine.is_busy() {
+                self.complete_convergence_controls();
+            }
         }
     }
 
     fn handle_rtnetlink(&mut self) {
-        let was_withdraw_pending = self.withdraw_pending();
-        let disabled = self.layout.disabled();
-        let allow_withdraw = self.desired_mode_with(disabled).withdraws_policy();
-        match self.state.dataplane.on_network_event(allow_withdraw) {
-            Ok(false) => {}
-            Ok(true) if was_withdraw_pending && !self.withdraw_pending() => {
-                self.io.withdraw_timer.disarm();
-                self.state.withdraw_failures = 0;
-                self.state.diag.dataplane_error = None;
-                self.state.disable_swept = true;
-                self.state.ever_armed = false;
-                self.state.counter_baseline = Counters::default();
-                if disabled && self.state.engine.is_idle() {
-                    self.state.diag.clear_on_disable(false);
-                } else if self.state.ssid.is_paused() && self.state.engine.is_idle() {
-                    self.state.diag.clear_on_ssid_pause(false);
-                }
-                if self.state.shutdown.is_shutting_down() && self.state.engine.is_idle() {
-                    self.complete_stopping_controls(true);
-                } else if !self.state.engine.is_busy() {
-                    self.complete_convergence_controls();
-                }
-            }
-            Ok(true) if self.state.diag.dataplane_error.is_some() => {
-                if self.sync_primary_wifi_ifindex() && self.ssid_eval_pending() {
-                    self.arm_debounce();
-                }
+        let changed = match self.state.dataplane.drain_network_events() {
+            Ok(changed) => changed,
+            Err(error) => {
+                self.record_dataplane_error("network event drain", error);
                 self.state.dirty.policy_retry_available = true;
                 self.queue_policy_retry();
+                return;
             }
-            Ok(true) => {
-                if self.sync_primary_wifi_ifindex() && self.ssid_eval_pending() {
+        };
+        if !changed {
+            return;
+        }
+        let disabled = self.layout.disabled();
+        if self.desired_mode_with(disabled).withdraws_policy() {
+            if self.withdraw_pending_with(disabled) {
+                self.withdraw_policy("network event during pending teardown");
+                if !self.withdraw_pending_with(disabled) {
+                    if disabled && self.state.engine.is_idle() {
+                        self.state.diag.clear_on_disable(false);
+                    } else if self.state.ssid.is_paused() && self.state.engine.is_idle() {
+                        self.state.diag.clear_on_ssid_pause(false);
+                    }
+                    if self.state.shutdown.is_shutting_down() && self.state.engine.is_idle() {
+                        self.complete_stopping_controls(true);
+                    } else if !self.state.engine.is_busy() {
+                        self.complete_convergence_controls();
+                    }
+                }
+            }
+            return;
+        }
+        match self.state.dataplane.sync_network() {
+            Ok(outcome) => {
+                let primary_wifi_changed = self.sync_primary_wifi_ifindex();
+                self.sync_prune_retry_timer();
+                if (outcome.saw_foreign || primary_wifi_changed) && self.ssid_eval_pending() {
                     self.arm_debounce();
+                }
+                if self.state.diag.dataplane_error.is_some() {
+                    self.state.dirty.policy_retry_available = true;
+                    self.queue_policy_retry();
                 }
             }
             Err(error) => {
@@ -1003,6 +1119,7 @@ impl Reactor {
                 if self.sync_primary_wifi_ifindex() && self.ssid_eval_pending() {
                     self.arm_debounce();
                 }
+                self.sync_prune_retry_timer();
                 self.record_dataplane_error("network sync", error);
                 self.state.dirty.policy_retry_available = true;
                 self.queue_policy_retry();
@@ -1177,9 +1294,7 @@ impl Reactor {
                 let mut response = self.build_convergence_status();
                 if let Err(e) = result {
                     response.ok = false;
-                    if response.last_error.is_none() {
-                        response.last_error = Some("enable_failed".to_string());
-                    }
+                    response.last_error = Some("enable_failed".to_string());
                     response.warnings.push(format!("enable failed: {e}"));
                 }
                 DispatchOutcome::Reply {
@@ -1200,9 +1315,7 @@ impl Reactor {
                 let mut response = self.build_convergence_status();
                 if let Err(e) = result {
                     response.ok = false;
-                    if response.last_error.is_none() {
-                        response.last_error = Some("disable_failed".to_string());
-                    }
+                    response.last_error = Some("disable_failed".to_string());
                     response.warnings.push(format!("disable failed: {e}"));
                 }
                 DispatchOutcome::Reply {
@@ -1216,8 +1329,7 @@ impl Reactor {
             },
             Request::Reload => {
                 self.state.crash_count = 0;
-                self.state.recover_committed_user = None;
-                self.state.retained_reload_error = None;
+                self.state.pending_recovery = None;
                 self.state.dirty.reload = true;
                 self.state.dirty.policy_retry_available = true;
                 self.reconcile("reload");
@@ -1255,10 +1367,11 @@ impl Reactor {
                 exit,
                 output_head,
             } => {
-                self.state.diag.engine_error = Some((
+                let exit_error = (
                     format!("engine_exited:{exit}"),
                     (!output_head.is_empty()).then_some(output_head),
-                ));
+                );
+                self.state.diag.set_engine_runtime_error(exit_error.clone());
                 if ran_for >= BACKOFF_RESET_AFTER {
                     self.state.crash_count = 0;
                 }
@@ -1268,27 +1381,28 @@ impl Reactor {
                         .log("current engine exited while its replacement was being checked");
                 } else if self.desired_mode() == DesiredMode::Run {
                     if self.state.engine.is_idle() {
-                        if let Some(prev_user) = self.state.engine.take_post_start_rollback(&exit) {
+                        if let Some(prev_user) = self.state.engine.take_post_start_rollback(exit) {
                             let policy_compatible =
                                 self.state.current_policy.as_ref().is_some_and(|policy| {
                                     checks::validate_fakeip_bypass(&policy.flux, &prev_user).is_ok()
                                 });
                             if policy_compatible {
                                 let generation = self.state.engine.generations.allocate();
-                                self.state.retained_reload_error =
-                                    self.state.diag.engine_error.clone();
-                                self.state.recover_committed_user = None;
+                                self.state.pending_recovery = None;
                                 self.cancel_backoff();
                                 self.io.logger.log(&format!(
                                     "generation {generation}: engine exited shortly after start ({exit}); rolling back to previous committed config"
                                 ));
+                                let target = RecoveryTarget {
+                                    user: prev_user,
+                                    preserved_error: exit_error,
+                                };
                                 let logger = &mut self.io.logger;
-                                let ev = self.state.engine.start_rollback_generation(
+                                let ev = self.state.engine.start_recovery_generation(
                                     &self.spec,
                                     &self.io.poller,
-                                    prev_user,
+                                    target,
                                     generation,
-                                    false,
                                     &mut |m| logger.log(m),
                                 );
                                 self.handle_engine_event(ev);
@@ -1315,34 +1429,21 @@ impl Reactor {
             }
             EngineEvent::TransactionFailed {
                 error,
-                recovery_error,
                 retryable,
                 active_lost,
             } => {
-                let recovery_failed = recovery_error.is_some();
-                let mut detail = error.detail();
-                if let Some(recovery_error) = recovery_error {
-                    let note = format!("recovery also failed: {}", recovery_error.token());
-                    detail = Some(match detail {
-                        Some(existing) => format!("{existing}; {note}"),
-                        None => note,
-                    });
-                }
-                let err_pair = (error.token(), detail);
-                self.state.diag.engine_error = Some(err_pair.clone());
+                let err_pair = (error.token(), error.detail());
+                self.state.diag.set_engine_runtime_error(err_pair.clone());
                 if self.state.engine.is_idle() && self.desired_mode() == DesiredMode::Run {
-                    if (active_lost || recovery_failed)
-                        && self.state.engine.current_user().is_some()
-                    {
-                        self.state.recover_committed_user = Some(err_pair);
-                        self.schedule_engine_restart_backoff();
-                    } else if retryable {
-                        if self.state.engine.current_user().is_some()
-                            && self.state.retained_reload_error.is_some()
-                        {
-                            self.state.recover_committed_user =
-                                self.state.retained_reload_error.take();
+                    if active_lost {
+                        if let Some(user) = self.state.engine.current_user().cloned() {
+                            self.state.pending_recovery = Some(RecoveryTarget {
+                                user,
+                                preserved_error: err_pair,
+                            });
+                            self.schedule_engine_restart_backoff();
                         }
+                    } else if retryable {
                         self.schedule_engine_restart_backoff();
                     }
                 }
@@ -1354,8 +1455,36 @@ impl Reactor {
                     self.complete_convergence_controls();
                 }
             }
+            EngineEvent::RecoveryFailed {
+                target,
+                recovery_error,
+                retryable,
+            } => {
+                let (token, mut detail) = target.preserved_error.clone();
+                let note = format!("recovery also failed: {}", recovery_error.token());
+                detail = Some(match detail {
+                    Some(existing) => format!("{existing}; {note}"),
+                    None => note,
+                });
+                self.state.diag.set_engine_runtime_error((token, detail));
+                if self.state.engine.is_idle() && self.desired_mode() == DesiredMode::Run {
+                    if retryable {
+                        self.state.pending_recovery = Some(target);
+                        self.schedule_engine_restart_backoff();
+                    } else {
+                        self.state.pending_recovery = None;
+                    }
+                }
+                if !self.state.engine.is_busy() {
+                    self.redirty_policy_if_fakeip_overlap();
+                }
+                self.run_queued_convergence();
+                if !self.state.engine.is_busy() {
+                    self.complete_convergence_controls();
+                }
+            }
             EngineEvent::StopConfirmationFailed => {
-                self.state.diag.engine_error = Some((
+                self.state.diag.set_engine_runtime_error((
                     "engine_stop_failed".to_string(),
                     Some(
                         "engine survived SIGKILL confirmation window; no replacement was started"
@@ -1364,9 +1493,6 @@ impl Reactor {
                 ));
                 if self.state.shutdown.is_shutting_down() {
                     self.complete_stopping_controls(false);
-                    // Ensure the event loop wakes at the shutdown drain deadline
-                    // rather than hanging forever with an unkillable child.
-                    self.io.withdraw_timer.arm(self.state.shutdown.remaining());
                 } else {
                     self.complete_convergence_controls();
                     self.schedule_backoff(1);
@@ -1416,21 +1542,6 @@ impl Reactor {
             }
             return;
         }
-        if let (Some(policy), Some(user)) = (
-            self.state.current_policy.as_ref(),
-            self.state.engine.pending_user(),
-        ) {
-            if let Err(error) = checks::validate_fakeip_bypass(&policy.flux, user) {
-                self.io.logger.log(&format!(
-                    "checked candidate rejected before arming: {error}"
-                ));
-                self.state.diag.policy_error =
-                    Some(("fakeip_bypass_overlap".to_string(), Some(error)));
-                self.state.engine.abort_checked();
-                self.complete_convergence_controls();
-                return;
-            }
-        }
         let Some(desired) = self
             .state
             .current_policy
@@ -1455,18 +1566,14 @@ impl Reactor {
     }
 
     fn enforce_policy(&mut self, desired: &crate::dataplane::Policy) -> bool {
-        self.state.disable_swept = false;
         let result = self.state.dataplane.enforce(desired);
         let primary_wifi_changed = self.sync_primary_wifi_ifindex();
-        // Preserve Wave 1's foreign-event handoff whenever mid-burst echo
-        // draining observed a foreign RTNL notification, and schedule `[ssid]`
-        // re-evaluation if an SSID policy still needs evaluation.
-        let foreign_event = self.state.dataplane.take_pending_foreign_event();
-        if (foreign_event || primary_wifi_changed) && self.ssid_eval_pending() {
-            self.arm_debounce();
-        }
+        self.sync_prune_retry_timer();
         match result {
-            Ok(()) => {
+            Ok(outcome) => {
+                if (outcome.saw_foreign || primary_wifi_changed) && self.ssid_eval_pending() {
+                    self.arm_debounce();
+                }
                 self.io.withdraw_timer.disarm();
                 self.state.withdraw_failures = 0;
                 self.state.ever_armed = true;
@@ -1475,7 +1582,10 @@ impl Reactor {
                 true
             }
             Err(error) => {
-                if self.state.dataplane.status().in_force {
+                if primary_wifi_changed && self.ssid_eval_pending() {
+                    self.arm_debounce();
+                }
+                if self.state.dataplane.in_force() {
                     self.state.ever_armed = true;
                 }
                 if !self.state.dataplane.is_steer_attached() {
@@ -1574,12 +1684,12 @@ impl Reactor {
         if let Some(baseline) = sampled_baseline {
             self.state.counter_baseline = baseline;
         }
-        match recovered_error.or_else(|| self.state.retained_reload_error.take()) {
+        match recovered_error {
             Some(recovered) => {
-                self.state.diag.engine_error = Some(recovered);
+                self.state.diag.set_engine_runtime_error(recovered);
             }
             None => {
-                self.state.diag.engine_error = None;
+                self.state.diag.clear_engine_errors();
             }
         }
         // Coupled FakeIP/CIDR edit: once the new engine generation commits,
@@ -1594,13 +1704,7 @@ impl Reactor {
     }
 
     fn redirty_policy_if_fakeip_overlap(&mut self) {
-        if self
-            .state
-            .diag
-            .policy_error
-            .as_ref()
-            .is_some_and(|(t, _)| t == "fakeip_bypass_overlap")
-        {
+        if self.state.diag.policy_has_fakeip_overlap() {
             self.state.dirty.policy = true;
         }
     }
@@ -1610,7 +1714,7 @@ impl Reactor {
     fn adopt_policy_in_memory(&mut self, policy: PolicyCandidate) {
         self.io.logger.configure(policy.flux.log);
         self.state.current_policy = Some(policy);
-        self.state.diag.policy_error = None;
+        self.state.diag.clear_policy_error();
         self.refresh_config_warnings();
     }
 
@@ -1692,7 +1796,7 @@ impl Reactor {
                     self.io
                         .logger
                         .log(&format!("policy candidate rejected: {token}"));
-                    self.state.diag.policy_error = Some((token, detail));
+                    self.state.diag.set_policy_error(token, detail, false);
                     None
                 }
             }
@@ -1728,15 +1832,19 @@ impl Reactor {
             .ssid
             .needs_evaluation(ssid_policy.as_ref(), retry_ssid_setup)
         {
-            let (_, follow_up) = self.state.ssid.evaluate(
+            let outcome = self.state.ssid.evaluate(
                 &self.io.poller,
                 TOK_NL80211,
                 ssid_policy.as_ref(),
                 retry_ssid_setup,
                 &mut self.io.logger,
             );
+            if retry_ssid_setup {
+                self.state.ssid_retry_failures = 0;
+                self.state.ssid_retry_armed = false;
+            }
             self.sync_ssid_retry_timer();
-            if follow_up {
+            if outcome.follow_up {
                 self.arm_debounce();
             }
         }
@@ -1759,7 +1867,7 @@ impl Reactor {
                     self.io
                         .logger
                         .log(&format!("policy candidate rejected: {token}"));
-                    self.state.diag.policy_error = Some((token, detail));
+                    self.state.diag.set_policy_error(token, detail, false);
                 }
             }
             self.state.dirty.reload = true;
@@ -1769,7 +1877,7 @@ impl Reactor {
             return;
         }
 
-        let recover_pending = self.state.recover_committed_user.is_some()
+        let recover_pending = self.state.pending_recovery.is_some()
             && !self.state.dirty.engine_config
             && !self.state.dirty.reload;
         let need_start = !engine_busy && !self.state.engine.has_child() && !recover_pending;
@@ -1801,42 +1909,46 @@ impl Reactor {
                         self.state.diag.clear_engine_compile_errors();
                         Some(user)
                     }
-                    Err((token, _))
-                        if token == "engine_config_missing"
-                            && !self.state.ever_armed
-                            && !self.state.engine.has_child() =>
-                    {
-                        self.state.diag.clear_engine_compile_errors();
-                        self.state.diag.engine_error = None;
+                    Err(CompileError {
+                        kind: CompileErrorKind::Missing,
+                        ..
+                    }) if !self.state.ever_armed && !self.state.engine.has_child() => {
+                        self.state.diag.clear_engine_errors();
                         self.state.unconfigured_idle = true;
                         self.cancel_backoff();
                         None
                     }
-                    Err((token, detail)) if token == "fakeip_bypass_overlap" => {
+                    Err(CompileError {
+                        kind: CompileErrorKind::FakeIpOverlap,
+                        token,
+                        detail,
+                    }) => {
                         self.state.unconfigured_idle = false;
                         self.io
                             .logger
                             .log(&format!("engine candidate rejected: {token}"));
                         if self.state.engine.current_user().is_none() && candidate_policy.is_some()
                         {
-                            self.state.diag.policy_error = Some((token.clone(), detail.clone()));
+                            self.state
+                                .diag
+                                .set_policy_error(token.clone(), detail.clone(), true);
                             candidate_policy = None;
                         }
-                        self.state.diag.engine_error = Some((token, detail));
+                        self.state.diag.engine_compile_error = Some((token, detail));
                         None
                     }
-                    Err((token, detail)) => {
+                    Err(CompileError { token, detail, .. }) => {
                         self.state.unconfigured_idle = false;
                         self.io
                             .logger
                             .log(&format!("engine candidate rejected: {token}"));
-                        self.state.diag.engine_error = Some((token, detail));
+                        self.state.diag.engine_compile_error = Some((token, detail));
                         None
                     }
                 },
                 None => {
                     self.state.unconfigured_idle = false;
-                    self.state.diag.engine_error = Some((
+                    self.state.diag.engine_compile_error = Some((
                         "flux_config_invalid".to_string(),
                         Some("no valid policy exists for the engine candidate".to_string()),
                     ));
@@ -1861,19 +1973,15 @@ impl Reactor {
             // In DesiredMode::Run, a missing/invalid policy candidate (e.g.
             // after SIGKILL into Orphaned state) must never withdraw an
             // existing kernel policy or clear `ever_armed`.
-            if self.withdraw_pending() {
-                self.state.dataplane.hold_existing_policy();
-                self.io.withdraw_timer.disarm();
-                self.state.withdraw_failures = 0;
-            }
+            self.io.withdraw_timer.disarm();
+            self.state.withdraw_failures = 0;
             self.state.dirty.clear_engine_triggers();
             return;
         };
 
         // Gate 5 + Decision 1A ArmGate boundary.
-        let engine_candidate_ready = candidate_user.is_some()
-            || self.state.engine.has_child()
-            || (recover_pending && self.state.engine.current_user().is_some());
+        let engine_candidate_ready =
+            candidate_user.is_some() || self.state.engine.has_child() || recover_pending;
         let policy_valid = self.state.diag.policy_error.is_none();
         let dataplane_capable = if !self.state.ever_armed
             && engine_binary_ready
@@ -1895,16 +2003,22 @@ impl Reactor {
             self.state.ever_armed
         };
 
-        let gate = ArmGate {
-            ever_armed: self.state.ever_armed,
-            in_init_netns: !self.foreign_netns,
-            policy_valid,
-            engine_binary_ready,
-            engine_candidate_ready,
-            dataplane_capable,
+        let gate = if self.state.ever_armed {
+            ArmGate::Armed {
+                in_init_netns: !self.foreign_netns,
+                policy_valid,
+            }
+        } else {
+            ArmGate::Cold {
+                in_init_netns: !self.foreign_netns,
+                policy_valid,
+                engine_binary_ready,
+                engine_candidate_ready,
+                engine_checked: self.state.engine.has_child(),
+                dataplane_capable,
+            }
         };
-        let mut defer_cold_arm_until_checked = false;
-        match gate.decide() {
+        let defer_cold_arm_until_checked = match gate.decide() {
             ArmDecision::StayDirect => {
                 if !engine_busy {
                     self.state.dirty.clear_engine_triggers();
@@ -1912,25 +2026,18 @@ impl Reactor {
                 return;
             }
             ArmDecision::HoldExistingPolicy => {
-                if self.withdraw_pending() {
-                    self.state.dataplane.hold_existing_policy();
-                    self.io.withdraw_timer.disarm();
-                    self.state.withdraw_failures = 0;
-                }
+                self.io.withdraw_timer.disarm();
+                self.state.withdraw_failures = 0;
+                false
             }
+            ArmDecision::DeferUntilChecked => true,
             ArmDecision::EnforcePolicy => {
-                // On cold start (`!self.state.ever_armed`), verify `sing-box check -c`
-                // BEFORE arming C15 (`docs/spec/failures.md`).
-                if !self.state.ever_armed
-                    && candidate_user.is_some()
-                    && !self.state.engine.has_child()
-                {
-                    defer_cold_arm_until_checked = true;
-                } else if adopted || !self.state.dataplane.status().in_force {
+                if adopted || !self.state.dataplane.in_force() {
                     self.enforce_policy(&desired);
                 }
+                false
             }
-        }
+        };
 
         if recover_pending {
             return;
@@ -1960,8 +2067,7 @@ impl Reactor {
             if candidate_user.is_some() {
                 self.refresh_config_warnings();
                 if self.state.engine.has_child() {
-                    self.state.diag.engine_error = None;
-                    self.state.retained_reload_error = None;
+                    self.state.diag.clear_engine_errors();
                 }
             }
             self.register_engine();
@@ -1972,8 +2078,7 @@ impl Reactor {
         };
 
         let generation = self.state.engine.generations.allocate();
-        self.state.recover_committed_user = None;
-        self.state.retained_reload_error = None;
+        self.state.pending_recovery = None;
         self.cancel_backoff();
         self.io.logger.log(&format!(
             "generation {generation}: transaction start ({reason})"
@@ -2057,7 +2162,7 @@ impl Reactor {
         let disable_presence = self.layout.disable_presence();
         let disabled = !matches!(disable_presence, flux_core::snapshot::Presence::Absent);
         let view = self.committed_view_with(disabled);
-        let traffic = self.traffic_with(view.state);
+        let traffic = self.traffic_with(view.state, disabled);
         let dp = self.state.dataplane.status();
         let warning_count = status_view::active_warning_count(
             disabled,
@@ -2072,7 +2177,7 @@ impl Reactor {
             disable_presence,
             self.stopping_reason_with(disabled),
             self.state.ssid.mode_is_whitelist(),
-            self.withdraw_pending(),
+            self.withdraw_pending_with(disabled),
             self.state.unconfigured_idle,
             &self.state.diag,
             dp.selection,
@@ -2088,7 +2193,8 @@ impl Reactor {
         let disabled = !matches!(disable_presence, flux_core::snapshot::Presence::Absent);
         let mut response = self.build_status_with(true, disable_presence, disabled);
         response.ok = response.last_error.is_none()
-            && (!self.desired_mode_with(disabled).withdraws_policy() || !self.withdraw_pending());
+            && (!self.desired_mode_with(disabled).withdraws_policy()
+                || !self.withdraw_pending_with(disabled));
         response
     }
 
@@ -2105,10 +2211,10 @@ impl Reactor {
         disabled: bool,
     ) -> Response {
         let view = self.committed_view_with(disabled);
-        let traffic = self.traffic_with(view.state);
+        let traffic = self.traffic_with(view.state, disabled);
         let counter_baseline = self.state.counter_baseline;
         let backoff_seconds = self.backoff_seconds();
-        let withdraw_pending = self.withdraw_pending();
+        let withdraw_pending = self.withdraw_pending_with(disabled);
         status_view::build_status(
             StatusInputs {
                 layout: &self.layout,
@@ -2253,17 +2359,18 @@ mod tests {
 
     #[test]
     fn retryability_split_matches_the_design() {
+        use crate::engine_process::EngineExit;
         assert!(is_retryable(&EngineError::NotReady { verified: 2 }));
         assert!(is_retryable(&EngineError::CheckTimedOut {
             output_head: String::new(),
         }));
         assert!(is_retryable(&EngineError::Exited {
-            exit: "code=1".into(),
+            exit: EngineExit::Code(1),
             output_head: String::new(),
         }));
         assert!(!is_retryable(&EngineError::BinaryMissing("x".into())));
         assert!(!is_retryable(&EngineError::CheckFailed {
-            exit: "code=1".into(),
+            exit: EngineExit::Code(1),
             output_head: String::new(),
         }));
     }
@@ -2508,20 +2615,19 @@ mod tests {
 
     #[test]
     fn active_lost_during_non_retryable_check_failure_schedules_recovery_backoff() {
+        use crate::engine_process::EngineExit;
         let mut fx = ReactorFixture::new(
             "active-lost-check-fail",
             "[apps]\nmode = 'whitelist'\nlist = ['com.example.app']\n",
             Some(r#"{"outbounds":[{"type":"direct","tag":"DIRECT"}]}"#),
         );
-        // Seed a committed user config via normal cold-start check + launch,
-        // or test `handle_engine_event` when `current_user` is absent vs present.
+        // Non-retryable check failure without active_lost must not schedule backoff.
         fx.reactor
             .handle_engine_event(EngineEvent::TransactionFailed {
                 error: EngineError::CheckFailed {
-                    exit: "code=1".into(),
+                    exit: EngineExit::Code(1),
                     output_head: "bad field".into(),
                 },
-                recovery_error: None,
                 retryable: false,
                 active_lost: false,
             });
@@ -2530,8 +2636,7 @@ mod tests {
             "non-retryable check failure without active_lost must not schedule backoff"
         );
 
-        // Also verify `debounce_first_armed` bounds repeated re-arms and resets on drain,
-        // and `request_shutdown` replies `daemon_stopping` to parked converging peers.
+        // Verify `debounce_first_armed` bounds repeated re-arms and resets on drain.
         fx.reactor.state.dirty.policy = true;
         let past = Instant::now() - DEBOUNCE_MAX_WAIT - Duration::from_millis(50);
         fx.reactor.state.debounce_first_armed = Some(past);
@@ -2539,25 +2644,73 @@ mod tests {
         assert_eq!(fx.reactor.state.debounce_first_armed, Some(past));
         fx.reactor.handle_debounce();
         assert!(fx.reactor.state.debounce_first_armed.is_none());
+    }
 
-        // When a committed user config exists (`recover_committed_user` armed),
-        // an unrelated policy-only `reconcile` must NOT wipe `recover_committed_user`
-        // or cancel `backoff_until`, and a retryable recovery failure must restore
-        // `recover_committed_user` from `retained_reload_error`.
+    #[test]
+    fn recovery_failed_retains_target_u1_across_policy_reconcile() {
+        let mut fx = ReactorFixture::new(
+            "recovery-target-u1",
+            "[apps]\nmode = 'whitelist'\nlist = ['com.example.app']\n",
+            Some(r#"{"outbounds":[{"type":"direct","tag":"U2"}]}"#),
+        );
+        // When a pending recovery target (`U1`) is armed, a retryable
+        // `RecoveryFailed` event must retain `U1` (never reverting to a broken
+        // `U2` in `current_user`), and an unrelated policy-only `reconcile`
+        // must preserve `pending_recovery` and its backoff timer.
+        assert!(fx.reactor.state.engine.is_idle());
+        let u1 = serde_json::json!({"outbounds":[{"type":"direct","tag":"U1"}]});
+        let target = RecoveryTarget {
+            user: u1,
+            preserved_error: ("engine_exited:code=1".into(), Some("v2 crashed".into())),
+        };
         fx.reactor.state.ever_armed = true;
-        fx.reactor.state.recover_committed_user =
-            Some(("engine_check_failed".into(), Some("v2 bad".into())));
-        fx.reactor.schedule_backoff(5);
+        fx.reactor.state.dirty.engine_config = false;
+        fx.reactor.handle_engine_event(EngineEvent::RecoveryFailed {
+            target: target.clone(),
+            recovery_error: EngineError::NotReady { verified: 0 },
+            retryable: true,
+        });
+        assert_eq!(fx.reactor.state.pending_recovery, Some(target.clone()));
         assert!(fx.reactor.state.backoff_until.is_some());
         fx.reactor.state.dirty.policy = true;
         fx.reactor.reconcile("unrelated policy edit");
-        assert!(
-            fx.reactor.state.recover_committed_user.is_some(),
-            "policy-only reconcile must preserve recover_committed_user"
+        assert_eq!(
+            fx.reactor.state.pending_recovery,
+            Some(target),
+            "policy-only reconcile must preserve pending_recovery target U1"
         );
         assert!(
             fx.reactor.state.backoff_until.is_some(),
             "policy-only reconcile must not cancel recovery backoff"
+        );
+    }
+
+    #[test]
+    fn shutdown_timer_remains_armed_when_withdraw_completes_during_overdue_stop() {
+        let mut fx = ReactorFixture::new(
+            "shutdown-timer-independent",
+            "[apps]\nmode = 'whitelist'\nlist = ['com.example.app']\n",
+            None,
+        );
+        fx.reactor.test_fail_withdraw = true;
+        fx.reactor.request_shutdown("test");
+
+        // Complete withdrawal (disarms `withdraw_timer`), then verify the
+        // dedicated `shutdown_timer` is still armed on its own timerfd.
+        fx.reactor.test_fail_withdraw = false;
+        fx.reactor.withdraw_policy("test complete withdraw");
+
+        // SAFETY: `libc::itimerspec` is a plain C struct of integer fields
+        // for which all-zero is a valid representation.
+        let mut cur: libc::itimerspec = unsafe { std::mem::zeroed() };
+        // SAFETY: `shutdown_timer` owns a valid timerfd and `&mut cur` points
+        // to valid writable memory for `timerfd_gettime`.
+        let rc =
+            unsafe { libc::timerfd_gettime(fx.reactor.io.shutdown_timer.as_raw_fd(), &mut cur) };
+        assert_eq!(rc, 0);
+        assert!(
+            cur.it_value.tv_sec > 0 || cur.it_value.tv_nsec > 0,
+            "shutdown_timer must stay armed after withdraw_policy disarms withdraw_timer"
         );
     }
 
@@ -2608,7 +2761,8 @@ mod tests {
         fx.reactor.reconcile("config added");
         assert!(!fx.reactor.state.unconfigured_idle);
         assert!(fx.reactor.state.engine.is_busy());
-        assert!(fx.reactor.state.diag.engine_error.is_none());
+        assert!(fx.reactor.state.diag.engine_compile_error.is_none());
+        assert!(fx.reactor.state.diag.engine_runtime_error.is_none());
         // Disable to cancel the fake check cleanly back to Idle before re-enabling.
         fx.reactor.layout.set_disabled().expect("disable");
         fx.reactor.reconcile("disable");
@@ -2633,7 +2787,8 @@ mod tests {
         fs::write(fx.reactor.layout.sing_box_json(), valid_cfg).expect("restore sing-box.json");
         fx.reactor.state.dirty.reload = true;
         fx.reactor.reconcile("restored");
-        assert!(fx.reactor.state.diag.engine_error.is_none());
+        assert!(fx.reactor.state.diag.engine_compile_error.is_none());
+        assert!(fx.reactor.state.diag.engine_runtime_error.is_none());
         assert!(!fx.reactor.state.unconfigured_idle);
         assert!(fx.reactor.state.engine.is_busy());
         fx.reactor.layout.set_disabled().expect("disable cleanup");

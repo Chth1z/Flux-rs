@@ -16,8 +16,11 @@
 //!   otherwise run normally. One candidate fails, the step-6 recovery respawn
 //!   succeeds.
 //! * `FLUX_FAKE_NOT_READY=1` — remain alive without binding any listener.
-//! * `FLUX_FAKE_READY_DELAY_MS=<n>` — delay listener creation so overlapping
-//!   control requests can exercise queued convergence deterministically.
+//! * `FLUX_FAKE_READY_GATE=<path>` — pause before binding listeners while
+//!   `<path>` exists so overlapping control requests can synchronize
+//!   deterministically without sleeping on every engine start.
+//! * `FLUX_FAKE_READY_DELAY_MS=<n>` — optional fixed delay before listener
+//!   creation (retained for device tests).
 //! * `FLUX_FAKE_TRANSPARENT=1` — bind the exact `listen` addresses from
 //!   `inbounds` with `IP_TRANSPARENT` / `IPV6_TRANSPARENT` + `IPV6_V6ONLY`
 //!   (requires `CAP_NET_ADMIN`, used by root `daemon_netns`).
@@ -74,6 +77,13 @@ fn run(config_path: &str) -> ! {
         eprintln!("fake-engine: staying alive without listeners");
         loop {
             std::thread::park();
+        }
+    }
+
+    if let Some(gate) = std::env::var_os("FLUX_FAKE_READY_GATE") {
+        let gate = std::path::PathBuf::from(gate);
+        while gate.exists() {
+            std::thread::sleep(std::time::Duration::from_millis(5));
         }
     }
 

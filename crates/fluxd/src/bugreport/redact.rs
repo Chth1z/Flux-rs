@@ -23,6 +23,24 @@ const DIAGNOSTIC_EXTENSIONS: [&str; 16] = [
 /// hostnames (e.g. `node.myvpn.sh`).
 const FILENAME_ONLY_EXTENSIONS: [&str; 4] = ["sh", "rs", "md", "so"];
 
+/// Android system-property namespaces (`ro.build.*`, `sys.*`, `persist.*`,
+/// `net.*`, `vm.*`, `debug.*`, `dalvik.*`) that look dotted like domains but
+/// carry platform/kernel diagnostic metadata rather than hostnames.
+const SYSPROP_PREFIXES: [&str; 7] = ["ro", "sys", "persist", "net", "vm", "debug", "dalvik"];
+
+/// Dotted Flux / sing-box schema keys that do not contain `_` (keys with `_`
+/// such as `experimental.clash_api.*` and `cache_file.path` are already
+/// excluded by RFC 1035 hostname syntax).
+const FLUX_CONFIG_KEYS: [&str; 7] = [
+    "route.rules",
+    "route.final",
+    "tls.insecure",
+    "dns.servers",
+    "dns.fakeip",
+    "dns.rules",
+    "dns.strategy",
+];
+
 /// Masks IPv4 (keeping the first octet), MAC-like, IPv6-like and quoted
 /// decimal NFLOG-cookie tokens, multiline PEM blocks, URI payloads/userinfo/
 /// paths/queries/fragments, credential headers/assignments, domain-like tokens,
@@ -568,10 +586,9 @@ fn is_secret_key(raw: &str) -> (bool, bool) {
     } else {
         heap.as_slice()
     };
-    let to_eol = key.ends_with(b"authorization")
-        || key.ends_with(b"ssid")
-        || key == b"cookie"
-        || key == b"setcookie";
+    let is_ssid_key = key.ends_with(b"ssid") && !key.ends_with(b"bssid");
+    let to_eol =
+        key.ends_with(b"authorization") || is_ssid_key || key == b"cookie" || key == b"setcookie";
     let matched = to_eol
         || matches!(
             key,
@@ -772,7 +789,10 @@ fn redact_kv_after_key(
             j += 1;
         }
     }
-    if should_redact(&w.line[val_start..j]) {
+    let val = &w.line[val_start..j];
+    let is_safe_bare_literal = matches!(val, "null" | "true" | "false")
+        || (!val.is_empty() && val.len() <= 5 && val.bytes().all(|b| b.is_ascii_digit()));
+    if !is_safe_bare_literal && should_redact(val) {
         w.splice(val_start, j).push_str(replacement);
     }
     Some(j)
@@ -980,6 +1000,35 @@ impl AddrMask<'_> {
     }
 }
 
+#[derive(Clone, Copy)]
+enum AddrClass<'a> {
+    Exempt,
+    Mask(AddrMask<'a>),
+    NotAddr,
+}
+
+fn is_exempt_ipv4([a, b, c, d]: [u8; 4]) -> bool {
+    // Zero-PII universal and Flux-fixed anchor constants:
+    // unspecified (`0.0.0.0`), loopback (`127.0.0.0/8`), and `flux0` anchor (`198.51.100.1`).
+    (a == 0 && b == 0 && c == 0 && d == 0)
+        || a == 127
+        || (a == 198 && b == 51 && c == 100 && d == 1)
+}
+
+fn is_exempt_ipv6(token: &str) -> bool {
+    let Ok(addr) = token.parse::<std::net::Ipv6Addr>() else {
+        return false;
+    };
+    // Zero-PII universal and Flux-fixed anchor constants:
+    // unspecified (`::`), loopback (`::1`), bare link-local prefix (`fe80::`),
+    // and `flux0` anchor (`2001:db8:0:1::2`). Host-bearing link-local addresses
+    // (e.g. `fe80::1`, `fe80::<eui64>`) remain masked.
+    addr.is_unspecified()
+        || addr.is_loopback()
+        || addr == std::net::Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 0)
+        || addr == std::net::Ipv6Addr::new(0x2001, 0x0db8, 0, 1, 0, 0, 0, 2)
+}
+
 fn write_masked_addr(w: &mut CowWriter<'_>, token_start: usize, token_end: usize) {
     let token = &w.line[token_start..token_end];
     let (lead, core) = if token.starts_with(':') && !token.starts_with("::") {
@@ -999,22 +1048,30 @@ fn write_masked_addr(w: &mut CowWriter<'_>, token_start: usize, token_end: usize
     }
     let trail = &core[trimmed.len()..];
 
-    let (hex_prefix, mask) = if let Some(mask) = classify_trimmed_address(trimmed) {
-        (None, mask)
-    } else if let Some((prefix, rest)) = trimmed.split_once(':') {
-        if !prefix.is_empty() && prefix.bytes().all(|b| b.is_ascii_hexdigit()) && !rest.is_empty() {
-            if let Some(mask) = classify_trimmed_address(rest) {
-                (Some(prefix), mask)
-            } else if let Some((pfx, mask)) = split_trailing_ipv4(trimmed) {
-                (Some(pfx), mask)
+    let (hex_prefix, mask) = match classify_trimmed_address(trimmed) {
+        AddrClass::Exempt => return,
+        AddrClass::Mask(mask) => (None, mask),
+        AddrClass::NotAddr => {
+            if let Some((prefix, rest)) = trimmed.split_once(':') {
+                if !prefix.is_empty()
+                    && prefix.bytes().all(|b| b.is_ascii_hexdigit())
+                    && !rest.is_empty()
+                {
+                    match classify_trimmed_address(rest) {
+                        AddrClass::Exempt => return,
+                        AddrClass::Mask(mask) => (Some(prefix), mask),
+                        AddrClass::NotAddr => match split_trailing_ipv4(trimmed) {
+                            Some((pfx, mask)) => (Some(pfx), mask),
+                            None => return,
+                        },
+                    }
+                } else {
+                    return;
+                }
             } else {
                 return;
             }
-        } else {
-            return;
         }
-    } else {
-        return;
     };
 
     let out = w.splice(token_start, token_end);
@@ -1037,8 +1094,10 @@ fn split_trailing_ipv4(trimmed: &str) -> Option<(&str, AddrMask<'_>)> {
             && pfx.bytes().all(|b| b.is_ascii_hexdigit() || b == b':')
             && !pfx.ends_with(':')
         {
-            if let Some((first_octet, port)) = parse_ipv4_parts(rest) {
-                return Some((pfx, AddrMask::Ipv4 { first_octet, port }));
+            if let Some((first_octet, octets, port)) = parse_ipv4_parts(rest) {
+                if !is_exempt_ipv4(octets) {
+                    return Some((pfx, AddrMask::Ipv4 { first_octet, port }));
+                }
             }
         }
         None
@@ -1054,21 +1113,29 @@ fn split_trailing_ipv4(trimmed: &str) -> Option<(&str, AddrMask<'_>)> {
     None
 }
 
-fn classify_trimmed_address(trimmed: &str) -> Option<AddrMask<'_>> {
-    if let Some((first_octet, port)) = parse_ipv4_parts(trimmed) {
-        return Some(AddrMask::Ipv4 { first_octet, port });
+fn classify_trimmed_address(trimmed: &str) -> AddrClass<'_> {
+    if let Some((first_octet, octets, port)) = parse_ipv4_parts(trimmed) {
+        return if is_exempt_ipv4(octets) {
+            AddrClass::Exempt
+        } else {
+            AddrClass::Mask(AddrMask::Ipv4 { first_octet, port })
+        };
     }
     if is_mac(trimmed) {
-        return Some(AddrMask::Mac);
+        return AddrClass::Mask(AddrMask::Mac);
     }
     if is_ipv6_like(trimmed) {
-        return Some(AddrMask::Ipv6);
+        return if is_exempt_ipv6(trimmed) {
+            AddrClass::Exempt
+        } else {
+            AddrClass::Mask(AddrMask::Ipv6)
+        };
     }
-    None
+    AddrClass::NotAddr
 }
 
-/// Zero-allocation `a.b.c.d[:port]` validator returning `(first_octet, port)`.
-fn parse_ipv4_parts(token: &str) -> Option<(&str, Option<&str>)> {
+/// Zero-allocation `a.b.c.d[:port]` validator returning `(first_octet, octets, port)`.
+fn parse_ipv4_parts(token: &str) -> Option<(&str, [u8; 4], Option<&str>)> {
     let (addr, port) = match token.split_once(':') {
         Some((addr, port)) if !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) => {
             (addr, Some(port))
@@ -1076,24 +1143,22 @@ fn parse_ipv4_parts(token: &str) -> Option<(&str, Option<&str>)> {
         Some(_) => return None,
         None => (token, None),
     };
-    let mut octets = addr.split('.');
-    let first = octets.next()?;
-    let second = octets.next()?;
-    let third = octets.next()?;
-    let fourth = octets.next()?;
-    if octets.next().is_some() {
+    let mut parts = addr.split('.');
+    let first = parts.next()?;
+    let second = parts.next()?;
+    let third = parts.next()?;
+    let fourth = parts.next()?;
+    if parts.next().is_some() {
         return None;
     }
-    for octet in [first, second, third, fourth] {
-        if octet.is_empty()
-            || octet.len() > 3
-            || !octet.bytes().all(|b| b.is_ascii_digit())
-            || octet.parse::<u32>().ok()? > 255
-        {
+    let mut octets = [0u8; 4];
+    for (slot, octet) in octets.iter_mut().zip([first, second, third, fourth]) {
+        if octet.is_empty() || octet.len() > 3 || !octet.bytes().all(|b| b.is_ascii_digit()) {
             return None;
         }
+        *slot = octet.parse::<u8>().ok()?;
     }
-    Some((first, port))
+    Some((first, octets, port))
 }
 
 /// Zero-allocation six `sep`-separated two-hex-digit MAC check.
@@ -1233,7 +1298,14 @@ fn redact_domains_into(line: &str, out: &mut String, steps: &mut usize) {
             index += 1;
         }
         let token = &line[start..index];
-        if has_dot && is_domain_like(token) {
+        // A token immediately preceded by `/` (outside a URI `://` or `:\/\/`
+        // authority) is a filesystem path segment such as `/proc/config.gz` or
+        // `/etc/resolv.conf`, never a hostname.
+        let is_path_segment = start > 0
+            && bytes[start - 1] == b'/'
+            && !(start >= 3 && &bytes[start - 3..start] == b"://")
+            && !(start >= 5 && &bytes[start - 5..start] == b":\\/\\/");
+        if has_dot && !is_path_segment && is_domain_like(token) {
             out.push_str("[domain-redacted]");
         } else {
             out.push_str(token);
@@ -1245,29 +1317,46 @@ fn is_domain_byte(byte: u8) -> bool {
     byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-')
 }
 
-/// Zero-allocation domain/package-name detector.
+/// Zero-allocation RFC-1035 domain/package-name detector.
+///
+/// Disallows `_` (exempting dotted identifiers such as `cache_file.path` and
+/// `experimental.clash_api.*`), exempts Android sysprop namespaces and Flux
+/// dotted config keys, and retains bare diagnostic filenames.
 fn is_domain_like(token: &str) -> bool {
-    let token = token.trim_matches(|character| matches!(character, '.' | '-' | '_'));
-    if !token.as_bytes().contains(&b'.') {
+    let token = token.trim_matches(|character| matches!(character, '.' | '-'));
+    if !token.as_bytes().contains(&b'.') || token.as_bytes().contains(&b'_') {
+        return false;
+    }
+    if FLUX_CONFIG_KEYS
+        .iter()
+        .any(|key| token.eq_ignore_ascii_case(key))
+    {
         return false;
     }
     let mut label_count = 0usize;
+    let mut first_label = "";
     let mut last_label = "";
     for label in token.split('.') {
         if label.is_empty()
             || label.len() > 63
             || !label
                 .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
             || !label.as_bytes()[0].is_ascii_alphanumeric()
             || !label.as_bytes()[label.len() - 1].is_ascii_alphanumeric()
         {
             return false;
         }
+        if label_count == 0 {
+            first_label = label;
+        }
         label_count += 1;
         last_label = label;
     }
     if label_count < 2 {
+        return false;
+    }
+    if SYSPROP_PREFIXES.contains(&first_label) {
         return false;
     }
     if DIAGNOSTIC_EXTENSIONS
@@ -1306,7 +1395,14 @@ mod tests {
             "ISP IPv6 prefix must be masked: {out}"
         );
         assert!(!out.contains("2001:db8"), "{out}");
-        assert!(!out.contains("fe80::"), "{out}");
+        assert!(
+            !out.contains("fe80::1"),
+            "host link-local must be masked: {out}"
+        );
+        assert!(
+            out.contains("fe80::/64"),
+            "bare link-local prefix fe80::/64 should stay diagnostic: {out}"
+        );
         assert!(out.contains("[mac-redacted]"), "{out}");
         assert!(out.contains("\"[cookie-redacted]:"), "{out}");
         assert!(out.contains("12:34:56"), "timestamps must survive: {out}");
@@ -1507,7 +1603,10 @@ mod tests {
 
         for trial in 0..250 {
             let canary = format!("Canary{trial}x{:016x}", rng.next_u64());
-            let o1 = 11 + (rng.range(200) as u8);
+            let mut o1 = 11 + (rng.range(200) as u8);
+            if o1 == 127 {
+                o1 = 128;
+            }
             let o2 = 1 + (rng.range(250) as u8);
             let o3 = 1 + (rng.range(250) as u8);
             let o4 = 1 + (rng.range(250) as u8);
@@ -1615,7 +1714,7 @@ mod tests {
              SSID: My Home {S} WiFi\n\
              {{\"u\":\"https://a.example/api?x=1\\u003ctag\\u003e\\u0026k={S}\\u0023{S}\"}}\n\
              {{\"e\":\"https:\\/\\/user:{S}@a.example\\/sub\\/{S}?t={S}\"}}\n\
-             domains node.myvpn.sh api.example.rs my_node.example.com keep service.sh main.rs README.md libc.so\n\
+             domains node.myvpn.sh api.example.rs my-node.example.com keep service.sh main.rs README.md libc.so\n\
              addrs 2001:db8::1:51820 2408:8207:1820:5410:1024:7788:9900:1234:443 host.203.0.113.9 a:b:203.0.113.9:8443\n"
         );
         let out = redact(&input);
@@ -1639,8 +1738,8 @@ mod tests {
             "multi-label .rs leaked:\n{out}"
         );
         assert!(
-            !out.contains("my_node.example.com"),
-            "underscored domain leaked:\n{out}"
+            !out.contains("my-node.example.com"),
+            "hyphenated domain leaked:\n{out}"
         );
         for keep in ["service.sh", "main.rs", "README.md", "libc.so"] {
             assert!(
@@ -1699,13 +1798,14 @@ mod tests {
             "{prose_out}"
         );
 
-        // JSON null/object/array under `ssid` must not swallow trailing sibling fields.
+        // JSON null/object/array under `ssid` must stay valid JSON and preserve sibling fields.
         let json_null = r#"{"ssid": null, "error": "timeout"}"#;
         let json_null_out = redact(json_null);
-        assert!(
-            json_null_out.contains("\"error\": \"timeout\""),
-            "{json_null_out}"
-        );
+        assert_eq!(json_null_out, json_null);
+        let parsed: serde_json::Value =
+            serde_json::from_str(&json_null_out).expect("redacted JSON null must stay valid JSON");
+        assert!(parsed["ssid"].is_null());
+        assert_eq!(parsed["error"], "timeout");
 
         let json_obj = r#"{"ssid": {"connected": true}, "error": "ok"}"#;
         let json_obj_out = redact(json_obj);
@@ -1796,5 +1896,75 @@ mod tests {
         assert!(enc_out.contains("DEK-Info: [pem-redacted]"), "{enc_out}");
         assert!(enc_out.contains("after encrypted pem"), "{enc_out}");
         assert_eq!(redact(&enc_out), enc_out);
+    }
+
+    #[test]
+    fn diagnostic_false_positives_are_preserved_without_weakening_pii_masking() {
+        let diag = "\
+            ro.build.version.release=16 ro.build.version.sdk=36 ro.product.model=SM-S9180\n\
+            sys.boot_completed=1 persist.sys.timezone=UTC net.ipv4.ip_forward=1 vm.memfd_noexec=2 debug.sf.hw=1 dalvik.vm.heapsize=512m\n\
+            /proc/config.gz /etc/resolv.conf /system/bin/ip /data/adb/modules/flux/flux.toml\n\
+            {\"key\": 0, \"value\": 1, \"ssid\": null, \"auth\": false}\n\
+            bssid: aa:bb:cc:dd:ee:11 ok\n\
+            addr 0.0.0.0 127.0.0.1:9090 127.0.0.53 198.51.100.1 :: ::1/128 fe80::/64 2001:db8:0:1::2/128\n\
+            warn route.rules tls.insecure experimental.clash_api.secret cache_file.path\n\
+            leak fe80::1 and 198.51.100.7 and 192.168.1.9 and api.example.com and https://node.example.com/secret\n";
+        let out = redact(diag);
+
+        for keep in [
+            "ro.build.version.release=16",
+            "ro.build.version.sdk=36",
+            "ro.product.model=SM-S9180",
+            "sys.boot_completed=1",
+            "persist.sys.timezone=UTC",
+            "net.ipv4.ip_forward=1",
+            "vm.memfd_noexec=2",
+            "debug.sf.hw=1",
+            "dalvik.vm.heapsize=512m",
+            "/proc/config.gz",
+            "/etc/resolv.conf",
+            "{\"key\": 0, \"value\": 1, \"ssid\": null, \"auth\": false}",
+            "bssid: [mac-redacted] ok",
+            "0.0.0.0",
+            "127.0.0.1:9090",
+            "127.0.0.53",
+            "198.51.100.1",
+            ":: ::1/128",
+            "fe80::/64",
+            "2001:db8:0:1::2/128",
+            "route.rules",
+            "tls.insecure",
+            "experimental.clash_api.secret",
+            "cache_file.path",
+        ] {
+            assert!(
+                out.contains(keep),
+                "diagnostic token `{keep}` was mangled:\n{out}"
+            );
+        }
+
+        // JSON line must still parse cleanly as valid JSON.
+        let json_line = out.lines().nth(3).expect("json line");
+        let parsed: serde_json::Value = serde_json::from_str(json_line)
+            .expect("bpftool/status JSON line must remain valid JSON");
+        assert_eq!(parsed["key"], 0);
+        assert!(parsed["ssid"].is_null());
+
+        // Real PII/hosts on the last line must still be masked.
+        for secret in [
+            "aa:bb:cc:dd:ee:11",
+            "fe80::1",
+            "198.51.100.7",
+            "192.168.1.9",
+            "api.example.com",
+            "node.example.com",
+            "/secret",
+        ] {
+            assert!(
+                !out.contains(secret),
+                "sensitive value `{secret}` leaked:\n{out}"
+            );
+        }
+        assert_eq!(redact(&out), out, "not idempotent:\n{out}");
     }
 }

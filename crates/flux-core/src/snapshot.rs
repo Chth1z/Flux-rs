@@ -1,6 +1,6 @@
 //! Completeness evidence for kernel dumps (`docs/spec/dataplane.md`, `docs/spec/control.md`).
 //!
-//! An incomplete dump cannot become a [`TrustedSnapshot`]. "Not seen" is not
+//! An incomplete dump fails [`check_dump_complete`]. "Not seen" is not
 //! "absent": two incomplete-but-equal views are not a deletion permit.
 
 use std::fmt;
@@ -28,44 +28,22 @@ impl fmt::Display for IncompleteDump {
     }
 }
 
-/// A value produced only from a dump whose integrity evidence passed.
-///
-/// The inner value is private so a `Vec` from a half-read cannot be labeled
-/// trusted by accident.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TrustedSnapshot<T> {
-    inner: T,
-}
-
-impl<T> TrustedSnapshot<T> {
-    /// Constructs a snapshot only when every integrity bit is clean.
-    pub fn try_from_parts(
-        value: T,
-        interrupted: bool,
-        truncated: bool,
-        overrun: bool,
-        done_status: i32,
-    ) -> Result<Self, IncompleteDump> {
-        if interrupted || truncated || overrun || done_status != 0 {
-            Err(IncompleteDump {
-                interrupted,
-                truncated,
-                overrun,
-                done_status,
-            })
-        } else {
-            Ok(Self { inner: value })
-        }
-    }
-
-    /// Borrow the trusted inner value.
-    pub fn get(&self) -> &T {
-        &self.inner
-    }
-
-    /// Unwrap the trusted inner value.
-    pub fn into_inner(self) -> T {
-        self.inner
+/// Validates that a kernel dump completed with every integrity bit clean.
+pub const fn check_dump_complete(
+    interrupted: bool,
+    truncated: bool,
+    overrun: bool,
+    done_status: i32,
+) -> Result<(), IncompleteDump> {
+    if interrupted || truncated || overrun || done_status != 0 {
+        Err(IncompleteDump {
+            interrupted,
+            truncated,
+            overrun,
+            done_status,
+        })
+    } else {
+        Ok(())
     }
 }
 
@@ -95,32 +73,30 @@ mod tests {
     use super::*;
 
     #[test]
-    fn complete_evidence_constructs() {
-        let snap = TrustedSnapshot::try_from_parts(vec![1u8, 2], false, false, false, 0).unwrap();
-        assert_eq!(snap.get(), &vec![1, 2]);
-        assert_eq!(snap.into_inner(), vec![1, 2]);
+    fn complete_evidence_passes() {
+        assert_eq!(check_dump_complete(false, false, false, 0), Ok(()));
     }
 
     #[test]
     fn interrupted_dump_is_not_trusted() {
-        let err = TrustedSnapshot::try_from_parts((), true, false, false, 0).unwrap_err();
+        let err = check_dump_complete(true, false, false, 0).unwrap_err();
         assert!(err.interrupted);
         assert_eq!(err.done_status, 0);
     }
 
     #[test]
     fn truncated_dump_is_not_trusted() {
-        assert!(TrustedSnapshot::try_from_parts((), false, true, false, 0).is_err());
+        assert!(check_dump_complete(false, true, false, 0).is_err());
     }
 
     #[test]
     fn overrun_dump_is_not_trusted() {
-        assert!(TrustedSnapshot::try_from_parts((), false, false, true, 0).is_err());
+        assert!(check_dump_complete(false, false, true, 0).is_err());
     }
 
     #[test]
     fn done_negative_is_not_trusted() {
-        let err = TrustedSnapshot::try_from_parts((), false, false, false, -2).unwrap_err();
+        let err = check_dump_complete(false, false, false, -2).unwrap_err();
         assert_eq!(err.done_status, -2);
     }
 

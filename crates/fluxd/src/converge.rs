@@ -8,9 +8,9 @@
 use std::time::{Duration, Instant};
 
 use flux_core::config::FluxConfig;
-use flux_core::engine_config::{self, Value};
+use flux_core::engine_config::Value;
 
-use crate::checks;
+use crate::checks::{self, CompileError};
 use crate::layout::Layout;
 use crate::ssid::SsidPolicy;
 
@@ -29,25 +29,31 @@ pub(crate) enum ErrorSlot {
     Capability = 0,
     Policy = 1,
     Dataplane = 2,
-    Engine = 3,
+    EngineCompile = 3,
+    EngineRuntime = 4,
 }
 
 impl ErrorSlot {
-    pub const ALL: [Self; 4] = [
+    pub const ALL: [Self; 5] = [
         Self::Capability,
         Self::Policy,
         Self::Dataplane,
-        Self::Engine,
+        Self::EngineCompile,
+        Self::EngineRuntime,
     ];
 }
 
-/// Unified per-domain diagnostics replacing scattered error/warning fields.
+/// Unified per-domain diagnostics with structurally separated engine compile
+/// and runtime error slots so clearing compile errors never matches magic
+/// error tokens.
 #[derive(Debug, Default)]
 pub(crate) struct DomainDiagnostics {
     pub capability_error: Option<(String, Option<String>)>,
     pub policy_error: Option<(String, Option<String>)>,
+    pub policy_fakeip_overlap: bool,
     pub dataplane_error: Option<(String, Option<String>)>,
-    pub engine_error: Option<(String, Option<String>)>,
+    pub engine_compile_error: Option<(String, Option<String>)>,
+    pub engine_runtime_error: Option<(String, Option<String>)>,
     pub probe_warnings: Vec<String>,
     pub config_warnings: Vec<String>,
 }
@@ -58,7 +64,8 @@ impl DomainDiagnostics {
             ErrorSlot::Capability => &self.capability_error,
             ErrorSlot::Policy => &self.policy_error,
             ErrorSlot::Dataplane => &self.dataplane_error,
-            ErrorSlot::Engine => &self.engine_error,
+            ErrorSlot::EngineCompile => &self.engine_compile_error,
+            ErrorSlot::EngineRuntime => &self.engine_runtime_error,
         }
     }
 
@@ -68,13 +75,42 @@ impl DomainDiagnostics {
             .find_map(|slot| self.slot(slot).as_ref().map(|(token, _)| token.as_str()))
     }
 
+    pub fn set_policy_error(
+        &mut self,
+        token: String,
+        detail: Option<String>,
+        is_fakeip_overlap: bool,
+    ) {
+        self.policy_error = Some((token, detail));
+        self.policy_fakeip_overlap = is_fakeip_overlap;
+    }
+
+    pub fn clear_policy_error(&mut self) {
+        self.policy_error = None;
+        self.policy_fakeip_overlap = false;
+    }
+
+    pub fn policy_has_fakeip_overlap(&self) -> bool {
+        self.policy_error.is_some() && self.policy_fakeip_overlap
+    }
+
+    pub fn set_engine_runtime_error(&mut self, error: (String, Option<String>)) {
+        self.engine_compile_error = None;
+        self.engine_runtime_error = Some(error);
+    }
+
+    pub fn clear_engine_errors(&mut self) {
+        self.engine_compile_error = None;
+        self.engine_runtime_error = None;
+    }
+
     pub fn clear_on_disable(&mut self, preserve_dataplane: bool) {
         self.capability_error = None;
-        self.policy_error = None;
+        self.clear_policy_error();
         if !preserve_dataplane {
             self.dataplane_error = None;
         }
-        self.engine_error = None;
+        self.clear_engine_errors();
         self.config_warnings.clear();
     }
 
@@ -82,7 +118,7 @@ impl DomainDiagnostics {
         if !preserve_dataplane {
             self.dataplane_error = None;
         }
-        self.engine_error = None;
+        self.clear_engine_errors();
     }
 
     pub fn push_error_details(&self, out: &mut Vec<String>) {
@@ -96,18 +132,7 @@ impl DomainDiagnostics {
     }
 
     pub fn clear_engine_compile_errors(&mut self) {
-        if self.engine_error.as_ref().is_some_and(|(t, _)| {
-            matches!(
-                t.as_str(),
-                "flux_config_invalid"
-                    | "engine_config_invalid"
-                    | "engine_config_missing"
-                    | "engine_config_too_large"
-                    | "fakeip_bypass_overlap"
-            ) || t.starts_with("engine_config_unreadable:")
-        }) {
-            self.engine_error = None;
-        }
+        self.engine_compile_error = None;
     }
 }
 
@@ -212,12 +237,7 @@ pub(crate) fn read_policy_config(
     let flux = crate::configuration::load(layout)?;
     let (uid_ranges, selection, mut warnings) =
         checks::resolve_app_policy_with_cache(&flux, packages)?;
-    if !flux.network.wifi && !flux.network.cellular {
-        warnings.push(
-            "capture_all_off: [network] wifi and cellular are both false; selected apps bypass Wi-Fi and cellular (other/downstream uplinks remain proxied)"
-                .to_string(),
-        );
-    }
+    warnings.extend(checks::policy_warnings(&flux));
     let desired = crate::dataplane::Policy {
         uid_ranges,
         selection,
@@ -237,7 +257,7 @@ pub(crate) fn read_policy_config(
 pub(crate) fn compile_engine_config(
     layout: &Layout,
     flux: &FluxConfig,
-) -> Result<Value, (String, Option<String>)> {
+) -> Result<Value, CompileError> {
     checks::compile_engine_candidate(layout, Some(flux))
 }
 
@@ -255,7 +275,7 @@ pub(crate) fn guard_policy_against_active_engine(
     };
     if let Err(error) = checks::validate_fakeip_bypass(&policy.flux, user) {
         log(&format!("policy candidate rejected: {error}"));
-        diag.policy_error = Some(("fakeip_bypass_overlap".to_string(), Some(error)));
+        diag.set_policy_error("fakeip_bypass_overlap".to_string(), Some(error), true);
         *candidate_policy = None;
     }
 }
@@ -286,20 +306,10 @@ pub(crate) fn refresh_config_warnings(
         .map(|policy| policy.warnings.clone())
         .unwrap_or_default();
     if let Some(user) = current_user {
-        diag.config_warnings.extend(checks::sing_box_warnings(user));
-        if !engine_config::has_dns_hijack_rule(user) {
-            diag.config_warnings
-                .push(checks::NO_HIJACK_DNS_WARNING.to_string());
-        }
-        let insecure_count = engine_config::count_insecure_tls_outbounds(user);
-        if insecure_count > 0 {
-            diag.config_warnings
-                .push(checks::insecure_tls_warning(insecure_count));
-        }
-        if let Some(policy) = current_policy {
-            diag.config_warnings
-                .extend(checks::private_space_warning(&policy.flux, user));
-        }
+        diag.config_warnings.extend(checks::engine_config_warnings(
+            current_policy.map(|policy| &policy.flux),
+            user,
+        ));
     }
 }
 
@@ -329,14 +339,20 @@ mod tests {
             capability_error: Some(("cap".into(), None)),
             policy_error: Some(("flux_config_invalid".into(), Some("typo".into()))),
             dataplane_error: Some(("withdraw_incomplete".into(), Some("floors held".into()))),
-            engine_error: Some(("engine_exited:1".into(), None)),
+            engine_compile_error: Some(("engine_config_invalid".into(), None)),
+            engine_runtime_error: Some(("engine_exited:code=1".into(), None)),
             config_warnings: vec!["w1".into()],
             ..DomainDiagnostics::default()
         };
+        diag.clear_engine_compile_errors();
+        assert!(diag.engine_compile_error.is_none());
+        assert!(diag.engine_runtime_error.is_some());
+
         diag.clear_on_disable(true);
         assert!(diag.capability_error.is_none());
         assert!(diag.policy_error.is_none());
-        assert!(diag.engine_error.is_none());
+        assert!(diag.engine_compile_error.is_none());
+        assert!(diag.engine_runtime_error.is_none());
         assert!(diag.config_warnings.is_empty());
         assert_eq!(diag.status_error(), Some("withdraw_incomplete"));
 
@@ -346,11 +362,11 @@ mod tests {
         let mut paused_diag = DomainDiagnostics {
             policy_error: Some(("flux_config_invalid".into(), None)),
             dataplane_error: Some(("withdraw_incomplete".into(), None)),
-            engine_error: Some(("engine_exited:1".into(), None)),
+            engine_runtime_error: Some(("engine_exited:code=1".into(), None)),
             ..DomainDiagnostics::default()
         };
         paused_diag.clear_on_ssid_pause(true);
-        assert!(paused_diag.engine_error.is_none());
+        assert!(paused_diag.engine_runtime_error.is_none());
         assert!(paused_diag.policy_error.is_some());
         assert!(paused_diag.dataplane_error.is_some());
         paused_diag.clear_on_ssid_pause(false);

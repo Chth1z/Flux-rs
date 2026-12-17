@@ -63,6 +63,11 @@ fn traffic_word(traffic: Traffic) -> &'static str {
     }
 }
 
+/// Warning emitted whenever kernel policy withdrawal could not finish cleanly
+/// (`docs/spec/failures.md`).
+const WITHDRAW_PENDING_WARNING: &str =
+    "withdraw_pending: kernel rules or floor routes could not be cleared yet; retrying";
+
 fn human_error(token: &str) -> std::borrow::Cow<'static, str> {
     use std::borrow::Cow;
     match token {
@@ -71,10 +76,8 @@ fn human_error(token: &str) -> std::borrow::Cow<'static, str> {
         "engine_config_missing" => Cow::Borrowed("missing sing-box.json"),
         "engine_config_invalid" => Cow::Borrowed("invalid sing-box.json"),
         "engine_check_failed" => Cow::Borrowed("engine check failed"),
-        "engine_check_timeout" | "engine_check_timed_out" => {
-            Cow::Borrowed("engine check timed out")
-        }
-        "engine_spawn_failed" | "engine_start_failed" => Cow::Borrowed("engine start failed"),
+        "engine_check_timeout" => Cow::Borrowed("engine check timed out"),
+        "engine_spawn_failed" => Cow::Borrowed("engine start failed"),
         "withdraw_incomplete" => Cow::Borrowed("teardown incomplete"),
         "capability_missing" => Cow::Borrowed("unsupported kernel"),
         "fakeip_bypass_overlap" => Cow::Borrowed("FakeIP bypass conflict"),
@@ -295,6 +298,9 @@ pub(crate) fn build_status(
             warnings.extend(dataplane.warnings.iter().cloned());
             warnings.extend(inputs.diag.probe_warnings.iter().cloned());
         }
+    }
+    if inputs.withdraw_pending && !warnings.iter().any(|w| w == WITHDRAW_PENDING_WARNING) {
+        warnings.push(WITHDRAW_PENDING_WARNING.to_string());
     }
 
     let suppress_errors = (disabled || inputs.ssid.is_paused()) && !inputs.withdraw_pending;
@@ -691,7 +697,7 @@ mod tests {
             "🥱 [IDLE] direct · not configured"
         );
         let diag_missing = DomainDiagnostics {
-            engine_error: Some(("engine_config_missing".into(), None)),
+            engine_compile_error: Some(("engine_config_missing".into(), None)),
             ..Default::default()
         };
         assert_eq!(
@@ -712,7 +718,7 @@ mod tests {
             "🤯 [ERROR] held · missing sing-box.json (apps offline)"
         );
         let diag_exit = DomainDiagnostics {
-            engine_error: Some(("engine_exited:signal=9".into(), None)),
+            engine_runtime_error: Some(("engine_exited:signal=9".into(), None)),
             ..Default::default()
         };
         assert_eq!(
@@ -1001,7 +1007,7 @@ mod tests {
         let wl_traffic = Traffic::of(
             active_view.state,
             true,
-            wl_policy.selected_uid_count(),
+            Some(wl_policy.selected_uid_count()),
             &active_wifi,
         );
         assert_eq!(wl_traffic, Traffic::Proxied);
@@ -1045,7 +1051,7 @@ mod tests {
         let bl_traffic = Traffic::of(
             active_view.state,
             true,
-            bl_policy.selected_uid_count(),
+            Some(bl_policy.selected_uid_count()),
             &active_wifi,
         );
         assert_eq!(
@@ -1067,7 +1073,7 @@ mod tests {
         );
 
         // Airplane mode: Active with no uplinks -> Traffic::Held, IDLE no active uplink.
-        let airplane_traffic = Traffic::of(active_view.state, true, 34, &[]);
+        let airplane_traffic = Traffic::of(active_view.state, true, Some(34), &[]);
         assert_eq!(airplane_traffic, Traffic::Held);
         assert_eq!(
             module_prop_line(

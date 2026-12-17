@@ -577,10 +577,7 @@ fn dispatch(command: &str, rest: &[String]) -> ExitCode {
                     // updated even when `response.ok` honestly reports an
                     // immediate config/capability failure.
                     let file_ok = !layout.disabled()
-                        && !response
-                            .warnings
-                            .iter()
-                            .any(|w| w.starts_with("enable failed:"));
+                        && response.last_error.as_deref() != Some("enable_failed");
                     let (code, warn) =
                         authority_file_exit(file_ok, response.state == State::Active);
                     if warn {
@@ -621,10 +618,7 @@ fn dispatch(command: &str, rest: &[String]) -> ExitCode {
                     // Once teardown did not leave traffic Held, `disable`
                     // exit status follows whether the C9 switch file persisted.
                     let file_ok = layout.disabled()
-                        && !response
-                            .warnings
-                            .iter()
-                            .any(|w| w.starts_with("disable failed:"));
+                        && response.last_error.as_deref() != Some("disable_failed");
                     let (code, warn) =
                         authority_file_exit(file_ok, response.state == State::Disabled);
                     if warn {
@@ -848,7 +842,7 @@ fn parse_port(text: &str) -> Option<u16> {
 }
 
 #[cfg(any(target_os = "linux", target_os = "android", test))]
-fn parse_controller(raw: &str) -> Option<(String, u16)> {
+pub(crate) fn parse_controller(raw: &str) -> Option<(String, u16)> {
     let raw = raw.trim();
     if let Some(port_str) = raw.strip_prefix(':') {
         return Some(("0.0.0.0".to_string(), parse_port(port_str)?));
@@ -868,7 +862,7 @@ fn parse_controller(raw: &str) -> Option<(String, u16)> {
 }
 
 #[cfg(any(target_os = "linux", target_os = "android", test))]
-fn is_loopback_controller(host: &str) -> bool {
+pub(crate) fn is_loopback_controller(host: &str) -> bool {
     host.eq_ignore_ascii_case("localhost")
         || host
             .parse::<std::net::IpAddr>()

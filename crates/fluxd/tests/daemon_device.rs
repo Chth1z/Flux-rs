@@ -12,13 +12,10 @@
 //! Blast radius while `FLUX_DAEMON_DEVICE_TEST=1` is set: a private daemon
 //! and engine under `/data/local/tmp`, Flux's own rules, table, anchor and
 //! steering program, and TEST-NET traffic from sockets given one installed
-//! app's UID. Stop the product daemon first: both would own one tag. Cleanup
-//! restarts the private daemon Disabled, which takes everything out of the
-//! kernel, then removes the private runtime tree.
-
-#[cfg(target_os = "android")]
-#[path = "common/fake_engine.rs"]
-mod fake_engine;
+//! app's UID. Stop the product daemon first: both would own one tag. Happy-path
+//! teardown asserts that `fluxd stop` exits zero and leaves zero Flux rules,
+//! routes, or anchor in the kernel; `Drop` retains a best-effort disabled-daemon
+//! sweep only to recover the phone on panic unwinding.
 
 #[cfg(not(target_os = "android"))]
 fn main() {
@@ -27,7 +24,6 @@ fn main() {
 
 #[cfg(target_os = "android")]
 fn main() {
-    fake_engine::maybe_run();
     if std::env::var_os("FLUX_DAEMON_DEVICE_TEST").as_deref() != Some(std::ffi::OsStr::new("1")) {
         println!("daemon device test: skipped (set FLUX_DAEMON_DEVICE_TEST=1)");
         return;
@@ -149,7 +145,7 @@ mod tests {
                 }
             }),
         );
-        let mut daemon = DeviceDaemon::start(fluxd.to_path_buf(), root, engine.to_path_buf(), None);
+        let mut daemon = DeviceDaemon::start(fluxd.to_path_buf(), root, engine.to_path_buf());
         let active = wait_status(&daemon, Duration::from_secs(60), |status| {
             status.state == State::Active
                 && matches!(
@@ -306,25 +302,17 @@ mod tests {
         fluxd: PathBuf,
         root: PathBuf,
         engine: PathBuf,
-        listen_override: Option<(Ipv4Addr, &'static str)>,
         child: Option<Child>,
         cleaned: bool,
     }
 
     impl DeviceDaemon {
-        fn start(
-            fluxd: PathBuf,
-            root: PathBuf,
-            engine: PathBuf,
-            listen_override: Option<(Ipv4Addr, &'static str)>,
-        ) -> Self {
-            let child = spawn_daemon(&fluxd, &root, &engine, listen_override)
-                .expect("start the private daemon");
+        fn start(fluxd: PathBuf, root: PathBuf, engine: PathBuf) -> Self {
+            let child = spawn_daemon(&fluxd, &root, &engine).expect("start the private daemon");
             let daemon = Self {
                 fluxd,
                 root,
                 engine,
-                listen_override,
                 child: Some(child),
                 cleaned: false,
             };
@@ -357,16 +345,30 @@ mod tests {
         }
 
         fn stop_and_cleanup(&mut self) {
-            self.stop_best_effort();
-            fs::write(self.root.join("disable"), b"").expect("create cleanup disable switch");
-            let cleanup = spawn_daemon(&self.fluxd, &self.root, &self.engine, self.listen_override)
-                .expect("start disabled cleanup daemon");
-            self.child = Some(cleanup);
-            wait_for_path(&self.root.join("run/control.sock"), Duration::from_secs(10));
-            wait_status(self, Duration::from_secs(10), |status| {
-                status.state == State::Disabled
-            });
-            self.stop_best_effort();
+            self.command(&["stop"])
+                .expect("fluxd stop must succeed cleanly");
+            let mut child = self.child.take().expect("daemon child must be running");
+            let deadline = Instant::now() + Duration::from_secs(10);
+            let exit = loop {
+                match child.try_wait().expect("poll daemon exit") {
+                    Some(status) => break status,
+                    None if Instant::now() < deadline => {
+                        std::thread::sleep(Duration::from_millis(20));
+                    }
+                    None => {
+                        // SAFETY: spawn_daemon makes this child the leader of
+                        // the exact process group containing its reactor.
+                        let _ = unsafe { libc::kill(-(child.id() as i32), libc::SIGKILL) };
+                        let _ = child.wait();
+                        panic!("fluxd daemon did not exit within 10s after `fluxd stop`");
+                    }
+                }
+            };
+            assert!(
+                exit.success(),
+                "fluxd daemon must exit 0 after `fluxd stop`, got: {exit:?}"
+            );
+            assert_nothing_in_the_kernel("immediately after `fluxd stop`");
             fs::remove_dir_all(&self.root).expect("remove the private runtime");
             self.cleaned = true;
         }
@@ -404,9 +406,7 @@ mod tests {
             self.stop_best_effort();
             if self.root.exists() {
                 let _ = fs::write(self.root.join("disable"), b"");
-                if let Ok(child) =
-                    spawn_daemon(&self.fluxd, &self.root, &self.engine, self.listen_override)
-                {
+                if let Ok(child) = spawn_daemon(&self.fluxd, &self.root, &self.engine) {
                     self.child = Some(child);
                     if wait_for_path_soft(
                         &self.root.join("run/control.sock"),
@@ -420,12 +420,7 @@ mod tests {
         }
     }
 
-    fn spawn_daemon(
-        fluxd: &Path,
-        root: &Path,
-        engine: &Path,
-        listen_override: Option<(Ipv4Addr, &'static str)>,
-    ) -> io::Result<Child> {
+    fn spawn_daemon(fluxd: &Path, root: &Path, engine: &Path) -> io::Result<Child> {
         let mut command = Command::new(fluxd);
         command
             .arg("daemon")
@@ -436,12 +431,6 @@ mod tests {
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
-        if let Some((v4, v6)) = listen_override {
-            command
-                .env("FLUX_LISTEN_V4", v4.to_string())
-                .env("FLUX_LISTEN_V6", v6)
-                .env("FLUX_FAKE_READY_DELAY_MS", "400");
-        }
         command.spawn()
     }
 

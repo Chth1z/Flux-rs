@@ -10,7 +10,7 @@
 内部反应器将期望模式、生命周期阶段、引擎监督与停机排空分离为四个代数状态：
 
 - **`DesiredMode`**（严格优先级 `Shutdown > Disabled > SsidPaused > Run`）：`Shutdown`、`Disabled`、`SsidPaused`、`Run`。`withdraws_policy()` 当且仅当处于 `Shutdown`、`Disabled` 或 `SsidPaused` 时为 `true`。
-- **`EngineState`**（7 变体）：`Idle`、`Running`、`Checking`（保留可选的 `active`、`active_lost` 与 `active_term_sent_at`，使并发 `SIGTERM` 取消时总停止等待保持在 `5 s` 内）、`AwaitingArm`（无 `active` 字段）、`Stopping`（含 `overdue: bool`，停止确认超时后**禁止**回退为 `Running`）、`Starting`、`AwaitingRegister`。
+- **`EngineState`**（7 变体）：`Idle`、`Running`、`Checking`（保留可选的 `active`、`active_lost` 与 `active_term_sent_at`，使并发 `SIGTERM` 取消时总停止等待保持在 `5 s` 内）、`AwaitingArm`（无 `active` 字段）、`Stopping`（使用 `StopStage::{Grace, KillWait, Overdue}`，停止确认超时后**禁止**回退为 `Running`）、`Starting`、`AwaitingRegister`。
 - **`ShutdownPhase`**（`Running` | `Draining { deadline }`）：初始预算为 `SHUTDOWN_DRAIN_BUDGET = 6 s`。处于 `Draining` 时再次调用 `begin()` **禁止**延长截止时间。仅当引擎空闲、无待完成撤回且挂起控制响应均已刷出时，以 `0` 退出；截止时间届满仍未完成时，反应器**必须**以 `SHUTDOWN_INCOMPLETE_EXIT_CODE = 4` 退出。
 
 内部 `Phase`（7 变体）向对外线协议的投影如下：
@@ -25,7 +25,7 @@
 | `Activating` | `Inactive` | `Starting` / `Failed` | `false` | 是 |
 | `Active` | `Active` | `Running` | `true` | 是 |
 
-`traffic` 投影规则（见 `flux_core::control_wire::Traffic::of` 与 [`failures.md`](failures.md)）：`!in_force`、`uid_slots == 0`，或存在上行且当前全部上行均被 `[network]` 排除（`admitted == false`）时为 `direct`；否则若 `state == "Active"` 且 `uplinks` 非空为 `proxied`；其余情形（`state != "Active"`，或 `Active` 且 `uplinks` 为空如飞行模式，或 `PlaneState::Orphaned`）为 `held`。
+`traffic` 投影规则（见 `flux_core::control_wire::Traffic::of` 与 [`failures.md`](failures.md)）：`!in_force`、已知选中覆盖为空（`Some(0)`），或存在上行且当前全部上行均被 `[network]` 排除（`admitted == false`）时为 `direct`；否则若覆盖未知（`None`，如 `PlaneState::Orphaned`、读错或待撤回）恒为 `held`；已知 `Some(n)`（`n > 0`）且 `state == "Active"` 且 `uplinks` 非空为 `proxied`；其余情形（`state != "Active"`，或 `Active` 且 `uplinks` 为空如飞行模式）为 `held`。
 
 **`unconfigured_idle`（冷启动未配置空闲）：**
 
@@ -91,8 +91,8 @@
 | --- | --- | --- |
 | `DEBOUNCE` | `1500 ms` | 配置、包数据库与 Wi-Fi 抖动的尾部防抖 |
 | `DEBOUNCE_MAX_WAIT` | `3 s` | 自 `debounce_first_armed` 起的硬上限（排空时重置），防止持续抖动饿死 |
-| `WITHDRAW_RETRY_DELAY` | `250 ms` 起指数退避（停机外上限 `30 s`） | 独立 `withdraw_timer`，与 `DEBOUNCE` 隔离；停机外按 `250, 500 ms, 1, 2, 4, 8, 30 s` 退避；在 `DesiredMode::Run` 下**禁止**撤回（`on_network_event(allow_withdraw)` 同步门控） |
-| `SSID_RETRY_DELAY` | `5 s` | 瞬时 `nl80211` 读取或转储失败后的延迟重试 |
+| `WITHDRAW_RETRY_DELAY` | `250 ms` 起指数退避（停机外上限 `30 s`） | 独立 `withdraw_timer`，与 `DEBOUNCE` 隔离；停机外按 `250, 500 ms, 1, 2, 4, 8, 30 s` 退避；在 `DesiredMode::Run` 下**禁止**撤回（由反应器按 `DesiredMode` 决定调和或撤回，停机排空另由独立 `shutdown_timer` 计时） |
+| `SSID_RETRY_DELAY` | `5 s` 起指数退避（上限 `60 s`） | 瞬时 `nl80211` 读取或转储失败后的延迟重试（永久错误 `EPERM`/`EACCES`/`EPROTONOSUPPORT` 不做无限重试） |
 | `BACKOFF_STEPS` | `1, 2, 4, 8, 30 s` | 引擎与反应器的崩溃重启退避；连续运行 `BACKOFF_RESET_AFTER = 60 s` 后重置 |
 | `SHUTDOWN_DRAIN_BUDGET` | `6 s` | `ShutdownPhase::Draining` 的不可延长排空上限 |
 
@@ -204,10 +204,10 @@ supervisor 在 `sigwaitinfo` / `sigtimedwait` 上阻塞等待 `{SIGCHLD, SIGTERM
 - 裸 `packageName` 展开至全部活跃用户；`userId:packageName` 仅作用于该 `userId`。
 - 解析出 `app_id == 0` 的条目**必须**拒绝；UID 按 `userId * 100000 + app_id` 计算。
 - `blacklist` 模式从 `[u * 100000 + 10000 ..= u * 100000 + 29999]` 中扣减排除 UID 及其 SDK Sandbox 镜像（`app_id ∈ [10000, 19999]` 同步镜像 `app_id + 10000`）；超出 `[10000, 19999]` 的 UID 发出警告且**禁止**镜像。
-- 缺失包容忍按模式不对称：`blacklist` 发出 `app_not_installed:<pkg>` 警告并继续（若标准认证门户两个包中已安装其一，缺席兄弟包静默免警）；`whitelist` 在仍有命中时发出警告并继续，仅当非空白名单解析为零个 UID 时以 `selector_empty_after_resolve` 失败。
+- 缺失包容忍按模式不对称：`blacklist` 发出 `app_not_installed:<pkg>` 警告并继续；`whitelist` 在仍有命中时发出警告并继续，仅当非空白名单解析为零个 UID 时以 `selector_empty_after_resolve` 失败。
 - 两个包共享同一 `app_id` 时发出警告。
 
-建议性 `cmd package` VPN 检测仅在 `fluxd check` 中运行（`VPN_QUERY_POLL_INTERVAL = 20 ms`，输出上限 `512 KiB`）。建议性 Private DNS 检查读取 `/data/system/users/0/settings_global.xml`（`<= 4 MiB`）。
+建议性 `cmd package` VPN 检测仅在 `fluxd check` 中运行（`pidfd` + `poll` 有界等待，输出上限 `512 KiB`）。建议性 Private DNS 检查读取 `/data/system/users/0/settings_global.xml`（`<= 4 MiB`）。
 
 ## 启动时序与引导门禁
 
@@ -258,8 +258,8 @@ supervisor 在 `sigwaitinfo` / `sigtimedwait` 上阻塞等待 `{SIGCHLD, SIGTERM
 
 错误恢复与隐私边界：
 
-- 组播事件套接字读错时，`SsidMonitor` **必须**立即丢弃事件描述符（从 `epoll` 摘除以防自旋），并安排 `SSID_RETRY_DELAY = 5 s` 后的一次性重试。
-- `dump_interfaces` 瞬时失败时，**必须**保留先前的 `paused` 裁决与 `matched_entry`，将 `connected` 置为 `null`，并安排 `SSID_RETRY_DELAY = 5 s` 后的一次性重试。**禁止**周期轮询。
+- 组播事件套接字读错时，`SsidMonitor` **必须**立即丢弃事件描述符（从 `epoll` 摘除以防自旋），并对瞬时错误按 `5 s..60 s` 指数退避安排一次性重试（永久错误 `EPERM`/`EACCES`/`EPROTONOSUPPORT` 停止重试）。
+- `dump_interfaces` 瞬时失败时，**必须**保留先前的 `paused` 裁决与 `matched_entry`，将 `connected` 置为 `null`，并按 `5 s..60 s` 指数退避安排一次性重试。**禁止**周期轮询。
 - 暂停复用与 `disable` 相同的卸载路径：撤回内核策略并停止引擎。
 - 原始 SSID 字节**禁止**离开守护进程评估栈帧（**禁止**出现在 `status`、`module.prop`、日志或 `bugreport` 中）；仅暴露 `connected`、`paused` 与 `matched_entry`（列表索引）。
 - 基于延迟的自动选节点（归 `sing-box` `urltest` 负责）与自动回滚网络看门狗有意不予提供。

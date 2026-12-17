@@ -32,6 +32,64 @@ pub(crate) fn insecure_tls_warning(count: usize) -> String {
     )
 }
 
+/// Canonical warning emitted when `[network]` disables both Wi-Fi and cellular capture.
+const CAPTURE_ALL_OFF_WARNING: &str =
+    "capture_all_off: [network] wifi and cellular are both false; selected apps bypass Wi-Fi and cellular (other/downstream uplinks remain proxied)";
+
+/// Typed classification for `compile_engine_candidate` failures so callers
+/// never string-match error tokens.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CompileErrorKind {
+    Missing,
+    FakeIpOverlap,
+    Other,
+}
+
+/// Structured error returned by [`compile_engine_candidate`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CompileError {
+    pub kind: CompileErrorKind,
+    pub token: String,
+    pub detail: Option<String>,
+}
+
+/// Canonical policy-level advisory warnings derived from `flux.toml`.
+pub(crate) fn policy_warnings(flux: &FluxConfig) -> Vec<String> {
+    let mut warnings = Vec::new();
+    if !flux.network.wifi && !flux.network.cellular {
+        warnings.push(CAPTURE_ALL_OFF_WARNING.to_string());
+    }
+    warnings
+}
+
+/// Canonical steady-state advisory warnings derived from `sing-box.json`
+/// (shared between `fluxd check` and `converge::refresh_config_warnings`).
+pub(crate) fn engine_config_warnings(flux: Option<&FluxConfig>, user: &Value) -> Vec<String> {
+    let mut warnings = sing_box_warnings(user);
+    if !engine_config::has_dns_hijack_rule(user) {
+        warnings.push(NO_HIJACK_DNS_WARNING.to_string());
+    }
+    let insecure_count = engine_config::count_insecure_tls_outbounds(user);
+    if insecure_count > 0 {
+        warnings.push(insecure_tls_warning(insecure_count));
+    }
+    if let Some(flux) = flux {
+        warnings.extend(private_space_warning(flux, user));
+    }
+    warnings
+}
+
+/// Resolved app ranges + active user IDs reused by `check_vpn_providers` so
+/// `full_check` never resolves `packages.list` or scans active users twice.
+struct ResolvedAppsForCheck {
+    ranges: Vec<UidRange>,
+    users: Vec<u32>,
+}
+
+struct CheckedFlux {
+    flux: FluxConfig,
+    resolved: Option<ResolvedAppsForCheck>,
+}
 /// The findings of one check pass. `errors` non-empty means the check failed
 /// (CLI exit code non-zero, `ok=false` on the wire); `warnings` never fail it.
 #[derive(Debug, Default)]
@@ -61,10 +119,10 @@ pub fn full_check_with_dump(
     spec: &EngineSpec,
 ) -> (CheckReport, Option<serde_json::Value>) {
     let mut packages = crate::packages::PackagesCache::default();
-    let (mut report, flux, effective) =
+    let (mut report, checked_flux, effective) =
         quick_check_inner(layout, spec, None, Some(&mut packages), None);
     let effective = run_engine_check(spec, effective, &mut report);
-    check_vpn_providers(flux.as_ref(), &mut packages, &mut report);
+    check_vpn_providers(checked_flux.as_ref(), &mut packages, &mut report);
     (report, effective)
 }
 
@@ -104,10 +162,11 @@ fn quick_check_inner(
     cached_probe: Option<&[String]>,
     packages: Option<&mut crate::packages::PackagesCache>,
     private_dns: Option<&mut crate::packages::PrivateDnsCache>,
-) -> (CheckReport, Option<FluxConfig>, Option<serde_json::Value>) {
+) -> (CheckReport, Option<CheckedFlux>, Option<serde_json::Value>) {
     let mut report = CheckReport::default();
-    let flux = check_flux_toml(layout, packages, &mut report);
-    let effective = check_sing_box_json(layout, flux.as_ref(), &mut report);
+    let checked_flux = check_flux_toml(layout, packages, &mut report);
+    let effective =
+        check_sing_box_json(layout, checked_flux.as_ref().map(|c| &c.flux), &mut report);
     let dns_warning = match private_dns {
         Some(cache) => cache.warning(),
         None => crate::packages::private_dns_warning(),
@@ -122,33 +181,26 @@ fn quick_check_inner(
         Some(warnings) => report.warnings.extend(warnings.iter().cloned()),
         None => check_kernel(&mut report),
     }
-    (report, flux, effective)
+    (report, checked_flux, effective)
 }
 
 /// Best-effort advisory check for selected packages declaring
 /// `BIND_VPN_SERVICE` (`docs/spec/interaction.md`). Runs at most one bounded
 /// `cmd package` subprocess and degrades silently to nothing on any error.
 fn check_vpn_providers(
-    flux: Option<&FluxConfig>,
+    checked: Option<&CheckedFlux>,
     packages: &mut crate::packages::PackagesCache,
     report: &mut CheckReport,
 ) {
-    let Some(flux) = flux else {
-        return;
-    };
-    if flux.apps_mode == ListMode::Whitelist && flux.apps.is_empty() {
-        return;
-    }
-    let Ok(index) = packages.index() else {
-        return;
-    };
-    let active_users = crate::packages::active_users();
-    let Ok(resolved) = flux.resolve_apps(index, &active_users) else {
+    let Some(resolved) = checked.and_then(|c| c.resolved.as_ref()) else {
         return;
     };
     if resolved.ranges.is_empty() {
         return;
     }
+    let Ok(index) = packages.index() else {
+        return;
+    };
     let vpn_services = crate::packages::query_vpn_service_packages(&resolved.users);
     if vpn_services.is_empty() {
         return;
@@ -207,35 +259,25 @@ pub fn check_engine_binary(binary: &Path) -> Result<(), (String, String)> {
         ));
     }
 
-    // If an unusual ELF places its program header table past 64 KiB, read up
-    // to its exact end (capped at 4 MiB) so `flux_core::elf` sees every PHDR.
-    if header.len() >= 64 && header[4] == 2 && header[5] == 1 {
-        let phoff = u64::from_le_bytes(header[0x20..0x28].try_into().expect("8 bytes"));
-        let phentsize = u64::from(u16::from_le_bytes([header[0x36], header[0x37]]));
-        let phnum = u64::from(u16::from_le_bytes([header[0x38], header[0x39]]));
-        if let Some(end) = phnum
-            .checked_mul(phentsize)
-            .and_then(|n| phoff.checked_add(n))
-        {
-            let needed = usize::try_from(end)
-                .unwrap_or(MAX_HEADER_READ)
-                .min(MAX_HEADER_READ);
-            if needed > header.len() {
-                let extra = (needed - header.len()) as u64;
-                if let Err(error) = file.take(extra).read_to_end(&mut header) {
-                    return Err((
-                        "engine_binary_unreadable".to_string(),
-                        format!("{}: {error}", binary.display()),
-                    ));
-                }
-            }
-        }
-    }
-
     // SAFETY: sysconf has no preconditions.
     let raw_page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
     let page_size = u64::try_from(raw_page_size).unwrap_or(0);
-    check_elf_for_page_size(&header, page_size, binary)
+    match flux_core::elf::supports_page_size(&header, page_size) {
+        Ok(true) => Ok(()),
+        Err(ref detail) if detail.ends_with("out of bounds") && header.len() == INITIAL_READ => {
+            // An unusual ELF placed its program header table past 64 KiB;
+            // extend up to `MAX_HEADER_READ` and delegate parsing to `flux_core::elf`.
+            let extra = (MAX_HEADER_READ - header.len()) as u64;
+            if let Err(error) = file.take(extra).read_to_end(&mut header) {
+                return Err((
+                    "engine_binary_unreadable".to_string(),
+                    format!("{}: {error}", binary.display()),
+                ));
+            }
+            check_elf_for_page_size(&header, page_size, binary)
+        }
+        _ => check_elf_for_page_size(&header, page_size, binary),
+    }
 }
 
 fn check_elf_for_page_size(
@@ -263,7 +305,7 @@ fn check_flux_toml(
     layout: &Layout,
     packages: Option<&mut crate::packages::PackagesCache>,
     report: &mut CheckReport,
-) -> Option<FluxConfig> {
+) -> Option<CheckedFlux> {
     let config = match crate::configuration::load(layout) {
         Ok(config) => config,
         Err((token, detail)) => {
@@ -273,22 +315,26 @@ fn check_flux_toml(
             return None;
         }
     };
-    if !config.network.wifi && !config.network.cellular {
-        report.warnings.push(
-            "capture_all_off: [network] wifi and cellular are both false; selected apps bypass Wi-Fi and cellular (other/downstream uplinks remain proxied)"
-                .to_string(),
-        );
-    }
-    let resolution = match packages {
-        Some(cache) => resolve_app_policy_with_cache(&config, cache),
-        None => resolve_app_policy(&config),
+    report.warnings.extend(policy_warnings(&config));
+    let resolution = resolve_app_policy_detailed(&config, packages);
+    let resolved = match resolution {
+        Ok((ranges, _selection, warnings, users)) => {
+            report.warnings.extend(warnings);
+            Some(ResolvedAppsForCheck { ranges, users })
+        }
+        Err((token, Some(detail))) => {
+            report.errors.push(format!("{token}: {detail}"));
+            None
+        }
+        Err((token, None)) => {
+            report.errors.push(token);
+            None
+        }
     };
-    match resolution {
-        Ok((_ranges, _selection, warnings)) => report.warnings.extend(warnings),
-        Err((token, Some(detail))) => report.errors.push(format!("{token}: {detail}")),
-        Err((token, None)) => report.errors.push(token),
-    }
-    Some(config)
+    Some(CheckedFlux {
+        flux: config,
+        resolved,
+    })
 }
 
 /// Proves this kernel accepts the full data plane without mutating `init_net`.
@@ -332,15 +378,9 @@ fn empty_whitelist_resolution() -> AppPolicyResolution {
 /// using `/data/system/packages.list` and active Android user IDs (Decisions
 /// 2A & 4A). Shared by `fluxd check` and the daemon reactor so both enforce
 /// identical multi-user and missing-package semantics.
+#[allow(dead_code)]
 pub fn resolve_app_policy(flux: &FluxConfig) -> AppPolicyResolution {
-    if flux.apps_mode == ListMode::Whitelist && flux.apps.is_empty() {
-        return empty_whitelist_resolution();
-    }
-    let text = crate::packages::read()
-        .map_err(|e| ("packages_list_unreadable".to_string(), Some(e.to_string())))?;
-    let active_users = crate::packages::active_users();
-    let index = PackageIndex::parse(&text);
-    resolve_app_policy_with_index(flux, &index, &active_users)
+    resolve_app_policy_detailed(flux, None).map(|(r, s, w, _)| (r, s, w))
 }
 
 /// Like [`resolve_app_policy`], reusing a stat-cached
@@ -350,14 +390,35 @@ pub fn resolve_app_policy_with_cache(
     flux: &FluxConfig,
     packages: &mut crate::packages::PackagesCache,
 ) -> AppPolicyResolution {
+    resolve_app_policy_detailed(flux, Some(packages)).map(|(r, s, w, _)| (r, s, w))
+}
+
+type DetailedAppResolution =
+    Result<(Vec<UidRange>, AppSelectionSummary, Vec<String>, Vec<u32>), (String, Option<String>)>;
+
+fn resolve_app_policy_detailed(
+    flux: &FluxConfig,
+    packages: Option<&mut crate::packages::PackagesCache>,
+) -> DetailedAppResolution {
     if flux.apps_mode == ListMode::Whitelist && flux.apps.is_empty() {
-        return empty_whitelist_resolution();
+        let (ranges, summary, warnings) = empty_whitelist_resolution()?;
+        return Ok((ranges, summary, warnings, Vec::new()));
     }
-    let index = packages
-        .index()
-        .map_err(|e| ("packages_list_unreadable".to_string(), Some(e.to_string())))?;
     let active_users = crate::packages::active_users();
-    resolve_app_policy_with_index(flux, index, &active_users)
+    match packages {
+        Some(cache) => {
+            let index = cache
+                .index()
+                .map_err(|e| ("packages_list_unreadable".to_string(), Some(e.to_string())))?;
+            resolve_app_policy_with_index_detailed(flux, index, &active_users)
+        }
+        None => {
+            let text = crate::packages::read()
+                .map_err(|e| ("packages_list_unreadable".to_string(), Some(e.to_string())))?;
+            let index = PackageIndex::parse(&text);
+            resolve_app_policy_with_index_detailed(flux, &index, &active_users)
+        }
+    }
 }
 
 #[cfg(test)]
@@ -370,16 +431,17 @@ fn resolve_app_policy_from(
         return empty_whitelist_resolution();
     }
     let index = PackageIndex::parse(packages_text);
-    resolve_app_policy_with_index(flux, &index, active_users)
+    resolve_app_policy_with_index_detailed(flux, &index, active_users).map(|(r, s, w, _)| (r, s, w))
 }
 
-fn resolve_app_policy_with_index(
+fn resolve_app_policy_with_index_detailed(
     flux: &FluxConfig,
     index: &PackageIndex,
     active_users: &[u32],
-) -> AppPolicyResolution {
+) -> DetailedAppResolution {
     if flux.apps_mode == ListMode::Whitelist && flux.apps.is_empty() {
-        return empty_whitelist_resolution();
+        let (ranges, summary, warnings) = empty_whitelist_resolution()?;
+        return Ok((ranges, summary, warnings, Vec::new()));
     }
     let resolved = flux.resolve_apps(index, active_users).map_err(|error| {
         let token = match error {
@@ -398,7 +460,7 @@ fn resolve_app_policy_with_index(
         .iter()
         .map(|warning| warning.render(effect))
         .collect();
-    Ok((resolved.ranges, resolved.summary, warnings))
+    Ok((resolved.ranges, resolved.summary, warnings, resolved.users))
 }
 
 /// Reads and validates `config/sing-box.json`, verifying UTF-8, JSONC,
@@ -410,55 +472,56 @@ fn resolve_app_policy_with_index(
 pub(crate) fn compile_engine_candidate(
     layout: &Layout,
     flux: Option<&FluxConfig>,
-) -> Result<Value, (String, Option<String>)> {
+) -> Result<Value, CompileError> {
     compile_engine_pair(layout, flux).map(|(user, _effective)| user)
 }
 
 fn compile_engine_pair(
     layout: &Layout,
     flux: Option<&FluxConfig>,
-) -> Result<(Value, Value), (String, Option<String>)> {
+) -> Result<(Value, Value), CompileError> {
     let path = layout.sing_box_json();
     let bytes = match read_capped(&path, MAX_ENGINE_CONFIG_BYTES + 1) {
         Ok(bytes) => bytes,
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            return Err((
-                "engine_config_missing".to_string(),
-                Some(format!("{} does not exist", path.display())),
-            ));
+            return Err(CompileError {
+                kind: CompileErrorKind::Missing,
+                token: "engine_config_missing".to_string(),
+                detail: Some(format!("{} does not exist", path.display())),
+            });
         }
         Err(e) => {
-            return Err((
-                format!(
+            return Err(CompileError {
+                kind: CompileErrorKind::Other,
+                token: format!(
                     "engine_config_unreadable:{}",
                     e.raw_os_error()
                         .map(|n| n.to_string())
                         .unwrap_or_else(|| format!("{:?}", e.kind()))
                 ),
-                Some(format!(
+                detail: Some(format!(
                     "sing-box.json unreadable: {e} ({})",
                     path.display()
                 )),
-            ));
+            });
         }
     };
     if bytes.len() > MAX_ENGINE_CONFIG_BYTES {
-        return Err((
-            "engine_config_too_large".to_string(),
-            Some(format!("{} exceeds the 8 MiB limit", path.display())),
-        ));
+        return Err(CompileError {
+            kind: CompileErrorKind::Other,
+            token: "engine_config_too_large".to_string(),
+            detail: Some(format!("{} exceeds the 8 MiB limit", path.display())),
+        });
     }
-    let text = String::from_utf8(bytes).map_err(|_| {
-        (
-            "engine_config_invalid".to_string(),
-            Some("sing-box.json is not UTF-8".to_string()),
-        )
+    let text = String::from_utf8(bytes).map_err(|_| CompileError {
+        kind: CompileErrorKind::Other,
+        token: "engine_config_invalid".to_string(),
+        detail: Some("sing-box.json is not UTF-8".to_string()),
     })?;
-    let mut user = engine_config::parse_jsonc(&text).map_err(|e| {
-        (
-            "engine_config_invalid".to_string(),
-            Some(format!("sing-box.json: {e}")),
-        )
+    let mut user = engine_config::parse_jsonc(&text).map_err(|e| CompileError {
+        kind: CompileErrorKind::Other,
+        token: "engine_config_invalid".to_string(),
+        detail: Some(format!("sing-box.json: {e}")),
     })?;
 
     engine_config::complete_cache_path(&mut user, &layout.engine_cache().to_string_lossy());
@@ -471,16 +534,20 @@ fn compile_engine_pair(
         port_v4: flux_core::engine_config::LISTEN_PORT_MIN,
         port_v6: flux_core::engine_config::LISTEN_PORT_MIN + 1,
     };
-    let effective = engine_config::build_effective(&user, &dummy_params).map_err(|e| {
-        (
-            "engine_config_invalid".to_string(),
-            Some(engine::describe_config_error(&e)),
-        )
-    })?;
+    let effective =
+        engine_config::build_effective(&user, &dummy_params).map_err(|e| CompileError {
+            kind: CompileErrorKind::Other,
+            token: "engine_config_invalid".to_string(),
+            detail: Some(engine::describe_config_error(&e)),
+        })?;
 
     if let Some(flux) = flux {
         if let Err(error) = validate_fakeip_bypass(flux, &user) {
-            return Err(("fakeip_bypass_overlap".to_string(), Some(error)));
+            return Err(CompileError {
+                kind: CompileErrorKind::FakeIpOverlap,
+                token: "fakeip_bypass_overlap".to_string(),
+                detail: Some(error),
+            });
         }
     }
 
@@ -494,26 +561,15 @@ fn check_sing_box_json(
 ) -> Option<serde_json::Value> {
     let (user, effective) = match compile_engine_pair(layout, flux) {
         Ok(pair) => pair,
-        Err((token, detail)) => {
-            match detail {
-                Some(detail) if detail.starts_with(&token) => report.errors.push(detail),
-                Some(detail) => report.errors.push(format!("{token}: {detail}")),
-                None => report.errors.push(token),
+        Err(err) => {
+            match err.detail {
+                Some(detail) => report.errors.push(format!("{}: {detail}", err.token)),
+                None => report.errors.push(err.token),
             }
             return None;
         }
     };
-    if !engine_config::has_dns_hijack_rule(&user) {
-        report.warnings.push(NO_HIJACK_DNS_WARNING.to_string());
-    }
-    let insecure_count = engine_config::count_insecure_tls_outbounds(&user);
-    if insecure_count > 0 {
-        report.warnings.push(insecure_tls_warning(insecure_count));
-    }
-    report.warnings.extend(sing_box_warnings(&user));
-    if let Some(flux) = flux {
-        report.warnings.extend(private_space_warning(flux, &user));
-    }
+    report.warnings.extend(engine_config_warnings(flux, &user));
     Some(effective)
 }
 
@@ -550,14 +606,8 @@ pub fn sing_box_warnings(user: &serde_json::Value) -> Vec<String> {
                     .to_string(),
             );
         }
-        let host = controller
-            .rsplit_once(':')
-            .map_or(controller, |(host, _)| host);
-        let host = host.trim_start_matches('[').trim_end_matches(']');
-        let loopback = host
-            .parse::<std::net::IpAddr>()
-            .map(|address| address.is_loopback())
-            .unwrap_or_else(|_| host.eq_ignore_ascii_case("localhost"));
+        let loopback = crate::parse_controller(controller)
+            .is_some_and(|(host, _)| crate::is_loopback_controller(&host));
         if !loopback {
             warnings.push(format!(
                 "clash_api_not_loopback: clash_api listens on {controller}, not loopback: \
@@ -646,13 +696,13 @@ pub fn validate_fakeip_bypass(flux: &FluxConfig, user: &serde_json::Value) -> Re
     )
     .map_err(|err| match err {
         FakeIpError::NonStringRange { field } => {
-            format!("fakeip_bypass_overlap:invalid fakeip {field} (expected string)")
+            format!("invalid fakeip {field} (expected string)")
         }
         FakeIpError::InvalidCidr { field, raw, .. } => {
-            format!("fakeip_bypass_overlap:invalid fakeip {field} `{raw}`")
+            format!("invalid fakeip {field} `{raw}`")
         }
         FakeIpError::OverlapV4 { fake, direct, .. } => {
-            format!("fakeip_bypass_overlap:{fake} intersects {direct}")
+            format!("{fake} intersects {direct}")
         }
         FakeIpError::OverlapV6 { fake, direct, .. } => {
             let hint = if Ipv6Cidr::parse("fc00::/7").is_ok_and(|ula| ula.contains_prefix(&direct))
@@ -661,13 +711,13 @@ pub fn validate_fakeip_bypass(flux: &FluxConfig, user: &serde_json::Value) -> Re
             } else {
                 ""
             };
-            format!("fakeip_bypass_overlap:{fake} intersects {direct}{hint}")
+            format!("{fake} intersects {direct}{hint}")
         }
         FakeIpError::UncoveredV4 { fake, .. } => format!(
-            "fakeip_bypass_overlap:{fake} is not covered by [cidr] whitelist (add {fake} to [cidr] so FakeIP traffic is captured)"
+            "{fake} is not covered by [cidr] whitelist (add {fake} to [cidr] so FakeIP traffic is captured)"
         ),
         FakeIpError::UncoveredV6 { fake, .. } => format!(
-            "fakeip_bypass_overlap:{fake} is not covered by [cidr] whitelist (add {fake} to [cidr] so FakeIP traffic is captured)"
+            "{fake} is not covered by [cidr] whitelist (add {fake} to [cidr] so FakeIP traffic is captured)"
         ),
     })
 }
@@ -927,7 +977,7 @@ mod tests {
         )
         .unwrap();
         let error = validate_fakeip_bypass(&overlapping, &user).unwrap_err();
-        assert!(error.starts_with("fakeip_bypass_overlap:198.18.0.0/15"));
+        assert!(error.starts_with("198.18.0.0/15"), "{error}");
 
         // ULA is private, not reserved: a fakeip range inside it collides
         // only where the configuration lists it as direct, which the shipped
@@ -1155,8 +1205,10 @@ com.example.beta 10200 0 /data/user/0/com.example.beta\n";
             ]
         );
         assert!(
-            warnings.is_empty(),
-            "absent captive-portal sibling should be suppressed when GMS sibling is installed: {warnings:?}"
+            warnings
+                .iter()
+                .any(|w| w.starts_with("app_not_installed:com.android.captiveportallogin")),
+            "absent package must emit app_not_installed without hardcoded OEM special-casing: {warnings:?}"
         );
         let bl_missing = FluxConfig::parse(
             b"[apps]\nmode = \"blacklist\"\nlist = [\"com.google.android.captiveportallogin\", \"com.example.missing\"]\n",

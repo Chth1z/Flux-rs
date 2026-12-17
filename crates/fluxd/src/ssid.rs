@@ -29,11 +29,36 @@ struct SsidTransport {
     family: Nl80211Family,
 }
 
+/// Outcome of one [`SsidMonitor::evaluate`] pass.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EvalOutcome {
+    pub paused: bool,
+    pub follow_up: bool,
+    pub paused_changed: bool,
+}
+
+/// Returns `true` for kernel/permission errors that will not clear on a blind
+/// timer retry (only on a policy edit, module re-enable, or device reboot).
+fn is_permanent_nl80211_error(error: &io::Error) -> bool {
+    matches!(
+        error.raw_os_error(),
+        Some(
+            libc::EPERM
+                | libc::EACCES
+                | libc::EPROTONOSUPPORT
+                | libc::EAFNOSUPPORT
+                | libc::ENOENT
+                | libc::EOPNOTSUPP
+        )
+    )
+}
+
 /// Lifecycle owner for the optional `nl80211` socket and `[ssid]` pause verdict.
 #[derive(Default)]
 pub struct SsidMonitor {
     transport: Option<SsidTransport>,
     setup_failure: Option<SsidPolicy>,
+    permanent_failure: bool,
     last_policy: Option<SsidPolicy>,
     primary_wifi_ifindex: Option<u32>,
     evaluated: bool,
@@ -86,11 +111,14 @@ impl SsidMonitor {
     }
 
     /// Whether the `nl80211` event socket failed and was dropped (`event_fd()`
-    /// is now `None`; closing the sole fd detaches it from epoll automatically).
+    /// is now `None`; closing the sole fd detaches it from epoll automatically)
+    /// and can be retried (not a permanent kernel/permission failure).
     pub fn event_fd_broken(&self) -> bool {
-        self.transport
-            .as_ref()
-            .is_some_and(|transport| transport.events.is_none())
+        !self.permanent_failure
+            && self
+                .transport
+                .as_ref()
+                .is_some_and(|transport| transport.events.is_none())
     }
 
     /// Pins matching strictly to the primary Wi-Fi uplink's interface index
@@ -145,6 +173,7 @@ impl SsidMonitor {
     /// on Wi-Fi roams.
     pub fn clear_pause_for_disable(&mut self, poller: &Poller, logger: &mut Logger) {
         self.close_transport(poller, logger);
+        self.permanent_failure = false;
         self.evaluated = false;
         self.wifi_changed = false;
         self.retry_needed = false;
@@ -176,11 +205,19 @@ impl SsidMonitor {
                 true
             }
             Err(error) => {
-                logger.error(&format!(
-                    "nl80211 event read failed: {error}; dropping event socket for delayed retry"
-                ));
+                let permanent = is_permanent_nl80211_error(&error);
+                if permanent {
+                    logger.warn(&format!(
+                        "nl80211 event read failed permanently: {error}; dropping event socket until policy change"
+                    ));
+                } else {
+                    logger.error(&format!(
+                        "nl80211 event read failed: {error}; dropping event socket for delayed retry"
+                    ));
+                }
                 transport.events = None;
-                self.retry_needed = true;
+                self.permanent_failure = permanent;
+                self.retry_needed = !permanent;
                 return false;
             }
         };
@@ -197,8 +234,7 @@ impl SsidMonitor {
     /// Reconciles the generic-netlink lifetime and evaluates whether `[ssid]`
     /// currently pauses activation.
     ///
-    /// Returns `(paused, follow_up_debounce)`. Raw SSID bytes stay inside this
-    /// stack frame.
+    /// Raw SSID bytes stay inside this stack frame.
     pub fn evaluate(
         &mut self,
         poller: &Poller,
@@ -206,17 +242,24 @@ impl SsidMonitor {
         policy: Option<&SsidPolicy>,
         retry_setup: bool,
         logger: &mut Logger,
-    ) -> (bool, bool) {
+    ) -> EvalOutcome {
+        let prev_paused = self.is_paused();
         let Some(policy) = policy.filter(|policy| !policy.entries.is_empty()) else {
             self.close_transport(poller, logger);
             self.setup_failure = None;
+            self.permanent_failure = false;
             self.last_policy = None;
             self.evaluated = true;
             self.status = None;
             self.wifi_changed = false;
             self.retry_needed = false;
-            return (false, false);
+            return EvalOutcome {
+                paused: false,
+                follow_up: false,
+                paused_changed: prev_paused,
+            };
         };
+        let policy_changed = self.last_policy.as_ref() != Some(policy);
         self.last_policy = Some(policy.clone());
         self.evaluated = true;
 
@@ -229,20 +272,26 @@ impl SsidMonitor {
                 matched_entry: verdict.matched_entry,
             });
             self.wifi_changed = false;
-            return (verdict.paused, false);
+            return EvalOutcome {
+                paused: verdict.paused,
+                follow_up: false,
+                paused_changed: verdict.paused != prev_paused,
+            };
         }
 
         // A remembered setup failure is retried when the policy that failed
-        // changes, or when a policy edit asks for another attempt; otherwise
-        // it stays remembered, so a device without cfg80211 is not probed on
-        // every convergence.
+        // changes, or when a policy edit / transient retry asks for another
+        // attempt; permanent kernel/permission failures stay remembered until
+        // the policy changes or the caller explicitly requests `retry_setup`.
         let retry_after_failure = (retry_setup && self.transport.is_none())
+            || policy_changed
             || self
                 .setup_failure
                 .as_ref()
                 .is_some_and(|failed| failed != policy);
         if retry_after_failure {
             self.setup_failure = None;
+            self.permanent_failure = false;
         }
 
         if self.transport.is_none() && self.setup_failure.as_ref() != Some(policy) {
@@ -250,7 +299,11 @@ impl SsidMonitor {
                 Ok(requests) => requests,
                 Err(error) => {
                     self.mark_setup_failed(policy, "cannot open NETLINK_GENERIC", &error, logger);
-                    return (false, false);
+                    return EvalOutcome {
+                        paused: false,
+                        follow_up: false,
+                        paused_changed: prev_paused,
+                    };
                 }
             };
             let family = match requests.resolve_nl80211() {
@@ -258,24 +311,42 @@ impl SsidMonitor {
                 Ok(None) => {
                     logger.warn("nl80211 is unavailable; the [ssid] list is not applied");
                     self.setup_failure = Some(policy.clone());
+                    self.permanent_failure = true;
+                    self.retry_needed = false;
                     self.mark_unreadable();
-                    return (false, false);
+                    return EvalOutcome {
+                        paused: false,
+                        follow_up: false,
+                        paused_changed: prev_paused,
+                    };
                 }
                 Err(error) => {
                     self.mark_setup_failed(policy, "cannot resolve nl80211", &error, logger);
-                    return (false, false);
+                    return EvalOutcome {
+                        paused: false,
+                        follow_up: false,
+                        paused_changed: prev_paused,
+                    };
                 }
             };
             let events = match GenlEvents::open(family.mlme_group) {
                 Ok(events) => events,
                 Err(error) => {
                     self.mark_setup_failed(policy, "cannot join nl80211 mlme", &error, logger);
-                    return (false, false);
+                    return EvalOutcome {
+                        paused: false,
+                        follow_up: false,
+                        paused_changed: prev_paused,
+                    };
                 }
             };
             if let Err(error) = poller.add(events.as_raw_fd(), token) {
                 self.mark_setup_failed(policy, "cannot watch nl80211", &error, logger);
-                return (false, false);
+                return EvalOutcome {
+                    paused: false,
+                    follow_up: false,
+                    paused_changed: prev_paused,
+                };
             }
             logger.debug("nl80211 SSID event source joined before the initial dump");
             self.transport = Some(SsidTransport {
@@ -284,7 +355,8 @@ impl SsidMonitor {
                 family,
             });
             self.setup_failure = None;
-        } else if retry_setup {
+            self.permanent_failure = false;
+        } else if retry_setup || policy_changed {
             if let Some(transport) = self.transport.as_mut() {
                 if transport.events.is_none() {
                     match GenlEvents::open(transport.family.mlme_group) {
@@ -292,15 +364,20 @@ impl SsidMonitor {
                             Ok(()) => {
                                 logger.debug("re-opened nl80211 SSID event socket");
                                 transport.events = Some(events);
+                                self.permanent_failure = false;
                             }
                             Err(error) => {
+                                let permanent = is_permanent_nl80211_error(&error);
                                 logger.warn(&format!("cannot re-watch nl80211: {error}"));
-                                self.retry_needed = true;
+                                self.permanent_failure = permanent;
+                                self.retry_needed = !permanent;
                             }
                         },
                         Err(error) => {
+                            let permanent = is_permanent_nl80211_error(&error);
                             logger.warn(&format!("cannot re-open nl80211 mlme: {error}"));
-                            self.retry_needed = true;
+                            self.permanent_failure = permanent;
+                            self.retry_needed = !permanent;
                         }
                     }
                 }
@@ -309,15 +386,26 @@ impl SsidMonitor {
 
         let Some(transport) = self.transport.as_mut() else {
             self.mark_unreadable();
-            return (false, false);
+            return EvalOutcome {
+                paused: false,
+                follow_up: false,
+                paused_changed: prev_paused,
+            };
         };
         let interfaces = match transport.requests.dump_interfaces(transport.family.id) {
             Ok(interfaces) => interfaces,
             Err(error) => {
                 let paused = self.is_paused();
-                logger.error(&format!(
-                    "nl80211 interface dump failed: {error}; preserving paused={paused}"
-                ));
+                let permanent = is_permanent_nl80211_error(&error);
+                if permanent {
+                    logger.warn(&format!(
+                        "nl80211 interface dump failed permanently: {error}; preserving paused={paused} until policy change"
+                    ));
+                } else {
+                    logger.error(&format!(
+                        "nl80211 interface dump failed: {error}; preserving paused={paused}"
+                    ));
+                }
                 let matched_entry = self.status.and_then(|status| status.matched_entry);
                 self.status = Some(SsidStatus {
                     connected: None,
@@ -325,8 +413,13 @@ impl SsidMonitor {
                     matched_entry,
                 });
                 self.wifi_changed = false;
-                self.retry_needed = true;
-                return (paused, false);
+                self.permanent_failure = permanent;
+                self.retry_needed = !permanent;
+                return EvalOutcome {
+                    paused,
+                    follow_up: false,
+                    paused_changed: false,
+                };
             }
         };
         let follow_up = match transport.events.as_mut() {
@@ -338,10 +431,12 @@ impl SsidMonitor {
                     true
                 }
                 Err(error) => {
+                    let permanent = is_permanent_nl80211_error(&error);
                     logger.error(&format!(
-                        "nl80211 post-dump drain failed: {error}; dropping event socket for delayed retry"
+                        "nl80211 post-dump drain failed: {error}; dropping event socket"
                     ));
                     transport.events = None;
+                    self.permanent_failure = permanent;
                     false
                 }
             },
@@ -362,7 +457,7 @@ impl SsidMonitor {
             matched_entry: verdict.matched_entry,
         });
         self.wifi_changed = follow_up;
-        self.retry_needed = events_missing;
+        self.retry_needed = events_missing && !self.permanent_failure;
 
         if verdict.paused {
             match verdict.matched_entry {
@@ -378,7 +473,11 @@ impl SsidMonitor {
                 "{connected_count} associated station interface(s); [ssid] does not pause activation"
             ));
         }
-        (verdict.paused, follow_up)
+        EvalOutcome {
+            paused: verdict.paused,
+            follow_up,
+            paused_changed: verdict.paused != prev_paused,
+        }
     }
 
     /// Warnings to surface in `status` while Flux is enabled.
@@ -413,9 +512,17 @@ impl SsidMonitor {
         error: &io::Error,
         logger: &mut Logger,
     ) {
-        logger.error(&format!("{context}: {error}"));
+        let permanent = is_permanent_nl80211_error(error);
+        if permanent {
+            logger.warn(&format!(
+                "{context}: {error}; permanent error — [ssid] will wait for policy change"
+            ));
+        } else {
+            logger.error(&format!("{context}: {error}"));
+        }
         self.setup_failure = Some(policy.clone());
-        self.retry_needed = true;
+        self.permanent_failure = permanent;
+        self.retry_needed = !permanent;
         self.mark_unreadable();
     }
 
@@ -500,5 +607,64 @@ mod tests {
         assert!(monitor.needs_retry());
         monitor.clear_retry();
         assert!(!monitor.needs_retry());
+    }
+
+    #[test]
+    fn permanent_vs_transient_nl80211_errors_control_retry_flag() {
+        for errno in [
+            libc::EPERM,
+            libc::EACCES,
+            libc::EPROTONOSUPPORT,
+            libc::EAFNOSUPPORT,
+            libc::ENOENT,
+            libc::EOPNOTSUPP,
+        ] {
+            let err = io::Error::from_raw_os_error(errno);
+            assert!(
+                is_permanent_nl80211_error(&err),
+                "errno {errno} must be permanent"
+            );
+        }
+        for errno in [libc::EAGAIN, libc::ENOBUFS, libc::ETIMEDOUT, libc::EINTR] {
+            let err = io::Error::from_raw_os_error(errno);
+            assert!(
+                !is_permanent_nl80211_error(&err),
+                "errno {errno} must be transient"
+            );
+        }
+
+        let mut monitor = SsidMonitor::default();
+        let policy = SsidPolicy {
+            mode: ListMode::Blacklist,
+            entries: vec!["Office".into()],
+        };
+        let layout = crate::layout::Layout::at(std::env::temp_dir().join("flux-ssid-test-unused"));
+        let mut logger = Logger::open(&layout);
+        logger.configure(flux_core::config::LogConfig {
+            level: flux_core::config::LogLevel::Off,
+        });
+        monitor.mark_setup_failed(
+            &policy,
+            "open",
+            &io::Error::from_raw_os_error(libc::EPERM),
+            &mut logger,
+        );
+        assert!(monitor.permanent_failure);
+        assert!(
+            !monitor.needs_retry(),
+            "permanent error must not schedule a retry timer"
+        );
+
+        monitor.mark_setup_failed(
+            &policy,
+            "open",
+            &io::Error::from_raw_os_error(libc::ENOBUFS),
+            &mut logger,
+        );
+        assert!(!monitor.permanent_failure);
+        assert!(
+            monitor.needs_retry(),
+            "transient error must schedule a retry timer"
+        );
     }
 }

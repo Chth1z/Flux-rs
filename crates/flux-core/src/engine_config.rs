@@ -130,7 +130,37 @@ pub fn get_field<'a>(map: &'a serde_json::Map<String, Value>, key: &str) -> Opti
         .next_back()
 }
 
-/// Counts outbound objects whose `tls.insecure` is `true`.
+/// Returns the effective non-null scalar value for `key` across one or more
+/// folded JSON objects in document order, matching Go `encoding/json`
+/// semantics (duplicate folded keys apply in order and JSON `null` leaves an
+/// existing scalar unchanged).
+fn effective_scalar<'a>(
+    objects: impl IntoIterator<Item = &'a serde_json::Map<String, Value>>,
+    key: &'a str,
+) -> Option<&'a Value> {
+    objects
+        .into_iter()
+        .flat_map(|map| iter_field(map, key))
+        .filter(|value| !value.is_null())
+        .last()
+}
+
+/// Returns the effective slice field (`field`) across all folded `section`
+/// objects: Go merges duplicate structs in document order while replacing
+/// slice fields (including with `nil` on JSON `null`).
+fn object_array<'a>(config: &'a Value, section: &'a str, field: &'a str) -> &'a [Value] {
+    config
+        .as_object()
+        .into_iter()
+        .flat_map(|root| iter_field(root, section))
+        .filter_map(Value::as_object)
+        .flat_map(|obj| iter_field(obj, field))
+        .last()
+        .and_then(Value::as_array)
+        .map_or(&[], Vec::as_slice)
+}
+
+/// Counts outbound objects whose effective `tls.insecure` is `true`.
 pub fn count_insecure_tls_outbounds(value: &Value) -> usize {
     value
         .as_object()
@@ -141,11 +171,12 @@ pub fn count_insecure_tls_outbounds(value: &Value) -> usize {
                 .iter()
                 .filter(|outbound| {
                     outbound.as_object().is_some_and(|obj| {
-                        iter_field(obj, "tls").any(|tls| {
-                            tls.as_object().is_some_and(|t| {
-                                get_field(t, "insecure").and_then(Value::as_bool) == Some(true)
-                            })
-                        })
+                        effective_scalar(
+                            iter_field(obj, "tls").filter_map(Value::as_object),
+                            "insecure",
+                        )
+                        .and_then(Value::as_bool)
+                            == Some(true)
                     })
                 })
                 .count()
@@ -211,10 +242,10 @@ pub fn complete_cache_path(config: &mut Value, path: &str) {
             .filter(|(k, _)| eq_fold(k, "cache_file"))
             .filter_map(|(_, v)| v.as_object_mut())
         {
-            for v in iter_field(cache, "enabled").filter(|v| !v.is_null()) {
+            if let Some(v) = effective_scalar([&*cache], "enabled") {
                 enabled = v == &Value::Bool(true);
             }
-            for v in iter_field(cache, "path").filter(|v| !v.is_null()) {
+            if let Some(v) = effective_scalar([&*cache], "path") {
                 has_path = v != &Value::String(String::new());
             }
             last_cache = Some(cache);
@@ -272,7 +303,7 @@ fn first_reserved_tag(value: &Value) -> Option<String> {
 /// A false result means `fluxd check` must WARN, not reject: the user may
 /// deliberately want DNS forwarded verbatim.
 pub fn has_dns_hijack_rule(config: &Value) -> bool {
-    route_array(config, "rules")
+    object_array(config, "route", "rules")
         .iter()
         .any(|rule| rule_has_action(rule, "hijack-dns"))
 }
@@ -286,20 +317,20 @@ pub fn has_private_rule(config: &Value) -> bool {
     fn mentions(value: &Value) -> bool {
         match value {
             Value::Object(object) => {
-                get_field(object, "ip_is_private") == Some(&Value::Bool(true))
+                effective_scalar([object], "ip_is_private") == Some(&Value::Bool(true))
                     || object.values().any(mentions)
             }
             Value::Array(items) => items.iter().any(mentions),
             _ => false,
         }
     }
-    route_array(config, "rules").iter().any(mentions)
+    object_array(config, "route", "rules").iter().any(mentions)
 }
 
 /// Whether the config has a `sniff` route action, which the shipped example
 /// config must carry (`docs/spec/engine.md`).
 pub fn has_sniff_rule(config: &Value) -> bool {
-    route_array(config, "rules")
+    object_array(config, "route", "rules")
         .iter()
         .any(|rule| rule_has_action(rule, "sniff"))
 }
@@ -310,33 +341,20 @@ pub fn has_sniff_rule(config: &Value) -> bool {
 /// requires downloading those rule sets before `sing-box` binds its inbound
 /// listeners.
 pub fn has_remote_rule_set(config: &Value) -> bool {
-    route_array(config, "rule_set").iter().any(|entry| {
-        entry
-            .as_object()
-            .is_some_and(|obj| iter_field(obj, "type").any(|v| v.as_str() == Some("remote")))
-    })
-}
-
-/// Returns the effective slice field (`rules` or `rule_set`) across all folded
-/// `route` objects: Go merges duplicate `route` structs in document order while
-/// replacing slice fields (including with `nil` on JSON `null`).
-fn route_array<'a>(config: &'a Value, field: &'a str) -> &'a [Value] {
-    config
-        .as_object()
-        .into_iter()
-        .flat_map(|root| iter_field(root, "route"))
-        .filter_map(Value::as_object)
-        .flat_map(|route| iter_field(route, field))
-        .last()
-        .and_then(Value::as_array)
-        .map_or(&[], Vec::as_slice)
+    object_array(config, "route", "rule_set")
+        .iter()
+        .any(|entry| {
+            entry.as_object().is_some_and(|obj| {
+                effective_scalar([obj], "type").and_then(Value::as_str) == Some("remote")
+            })
+        })
 }
 
 fn rule_has_action(rule: &Value, action: &str) -> bool {
     let Some(obj) = rule.as_object() else {
         return false;
     };
-    if get_field(obj, "action").and_then(Value::as_str) == Some(action) {
+    if effective_scalar([obj], "action").and_then(Value::as_str) == Some(action) {
         return true;
     }
     get_field(obj, "rules")
@@ -482,26 +500,39 @@ pub type FakeIpRanges = (
 );
 
 /// Extracts every `(raw_string, parsed_cidr)` FakeIP range from both modern
-/// `"type": "fakeip"` DNS server entries and legacy `/dns/fakeip` objects.
+/// `"type": "fakeip"` entries in effective `dns.servers` and legacy
+/// `/dns/fakeip` objects.
 pub fn collect_fakeip_ranges(user: &Value, mode: FakeIpMode) -> Result<FakeIpRanges, FakeIpError> {
     let mut v4 = Vec::new();
     let mut v6 = Vec::new();
     if let Some(root) = user.as_object() {
-        for dns in iter_field(root, "dns").filter_map(Value::as_object) {
-            for legacy in iter_field(dns, "fakeip").filter_map(Value::as_object) {
-                let inspect_legacy = match mode {
-                    FakeIpMode::Canonical => true,
-                    FakeIpMode::MaskedRuntime => {
-                        iter_field(legacy, "enabled").any(|v| v.as_bool() == Some(true))
-                    }
-                };
-                if inspect_legacy {
-                    extract_fakeip_map(legacy, mode, &mut v4, &mut v6)?;
+        let legacy_objs: Vec<&serde_json::Map<String, Value>> = iter_field(root, "dns")
+            .filter_map(Value::as_object)
+            .flat_map(|dns| iter_field(dns, "fakeip"))
+            .filter_map(Value::as_object)
+            .collect();
+        if !legacy_objs.is_empty() {
+            let inspect_legacy = match mode {
+                FakeIpMode::Canonical => true,
+                FakeIpMode::MaskedRuntime => {
+                    effective_scalar(legacy_objs.iter().copied(), "enabled")
+                        .and_then(Value::as_bool)
+                        == Some(true)
                 }
+            };
+            if inspect_legacy {
+                extract_fakeip_maps(&legacy_objs, mode, &mut v4, &mut v6)?;
             }
         }
     }
-    collect_fakeip_tree(user, mode, &mut v4, &mut v6)?;
+    for server in object_array(user, "dns", "servers") {
+        let Some(object) = server.as_object() else {
+            continue;
+        };
+        if effective_scalar([object], "type").and_then(Value::as_str) == Some("fakeip") {
+            extract_fakeip_maps(&[object], mode, &mut v4, &mut v6)?;
+        }
+    }
     Ok((v4, v6))
 }
 
@@ -590,7 +621,7 @@ fn reject_uncovered<C: Copy>(
 }
 
 fn extract_fakeip_field<C>(
-    object: &serde_json::Map<String, Value>,
+    objects: &[&serde_json::Map<String, Value>],
     field: &'static str,
     mode: FakeIpMode,
     parse: fn(&str) -> Result<C, crate::cidr::CidrError>,
@@ -601,7 +632,7 @@ fn extract_fakeip_field<C>(
         FakeIpMode::Canonical => parse,
         FakeIpMode::MaskedRuntime => parse_masked,
     };
-    for raw_val in iter_field(object, field).filter(|v| !v.is_null()) {
+    if let Some(raw_val) = effective_scalar(objects.iter().copied(), field) {
         let range = raw_val
             .as_str()
             .ok_or(FakeIpError::NonStringRange { field })?;
@@ -615,8 +646,8 @@ fn extract_fakeip_field<C>(
     Ok(())
 }
 
-fn extract_fakeip_map(
-    object: &serde_json::Map<String, Value>,
+fn extract_fakeip_maps(
+    objects: &[&serde_json::Map<String, Value>],
     mode: FakeIpMode,
     v4: &mut Vec<(String, crate::cidr::Ipv4Cidr)>,
     v6: &mut Vec<(String, crate::cidr::Ipv6Cidr)>,
@@ -624,7 +655,7 @@ fn extract_fakeip_map(
     use crate::cidr::{Ipv4Cidr, Ipv6Cidr};
 
     extract_fakeip_field(
-        object,
+        objects,
         "inet4_range",
         mode,
         Ipv4Cidr::parse,
@@ -632,38 +663,13 @@ fn extract_fakeip_map(
         v4,
     )?;
     extract_fakeip_field(
-        object,
+        objects,
         "inet6_range",
         mode,
         Ipv6Cidr::parse,
         Ipv6Cidr::parse_masked,
         v6,
     )
-}
-
-fn collect_fakeip_tree(
-    value: &Value,
-    mode: FakeIpMode,
-    v4: &mut Vec<(String, crate::cidr::Ipv4Cidr)>,
-    v6: &mut Vec<(String, crate::cidr::Ipv6Cidr)>,
-) -> Result<(), FakeIpError> {
-    match value {
-        Value::Object(object) => {
-            if iter_field(object, "type").any(|v| v.as_str() == Some("fakeip")) {
-                extract_fakeip_map(object, mode, v4, v6)?;
-            }
-            for child in object.values() {
-                collect_fakeip_tree(child, mode, v4, v6)?;
-            }
-        }
-        Value::Array(items) => {
-            for child in items {
-                collect_fakeip_tree(child, mode, v4, v6)?;
-            }
-        }
-        _ => {}
-    }
-    Ok(())
 }
 
 /// Asserts the injected inbound object carries only the four allowed keys.
@@ -1272,5 +1278,45 @@ mod tests {
             iter_field(map, "KEY").collect::<Vec<_>>(),
             vec![&json!(3), &json!(4)]
         );
+    }
+
+    #[test]
+    fn effective_scalar_and_scoped_dns_servers_follow_go_semantics() {
+        // Later folded `tls.insecure: false` overrides an earlier `true`, while
+        // `null` leaves an earlier `true` intact.
+        let tls_overridden = json!({
+            "outbounds": [
+                { "type": "trojan", "tls": { "insecure": true }, "TLS": { "insecure": false } },
+                { "type": "trojan", "tls": { "insecure": true, "Insecure": null } }
+            ]
+        });
+        assert_eq!(count_insecure_tls_outbounds(&tls_overridden), 1);
+
+        // Later folded `type: local` overrides earlier `type: remote`.
+        let rule_set = json!({
+            "route": { "rule_set": [{ "type": "remote", "Type": "local", "tag": "r" }] }
+        });
+        assert!(!has_remote_rule_set(&rule_set));
+
+        // Modern fakeip extraction is scoped to effective `dns.servers` (ignoring
+        // unrelated subtrees and superseded `dns.servers` slices), and folded
+        // legacy `dns.fakeip` merges `enabled` in document order.
+        let scoped = json!({
+            "dns": {
+                "servers": [{ "type": "fakeip", "inet4_range": "10.0.0.0/8" }],
+                "fakeip": { "enabled": true, "inet4_range": "10.0.0.0/8" }
+            },
+            "DNS": {
+                "servers": [{ "type": "fakeip", "inet4_range": "198.18.0.0/15" }],
+                "FakeIP": { "enabled": false }
+            },
+            "experimental": {
+                "unrelated": { "type": "fakeip", "inet4_range": "not-a-cidr" }
+            }
+        });
+        let (v4, v6) = collect_fakeip_ranges(&scoped, FakeIpMode::MaskedRuntime).unwrap();
+        assert_eq!(v4.len(), 1);
+        assert_eq!(v4[0].0, "198.18.0.0/15");
+        assert!(v6.is_empty());
     }
 }

@@ -135,7 +135,7 @@ mod tests {
                 )
                 .env("FLUX_LISTEN_V4", "127.0.0.1")
                 .env("FLUX_LISTEN_V6", "::1")
-                .env("FLUX_FAKE_READY_DELAY_MS", "400")
+                .env("FLUX_FAKE_READY_GATE", self.root.join("ready.gate"))
                 // This E2E covers the reactor/engine transaction. The data
                 // plane has its own root-only suite (`tests/plane.rs`); the
                 // spawned test binary normally lacks CAP_NET_ADMIN.
@@ -174,8 +174,6 @@ mod tests {
     }
 
     pub fn run_all() {
-        let full = true;
-
         let mut root = std::env::temp_dir();
         root.push(format!("flux-e2e-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
@@ -227,21 +225,19 @@ mod tests {
         wait_for(&root.join("run/control.sock"), Duration::from_secs(10));
 
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            scenario_status_and_cold_start(&env, full);
+            scenario_status_and_cold_start(&env);
             scenario_private_dns_and_vpn_warnings(&env);
             scenario_second_instance_rejected(&env, daemon.id());
-            scenario_disable_enable(&env, full);
-            scenario_decision_1a_bootstrap_direct(&env, full);
-            if full {
-                scenario_unconfigured_absent_vs_armed_deleted_sing_box_json(&env);
-                scenario_multi_user_blacklist_and_missing_app_warning(&env);
-                scenario_reload_hot_switch(&env);
-                scenario_engine_crash_backoff(&env);
-                scenario_reactor_crash_recovery(&env, &mut daemon);
-                scenario_policy_domain_hot_reload(&env);
-                scenario_queued_reload_waits_for_convergence(&env);
-                scenario_at_file_inotify_reload(&env);
-            }
+            scenario_disable_enable(&env);
+            scenario_decision_1a_bootstrap_direct(&env);
+            scenario_unconfigured_absent_vs_armed_deleted_sing_box_json(&env);
+            scenario_multi_user_blacklist_and_missing_app_warning(&env);
+            scenario_reload_hot_switch(&env);
+            scenario_engine_crash_backoff(&env);
+            scenario_reactor_crash_recovery(&env, &mut daemon);
+            scenario_policy_domain_hot_reload(&env);
+            scenario_queued_reload_waits_for_convergence(&env);
+            scenario_at_file_inotify_reload(&env);
             scenario_ui_url_and_open_ui(&env);
             scenario_bugreport(&env);
             scenario_stop(&env, &mut daemon, &root);
@@ -256,29 +252,21 @@ mod tests {
             std::process::exit(101);
         }
         let _ = std::fs::remove_dir_all(&root);
-        println!(
-            "daemon_e2e: all scenarios passed ({})",
-            if full {
-                "full flow"
-            } else {
-                "daemon-only subset"
-            }
-        );
+        println!("daemon_e2e: all scenarios passed");
     }
 
-    fn scenario_status_and_cold_start(env: &Env, full: bool) {
+    fn scenario_status_and_cold_start(env: &Env) {
         // Give the cold-start transaction a moment to close.
         let deadline = Instant::now() + Duration::from_secs(10);
         let response = loop {
             let response = env.status();
-            if !full || engine_running(response.engine) || Instant::now() >= deadline {
+            if engine_running(response.engine) || Instant::now() >= deadline {
                 break response;
             }
-            std::thread::sleep(Duration::from_millis(100));
+            std::thread::sleep(Duration::from_millis(50));
         };
 
-        let expected = if full { State::Active } else { State::Inactive };
-        assert_eq!(response.state, expected);
+        assert_eq!(response.state, State::Active);
         assert_eq!(
             response.ssid, None,
             "an empty [ssid] list must serialize status.ssid as null"
@@ -315,53 +303,25 @@ mod tests {
             "a run without a data plane must say so: {:?}",
             response.warnings
         );
-        // The policy was valid, so it is in force either way: proxied with an
-        // engine, held without one. Never direct.
+        assert_eq!(response.traffic, Traffic::Proxied);
+        assert!(engine_running(response.engine), "engine must be running");
         assert_eq!(
-            response.traffic,
-            if full {
-                Traffic::Proxied
-            } else {
-                Traffic::Held
-            }
+            status_value["engine"]["state"],
+            serde_json::json!("running")
         );
-        if full {
-            assert!(engine_running(response.engine), "engine must be running");
-            assert_eq!(
-                status_value["engine"]["state"],
-                serde_json::json!("running")
-            );
-            assert_eq!(engine_sockets_verified(response.engine), 4, "4/4 sockets");
-            assert_eq!(response.generation, 1);
-            assert_no_disk_effective_configs(&env.root);
-            println!(
-                "PASS cold start via daemon (pid {:?})",
-                engine_pid(response.engine)
-            );
-        } else {
-            assert!(!engine_running(response.engine));
-            assert!(
-                response.last_error.is_some(),
-                "the failed start must be reported"
-            );
-            println!("PASS status reports Inactive with reason (daemon-only subset)");
-        }
+        assert_eq!(engine_sockets_verified(response.engine), 4, "4/4 sockets");
+        assert_eq!(response.generation, 1);
+        assert_no_disk_effective_configs(&env.root);
+        println!(
+            "PASS cold start via daemon (pid {:?})",
+            engine_pid(response.engine)
+        );
 
         // Human-readable form: never empty, names the state.
         let (code, stdout, _) = env.run(&["status"]);
         assert_eq!(code, 0);
-        assert!(
-            stdout.contains(&format!("state:      {expected:?}")),
-            "{stdout}"
-        );
-        assert!(
-            stdout.contains(if full {
-                "traffic:    proxied"
-            } else {
-                "traffic:    held"
-            }),
-            "{stdout}"
-        );
+        assert!(stdout.contains("state:      Active"), "{stdout}");
+        assert!(stdout.contains("traffic:    proxied"), "{stdout}");
         assert!(
             stdout.contains("network:    wifi on, cellular on"),
             "{stdout}"
@@ -371,14 +331,7 @@ mod tests {
             "legacy `capture:` label must be gone: {stdout}"
         );
         assert!(stdout.contains("warning:"), "{stdout}");
-        wait_prop(
-            env,
-            if full {
-                "\\n🥰 [RUNNING] proxied · whitelist (1 app)"
-            } else {
-                "[ERROR]"
-            },
-        );
+        wait_prop(env, "\\n🥰 [RUNNING] proxied · whitelist (1 app)");
     }
 
     fn scenario_private_dns_and_vpn_warnings(env: &Env) {
@@ -481,7 +434,7 @@ mod tests {
         println!("PASS second instance rejected by flock (reactor pid {reactor_pid} named)");
     }
 
-    fn scenario_disable_enable(env: &Env, full: bool) {
+    fn scenario_disable_enable(env: &Env) {
         let (code, _, stderr) = env.run(&["disable"]);
         assert_eq!(code, 0, "disable: {stderr}");
         let response = env.status();
@@ -499,32 +452,20 @@ mod tests {
         let deadline = Instant::now() + Duration::from_secs(10);
         let response = loop {
             let response = env.status();
-            if !full || engine_running(response.engine) || Instant::now() >= deadline {
+            if engine_running(response.engine) || Instant::now() >= deadline {
                 break response;
             }
-            std::thread::sleep(Duration::from_millis(100));
+            std::thread::sleep(Duration::from_millis(50));
         };
-        assert_eq!(
-            response.state,
-            if full { State::Active } else { State::Inactive }
-        );
+        assert_eq!(response.state, State::Active);
         assert!(!env.root.join("disable").exists());
-        assert_eq!(
-            response.traffic,
-            if full {
-                Traffic::Proxied
-            } else {
-                Traffic::Held
-            }
+        assert_eq!(response.traffic, Traffic::Proxied);
+        assert!(
+            engine_running(response.engine),
+            "enable => engine restarted"
         );
-        if full {
-            assert!(
-                engine_running(response.engine),
-                "enable => engine restarted"
-            );
-            assert!(response.generation >= 2, "a fresh generation after enable");
-            assert_no_disk_effective_configs(&env.root);
-        }
+        assert!(response.generation >= 2, "a fresh generation after enable");
+        assert_no_disk_effective_configs(&env.root);
         println!("PASS disable/enable flips the switch file and the engine");
     }
 
@@ -533,7 +474,7 @@ mod tests {
     /// configuration MUST fail loud and stay `Traffic::Direct` (never bricking
     /// the device on a fresh or re-enabled broken config). Once repaired, it
     /// arms and proxies normally.
-    fn scenario_decision_1a_bootstrap_direct(env: &Env, full: bool) {
+    fn scenario_decision_1a_bootstrap_direct(env: &Env) {
         let config_path = env.root.join("config/sing-box.json");
         let good = std::fs::read(&config_path).expect("sing-box.json");
 
@@ -593,14 +534,10 @@ mod tests {
         std::fs::write(&config_path, good).expect("repair");
         let repaired = wait_status(env, Duration::from_secs(15), |response| {
             response.last_error.as_deref() != Some("engine_check_failed")
-                && (!full || response.state == State::Active)
+                && response.state == State::Active
         });
-        if full {
-            assert_eq!(repaired.traffic, Traffic::Proxied);
-            wait_prop(env, "[RUNNING]");
-        } else {
-            assert_eq!(repaired.traffic, Traffic::Held);
-        }
+        assert_eq!(repaired.traffic, Traffic::Proxied);
+        wait_prop(env, "[RUNNING]");
         println!(
             "PASS Decision 1A: pre-arm invalid JSON & failed `sing-box check` stay Direct and auto-arm on repair"
         );
@@ -1069,7 +1006,19 @@ mod tests {
     }
 
     fn scenario_queued_reload_waits_for_convergence(env: &Env) {
+        struct GateGuard(PathBuf);
+        impl Drop for GateGuard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(&self.0);
+            }
+        }
+
         let before = env.status();
+        let gate_path = env.root.join("ready.gate");
+        std::fs::write(&gate_path, b"hold").expect("create ready gate");
+        let gate_guard = GateGuard(gate_path.clone());
+        let log_path = env.root.join("run/fluxd.log");
+        let log_offset = std::fs::metadata(&log_path).map_or(0, |m| m.len() as usize);
 
         // The config must actually differ, or reload skips the rotation and
         // there is no switch window for this scenario to observe.
@@ -1085,8 +1034,9 @@ mod tests {
 
         let mut first = env.command(&["reload"]).spawn().expect("first reload");
 
-        // The fake engine delays listener creation. Seeing no promoted engine
-        // proves the first transaction is in its inactive switch window.
+        // The fake engine parks on `ready.gate` before binding listeners.
+        // Seeing no promoted engine proves the first transaction is in its
+        // inactive switch window deterministically.
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
             if !engine_running(env.status().engine) {
@@ -1111,6 +1061,24 @@ mod tests {
         .expect("sing-box.json");
 
         let second = env.command(&["reload"]).spawn().expect("queued reload");
+
+        // Wait until the daemon logs that the second reload queued behind the
+        // in-flight transaction, then release the gate so both converge.
+        let queue_deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let log_text = std::fs::read_to_string(&log_path).unwrap_or_default();
+            let tail = log_text.get(log_offset..).unwrap_or(log_text.as_str());
+            if tail.contains("reload: engine transaction already in progress; queued") {
+                break;
+            }
+            assert!(
+                Instant::now() < queue_deadline,
+                "second reload never queued behind first transaction"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        drop(gate_guard);
+
         let second_output = second.wait_with_output().expect("queued reload output");
         let first_output = first.wait().expect("first reload output");
         assert!(

@@ -115,7 +115,7 @@ fn main() {
         // cold-start `in_force_before_any_engine` starts with a quiet
         // `EventSocket`.
         let _ = manager
-            .on_network_event(true)
+            .drain_network_events()
             .expect("drain pre-cold-start test mutations");
     }
 
@@ -303,8 +303,8 @@ fn cold_start_read_network_failure_leaves_no_floor(manager: &mut dataplane::Mana
         "cold-start read_network failure must stay Disarmed: {status:?}"
     );
     assert!(
-        !manager.withdraw_pending(),
-        "cold-start read_network failure must not leave withdraw_pending"
+        !manager.in_force(),
+        "cold-start read_network failure must not leave policy in force"
     );
     assert_clean("after cold-start read_network failure");
 }
@@ -353,7 +353,7 @@ fn post_arm_read_network_failure_and_recovery(manager: &mut dataplane::Manager) 
     expect_tcp_captured(PROBE_UID, DST_V4, v4_source);
     assert!(
         !manager
-            .on_network_event(true)
+            .drain_network_events()
             .expect("self-echo must be quiet after recovery"),
         "recovery enforce leaked RTNL events into EventSocket"
     );
@@ -423,7 +423,7 @@ fn goto_dispatcher_and_foreign_rule_cleanup(manager: &mut dataplane::Manager, en
     register(manager, engine);
     let status = manager.status();
     assert_eq!(status.uid_ranges, 3, "{status:?}");
-    assert_eq!(status.selected, 4, "{status:?}");
+    assert_eq!(status.selected_coverage(), Some(4), "{status:?}");
 
     let observed = manager.observed_for_test().expect("dump");
     assert_eq!(
@@ -464,8 +464,8 @@ fn goto_dispatcher_and_foreign_rule_cleanup(manager: &mut dataplane::Manager, en
         .withdraw()
         .expect("withdraw must remove foreign proto-202 rule");
     assert!(
-        !manager.withdraw_pending(),
-        "withdraw must not remain pending after foreign rule cleanup"
+        !manager.in_force(),
+        "withdraw must clear in_force after foreign rule cleanup"
     );
     assert_clean("after foreign proto-202 rule withdraw");
 }
@@ -785,17 +785,16 @@ fn connected_udp_reset_on_capture_withdrawal(manager: &mut dataplane::Manager) {
     println!(
         "  connected UDP post-withdrawal outcome: {outcome}; warnings: {warnings_after_withdraw:?}"
     );
-    if warnings_after_withdraw
-        .iter()
-        .any(|w| w.starts_with("sock_destroy: destroyed="))
-    {
-        assert!(
-            outcome.starts_with("send_err:") || outcome.starts_with("recv_err:"),
-            "destroyed connected UDP must error instead of staying alive: {outcome}"
-        );
-    } else {
-        println!("  note: kernel reported no UDP SOCK_DESTROY count (likely CONFIG_INET_DIAG_DESTROY disabled for UDP)");
-    }
+    assert!(
+        warnings_after_withdraw
+            .iter()
+            .any(|w| w.starts_with("sock_destroy: destroyed=")),
+        "capture withdrawal must reset connected UDP via SOCK_DESTROY: warnings={warnings_after_withdraw:?} outcome={outcome}"
+    );
+    assert!(
+        outcome.starts_with("send_err:") || outcome.starts_with("recv_err:"),
+        "destroyed connected UDP must error instead of staying alive: {outcome}"
+    );
 
     // Re-enforcing base_policy widens capture (no withdrawal): stale reset_note MUST clear.
     manager
@@ -822,7 +821,7 @@ fn in_force_before_any_engine(manager: &mut dataplane::Manager) {
     // `EventSocket` must be completely quiet right after cold-start `enforce`.
     assert!(
         !manager
-            .on_network_event(true)
+            .drain_network_events()
             .expect("cold-start anchor creation must leave EventSocket quiet"),
         "cold-start flux0 creation leaked RTNL events into EventSocket"
     );
@@ -1082,7 +1081,7 @@ fn multi_user_range_subtraction(manager: &mut dataplane::Manager) {
 
     let status = manager.status();
     assert_eq!(status.uid_ranges, 4, "{status:?}");
-    assert_eq!(status.selected, 19_998, "{status:?}");
+    assert_eq!(status.selected_coverage(), Some(19_998), "{status:?}");
     let observed = manager.observed_for_test().expect("dump");
     assert_eq!(observed.rules.len(), 20, "{:?}", observed.rules);
 
@@ -1118,7 +1117,7 @@ fn a_large_destination_list(manager: &mut dataplane::Manager) {
     // starts (proving cold-start does not trigger a redundant 2nd full pass).
     assert!(
         !manager
-            .on_network_event(true)
+            .drain_network_events()
             .expect("cold-start anchor creation must leave EventSocket quiet"),
         "flux0 creation RTM_NEWLINK leaked into EventSocket"
     );
@@ -1226,15 +1225,15 @@ fn a_large_destination_list(manager: &mut dataplane::Manager) {
     // socket quiet without triggering a redundant second full reconciliation.
     assert!(
         !manager
-            .on_network_event(true)
+            .drain_network_events()
             .expect("self-echo must be quiet"),
         "the echo of the daemon's own writes triggered a redundant reconciliation"
     );
 
     // P1 #2 regression: if a foreign RTNL notification is queued before/during
     // a large (> ECHO_DRAIN_STRIDE) write burst of non-adjacent /24s, mid-burst
-    // self-echo draining must NOT swallow it — `on_network_event()` must still
-    // report `true`.
+    // self-echo draining must NOT swallow it — `enforce()` must report
+    // `SyncOutcome { saw_foreign: true }`.
     ip(&[
         "route",
         "add",
@@ -1249,13 +1248,11 @@ fn a_large_destination_list(manager: &mut dataplane::Manager) {
         let [high, low] = (index * 2).to_be_bytes();
         Ipv4Cidr::from_octets([100, 80 + high, low, 0], 24).unwrap()
     }));
-    manager
+    let outcome = manager
         .enforce(&burst)
         .expect("enforce burst over foreign event");
     assert!(
-        manager
-            .on_network_event(true)
-            .expect("foreign RTNL event drained mid-burst must not be swallowed"),
+        outcome.saw_foreign,
         "mid-burst self-echo drain swallowed a foreign RTNL notification"
     );
     ip(&[
@@ -1271,7 +1268,7 @@ fn a_large_destination_list(manager: &mut dataplane::Manager) {
         .enforce(&base_policy())
         .expect("restore base policy after burst");
     let _ = manager
-        .on_network_event(true)
+        .drain_network_events()
         .expect("drain foreign table 218 cleanup");
 }
 
@@ -1286,9 +1283,10 @@ fn network_changes(manager: &mut dataplane::Manager) {
     ip(&["-4", "addr", "flush", "dev", UPLINK]);
     expect_held(PROBE_UID, DST_V4);
     assert!(
-        manager.on_network_event(true).expect("sync"),
+        manager.drain_network_events().expect("drain flush"),
         "events were pending"
     );
+    manager.sync_network().expect("sync");
     assert!(manager.network_for_test().v4.is_none());
     assert!(
         !manager
@@ -1326,7 +1324,8 @@ fn network_changes(manager: &mut dataplane::Manager) {
     // Between the network coming back and the daemon reacting, the floor
     // still answers: the new network is not a way round the proxy.
     expect_blocked(PROBE_UID, DST_V4);
-    assert!(manager.on_network_event(true).expect("sync"));
+    assert!(manager.drain_network_events().expect("drain restore"));
+    manager.sync_network().expect("sync");
     let uplink = manager.network_for_test().v4.clone().expect("IPv4 is back");
     assert_eq!(uplink.source, Ipv4Addr::new(100, 64, 7, 3));
     assert!(
@@ -1407,7 +1406,8 @@ fn network_changes(manager: &mut dataplane::Manager) {
         "dev",
         UPLINK,
     ]);
-    assert!(manager.on_network_event(true).expect("sync addr swap"));
+    assert!(manager.drain_network_events().expect("drain addr swap"));
+    manager.sync_network().expect("sync addr swap");
     udp_go_w.write_all(b"1").expect("release udp holder");
     other_udp_go_w
         .write_all(b"1")
@@ -1436,7 +1436,8 @@ fn network_changes(manager: &mut dataplane::Manager) {
     ip(&["rule", "del", "pref", &UID_RULE_PRIORITY.to_string()]);
     ip(&["rule", "del", "pref", &TRAFFIC_TCP_PRIORITY.to_string()]);
     expect_direct(PROBE_UID, DST_V4);
-    assert!(manager.on_network_event(true).expect("sync"));
+    assert!(manager.drain_network_events().expect("drain flush"));
+    manager.sync_network().expect("sync");
     expect_tcp_captured(PROBE_UID, DST_V4, IpAddr::V4(uplink.source));
     assert_plan_settled(manager);
 
@@ -1448,7 +1449,8 @@ fn network_changes(manager: &mut dataplane::Manager) {
     assert_eq!(if_index(ANCHOR), 0);
     expect_blocked(PROBE_UID, DST_V4);
     expect_blocked(PROBE_UID, DST_V6);
-    assert!(manager.on_network_event(true).expect("sync"));
+    assert!(manager.drain_network_events().expect("drain anchor del"));
+    manager.sync_network().expect("sync");
     let after = manager.anchor_ifindex_for_test().expect("a new anchor");
     assert_ne!(before, after, "a new anchor is a new netdev");
     assert_eq!(if_index(ANCHOR), after);
@@ -1463,18 +1465,29 @@ fn network_changes(manager: &mut dataplane::Manager) {
     ip(&["link", "set", ANCHOR, "down"]);
     expect_blocked(PROBE_UID, DST_V6);
     assert!(manager
-        .on_network_event(true)
-        .expect("re-up anchor after admin down"));
+        .drain_network_events()
+        .expect("drain anchor admin down"));
+    let reup_outcome = manager
+        .sync_network()
+        .expect("re-up anchor after admin down");
     expect_tcp_captured(PROBE_UID, DST_V4, IpAddr::V4(uplink.source));
     expect_tcp_captured(PROBE_UID, DST_V6, v6_source);
     assert_plan_settled(manager);
 
-    // Drain the kernel-originated (`pid == 0`) RTM_NEWLINK emitted by SIOCSIFFLAGS
-    // bringing flux0 back UP, then verify that Flux's own RTNL route/rule writes
-    // are filtered as self-echoes instead of triggering a redundant sync (W1.7).
-    let _ = manager
-        .on_network_event(true)
-        .expect("drain flux0 SIOCSIFFLAGS");
+    // Re-upping `flux0` drains its own kernel-originated (`pid == 0`)
+    // `RTM_NEWLINK` and IPv6 `ff00::/8` `RTM_NEWROUTE` synchronously, so
+    // neither `SyncOutcome` nor `EventSocket` may report a foreign change;
+    // Flux's own RTNL route/rule writes are likewise filtered as self-echoes.
+    assert!(
+        !reup_outcome.saw_foreign,
+        "re-upping flux0 must not report a foreign RTNL notification"
+    );
+    assert!(
+        !manager
+            .drain_network_events()
+            .expect("EventSocket must stay quiet after flux0 ReUpped"),
+        "flux0 ReUpped leaked RTNL events into EventSocket"
+    );
     let mut edited = base_policy();
     edited
         .cidrs_v4
@@ -1482,7 +1495,7 @@ fn network_changes(manager: &mut dataplane::Manager) {
     manager.enforce(&edited).expect("write policy edit");
     assert!(
         !manager
-            .on_network_event(true)
+            .drain_network_events()
             .expect("self-echo must be quiet"),
         "self-echoed RTNL writes should not trigger a redundant sync"
     );
@@ -1491,7 +1504,7 @@ fn network_changes(manager: &mut dataplane::Manager) {
         .expect("restore base policy");
     assert!(
         !manager
-            .on_network_event(true)
+            .drain_network_events()
             .expect("self-echo must be quiet"),
         "self-echoed RTNL restore should not trigger a redundant sync"
     );
@@ -1772,13 +1785,13 @@ fn a_killed_daemon_leaves_its_floor() {
     let mut adopted = dataplane::Manager::open().expect("open adopting manager");
     let adopted_status = adopted.status().clone();
     assert!(
-        adopted_status.in_force && !adopted_status.armed && adopted_status.selected >= 1,
-        "expected Orphaned adoption status, got: {adopted_status:?}"
+        adopted_status.in_force
+            && !adopted_status.armed
+            && !adopted_status.coverage_known
+            && adopted_status.selected_coverage().is_none(),
+        "expected Orphaned adoption status with unknown coverage, got: {adopted_status:?}"
     );
-    assert!(
-        !adopted.withdraw_pending(),
-        "adopted Orphaned state must not report withdraw_pending"
-    );
+    assert!(adopted.in_force());
     adopted.inject_read_network_error(dataplane::DataplaneError {
         code: "route_query:EIO".to_string(),
         detail: "injected read_network failure while Orphaned".to_string(),

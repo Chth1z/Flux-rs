@@ -13,20 +13,34 @@ pub const CLI_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 /// Maximum wait after sending `SIGKILL` to an engine child for `pidfd` exit confirmation.
 pub const ENGINE_KILL_WAIT: Duration = Duration::from_secs(2);
 
-/// General short poll interval used while waiting on engine child transitions.
+/// General short poll interval used only when `pidfd` or epoll supervision is unavailable.
 pub const ENGINE_POLL_INTERVAL: Duration = Duration::from_millis(10);
 
-/// Poll interval used while waiting for a signalled engine child to be reaped.
-pub const ENGINE_REAP_POLL: Duration = Duration::from_millis(20);
+/// Capped exponential backoff steps for transient `nl80211` SSID retry attempts.
+pub const SSID_RETRY_STEPS: &[Duration] = &[
+    Duration::from_secs(5),
+    Duration::from_secs(10),
+    Duration::from_secs(20),
+    Duration::from_secs(40),
+    Duration::from_secs(60),
+];
 
-/// Poll interval used while `fluxd bugreport` waits on external capture commands.
-pub const BUGREPORT_POLL_INTERVAL: Duration = Duration::from_millis(20);
+/// Capped exponential backoff steps for failed `inotify` watch-set rebuilds.
+pub const WATCH_REBUILD_STEPS: &[Duration] = &[
+    Duration::from_millis(1_500),
+    Duration::from_millis(3_000),
+    Duration::from_millis(6_000),
+    Duration::from_millis(12_000),
+    Duration::from_millis(30_000),
+];
 
-/// Poll interval used while `fluxd check` waits on the advisory `cmd package` query.
-pub const VPN_QUERY_POLL_INTERVAL: Duration = Duration::from_millis(20);
-
-/// Delay before retrying `nl80211` SSID inspection after a transient failure.
-pub const SSID_RETRY_DELAY: Duration = Duration::from_secs(5);
+/// Capped exponential backoff steps for retrying vanished-uplink kernel table pruning.
+pub const PRUNE_RETRY_STEPS: &[Duration] = &[
+    Duration::from_millis(250),
+    Duration::from_millis(1_000),
+    Duration::from_millis(5_000),
+    Duration::from_secs(30),
+];
 
 /// Delay before retrying an incomplete kernel policy withdrawal.
 pub const WITHDRAW_RETRY_DELAY: Duration = Duration::from_millis(250);

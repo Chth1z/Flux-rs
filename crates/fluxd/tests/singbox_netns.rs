@@ -47,6 +47,7 @@ mod linux {
         IpAddr, Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, TcpListener, TcpStream, UdpSocket,
     };
     use std::os::fd::FromRawFd;
+    use std::os::unix::process::CommandExt;
     use std::path::{Path, PathBuf};
     use std::process::{self, Child, Command, Stdio};
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -111,36 +112,37 @@ mod linux {
         }
     }
 
+    fn waitpid_eintr(pid: libc::pid_t) {
+        loop {
+            let mut status = 0;
+            // SAFETY: `pid` is our own forked child process.
+            let rc = unsafe { libc::waitpid(pid, &mut status, 0) };
+            if rc < 0 && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            break;
+        }
+    }
+
     impl Drop for PidGuard {
         fn drop(&mut self) {
             if let Some(pid) = self.0.take() {
                 // SAFETY: `pid` is a child process forked by this test harness.
                 unsafe {
                     libc::kill(pid, libc::SIGKILL);
-                    let mut status = 0;
-                    libc::waitpid(pid, &mut status, 0);
                 }
+                waitpid_eintr(pid);
             }
         }
     }
 
     struct ChildGuard {
         child: Option<Child>,
-        root: PathBuf,
-        last_engine_pid: Option<u32>,
     }
 
     impl ChildGuard {
-        fn new(child: Child, root: PathBuf) -> Self {
-            Self {
-                child: Some(child),
-                root,
-                last_engine_pid: None,
-            }
-        }
-
-        fn set_engine_pid(&mut self, pid: u32) {
-            self.last_engine_pid = Some(pid);
+        fn new(child: Child) -> Self {
+            Self { child: Some(child) }
         }
 
         fn take(&mut self) -> Option<Child> {
@@ -151,21 +153,12 @@ mod linux {
     impl Drop for ChildGuard {
         fn drop(&mut self) {
             if let Some(mut child) = self.child.take() {
-                if let Some(pid) = self.last_engine_pid.take() {
-                    // SAFETY: panic cleanup of sing-box child started by this test.
-                    unsafe {
-                        libc::kill(pid as libc::pid_t, libc::SIGKILL);
-                    }
+                // SAFETY: `fluxd daemon` was spawned with `process_group(0)`,
+                // so killing `-pgid` terminates both supervisor and reactor
+                // (whose `PR_SET_PDEATHSIG(SIGKILL)` immediately kills sing-box).
+                unsafe {
+                    libc::kill(-(child.id() as libc::pid_t), libc::SIGKILL);
                 }
-                if let Ok(text) = fs::read_to_string(self.root.join("run/daemon.lock")) {
-                    if let Ok(pid) = text.trim().parse::<libc::pid_t>() {
-                        // SAFETY: panic cleanup of fluxd reactor started by this test.
-                        unsafe {
-                            libc::kill(pid, libc::SIGKILL);
-                        }
-                    }
-                }
-                let _ = child.kill();
                 let _ = child.wait();
             }
         }
@@ -1132,10 +1125,14 @@ list = ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "fc00::/7"]
         let pid = unsafe { libc::fork() };
         assert!(pid >= 0, "fork probe child failed");
         if pid == 0 {
-            // SAFETY: close unused read end and drop credentials in child.
+            // SAFETY: close unused read end and drop credentials (including
+            // supplementary groups) in the forked child.
             unsafe {
                 libc::close(pipe_fds[0]);
-                if libc::setresgid(uid, uid, uid) != 0 || libc::setresuid(uid, uid, uid) != 0 {
+                if libc::syscall(libc::SYS_setgroups, 0usize, std::ptr::null::<libc::gid_t>()) != 0
+                    || libc::setresgid(uid, uid, uid) != 0
+                    || libc::setresuid(uid, uid, uid) != 0
+                {
                     let msg = b"ERR:cred";
                     libc::write(pipe_fds[1], msg.as_ptr().cast(), msg.len());
                     libc::close(pipe_fds[1]);
@@ -1165,9 +1162,8 @@ list = ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "fc00::/7"]
         // SAFETY: close read end and reap child.
         unsafe {
             libc::close(pipe_fds[0]);
-            let mut status = 0;
-            libc::waitpid(pid, &mut status, 0);
         }
+        waitpid_eintr(pid);
         String::from_utf8_lossy(&out).into_owned()
     }
 
@@ -1529,14 +1525,14 @@ list = ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "fc00::/7"]
         let env = Env::new(root.clone(), singbox_bin);
         let mut wan_guard = setup_two_netns(&env.events_log);
 
-        let supervisor = env
-            .command(&["daemon"])
+        let mut daemon_cmd = env.command(&["daemon"]);
+        daemon_cmd
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
-            .spawn()
-            .expect("spawn fluxd daemon");
-        let mut supervisor_guard = ChildGuard::new(supervisor, root.clone());
+            .process_group(0);
+        let supervisor = daemon_cmd.spawn().expect("spawn fluxd daemon");
+        let mut supervisor_guard = ChildGuard::new(supervisor);
 
         // ------------------------------------------------------------------
         // Scenario 1: Cold start -> real sing-box check -c -> run ->
@@ -1554,7 +1550,6 @@ list = ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "fc00::/7"]
                 s1.engine
             );
         };
-        supervisor_guard.set_engine_pid(gen1_pid);
         assert_no_disk_effective_configs(&root);
         println!("PASS [1/7] cold start with real official sing-box via memfd (pid {gen1_pid}, 4/4 transparent listeners, 0 disk configs)");
 
@@ -1769,7 +1764,6 @@ list = ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "fc00::/7"]
                 s2.engine
             );
         };
-        supervisor_guard.set_engine_pid(gen2_pid);
         assert_no_disk_effective_configs(&root);
         assert_ne!(
             gen2_pid, gen1_pid,
@@ -1878,7 +1872,6 @@ list = ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "fc00::/7"]
             "rollback must allocate a fresh monotonic generation after gen 2 (3=check-rejected, 4=start-failed)"
         );
         let recovered_pid = engine_pid(rolled_back.engine).expect("recovered sing-box pid");
-        supervisor_guard.set_engine_pid(recovered_pid);
         assert_ne!(
             recovered_pid, gen2_pid,
             "runtime rollback after stop-before-start must spawn a recovered sing-box PID"
@@ -1917,7 +1910,6 @@ list = ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "fc00::/7"]
         );
         let active_final = wait_active(&env, rolled_back.generation, Duration::from_secs(10));
         let final_pid = engine_pid(active_final.engine).expect("final active sing-box pid");
-        supervisor_guard.set_engine_pid(final_pid);
         assert_no_disk_effective_configs(&root);
         println!(
             "PASS [6/7] hot-reload check rejection + runtime startup-failure rollback recovered via sealed memfd (pid {gen2_pid} -> {recovered_pid}, 0 disk configs)"
@@ -1949,9 +1941,8 @@ list = ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "fc00::/7"]
             // SAFETY: `pid` is our own forked `wan_child`.
             unsafe {
                 libc::kill(pid, libc::SIGKILL);
-                let mut status = 0;
-                libc::waitpid(pid, &mut status, 0);
             }
+            waitpid_eintr(pid);
         }
         println!("SINGBOX_NETNS_OK");
     }

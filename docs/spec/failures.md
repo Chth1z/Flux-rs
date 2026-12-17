@@ -41,7 +41,7 @@
 | 单地址族用户 CIDR 前缀数超过 `65536` | 前缀计数超出上限 | 拒绝候选，**禁止**静默截断条目；冷启动保持 **Direct** | `"flux_config_invalid"`（详情含条目数） |
 | `flux.toml` 不可读或解析失败（含 `[nodes]`、`[interfaces]`、`[capture]`、`hotspot` 等未知键） | 有界读取 errno 或 `FluxConfig::parse_with_list_files` 失败 | 拒绝候选并保留现行策略；冷启动保持 `Inactive`、**Direct**（见 [`control.md`](control.md)） | `"flux_config_unreadable"` / `"flux_config_invalid"`（详情含文件与原因） |
 | `packages.list` 不可读 | `open` / 读取返回 errno | 保留现行策略；冷启动保持 `Inactive`、**Direct** | `"packages_list_unreadable"`（`fluxd check` 附加 `: <errno>`） |
-| 配置的包名未安装 | 包表查找未命中 | **按模式非对称处置**：`blacklist` 下仅发告警 `app_not_installed:<pkg>`，其余排除项照常生效（若标准认证门户两个包中已安装其一，缺席兄弟包静默免警）；`whitelist` 下对缺失包告警并保留有效包，仅当非空 `whitelist` 解析出零个已安装 UID 时拒绝候选（保留现行策略；冷启动 **Direct**） | 告警 `app_not_installed:<pkg>`；非空 `whitelist` 全空时为 `"selector_empty_after_resolve"` |
+| 配置的包名未安装 | 包表查找未命中 | **按模式非对称处置**：`blacklist` 下仅发告警 `app_not_installed:<pkg>`，其余排除项照常生效；`whitelist` 下对缺失包告警并保留有效包，仅当非空 `whitelist` 解析出零个已安装 UID 时拒绝候选（保留现行策略；冷启动 **Direct**） | 告警 `app_not_installed:<pkg>`；非空 `whitelist` 全空时为 `"selector_empty_after_resolve"` |
 | 配置的包运行于 root（`appId == 0`） | 选择器合成拒绝 UID 0（见 [`contract.md`](contract.md)） | 拒绝整份候选并保留现行策略（冷启动 **Direct**），详情写明原因 | `"selector_invalid"` + 条目详情 |
 | 配置的包解析为 `[10000, 19999]` 之外的系统平台 UID | 选择器合成发现系统 UID | **仅告警并照常应用。** 在 `check` 与 `status` 指明条目与代价（例如代理 `uid 1000` 会在代理断连时破坏 Android 系统网络连通性校验） | 点名该包与 UID 的告警 |
 | 引擎 FakeIP 网段与直连目的前缀（机制保留前缀或 `[cidr]` 直连前缀）重叠 | 对照策略交叉校验 `sing-box.json` 的 FakeIP 前缀（见 [`engine.md`](engine.md)） | 拒绝引入重叠的候选并保留现行在位状态；冷启动成对拒绝并保持 **Direct** | `"fakeip_bypass_overlap"`（详情列出冲突前缀对） |
@@ -51,7 +51,7 @@
 | `config/sing-box.json` 非合法 UTF-8 或 JSONC 语法错误 | `parse_jsonc` 失败 | 冷启动（未武装）：`Inactive`、**Direct**；热更新：保留现行代次 | `"engine_config_invalid"` + 解析原因 |
 | `config/sing-box.json` 违反结构边界（声明 `inbounds`、占用保留标签 `flux-in-v4`/`flux-in-v6`、`outbounds` 缺失或为空、顶层非对象） | `flux-core` 中 `build_effective` 失败（见 [`engine.md`](engine.md)） | 冷启动（未武装）：`Inactive`、**Direct**；热更新：保留现行代次 | `"engine_config_invalid"` + 具体原因 |
 | `sing-box check` 校验失败或超时 | 子进程退出码非零 / 超时 `15 s` + stderr | 冷启动（未武装）：`Inactive`、**Direct**；热更新：保留现行代次 | `"engine_check_failed"` / `"engine_check_timeout"` + 有界 stderr 尾部摘要 |
-| 引擎子进程拉起或停止确认失败 | `fork`/`execv` 失败，或 `SIGTERM`/`SIGKILL` 后 `5 s` 仍未退出 | 拉起失败保持 **held** 退避；停止超时保持 `Stopping { overdue: true }`（**禁止**恢复为 `Running`），流量 **held** | `"engine_spawn_failed"` / `"engine_stop_failed"` |
+| 引擎子进程拉起或停止确认失败 | `fork`/`execv` 失败，或 `SIGTERM`/`SIGKILL` 后 `5 s` 仍未退出 | 拉起失败保持 **held** 退避；停止超时保持 `Stopping`（`StopStage::Overdue`，**禁止**恢复为 `Running`），流量 **held** | `"engine_spawn_failed"` / `"engine_stop_failed"` |
 | 引擎启动后立即退出（此时策略已武装） | `pidfd` 立即变为可读 | 按 `1/2/4/8/30 s` 指数退避重启；期间流量 **held** | `"engine_exited:code=1"` |
 | 4 个透明监听套接字未在就绪截止前全部出现（或缺少 `SO_ACCEPTCONN` / `IP_TRANSPARENT`） | 有界 `/proc/<pid>/fd` + `pidfd_getfd` + `getsockopt` 轮询超时（见 [`engine.md`](engine.md)） | 终止候选进程；冷启动保持 `Inactive`、**held**（热重载则回滚至原存活代次）并进入退避（见 [`engine.md`](engine.md)） | `"engine_not_ready:2/4 sockets"` |
 | 已核验的监听套接字无法从引擎提取（`pidfd_getfd` 失败） | `pidfd_getfd(2)` / `/proc/<pid>/fd` 报错 | 终止候选进程并执行引擎事务恢复与退避 | `"engine_io_error"` / `"listener_take"` |

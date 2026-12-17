@@ -9,15 +9,14 @@
 
 use std::fs;
 use std::io;
+use std::net::{Ipv4Addr, Ipv6Addr};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::time::{Duration, Instant};
 
 use flux_core::admission::{
-    Family, Op, PortRange, Prefix, Route, Rule, RuleAction, UidRange, Verdict, ANSWER_METRIC,
-    DNS_PORT, END_RULE_PRIORITY, FLOOR_METRIC, LOOKUP_TABLE, LOOKUP_TCP_PRIORITY,
-    LOOKUP_UDP_PRIORITY, SKIP_RULE_PRIORITY, TABLE, TCP, TRAFFIC_TCP_PRIORITY,
-    TRAFFIC_UDP_PRIORITY, UDP, UID_RULE_PRIORITY,
+    self, Family, Network, Observed, Op, Policy, UidRange, Uplink, Verdict,
 };
+use flux_core::egress::EgressClass;
 
 use crate::listeners::SYS_PIDFD_GETFD;
 use crate::netlink::{wait_fd_until, Rtnl};
@@ -48,13 +47,14 @@ pub(super) fn probe_in_isolated_netns() -> Result<ProbeReport, DataplaneError> {
                     .map_err(|error| DataplaneError::io("anchor_unavailable", error))?;
                 let mut rtnl =
                     Rtnl::open().map_err(|error| DataplaneError::io("rtnetlink", error))?;
-                for op in dispatcher_probe_ops(Family::V4, anchor.ifindex) {
+                let ops = dispatcher_probe_ops(anchor.ifindex);
+                for op in ops.iter().copied().filter(|op| op_family(op) == Family::V4) {
                     rtnl.apply(op)
                         .map_err(|error| DataplaneError::io(op_name(&op), error))?;
                 }
                 // Best-effort dual-stack IPv6 FIB + fib6_rules probe; ignore
                 // EAFNOSUPPORT on kernels built without IPv6.
-                for op in dispatcher_probe_ops(Family::V6, anchor.ifindex) {
+                for op in ops.iter().copied().filter(|op| op_family(op) == Family::V6) {
                     match rtnl.apply(op) {
                         Ok(()) => {}
                         Err(error) if error.raw_os_error() == Some(libc::EAFNOSUPPORT) => {
@@ -322,89 +322,50 @@ pub(super) fn probe_pidfd_getfd_cross_process() -> Result<(), DataplaneError> {
     Ok(())
 }
 
-fn dispatcher_probe_ops(family: Family, anchor_ifindex: u32) -> [Op; 9] {
-    let floor = Route {
-        table: TABLE,
-        dst: Prefix::default_of(family),
-        metric: FLOOR_METRIC,
-        verdict: Verdict::Unreachable,
+/// Derives the isolated kernel capability-probe operations directly from
+/// [`admission::plan`] + [`admission::transition`] so every priority, table,
+/// selector attribute, and route verdict stays in lockstep with production.
+fn dispatcher_probe_ops(anchor_ifindex: u32) -> Vec<Op> {
+    let policy = Policy {
+        uid_ranges: vec![UidRange::single(19_990)],
+        ..Policy::default()
     };
-    let capture = Route {
-        table: TABLE,
-        dst: Prefix::default_of(family),
-        metric: ANSWER_METRIC,
-        verdict: Verdict::Local {
-            dev: anchor_ifindex,
-            source: None,
-        },
+    let network = Network {
+        v4: Some(Uplink {
+            source: Ipv4Addr::UNSPECIFIED,
+            ifindex: anchor_ifindex,
+            ifname: String::new(),
+            class: EgressClass::Other,
+        }),
+        v6: Some(Uplink {
+            source: Ipv6Addr::UNSPECIFIED,
+            ifindex: anchor_ifindex,
+            ifname: String::new(),
+            class: EgressClass::Other,
+        }),
     };
-    let nop = Rule {
-        family,
-        priority: END_RULE_PRIORITY,
-        action: RuleAction::Nop,
-        uids: None,
-        transport: None,
-        dport: None,
-    };
-    let skip = Rule {
-        family,
-        priority: SKIP_RULE_PRIORITY,
-        action: RuleAction::Goto(END_RULE_PRIORITY),
-        uids: None,
-        transport: None,
-        dport: None,
-    };
-    let lookup_tcp = Rule {
-        family,
-        priority: LOOKUP_TCP_PRIORITY,
-        action: RuleAction::ToTable(LOOKUP_TABLE),
-        uids: None,
-        transport: Some(TCP),
-        dport: Some(PortRange::only(DNS_PORT)),
-    };
-    let lookup_udp = Rule {
-        family,
-        priority: LOOKUP_UDP_PRIORITY,
-        action: RuleAction::ToTable(LOOKUP_TABLE),
-        uids: None,
-        transport: Some(UDP),
-        dport: Some(PortRange::only(DNS_PORT)),
-    };
-    let traffic_tcp = Rule {
-        family,
-        priority: TRAFFIC_TCP_PRIORITY,
-        action: RuleAction::ToTable(TABLE),
-        uids: None,
-        transport: Some(TCP),
-        dport: None,
-    };
-    let traffic_udp = Rule {
-        family,
-        priority: TRAFFIC_UDP_PRIORITY,
-        action: RuleAction::ToTable(TABLE),
-        uids: None,
-        transport: Some(UDP),
-        dport: None,
-    };
-    let uid_goto = Rule {
-        family,
-        priority: UID_RULE_PRIORITY,
-        action: RuleAction::Goto(LOOKUP_TCP_PRIORITY),
-        uids: Some(UidRange::single(19_990)),
-        transport: None,
-        dport: None,
-    };
-    [
-        Op::PutRoute(floor),
-        Op::PutRoute(capture),
-        Op::AddRule(nop),
-        Op::AddRule(skip),
-        Op::AddRule(lookup_tcp),
-        Op::AddRule(lookup_udp),
-        Op::AddRule(traffic_tcp),
-        Op::AddRule(traffic_udp),
-        Op::AddRule(uid_goto),
-    ]
+    let desired = admission::plan(&policy, &network, Some(anchor_ifindex));
+    admission::transition(&Observed::default(), &desired)
+        .into_iter()
+        .map(|op| match op {
+            Op::PutRoute(mut route) => {
+                // Isolated netns has no configured uplink source addresses;
+                // strip RTA_PREFSRC so RTN_LOCAL probes the anchor device alone.
+                if let Verdict::Local { source, .. } = &mut route.verdict {
+                    *source = None;
+                }
+                Op::PutRoute(route)
+            }
+            other => other,
+        })
+        .collect()
+}
+
+fn op_family(op: &Op) -> Family {
+    match op {
+        Op::PutRoute(route) | Op::DelRoute(route) => route.dst.family(),
+        Op::AddRule(rule) | Op::DelRule(rule) => rule.family,
+    }
 }
 
 fn socket_inode(socket: &OwnedFd) -> io::Result<u64> {

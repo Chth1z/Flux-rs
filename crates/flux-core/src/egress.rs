@@ -57,7 +57,7 @@ pub fn classify(name: &str, kind: Option<&str>, iftype: Option<u32>) -> EgressCl
         Some(IFTYPE_STATION | IFTYPE_P2P_CLIENT) => return EgressClass::Wifi,
         _ => {}
     }
-    if name_is_downstream(name) || matches!(kind, Some("rndis" | "rndis_host" | "usb" | "bridge")) {
+    if name_is_downstream(name) || kind == Some("bridge") {
         return EgressClass::Downstream;
     }
     if name_is_cellular(name) || kind == Some("rmnet") {
