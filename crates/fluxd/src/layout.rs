@@ -183,78 +183,83 @@ impl Layout {
         }
     }
 
-    /// Terminates a supervisor sleeping in reactor-restart backoff when the
-    /// reactor's control socket is unreachable.
-    ///
-    /// Pins the candidate process with `pidfd_open(2)` **first** to prevent
-    /// PID-reuse TOCTOU, then verifies that (1) the pinned process actually
-    /// holds an open descriptor to our exact `supervisor.lock` `(dev, ino)`
-    /// and (2) its `/proc/<pid>/exe` matches our binary or has basename
-    /// `fluxd` / `fluxd (deleted)` (covering Magisk/KSU/APatch upgrades from
-    /// `modules_update/flux-rs/bin/fluxd`), before sending `SIGTERM` through
-    /// `pidfd_send_signal(2)`.
-    pub fn stop_backoff_supervisor(&self, budget: std::time::Duration) {
-        if !self.supervisor_lock_held() {
-            return;
+    /// Pins the holder of `lock_path` via `pidfd_open(2)` **first** to prevent
+    /// PID-reuse TOCTOU, then verifies that (1) the pinned process currently
+    /// holds an open descriptor to our exact lock `(dev, ino)` and (2) its
+    /// `/proc/<pid>/exe` matches our binary or has basename `fluxd` /
+    /// `fluxd (deleted)` (covering Magisk/KSU/APatch upgrades from
+    /// `modules_update/flux-rs/bin/fluxd`).
+    fn pin_verified_lock_holder(&self, lock_path: &Path) -> Option<std::os::fd::OwnedFd> {
+        if !probe_lock_held(lock_path) {
+            return None;
         }
-        let lock_path = self.supervisor_lock_path();
-        let Some(holder) = read_lock_pid_readonly(&lock_path) else {
-            return;
-        };
-        let Ok(pid) = holder.parse::<i32>() else {
-            return;
-        };
+        let holder = read_lock_pid_readonly(lock_path)?;
+        let pid = holder.parse::<i32>().ok()?;
         let own_pid = std::process::id() as i32;
         if pid <= 1 || pid == own_pid {
-            return;
+            return None;
         }
         // 1. Pin process identity FIRST via pidfd_open(2).
-        // SAFETY: pidfd_open(2) returns a new fd owned below.
-        let raw_pidfd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0u32) };
-        if raw_pidfd < 0 {
-            return;
-        }
-        use std::os::fd::{FromRawFd, OwnedFd, RawFd};
-        // SAFETY: kernel returned a new owned pidfd.
-        let pidfd = unsafe { OwnedFd::from_raw_fd(raw_pidfd as RawFd) };
-        if pidfd_has_exited(pidfd.as_raw_fd()) {
-            return;
+        let pidfd = crate::epoll::pidfd_open(pid).ok()?;
+        if crate::epoll::poll_readable(pidfd.as_raw_fd(), std::time::Duration::ZERO) {
+            return None;
         }
 
-        // 2. Verify AFTER pinning pidfd that this process holds our exact
-        //    `supervisor.lock` inode and is a `fluxd` binary.
-        let Ok(lock_meta) = fs::symlink_metadata(&lock_path) else {
-            return;
-        };
+        // 2. Verify AFTER pinning pidfd that this process holds our exact lock
+        //    inode and is a `fluxd` binary.
+        let lock_meta = fs::symlink_metadata(lock_path).ok()?;
         if !lock_meta.file_type().is_file() {
-            return;
+            return None;
         }
         if !pid_holds_inode(pid, lock_meta.dev(), lock_meta.ino()) {
-            return;
+            return None;
         }
-        let Ok(holder_exe) = fs::read_link(format!("/proc/{pid}/exe")) else {
-            return;
-        };
+        let holder_exe = fs::read_link(format!("/proc/{pid}/exe")).ok()?;
         if !is_fluxd_exe(&holder_exe) {
-            return;
+            return None;
         }
-        if pidfd_has_exited(pidfd.as_raw_fd()) || !self.supervisor_lock_held() {
-            return;
+        if crate::epoll::poll_readable(pidfd.as_raw_fd(), std::time::Duration::ZERO)
+            || !probe_lock_held(lock_path)
+        {
+            return None;
         }
+        Some(pidfd)
+    }
 
-        // 3. Signal the pinned pidfd directly.
-        // SAFETY: pidfd is a valid open descriptor pinned to the verified supervisor.
-        let _ = unsafe {
-            libc::syscall(
-                libc::SYS_pidfd_send_signal,
-                pidfd.as_raw_fd(),
-                libc::SIGTERM,
-                std::ptr::null::<libc::c_void>(),
-                0u32,
-            )
+    /// Terminates a supervisor sleeping in reactor-restart backoff when the
+    /// reactor's control socket is unreachable.
+    pub fn stop_backoff_supervisor(&self, budget: std::time::Duration) {
+        let lock_path = self.supervisor_lock_path();
+        let Some(pidfd) = self.pin_verified_lock_holder(&lock_path) else {
+            return;
         };
+        pidfd_send_signal(pidfd.as_raw_fd(), libc::SIGTERM);
         drop(pidfd);
         let _ = self.wait_locks_released(budget);
+    }
+
+    /// Active escape for an unresponsive or stopped (`SIGSTOP`) reactor that
+    /// still holds `daemon.lock` after the control socket failed to reply.
+    ///
+    /// Pins and verifies the `daemon.lock` holder via [`Self::pin_verified_lock_holder`],
+    /// sends `SIGTERM` and waits up to `budget / 2` via `pidfd` readability,
+    /// then escalates to `SIGKILL` (breaking `SIGSTOP`, triggering kernel
+    /// `PR_SET_PDEATHSIG(SIGKILL)` on `sing-box`, and auto-closing `flux0` /
+    /// `sk_lookup`) and waits up to the remaining budget. Returns `true` iff
+    /// `daemon.lock` is no longer held.
+    pub fn terminate_wedged_reactor(&self, budget: std::time::Duration) -> bool {
+        let lock_path = self.lock_path();
+        let Some(pidfd) = self.pin_verified_lock_holder(&lock_path) else {
+            return !self.instance_lock_held();
+        };
+        let half = budget / 2;
+        pidfd_send_signal(pidfd.as_raw_fd(), libc::SIGTERM);
+        if !crate::epoll::poll_readable(pidfd.as_raw_fd(), half) {
+            pidfd_send_signal(pidfd.as_raw_fd(), libc::SIGKILL);
+            let _ = crate::epoll::poll_readable(pidfd.as_raw_fd(), budget.saturating_sub(half));
+        }
+        drop(pidfd);
+        !self.instance_lock_held()
     }
 
     /// Control socket (`docs/spec/control.md`).
@@ -707,19 +712,21 @@ fn read_lock_pid_readonly(path: &Path) -> Option<String> {
         .then(|| trimmed.to_string())
 }
 
-fn pidfd_has_exited(pidfd: std::os::fd::RawFd) -> bool {
-    let mut pfd = libc::pollfd {
-        fd: pidfd,
-        events: libc::POLLIN,
-        revents: 0,
+fn pidfd_send_signal(pidfd: std::os::fd::RawFd, sig: libc::c_int) {
+    // SAFETY: `pidfd` is a valid open pidfd pinned to a verified lock holder.
+    let _ = unsafe {
+        libc::syscall(
+            libc::SYS_pidfd_send_signal,
+            pidfd,
+            sig,
+            std::ptr::null::<libc::c_void>(),
+            0u32,
+        )
     };
-    // SAFETY: `pfd` is a valid 1-element struct for zero-timeout poll(2).
-    let rc = unsafe { libc::poll(&mut pfd, 1, 0) };
-    rc > 0 && (pfd.revents & libc::POLLIN) != 0
 }
 
 /// Verifies that `pid` currently holds an open file descriptor referring to
-/// `(dev, ino)` (proving ownership of our exact `supervisor.lock` file).
+/// `(dev, ino)` (proving ownership of our exact lock file).
 fn pid_holds_inode(pid: i32, dev: u64, ino: u64) -> bool {
     let Ok(entries) = fs::read_dir(format!("/proc/{pid}/fd")) else {
         return false;

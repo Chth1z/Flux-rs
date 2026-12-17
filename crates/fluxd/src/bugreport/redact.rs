@@ -1967,4 +1967,103 @@ mod tests {
         }
         assert_eq!(redact(&out), out, "not idempotent:\n{out}");
     }
+
+    #[test]
+    fn real_device_bugreport_excerpt_preserves_diagnostics_and_masks_canaries() {
+        let excerpt = "\
+            === meta.txt ===\n\
+            ro.build.version.release: 16\n\
+            ro.build.version.sdk: 36\n\
+            ro.product.model: SM-S9180\n\
+            kernel_config: /proc/config.gz (CONFIG_BPF_SYSCALL=y)\n\
+            === observe.txt ===\n\
+            8990: from all uidrange 10123-10123 goto 8992 proto 202\n\
+            default dev flux0 table 20260 proto 202\n\
+            local ::1/128 dev lo proto kernel\n\
+            203.0.113.42 via 192.168.1.1 dev wlan0 src 10.20.30.40\n\
+            2408:8207:1820:5410:1024:7788:9900:1234 dev rmnet_data0\n\
+            bssid: aa:bb:cc:dd:ee:11 ssid: HomeOffice5G\n\
+            === bpftool ===\n\
+            [{\"key\": 0, \"value\": 42}, {\"key\": 1, \"value\": 0}]\n\
+            === status.json ===\n\
+            {\"state\":\"Active\",\"traffic\":\"proxied\",\"ssid\": null,\"warnings\":[\"no hijack-dns rule in route.rules\",\"insecure_tls:1 outbound(s) have tls.insecure = true\"]}\n\
+            === fluxd.log ===\n\
+            clash_api bound 127.0.0.1:9090 (secret=canary-clash-9981)\n\
+            sing-box: outbound/trojan[hk-vip-canary-node]: dial tcp 198.51.100.99:443: tls handshake timeout\n\
+            fetch https://user:canary-pw-7741@sub.private-provider.invalid/api?token=canary-tok-5532\n\
+            Authorization: Bearer canary-bearer-4410\n\
+            -----BEGIN PRIVATE KEY-----\n\
+            MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQCcanaryPemBody\n\
+            -----END PRIVATE KEY-----\n";
+
+        let out = redact(excerpt);
+
+        // Diagnostic fidelity: an operator must still be able to triage platform,
+        // routing tables, BPF map entries, warnings, and sing-box failure reason.
+        for diagnostic in [
+            "ro.build.version.release: 16",
+            "ro.build.version.sdk: 36",
+            "ro.product.model: SM-S9180",
+            "/proc/config.gz",
+            "proto 202",
+            "dev flux0 table 20260",
+            "::1/128",
+            "dev wlan0",
+            "dev rmnet_data0",
+            "bssid: [mac-redacted]",
+            "{\"key\": 0, \"value\": 42}",
+            "\"ssid\": null",
+            "route.rules",
+            "tls.insecure",
+            "127.0.0.1:9090",
+            "tls handshake timeout",
+        ] {
+            assert!(
+                out.contains(diagnostic),
+                "real-device diagnostic `{diagnostic}` was blinded:\n{out}"
+            );
+        }
+
+        // BPF JSON and status JSON lines must remain syntactically valid JSON.
+        let bpftool_line = out
+            .lines()
+            .find(|line| line.starts_with("[{\"key\":"))
+            .expect("bpftool JSON line preserved");
+        let bpftool_val: serde_json::Value =
+            serde_json::from_str(bpftool_line).expect("bpftool output must stay valid JSON");
+        assert_eq!(bpftool_val[0]["key"], 0);
+        assert_eq!(bpftool_val[0]["value"], 42);
+
+        let status_line = out
+            .lines()
+            .find(|line| line.starts_with("{\"state\":\"Active\""))
+            .expect("status JSON line preserved");
+        let status_val: serde_json::Value =
+            serde_json::from_str(status_line).expect("status.json line must stay valid JSON");
+        assert!(status_val["ssid"].is_null());
+
+        // Zero canary leakage across IPs, MACs, SSID, secrets, URLs, domains, PEM.
+        for canary in [
+            "203.0.113.42",
+            "192.168.1.1",
+            "10.20.30.40",
+            "2408:8207",
+            "aa:bb:cc:dd:ee:11",
+            "HomeOffice5G",
+            "canary-clash-9981",
+            "198.51.100.99",
+            "canary-pw-7741",
+            "private-provider.invalid",
+            "canary-tok-5532",
+            "canary-bearer-4410",
+            "canaryPemBody",
+        ] {
+            assert!(
+                !out.contains(canary),
+                "canary `{canary}` leaked in redacted bugreport:\n{out}"
+            );
+        }
+
+        assert_eq!(redact(&out), out, "golden redaction must be idempotent");
+    }
 }

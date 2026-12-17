@@ -34,8 +34,9 @@ usage() {
 Usage: update-subscription.sh [--reload] [SUB_URL]
 
 Downloads a sing-box JSON subscription (max 8 MiB), strips top-level "inbounds"
-when jq is installed, validates it with sing-box check if present, backs up the
-previous sing-box.json to sing-box.json.bak (0600), and atomically replaces
+when jq is installed, validates it with fluxd check --sing-box (falling back to
+sing-box check if flux.toml or fluxd is absent), backs up the previous
+sing-box.json to sing-box.json.bak (0600), and atomically replaces
 /data/adb/flux-rs/config/sing-box.json (0600).
 
 Options:
@@ -187,14 +188,17 @@ case "$OUT_SIZE" in
 esac
 [ "$OUT_SIZE" -le "$MAX_BYTES" ] || die "processed config exceeds $MAX_BYTES bytes ($OUT_SIZE)"
 
-if [ -x "$SING_BOX" ]; then
+if [ -x "$FLUXD" ] && [ -f "$RUNTIME_ROOT/config/flux.toml" ]; then
+	"$FLUXD" check --root "$RUNTIME_ROOT" --sing-box "$TMP" || \
+		die "fluxd check failed; existing config left untouched"
+elif [ -x "$SING_BOX" ]; then
 	if [ -d "$RUNTIME_ROOT" ]; then
 		"$SING_BOX" check -D "$RUNTIME_ROOT" -c "$TMP" || die "sing-box check failed; existing config left untouched"
 	else
 		"$SING_BOX" check -c "$TMP" || die "sing-box check failed; existing config left untouched"
 	fi
 else
-	printf 'update-subscription: warning: %s not executable; skipping sing-box check\n' "$SING_BOX" >&2
+	printf 'update-subscription: warning: neither %s (with flux.toml) nor %s is runnable; skipping config check\n' "$FLUXD" "$SING_BOX" >&2
 fi
 
 mkdir -p "$DEST_DIR" || die "cannot create $DEST_DIR"

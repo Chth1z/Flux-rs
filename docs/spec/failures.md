@@ -119,6 +119,7 @@
     "state": "running", "pid": 1234,
     "sockets_verified": 4             // 就绪时为 4；小于 4 表示就绪核验尚未闭合
   },
+  "ui_available": false,              // 引擎运行且存在有效回环 clash_api.external_controller 时为 true
   "policy": {
     "selection": {                    // 去重应用计数 + 多用户展开 UID 槽位数
       "mode": "blacklist", "excluded_apps": 0, "uid_slots": 40000

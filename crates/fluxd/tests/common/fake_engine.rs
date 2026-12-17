@@ -15,6 +15,9 @@
 //! * `FLUX_FAKE_FAIL_ONCE=<path>` — if `<path>` exists, delete it and exit 9;
 //!   otherwise run normally. One candidate fails, the step-6 recovery respawn
 //!   succeeds.
+//! * `FLUX_FAKE_CRASH_ON_FILE=<path>` — after binding listeners and becoming
+//!   ready, watch `<path>`; once created, remove it and exit 11 (used to test
+//!   post-commit `<3s` rollback deterministically).
 //! * `FLUX_FAKE_NOT_READY=1` — remain alive without binding any listener.
 //! * `FLUX_FAKE_READY_GATE=<path>` — pause before binding listeners while
 //!   `<path>` exists so overlapping control requests can synchronize
@@ -164,6 +167,17 @@ fn run(config_path: &str) -> ! {
 
     // Keep original sockets alive; SIGTERM's default disposition terminates.
     let _keep = (tcp4, _udp4, tcp6, _udp6);
+    if let Some(trigger) = std::env::var_os("FLUX_FAKE_CRASH_ON_FILE") {
+        let trigger = std::path::PathBuf::from(trigger);
+        loop {
+            if trigger.exists() {
+                let _ = std::fs::remove_file(&trigger);
+                eprintln!("fake-engine: post-ready crash triggered");
+                std::process::exit(11);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }
     loop {
         std::thread::park();
     }

@@ -240,17 +240,37 @@ mod tests {
         // are where they were. New flows of the selected UID are still
         // delivered to this device, where nobody is listening. Each one is a
         // counted miss, and a datagram that is counted here did not leave.
+        // Meanwhile, an unselected UID stays completely Direct and untouched.
         assert_eq!(backoff.traffic, Traffic::Held);
         assert!(
             Path::new("/sys/class/net/flux0").exists(),
             "the anchor went away with the engine"
         );
+        let unselected_uid = if uid != 19_991 { 19_991 } else { 19_992 };
+        assert_unselected_route_is_direct(unselected_uid);
+        let mut direct_client = connect_to(
+            unselected_uid,
+            Ipv4Addr::LOCALHOST,
+            responder_port,
+            Duration::from_secs(3),
+        )
+        .expect("unselected UID must connect directly while selected UID is Held");
+        let mut direct_server = accept_until(&listener, Duration::from_secs(3));
+        round_trip(
+            &mut direct_client,
+            &mut direct_server,
+            b"unselected-direct-during-hold",
+        );
+        drop(direct_client);
+        drop(direct_server);
+
         let before_probes = backoff.counters;
         let mut tcp_probes = Vec::new();
         for _ in 0..HELD_TCP_PROBES {
             tcp_probes.push(start_tcp_probe(uid).expect("start a TCP probe"));
         }
         send_udp_burst(uid, HELD_UDP_PROBES).expect("send UDP probes");
+        send_udp_burst(unselected_uid, 8).expect("send unselected UDP probes");
         std::thread::sleep(Duration::from_millis(200));
         let held = daemon.status().expect("status after the probes");
         assert_eq!(
@@ -260,7 +280,7 @@ mod tests {
         assert_eq!(
             held.counters.miss.udp4,
             before_probes.miss.udp4 + HELD_UDP_PROBES as u64,
-            "every datagram must be delivered here and find nobody; one that is not counted left"
+            "every selected datagram must hit miss and zero unselected datagrams may be held"
         );
         assert!(
             held.counters.miss.tcp4 >= before_probes.miss.tcp4 + HELD_TCP_PROBES as u64,
@@ -523,10 +543,43 @@ mod tests {
         candidates.swap_remove(index)
     }
 
+    fn assert_unselected_route_is_direct(uid: u32) {
+        let output = Command::new("ip")
+            .args([
+                "-4",
+                "route",
+                "get",
+                &DESTINATION.to_string(),
+                "uid",
+                &uid.to_string(),
+            ])
+            .output()
+            .expect("ip -4 route get for unselected uid");
+        assert!(
+            output.status.success(),
+            "unselected UID {uid} must still have a direct route during Held: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let route = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            !route.contains("dev flux0") && !route.contains("unreachable"),
+            "unselected UID {uid} was captured or blocked during Held: {route}"
+        );
+    }
+
     fn connect_selected(uid: u32, timeout: Duration) -> io::Result<TcpStream> {
+        connect_to(uid, DESTINATION, DESTINATION_PORT, timeout)
+    }
+
+    fn connect_to(
+        uid: u32,
+        address: Ipv4Addr,
+        port: u16,
+        timeout: Duration,
+    ) -> io::Result<TcpStream> {
         let fd = socket(libc::SOCK_STREAM | libc::SOCK_NONBLOCK)?;
         prepare_owned_socket(fd.as_raw_fd(), uid)?;
-        let destination = sockaddr(DESTINATION, DESTINATION_PORT);
+        let destination = sockaddr(address, port);
         // SAFETY: valid socket and sockaddr with its exact length.
         let result = unsafe {
             libc::connect(

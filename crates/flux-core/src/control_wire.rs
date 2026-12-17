@@ -379,6 +379,10 @@ pub struct Response {
     pub root_manager: RootManagerStatus,
     /// Engine child status.
     pub engine: EngineStatus,
+    /// Whether `fluxd open-ui` can open a local Clash API dashboard right now
+    /// (engine running with a verified loopback `clash_api.external_controller`).
+    #[serde(default)]
+    pub ui_available: bool,
     /// Policy population counts.
     pub policy: PolicyCounts,
     /// Conditional Wi-Fi activation status; null when `[ssid]` is empty.
@@ -465,6 +469,7 @@ mod tests {
                 pid: 1234,
                 sockets_verified: 4,
             },
+            ui_available: true,
             policy: PolicyCounts {
                 selection: AppSelectionSummary::Whitelist {
                     matched_apps: 2,
@@ -510,6 +515,12 @@ mod tests {
         assert!(!line.contains('\n'), "a frame must be a single line");
         let back: Response = from_line(&line).expect("deserialise");
         assert_eq!(response, back);
+        assert!(back.ui_available);
+        // Older payloads omitting `ui_available` default to `false`.
+        let legacy_line = line.replace(r#""ui_available":true,"#, "");
+        assert_ne!(legacy_line, line);
+        let legacy: Response = from_line(&legacy_line).expect("deserialise legacy");
+        assert!(!legacy.ui_available);
         assert_eq!(back.policy.apps_mode(), ListMode::Whitelist);
         assert_eq!(back.policy.selected(), 3);
         assert_eq!(

@@ -460,6 +460,8 @@ mod platform {
         prune_pending: bool,
         #[cfg(test)]
         fail_next_read_network: Option<DataplaneError>,
+        #[cfg(test)]
+        fail_next_prune_diag: Option<io::Error>,
     }
 
     impl Manager {
@@ -664,6 +666,8 @@ mod platform {
                 prune_pending: false,
                 #[cfg(test)]
                 fail_next_read_network: None,
+                #[cfg(test)]
+                fail_next_prune_diag: None,
             };
             manager.project();
             Ok(manager)
@@ -932,6 +936,8 @@ mod platform {
                         false,
                         &mut diag,
                         None,
+                        #[cfg(test)]
+                        &mut self.fail_next_prune_diag,
                     )?;
                 }
             }
@@ -1023,6 +1029,8 @@ mod platform {
                                         true,
                                         &mut diag,
                                         None,
+                                        #[cfg(test)]
+                                        &mut self.fail_next_prune_diag,
                                     ),
                                     None => Ok(()),
                                 };
@@ -1066,6 +1074,8 @@ mod platform {
                                                                     true,
                                                                     &mut diag,
                                                                     withheld_outcome.as_mut(),
+                                                                    #[cfg(test)]
+                                                                    &mut self.fail_next_prune_diag,
                                                                 )
                                                                 .and_then(|()| {
                                                                     steer
@@ -1184,6 +1194,8 @@ mod platform {
                         false,
                         &mut diag,
                         rec_outcome.as_mut(),
+                        #[cfg(test)]
+                        &mut self.fail_next_prune_diag,
                     );
                 }
             }
@@ -1696,6 +1708,7 @@ mod platform {
         force: bool,
         diag: &mut Option<sock_diag::Session>,
         outcome: Option<&mut ReconcileOutcome>,
+        #[cfg(test)] fail_next_prune_diag: &mut Option<io::Error>,
     ) -> Result<(), DataplaneError> {
         let vanished = steer.stale_addresses(addresses, protected);
         if vanished.is_empty() {
@@ -1706,14 +1719,26 @@ mod platform {
         }
         let mut skip_prune = false;
         if !selected_ranges.is_empty() {
-            let udp_res = open_diag(diag).and_then(|session| {
-                session.destroy_connected_udp_from(&vanished, |uid| {
-                    let idx = selected_ranges.partition_point(|r| r.last < uid);
-                    selected_ranges
-                        .get(idx)
-                        .is_some_and(|r| r.first <= uid && uid <= r.last)
+            let mut run_udp_reset = || {
+                open_diag(diag).and_then(|session| {
+                    session.destroy_connected_udp_from(&vanished, |uid| {
+                        let idx = selected_ranges.partition_point(|r| r.last < uid);
+                        selected_ranges
+                            .get(idx)
+                            .is_some_and(|r| r.first <= uid && uid <= r.last)
+                    })
                 })
-            });
+            };
+            #[cfg(test)]
+            let udp_res = match fail_next_prune_diag.take() {
+                Some(err) => Ok(sock_diag::DestroyOutcome {
+                    report: sock_diag::DestroyReport::default(),
+                    dump_error: Some(err),
+                }),
+                None => run_udp_reset(),
+            };
+            #[cfg(not(test))]
+            let udp_res = run_udp_reset();
             let (udp_report, udp_err) = match udp_res {
                 Ok(udp_outcome) => {
                     skip_prune = udp_outcome
@@ -1832,6 +1857,10 @@ mod platform {
 
         pub fn inject_read_network_error(&mut self, error: DataplaneError) {
             self.real_mut().fail_next_read_network = Some(error);
+        }
+
+        pub fn inject_prune_diag_error(&mut self, error: io::Error) {
+            self.real_mut().fail_next_prune_diag = Some(error);
         }
     }
 

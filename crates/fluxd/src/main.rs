@@ -106,7 +106,7 @@ USAGE:
 COMMANDS:
     daemon     Run the daemon in the foreground
     status     Ask the daemon for its state (--json for the raw response)
-    check      Validate config and engine (--dump prints effective JSON, incl. node credentials, to stdout)
+    check      Validate config and engine (--dump, --root <dir>, --sing-box <path>)
     ui-url     Print the configured Clash control-panel URL (read from sing-box.json)
     open-ui    Open the configured Clash control-panel URL via Android's intent viewer
     reload     Ask the daemon to re-read configuration and converge
@@ -162,12 +162,17 @@ fn dispatch(command: &str, rest: &[String]) -> ExitCode {
 
     /// One request against the running daemon, or a readable refusal.
     fn ask(layout: &Layout, request: Request) -> Result<Response, String> {
-        control::request(
-            &layout.control_socket(),
-            &request,
-            crate::limits::CLI_REQUEST_TIMEOUT,
-        )
-        .map_err(|e| {
+        let timeout = if cfg!(debug_assertions) {
+            std::env::var("FLUX_TEST_CONTROL_TIMEOUT_MS")
+                .ok()
+                .and_then(|v| v.parse::<u64>().ok())
+                .filter(|&ms| ms > 0)
+                .map(Duration::from_millis)
+                .unwrap_or(crate::limits::CLI_REQUEST_TIMEOUT)
+        } else {
+            crate::limits::CLI_REQUEST_TIMEOUT
+        };
+        control::request(&layout.control_socket(), &request, timeout).map_err(|e| {
             format!(
                 "fluxd daemon is not reachable at {} ({e})",
                 layout.control_socket().display()
@@ -424,17 +429,62 @@ fn dispatch(command: &str, rest: &[String]) -> ExitCode {
 
         "check" => {
             let mut dump = false;
-            for arg in rest {
+            let mut root_override: Option<std::path::PathBuf> = None;
+            let mut sing_box_override: Option<std::path::PathBuf> = None;
+            let mut args = rest.iter();
+            while let Some(arg) = args.next() {
                 match arg.as_str() {
-                    "--dump" => dump = true,
+                    "--dump" if !dump => dump = true,
+                    "--root" if root_override.is_none() => {
+                        let Some(value) = args.next().filter(|v| !v.is_empty()) else {
+                            eprintln!("fluxd check: --root requires a directory path");
+                            return ExitCode::from(2);
+                        };
+                        root_override = Some(std::path::PathBuf::from(value));
+                    }
+                    "--sing-box" if sing_box_override.is_none() => {
+                        let Some(value) = args.next().filter(|v| !v.is_empty()) else {
+                            eprintln!("fluxd check: --sing-box requires a file path");
+                            return ExitCode::from(2);
+                        };
+                        sing_box_override = Some(std::path::PathBuf::from(value));
+                    }
+                    "-h" | "--help" => {
+                        print!("{}", usage());
+                        return ExitCode::SUCCESS;
+                    }
                     other => {
-                        eprintln!("fluxd check: unknown option `{other}` (expected [--dump])");
-                        return ExitCode::from(2);
+                        if let Some(value) = other.strip_prefix("--root=") {
+                            if root_override.is_some() || value.is_empty() {
+                                eprintln!("fluxd check: invalid --root option `{other}`");
+                                return ExitCode::from(2);
+                            }
+                            root_override = Some(std::path::PathBuf::from(value));
+                        } else if let Some(value) = other.strip_prefix("--sing-box=") {
+                            if sing_box_override.is_some() || value.is_empty() {
+                                eprintln!("fluxd check: invalid --sing-box option `{other}`");
+                                return ExitCode::from(2);
+                            }
+                            sing_box_override = Some(std::path::PathBuf::from(value));
+                        } else {
+                            eprintln!(
+                                "fluxd check: unknown option `{other}` (expected [--dump] [--root <dir>] [--sing-box <path>])"
+                            );
+                            return ExitCode::from(2);
+                        }
                     }
                 }
             }
-            let spec = EngineSpec::product(&layout);
-            let (report, effective) = checks::full_check_with_dump(&layout, &spec);
+            let check_layout = match root_override {
+                Some(root) => Layout::at(root).with_module_dir(layout.module_dir().to_path_buf()),
+                None => layout.clone(),
+            };
+            let spec = EngineSpec::product(&check_layout);
+            let (report, effective) = checks::full_check_with_dump_and_engine(
+                &check_layout,
+                &spec,
+                sing_box_override.as_deref(),
+            );
             let emit = |line: &str| {
                 if dump {
                     eprintln!("{line}");
@@ -543,8 +593,14 @@ fn dispatch(command: &str, rest: &[String]) -> ExitCode {
                 Err(message) => {
                     // If the reactor crashed and the supervisor is sleeping in
                     // restart backoff (or draining STOP_GRACE), wait up to
-                    // `stop_wait` before checking locks & sweeping.
+                    // `stop_wait` before checking locks & sweeping. If no
+                    // supervisor holds `supervisor.lock` but a lone reactor is
+                    // wedged on `daemon.lock`, terminate it directly so `stop`
+                    // remains an active escape.
                     layout.stop_backoff_supervisor(stop_wait);
+                    if !layout.supervisor_lock_held() && layout.instance_lock_held() {
+                        let _ = layout.terminate_wedged_reactor(Duration::from_secs(3));
+                    }
                     let lock_held = layout.supervisor_lock_held() || layout.instance_lock_held();
                     let swept = if lock_held {
                         eprintln!("{message}");
@@ -628,12 +684,20 @@ fn dispatch(command: &str, rest: &[String]) -> ExitCode {
                 }
                 Err(_) => match layout.set_disabled() {
                     Ok(()) => {
+                        // Active escape: if an unresponsive reactor still holds
+                        // `daemon.lock`, terminate it so selected apps are never
+                        // stranded `Traffic::Held` behind a wedged control loop.
+                        if layout.instance_lock_held() {
+                            let _ = layout.terminate_wedged_reactor(Duration::from_secs(3));
+                        }
+                        if layout.instance_lock_held() {
+                            eprintln!(
+                                "fluxd: disable switch persisted, but unresponsive reactor still holds lock; kernel teardown not confirmed"
+                            );
+                            return ExitCode::FAILURE;
+                        }
                         println!("fluxd: disabled (switch persisted; daemon did not reply)");
-                        // A live reactor acts on the file. If only the
-                        // supervisor is alive in restart backoff (no reactor
-                        // lock held), sweep now so apps do not stay Held until
-                        // the backoff timer expires.
-                        if !layout.instance_lock_held() && !sweep_leftovers() {
+                        if !sweep_leftovers() {
                             return ExitCode::FAILURE;
                         }
                         ExitCode::SUCCESS

@@ -136,6 +136,8 @@ mod tests {
                 .env("FLUX_LISTEN_V4", "127.0.0.1")
                 .env("FLUX_LISTEN_V6", "::1")
                 .env("FLUX_FAKE_READY_GATE", self.root.join("ready.gate"))
+                .env("FLUX_FAKE_FAIL_ONCE", self.root.join("fail.once"))
+                .env("FLUX_FAKE_CRASH_ON_FILE", self.root.join("crash.now"))
                 // This E2E covers the reactor/engine transaction. The data
                 // plane has its own root-only suite (`tests/plane.rs`); the
                 // spawned test binary normally lacks CAP_NET_ADMIN.
@@ -239,6 +241,8 @@ mod tests {
             scenario_queued_reload_waits_for_convergence(&env);
             scenario_at_file_inotify_reload(&env);
             scenario_ui_url_and_open_ui(&env);
+            scenario_post_commit_rollback_and_backoff_recovery(&env);
+            scenario_wedged_reactor_active_escape(&env, &mut daemon);
             scenario_bugreport(&env);
             scenario_stop(&env, &mut daemon, &root);
         }));
@@ -1276,9 +1280,298 @@ mod tests {
             "http://[::1]:9090/ui/#/setup?hostname=%3A%3A1&port=9090"
         );
 
+        // Live daemon `Response.ui_available` tracks loopback `clash_api` on committed config.
+        let saved_live_cfg = std::fs::read_to_string(env.root.join("config/sing-box.json"))
+            .expect("read live sing-box.json");
+        assert!(
+            !env.status().ui_available,
+            "ui_available must be false when clash_api is unconfigured"
+        );
+        std::fs::write(
+            env.root.join("config/sing-box.json"),
+            serde_json::json!({
+                "experimental": {
+                    "clash_api": { "external_controller": "127.0.0.1:9090" }
+                },
+                "outbounds": [ { "type": "direct", "tag": CONFIG_SENTINEL } ]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let (code, stdout, stderr) = env.run(&["reload"]);
+        assert_eq!(code, 0, "reload with loopback clash_api: {stdout} {stderr}");
+        assert!(
+            env.status().ui_available,
+            "ui_available must be true when engine is running with loopback clash_api"
+        );
+        std::fs::write(
+            env.root.join("config/sing-box.json"),
+            serde_json::json!({
+                "experimental": {
+                    "clash_api": { "external_controller": ":9090" }
+                },
+                "outbounds": [ { "type": "direct", "tag": CONFIG_SENTINEL } ]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let (code, stdout, stderr) = env.run(&["reload"]);
+        assert_eq!(code, 0, "reload with wildcard clash_api: {stdout} {stderr}");
+        assert!(
+            !env.status().ui_available,
+            "ui_available must be false for non-loopback clash_api controller"
+        );
+        std::fs::write(env.root.join("config/sing-box.json"), &saved_live_cfg).unwrap();
+        let (code, stdout, stderr) = env.run(&["reload"]);
+        assert_eq!(code, 0, "restore baseline sing-box.json: {stdout} {stderr}");
+        assert!(!env.status().ui_available);
+
+        // `fluxd check --root <dir> --sing-box <path>` validates an explicit
+        // candidate through the single memfd check pipeline without touching
+        // `config/sing-box.json`.
+        let check_root = env.root.join("check-override-fixture");
+        let check_cfg = check_root.join("config");
+        std::fs::create_dir_all(&check_cfg).expect("create check-override-fixture/config");
+        for dir in [&check_root, &check_cfg] {
+            std::fs::set_permissions(dir, std::os::unix::fs::PermissionsExt::from_mode(0o700))
+                .expect("chmod check-override-fixture");
+        }
+        std::fs::write(
+            check_cfg.join("flux.toml"),
+            "[apps]\nmode = 'whitelist'\nlist = []\n",
+        )
+        .unwrap();
+        let staged_good = check_root.join("staged-good.json");
+        std::fs::write(
+            &staged_good,
+            r#"{"outbounds":[{"type":"direct","tag":"DIRECT"}]}"#,
+        )
+        .unwrap();
+        let (code, stdout, stderr) = env.run(&[
+            "check",
+            "--root",
+            check_root.to_str().expect("utf-8 root"),
+            "--sing-box",
+            staged_good.to_str().expect("utf-8 staged_good"),
+        ]);
+        assert_eq!(
+            code, 0,
+            "`fluxd check --root --sing-box` must accept valid candidate even when config/sing-box.json is absent: stdout={stdout} stderr={stderr}"
+        );
+        let staged_bad = check_root.join("staged-bad.json");
+        std::fs::write(
+            &staged_bad,
+            r#"{"inbounds":[{"type":"tproxy","tag":"user"}],"outbounds":[{"type":"direct","tag":"DIRECT"}]}"#,
+        )
+        .unwrap();
+        let (code, stdout, stderr) = env.run(&[
+            "check",
+            "--root",
+            check_root.to_str().expect("utf-8 root"),
+            "--sing-box",
+            staged_bad.to_str().expect("utf-8 staged_bad"),
+        ]);
+        assert_ne!(
+            code, 0,
+            "`fluxd check --root --sing-box` must reject candidate containing top-level inbounds: stdout={stdout} stderr={stderr}"
+        );
+        assert!(
+            !check_cfg.join("sing-box.json").exists(),
+            "`fluxd check --sing-box` must never create config/sing-box.json"
+        );
+        let _ = std::fs::remove_dir_all(&check_root);
+
         let _ = std::fs::remove_dir_all(&ui_root);
+        println!("PASS fluxd ui-url, open-ui, Response.ui_available & check --root --sing-box");
+    }
+
+    fn scenario_post_commit_rollback_and_backoff_recovery(env: &Env) {
+        let saved_flux =
+            std::fs::read_to_string(env.root.join("config/flux.toml")).expect("read flux.toml");
+        let saved_cfg = std::fs::read_to_string(env.root.join("config/sing-box.json"))
+            .expect("read baseline sing-box.json");
+        let fail_once = env.root.join("fail.once");
+        let crash_now = env.root.join("crash.now");
+        let _ = std::fs::remove_file(&fail_once);
+        let _ = std::fs::remove_file(&crash_now);
+
+        std::fs::write(
+            env.root.join("config/flux.toml"),
+            format!("[apps]\nmode = \"whitelist\"\nlist = [\"{SELECTED_PACKAGE}\"]\n"),
+        )
+        .unwrap();
+        // Commit U1 with loopback clash_api (`ui_available == true`).
+        let u1_cfg = serde_json::json!({
+            "experimental": {
+                "clash_api": { "external_controller": "127.0.0.1:9090" }
+            },
+            "outbounds": [ { "type": "direct", "tag": "rollback-u1" } ]
+        })
+        .to_string();
+        std::fs::write(env.root.join("config/sing-box.json"), &u1_cfg).unwrap();
+        let (code, stdout, stderr) = env.run(&["reload"]);
+        assert_eq!(code, 0, "commit U1 failed: {stdout} {stderr}");
+        let u1 = env.status();
+        assert_eq!(u1.state, State::Active);
+        assert_eq!(u1.traffic, Traffic::Proxied);
+        assert!(u1.ui_available, "U1 must report ui_available=true");
+
+        // Commit U2 without clash_api (`ui_available == false`), then crash U2
+        // within <3s of commit while injecting a transient exit on U1's first
+        // rollback attempt so backoff must retry U1 (never broken U2).
+        let u2_cfg = serde_json::json!({
+            "outbounds": [ { "type": "direct", "tag": "rollback-u2" } ]
+        })
+        .to_string();
+        std::fs::write(env.root.join("config/sing-box.json"), &u2_cfg).unwrap();
+        let (code, stdout, stderr) = env.run(&["reload"]);
+        assert_eq!(code, 0, "commit U2 failed: {stdout} {stderr}");
+        let u2 = env.status();
+        assert_eq!(u2.state, State::Active);
+        assert!(u2.generation > u1.generation);
+        assert!(!u2.ui_available, "U2 must report ui_available=false");
+
+        // Create `fail.once` BEFORE `crash.now` so U1's immediate rollback
+        // attempt consumes `fail.once` deterministically.
+        std::fs::write(&fail_once, b"1").expect("arm fail.once");
+        std::fs::write(&crash_now, b"1").expect("arm crash.now");
+
+        let recovered = wait_status(env, Duration::from_secs(10), |response| {
+            response.state == State::Active
+                && engine_running(response.engine)
+                && response.generation > u2.generation
+                && response.ui_available
+        });
+        assert_eq!(recovered.traffic, Traffic::Proxied);
+        assert_eq!(recovered.backoff_seconds, 0);
+        assert_eq!(
+            recovered.last_error.as_deref(),
+            Some("engine_exited:code=11"),
+            "post-start rollback + backoff recovery must preserve U2's crash error: {recovered:?}"
+        );
+        assert!(!crash_now.exists(), "U2 must have consumed crash.now");
+        assert!(
+            !fail_once.exists(),
+            "U1's first rollback attempt must have consumed fail.once before backoff retried U1"
+        );
+
+        // Restore baseline configs for subsequent scenarios.
+        std::fs::write(env.root.join("config/flux.toml"), &saved_flux).unwrap();
+        std::fs::write(env.root.join("config/sing-box.json"), &saved_cfg).unwrap();
+        let (code, stdout, stderr) = env.run(&["reload"]);
+        assert_eq!(
+            code, 0,
+            "restore baseline after rollback: {stdout} {stderr}"
+        );
         println!(
-            "PASS fluxd ui-url & open-ui exit codes (0/3/4/5), IPv6 encoding & secret redaction"
+            "PASS post-commit <3s rollback + transient U1 backoff recovery (gen {} -> {}, ui_available restored)",
+            u2.generation, recovered.generation
+        );
+    }
+
+    fn scenario_wedged_reactor_active_escape(env: &Env, daemon: &mut Child) {
+        let saved_flux =
+            std::fs::read_to_string(env.root.join("config/flux.toml")).expect("read flux.toml");
+        std::fs::write(
+            env.root.join("config/flux.toml"),
+            format!("[apps]\nmode = \"whitelist\"\nlist = [\"{SELECTED_PACKAGE}\"]\n"),
+        )
+        .unwrap();
+        let (code, stdout, stderr) = env.run(&["reload"]);
+        assert_eq!(
+            code, 0,
+            "select app before wedged escape: {stdout} {stderr}"
+        );
+        let before = env.status();
+        assert_eq!(before.state, State::Active);
+        assert_eq!(before.traffic, Traffic::Proxied);
+        let wedged_reactor_pid = reactor_pid(env);
+        let old_engine_pid = engine_pid(before.engine).expect("active engine pid");
+
+        // Freeze the reactor with SIGSTOP so `control.sock` accepts into the
+        // kernel backlog but never replies, while `daemon.lock` remains held.
+        // SAFETY: `wedged_reactor_pid` is the live reactor holding this test's lock.
+        let rc = unsafe { libc::kill(wedged_reactor_pid as i32, libc::SIGSTOP) };
+        assert_eq!(rc, 0, "SIGSTOP reactor");
+
+        let out = env
+            .command(&["disable"])
+            .env("FLUX_TEST_CONTROL_TIMEOUT_MS", "300")
+            .output()
+            .expect("spawn fluxd disable");
+        let code = out.status.code().unwrap_or(-1);
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(
+            code, 0,
+            "`fluxd disable` must actively escape a SIGSTOPped reactor: stdout={stdout} stderr={stderr}"
+        );
+        assert!(
+            env.root.join("disable").exists(),
+            "disable switch file must be persisted"
+        );
+
+        // Verify the wedged reactor's engine child died via PR_SET_PDEATHSIG(SIGKILL).
+        let kill_deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            // SAFETY: probing liveness of the exact previous fake-engine pid.
+            let rc = unsafe { libc::kill(old_engine_pid as libc::pid_t, 0) };
+            if rc != 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) {
+                break;
+            }
+            assert!(
+                Instant::now() < kill_deadline,
+                "previous engine pid {old_engine_pid} survived wedged reactor termination"
+            );
+            std::thread::sleep(Duration::from_millis(25));
+        }
+
+        assert!(
+            daemon.try_wait().expect("poll supervisor").is_none(),
+            "supervisor must stay alive to respawn a healthy Disabled reactor"
+        );
+
+        // Wait for supervisor to respawn a healthy Disabled/Direct reactor.
+        let deadline = Instant::now() + Duration::from_secs(6);
+        let recovered = loop {
+            let (sc, so, _) = env.run(&["status", "--json"]);
+            if sc == 0 {
+                if let Ok(resp) = serde_json::from_str::<Response>(so.trim()) {
+                    if let Some(new_pid) = try_reactor_pid(env) {
+                        if new_pid != wedged_reactor_pid
+                            && resp.state == State::Disabled
+                            && resp.traffic == Traffic::Direct
+                            && !engine_running(resp.engine)
+                        {
+                            break resp;
+                        }
+                    }
+                }
+            }
+            assert!(
+                Instant::now() < deadline,
+                "supervisor did not respawn a Disabled/Direct reactor after wedged escape"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        };
+        assert_eq!(recovered.state, State::Disabled);
+        assert_eq!(recovered.traffic, Traffic::Direct);
+
+        // Re-enable cleanly so subsequent scenarios see an Active daemon.
+        let (code, stdout, stderr) = env.run(&["enable"]);
+        assert_eq!(code, 0, "re-enable after wedged escape: {stdout} {stderr}");
+        let active = wait_status(env, Duration::from_secs(10), |response| {
+            response.state == State::Active && engine_running(response.engine)
+        });
+        assert_eq!(active.traffic, Traffic::Proxied);
+        std::fs::write(env.root.join("config/flux.toml"), &saved_flux).unwrap();
+        let (code, stdout, stderr) = env.run(&["reload"]);
+        assert_eq!(
+            code, 0,
+            "restore baseline flux.toml after wedged escape: {stdout} {stderr}"
+        );
+        println!(
+            "PASS wedged-reactor (SIGSTOP) active escape via `fluxd disable` (killed {wedged_reactor_pid}, respawned Disabled/Direct)"
         );
     }
 

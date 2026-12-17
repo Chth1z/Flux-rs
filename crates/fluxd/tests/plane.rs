@@ -1430,6 +1430,173 @@ fn network_changes(manager: &mut dataplane::Manager) {
     expect_local_service_reachable(IpAddr::V4(uplink.source));
     expect_tcp_captured(PROBE_UID, DST_V4, IpAddr::V4(uplink.source));
 
+    // Fault-injection regression for `needs_prune()` -> `retry_prune_vanished()`:
+    // when `sock_diag` fails retryably during uplink IP rotation (`100.64.8.4`
+    // -> `100.64.9.5`), the vanished IP MUST stay protected in BPF `self4` with
+    // `needs_prune() == true` until a targeted `retry_prune_vanished()` resets
+    // selected connected UDP sockets and removes `100.64.8.4` without rewriting
+    // the FIB or touching unselected UID sockets.
+    let (mut def_ready_r, mut def_ready_w) = pipe();
+    let (mut def_go_r, mut def_go_w) = pipe();
+    let deferred_udp_holder = spawn_as_uid(PROBE_UID, move || {
+        let sock = UdpSocket::bind("0.0.0.0:0").expect("bind deferred udp");
+        sock.connect(DST_V4).expect("connect deferred udp");
+        sock.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        assert_eq!(
+            sock.local_addr().unwrap().ip(),
+            IpAddr::V4(Ipv4Addr::new(100, 64, 8, 4))
+        );
+        sock.send(b"ping").expect("send initial deferred udp");
+        let mut buf = [0u8; 256];
+        let _ = sock.recv(&mut buf).expect("recv initial deferred udp");
+        def_ready_w.write_all(b"1").expect("deferred udp ready");
+        let mut go = [0u8; 1];
+        let _ = def_go_r.read(&mut go);
+        match sock.send(b"after-deferred-prune") {
+            Ok(_) => "still_alive".to_string(),
+            Err(err) => format!("destroyed:{:?}", err.raw_os_error()),
+        }
+    });
+    let (mut def_other_ready_r, mut def_other_ready_w) = pipe();
+    let (mut def_other_go_r, mut def_other_go_w) = pipe();
+    let deferred_other_holder = spawn_as_uid(OTHER_UID, move || {
+        let sock = UdpSocket::bind("100.64.8.4:0").expect("bind deferred other udp");
+        let dst: SocketAddr = DST_V4.parse().unwrap();
+        sock.connect(dst).expect("connect deferred other udp");
+        def_other_ready_w
+            .write_all(b"1")
+            .expect("deferred other udp ready");
+        let mut go = [0u8; 1];
+        let _ = def_other_go_r.read(&mut go);
+        let err = sock.take_error().expect("SO_ERROR");
+        let peer = sock.peer_addr();
+        if err.is_none() && peer.as_ref().ok() == Some(&dst) {
+            "untouched".to_string()
+        } else {
+            format!("disturbed:err={err:?}:peer={peer:?}")
+        }
+    });
+    let mut ready_byte = [0u8; 1];
+    assert_eq!(
+        def_ready_r
+            .read(&mut ready_byte)
+            .expect("wait deferred udp ready"),
+        1
+    );
+    assert_eq!(
+        def_other_ready_r
+            .read(&mut ready_byte)
+            .expect("wait deferred other udp ready"),
+        1
+    );
+
+    manager.inject_prune_diag_error(io::Error::new(
+        io::ErrorKind::Interrupted,
+        "injected retryable sock_diag dump failure",
+    ));
+    ip(&["addr", "add", "100.64.9.5/24", "dev", UPLINK]);
+    ip(&["addr", "del", "100.64.8.4/24", "dev", UPLINK]);
+    ip(&[
+        "route",
+        "replace",
+        "default",
+        "via",
+        "100.64.9.1",
+        "dev",
+        UPLINK,
+    ]);
+    assert!(manager
+        .drain_network_events()
+        .expect("drain deferred-prune swap"));
+    manager.sync_network().expect("sync deferred-prune swap");
+    assert!(
+        manager.needs_prune(),
+        "retryable sock_diag failure must arm needs_prune()"
+    );
+    let pending_addrs = manager.self_addresses_for_test();
+    assert!(pending_addrs.contains(&IpAddr::V4(Ipv4Addr::new(100, 64, 9, 5))));
+    assert!(
+        pending_addrs.contains(&IpAddr::V4(Ipv4Addr::new(100, 64, 8, 4))),
+        "vanished IP must remain protected in BPF self4 while prune is deferred"
+    );
+    assert!(
+        manager
+            .status()
+            .warnings
+            .iter()
+            .any(|w| w.starts_with("sock_destroy_incomplete:")),
+        "deferred prune must surface sock_destroy_incomplete: {:?}",
+        manager.status().warnings
+    );
+
+    // A retryable failure during `retry_prune_vanished()` keeps `needs_prune()`
+    // armed and leaves `100.64.8.4` protected in BPF `self4`.
+    manager.inject_prune_diag_error(io::Error::new(
+        io::ErrorKind::Interrupted,
+        "injected retryable retry failure",
+    ));
+    assert!(
+        !manager
+            .retry_prune_vanished()
+            .expect("retryable retry must return Ok(false)"),
+        "retryable sock_diag error must keep prune pending"
+    );
+    assert!(manager.needs_prune());
+    assert!(manager
+        .self_addresses_for_test()
+        .contains(&IpAddr::V4(Ipv4Addr::new(100, 64, 8, 4))));
+
+    // Once `sock_diag` succeeds, `retry_prune_vanished()` resets selected UDP,
+    // removes `100.64.8.4` from `self4`, clears `needs_prune()`, and emits no
+    // FIB writes (`EventSocket` stays quiet).
+    assert!(
+        manager
+            .retry_prune_vanished()
+            .expect("targeted prune retry must succeed"),
+        "retry_prune_vanished must return Ok(true) once cleared"
+    );
+    assert!(!manager.needs_prune());
+    assert!(
+        !manager
+            .status()
+            .warnings
+            .iter()
+            .any(|w| w.starts_with("sock_destroy_incomplete:")),
+        "cleared prune must replace sock_destroy_incomplete warning: {:?}",
+        manager.status().warnings
+    );
+    let cleared_addrs = manager.self_addresses_for_test();
+    assert!(cleared_addrs.contains(&IpAddr::V4(Ipv4Addr::new(100, 64, 9, 5))));
+    assert!(
+        !cleared_addrs.contains(&IpAddr::V4(Ipv4Addr::new(100, 64, 8, 4))),
+        "vanished IP must be removed from BPF self4 after retry_prune_vanished succeeds"
+    );
+    assert!(
+        !manager
+            .drain_network_events()
+            .expect("targeted prune must leave EventSocket quiet"),
+        "retry_prune_vanished must not trigger a full FIB rewrite"
+    );
+
+    def_go_w.write_all(b"1").expect("release deferred udp");
+    def_other_go_w
+        .write_all(b"1")
+        .expect("release deferred other udp");
+    let def_udp_after = deferred_udp_holder.collect();
+    let def_other_after = deferred_other_holder.collect();
+    assert!(
+        def_udp_after.starts_with("destroyed:"),
+        "selected connected UDP bound to vanished IP must be reset on retry_prune_vanished: {def_udp_after}"
+    );
+    assert_eq!(
+        def_other_after, "untouched",
+        "unselected UID connected UDP must stay untouched during retry_prune_vanished: {def_other_after}"
+    );
+    let uplink = manager.network_for_test().v4.clone().expect("rotated IPv4");
+    assert_eq!(uplink.source, Ipv4Addr::new(100, 64, 9, 5));
+    expect_local_service_reachable(IpAddr::V4(uplink.source));
+    expect_tcp_captured(PROBE_UID, DST_V4, IpAddr::V4(uplink.source));
+
     // A foreign flush — what netd does when it restarts — removes every rule
     // above priority 0. Nothing selects the flow until the next event, which
     // the flush itself is, puts them back.

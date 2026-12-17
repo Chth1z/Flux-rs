@@ -126,11 +126,11 @@ supervisor 在 `sigwaitinfo` / `sigtimedwait` 上阻塞等待 `{SIGCHLD, SIGTERM
 
 单实例通过非阻塞 `flock(LOCK_EX | LOCK_NB)` 分别锁定 `run/supervisor.lock`（supervisor）与 `run/daemon.lock`（reactor）。获取锁失败的进程**必须**以 `3` 退出，**禁止** unlink `control.sock` 或修改任何内核对象；仅有持锁者可清理陈旧套接字。
 
-`fluxd stop` 等待两把锁全部释放；对不可达的 supervisor，仅在校验 `/proc/<pid>/exe` 后通过 `pidfd_send_signal` 发送信号（`fluxd install` 不停止运行中的守护进程，也不等待或获取这两把锁，见 [`engine.md`](engine.md)）。
+`fluxd stop` 等待两把锁全部释放；对不可达的 supervisor 或卡死的 reactor（例如 `control.sock` 无响应但仍持有 `run/daemon.lock`），仅在校验 `/proc/<pid>/exe` 并经 `pidfd` 绑定其 `(dev, ino)` 后发送 `SIGTERM` / 升级 `SIGKILL` 终止，待锁确认释放后再直接清扫内核残留对象；若目标仍无法终止（如不可中断 `D` 态），`fluxd disable` 与 `fluxd stop` **必须**报错并返回非零退出码，**禁止**在应用仍处 `held` 时返回 `0`（`fluxd install` 不停止运行中的守护进程，也不等待或获取这两把锁，见 [`engine.md`](engine.md)）。
 
 控制端点为 `run/control.sock`：`AF_UNIX`、`SOCK_SEQPACKET`、权限 `0600`。反应器**必须**拒绝任何 `SO_PEERCRED.uid != 0` 的对端。每条消息为单行 JSON 数据报，最大 `64 KiB`。CLI 调用强制超时 `CLI_REQUEST_TIMEOUT = 30 s`。
 
-线协议恰好提供六个幂等操作：`status`、`check`、`enable`、`disable`、`reload`、`stop`。不设 `toggle` 操作，也不设 `request_id` 去重缓存。CLI 子命令包括 `daemon`、`status`、`check`、`ui-url`、`open-ui`、`reload`、`stop`、`enable`、`disable`、`bugreport` 与 `version`（完整输出与退出码文法见 [`interaction.md`](interaction.md)）。
+线协议恰好提供六个幂等操作：`status`、`check`、`enable`、`disable`、`reload`、`stop`。不设 `toggle` 操作，也不设 `request_id` 去重缓存。CLI 子命令包括 `daemon`、`status`、`check`（支持可选 `--root <dir>`、`--sing-box <path>` 与 `--dump`，复用同一候选校验管线）、`ui-url`、`open-ui`、`reload`、`stop`、`enable`、`disable`、`bugreport` 与 `version`（完整输出与退出码文法见 [`interaction.md`](interaction.md)）。
 
 ## 权威文件、权限与持久状态
 
@@ -228,7 +228,7 @@ supervisor 在 `sigwaitinfo` / `sigtimedwait` 上阻塞等待 `{SIGCHLD, SIGTERM
 
 `webroot/index.html` 是 `module/webroot/` 下唯一文件（零外部资源）。**禁止**将管理器特权 WebView 从 `https://mui.kernelsu.org` 导航至其他源（避免明文拒绝与 root 桥接暴露，Verified），也**禁止**将控制器 URL 或 `experimental.clash_api.secret` 暴露给 JavaScript、`status --json` 或 `bugreport`。
 
-页面通过 `window.ksu.exec` 调用 `fluxd status --json` 渲染只读状态卡片并提供 `Refresh` 按钮（零写入控件）。当 `status.engine.state` 为 `"running"` 时，显示 `Open Clash UI` 按钮，点击执行 `fluxd open-ui`。
+页面通过 `window.ksu.exec` 调用 `fluxd status --json` 渲染只读状态卡片并提供 `Refresh` 按钮（零写入控件）。`Response.ui_available` 仅在引擎处于 `running` 且已提交配置包含有效回环 `experimental.clash_api.external_controller` 时为 `true`；页面**必须**以 `status.ui_available` 控制 `Open Clash UI` 按钮显隐（未配置 `clash_api` 时保持隐藏，**禁止**仅凭引擎运行态展示），点击执行 `fluxd open-ui`。
 
 `fluxd open-ui` 在 Rust 内部解析控制器 URL（仅接受 `IpAddr` 或 `"localhost"`，将 `0.0.0.0` 映射为 `127.0.0.1`、`::` 映射为 `::1`；若 `external_controller` 为非回环地址则向 stderr 输出告警并继续），生成仅含 fragment 的 `http://{authority}:{port}/ui/#/setup?hostname={h}&port={port}`（**省略 `secret`**，避免密钥泄漏至 HTTP 请求行、`Referer`、`logcat` `dat=` 或浏览器历史），并执行 `/system/bin/am start --user current -a android.intent.action.VIEW -d <url>`，捕获并抑制输出，同时检查 stdout 与 stderr 是否包含 `Error:` 且不回显 URL。`fluxd ui-url` 使用同一构造器在终端打印该 URL。
 

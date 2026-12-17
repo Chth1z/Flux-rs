@@ -355,6 +355,12 @@ pub(crate) fn build_status(
         inputs.diag.status_error().map(str::to_string)
     };
 
+    let ui_available = matches!(engine_status, EngineStatus::Running { .. })
+        && inputs
+            .engine
+            .current_user()
+            .is_some_and(crate::checks::has_loopback_clash_api);
+
     Response {
         ok,
         version: flux_core::VERSION.to_string(),
@@ -364,6 +370,7 @@ pub(crate) fn build_status(
         backoff_seconds: inputs.backoff_seconds,
         root_manager: inputs.root_manager.clone(),
         engine: engine_status,
+        ui_available,
         policy,
         ssid: inputs.ssid.status(),
         network: dataplane.network,

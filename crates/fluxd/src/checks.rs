@@ -118,9 +118,26 @@ pub fn full_check_with_dump(
     layout: &Layout,
     spec: &EngineSpec,
 ) -> (CheckReport, Option<serde_json::Value>) {
+    full_check_with_dump_and_engine(layout, spec, None)
+}
+
+/// Like [`full_check_with_dump`], optionally validating an alternate candidate
+/// `sing-box` JSONC path (`fluxd check --sing-box <path>`) against `layout`'s
+/// `flux.toml` and engine binary without modifying `config/sing-box.json`.
+pub fn full_check_with_dump_and_engine(
+    layout: &Layout,
+    spec: &EngineSpec,
+    sing_box_override: Option<&Path>,
+) -> (CheckReport, Option<serde_json::Value>) {
     let mut packages = crate::packages::PackagesCache::default();
-    let (mut report, checked_flux, effective) =
-        quick_check_inner(layout, spec, None, Some(&mut packages), None);
+    let (mut report, checked_flux, effective) = quick_check_inner(
+        layout,
+        spec,
+        None,
+        Some(&mut packages),
+        None,
+        sing_box_override,
+    );
     let effective = run_engine_check(spec, effective, &mut report);
     check_vpn_providers(checked_flux.as_ref(), &mut packages, &mut report);
     (report, effective)
@@ -133,7 +150,7 @@ pub fn full_check_with_dump(
 /// subprocesses.
 #[allow(dead_code)]
 pub fn quick_check(layout: &Layout, spec: &EngineSpec) -> CheckReport {
-    quick_check_inner(layout, spec, None, None, None).0
+    quick_check_inner(layout, spec, None, None, None, None).0
 }
 
 /// Like [`quick_check`], reusing the caller's stat-cached `packages.list` and
@@ -152,6 +169,7 @@ pub fn quick_check_cached(
         cached_probe,
         Some(packages),
         Some(private_dns),
+        None,
     )
     .0
 }
@@ -162,11 +180,16 @@ fn quick_check_inner(
     cached_probe: Option<&[String]>,
     packages: Option<&mut crate::packages::PackagesCache>,
     private_dns: Option<&mut crate::packages::PrivateDnsCache>,
+    sing_box_override: Option<&Path>,
 ) -> (CheckReport, Option<CheckedFlux>, Option<serde_json::Value>) {
     let mut report = CheckReport::default();
     let checked_flux = check_flux_toml(layout, packages, &mut report);
-    let effective =
-        check_sing_box_json(layout, checked_flux.as_ref().map(|c| &c.flux), &mut report);
+    let effective = check_sing_box_json(
+        layout,
+        checked_flux.as_ref().map(|c| &c.flux),
+        sing_box_override,
+        &mut report,
+    );
     let dns_warning = match private_dns {
         Some(cache) => cache.warning(),
         None => crate::packages::private_dns_warning(),
@@ -473,15 +496,23 @@ pub(crate) fn compile_engine_candidate(
     layout: &Layout,
     flux: Option<&FluxConfig>,
 ) -> Result<Value, CompileError> {
-    compile_engine_pair(layout, flux).map(|(user, _effective)| user)
+    compile_engine_pair(layout, flux, None).map(|(user, _effective)| user)
 }
 
 fn compile_engine_pair(
     layout: &Layout,
     flux: Option<&FluxConfig>,
+    sing_box_override: Option<&Path>,
 ) -> Result<(Value, Value), CompileError> {
-    let path = layout.sing_box_json();
-    let bytes = match read_capped(&path, MAX_ENGINE_CONFIG_BYTES + 1) {
+    let default_path;
+    let path = match sing_box_override {
+        Some(override_path) => override_path,
+        None => {
+            default_path = layout.sing_box_json();
+            default_path.as_path()
+        }
+    };
+    let bytes = match read_capped(path, MAX_ENGINE_CONFIG_BYTES + 1) {
         Ok(bytes) => bytes,
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
             return Err(CompileError {
@@ -557,9 +588,10 @@ fn compile_engine_pair(
 fn check_sing_box_json(
     layout: &Layout,
     flux: Option<&FluxConfig>,
+    sing_box_override: Option<&Path>,
     report: &mut CheckReport,
 ) -> Option<serde_json::Value> {
-    let (user, effective) = match compile_engine_pair(layout, flux) {
+    let (user, effective) = match compile_engine_pair(layout, flux, sing_box_override) {
         Ok(pair) => pair,
         Err(err) => {
             match err.detail {
@@ -646,6 +678,16 @@ pub(crate) fn clash_api_settings(user: &Value) -> (Option<&str>, Option<&str>, O
         }
     }
     (controller, ui, secret)
+}
+
+/// Returns `true` iff `user` configures a valid loopback
+/// `experimental.clash_api.external_controller` (using the same parser and
+/// loopback predicate as `sing_box_warnings` and `fluxd ui-url`).
+pub(crate) fn has_loopback_clash_api(user: &Value) -> bool {
+    let (controller, _, _) = clash_api_settings(user);
+    controller
+        .and_then(crate::parse_controller)
+        .is_some_and(|(host, _)| crate::is_loopback_controller(&host))
 }
 
 /// What becomes of private address space, when the configuration hands it to
@@ -828,7 +870,7 @@ mod tests {
         let layout = tmp_layout("empty-outbounds");
         std::fs::write(layout.sing_box_json(), r#"{"outbounds":[]}"#).unwrap();
         let mut report = CheckReport::default();
-        assert!(check_sing_box_json(&layout, None, &mut report).is_none());
+        assert!(check_sing_box_json(&layout, None, None, &mut report).is_none());
         assert!(report
             .errors
             .iter()
@@ -1269,7 +1311,7 @@ com.example.beta 10200 0 /data/user/0/com.example.beta\n";
         .unwrap();
         let flux = FluxConfig::parse(b"").unwrap();
         let mut report = CheckReport::default();
-        let _ = check_sing_box_json(&layout, Some(&flux), &mut report).unwrap();
+        let _ = check_sing_box_json(&layout, Some(&flux), None, &mut report).unwrap();
         assert!(
             report
                 .warnings
@@ -1323,10 +1365,73 @@ com.example.beta 10200 0 /data/user/0/com.example.beta\n";
 
         // Remove `run/` to prove `full_check_with_dump` works without writing to disk.
         std::fs::remove_dir_all(layout.run_dir()).unwrap();
-        let (full, effective) = full_check_with_dump(&layout, &loopback_spec(engine));
+        let (full, effective) = full_check_with_dump(&layout, &loopback_spec(engine.clone()));
         assert!(full.ok(), "{:?}", full.errors);
         assert!(effective.is_some());
         assert!(!layout.run_dir().exists());
+
+        // `--sing-box <path>` validates an explicit candidate without touching `config/sing-box.json`.
+        std::fs::remove_file(layout.sing_box_json()).unwrap();
+        let good_candidate = layout.root().join("staged-good.json");
+        std::fs::write(
+            &good_candidate,
+            r#"{"outbounds":[{"type":"direct","tag":"DIRECT"}]}"#,
+        )
+        .unwrap();
+        let (override_ok, override_eff) = full_check_with_dump_and_engine(
+            &layout,
+            &loopback_spec(engine.clone()),
+            Some(&good_candidate),
+        );
+        assert!(override_ok.ok(), "{:?}", override_ok.errors);
+        assert!(override_eff.is_some());
+
+        let bad_candidate = layout.root().join("staged-inbounds.json");
+        std::fs::write(
+            &bad_candidate,
+            r#"{"inbounds":[{"type":"tproxy","tag":"user"}],"outbounds":[{"type":"direct","tag":"DIRECT"}]}"#,
+        )
+        .unwrap();
+        let (override_bad, _) =
+            full_check_with_dump_and_engine(&layout, &loopback_spec(engine), Some(&bad_candidate));
+        assert!(
+            !override_bad.ok(),
+            "candidate with top-level inbounds must fail"
+        );
+        assert!(
+            override_bad
+                .errors
+                .iter()
+                .any(|e| e.contains("engine_config_invalid")),
+            "{:?}",
+            override_bad.errors
+        );
+        assert!(
+            !layout.sing_box_json().exists(),
+            "override check must never create or modify config/sing-box.json"
+        );
         std::fs::remove_dir_all(layout.root()).unwrap();
+    }
+
+    #[test]
+    fn has_loopback_clash_api_accepts_only_valid_loopback_controllers() {
+        for valid in [
+            r#"{"experimental":{"clash_api":{"external_controller":"127.0.0.1:9090"}}}"#,
+            r#"{"experimental":{"clash_api":{"external_controller":"[::1]:9090"}}}"#,
+            r#"{"experimental":{"clash_api":{"external_controller":"localhost:9090"}}}"#,
+        ] {
+            let v: Value = serde_json::from_str(valid).unwrap();
+            assert!(has_loopback_clash_api(&v), "must accept {valid}");
+        }
+        for invalid in [
+            r#"{"outbounds":[{"type":"direct","tag":"DIRECT"}]}"#,
+            r#"{"experimental":{"clash_api":{"external_controller":":9090"}}}"#,
+            r#"{"experimental":{"clash_api":{"external_controller":"0.0.0.0:9090"}}}"#,
+            r#"{"experimental":{"clash_api":{"external_controller":"192.168.1.5:9090"}}}"#,
+            r#"{"experimental":{"clash_api":{"external_controller":"not-a-host-port"}}}"#,
+        ] {
+            let v: Value = serde_json::from_str(invalid).unwrap();
+            assert!(!has_loopback_clash_api(&v), "must reject {invalid}");
+        }
     }
 }

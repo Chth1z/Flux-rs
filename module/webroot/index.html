@@ -135,7 +135,7 @@
 
         const eng = status.engine && typeof status.engine === "object" ? status.engine : {};
         const running = eng.state === "running";
-        openUiBtn.hidden = !running;
+        openUiBtn.hidden = !Boolean(status.ui_available);
 
         addCard(statusBox, null, (card) => {
           const grid = document.createElement("div");

@@ -31,7 +31,7 @@ unreadable  = 视为未启用：禁止武装或保留任何内核策略，`statu
 
 - 在开关开启且策略已武装期间，被选应用要么经代理解析与转发，要么断网（见 [`contract.md`](contract.md)），任何运行期故障均**禁止**放回直连。
 - 当代理配置或上游节点损坏而用户急需恢复直连网络时，在管理器中关闭开关即可一键当场退净。
-- 若反应器（reactor）崩溃，监督进程重启后的首轮调和**必须**优先服从 `disable`（见 [`control.md`](control.md)）；若监督进程亦不存在，在 root shell 执行 `fluxd disable` **必须**直接清扫内核残留对象（见 [`dataplane.md`](dataplane.md)、[`control.md`](control.md)）。
+- 若反应器（reactor）崩溃，监督进程重启后的首轮调和**必须**优先服从 `disable`（见 [`control.md`](control.md)）；若反应器已卡死无响应（例如 `control.sock` 不可达但仍持 `run/daemon.lock`），在 root shell 执行 `fluxd disable` **必须**先落盘 `disable`，经 `pidfd` 与可执行文件身份核验主动终止卡死反应器并直接清扫内核残留对象（若仍无法终止，**必须**输出错误并返回非零，**禁止**在应用仍被隔离时返回 `0`）；若无持锁守护进程，直接清扫内核残留对象（见 [`dataplane.md`](dataplane.md)、[`control.md`](control.md)）。
 
 ### 模块目录写入边界
 
@@ -159,7 +159,7 @@ level = "info"       # off | error | warn | info | debug
 新装**禁止**预写 `/data/adb/flux-rs/config/sing-box.json`。模块在 `/data/adb/modules/flux-rs/etc/`（权限 `0644`）释放两份只读参考文件：
 
 - `etc/sing-box.example.json`（仓库源 `module/sing-box.example.json`）：零弃用警告的 `sing-box 1.14` JSONC 示例，包含国内外 DNS 分流、FakeIP、`clash_mode`、`http_clients` + `route.default_http_client`、上游官方 SagerNet `.srs` 规则集（`SagerNet/sing-geosite`、`SagerNet/sing-geoip`）及最小非空 `outbounds`（`DIRECT`、选择 `["EXAMPLE-NODE"]` 的 `PROXY` 与指向 RFC 5737 占位地址 `192.0.2.1:1080` 的 `EXAMPLE-NODE`）。
-- `etc/update-subscription.sh`（仓库源 `module/update-subscription.sh`）：可选、独立、由用户自行运行的 POSIX `sh` 参考脚本（`fluxd` **禁止**调用或定时调度），演示使用 `curl` 拉取远端 `sing-box` JSON 订阅（可选经 `jq` 剔除 `inbounds`）、执行 `sing-box check -D /data/adb/flux-rs -c` 校验、备份 `sing-box.json.bak` 并原子替换 `/data/adb/flux-rs/config/sing-box.json`。
+- `etc/update-subscription.sh`（仓库源 `module/update-subscription.sh`）：可选、独立、由用户自行运行的 POSIX `sh` 参考脚本（`fluxd` **禁止**调用或定时调度），演示使用 `curl` 拉取远端 `sing-box` JSON 订阅（可选经 `jq` 剔除 `inbounds`）、当 `fluxd` 可执行且 `config/flux.toml` 存在时调用 `fluxd check --root <dir> --sing-box <candidate>` 复用单一校验管线（即使无 `jq` 也在覆盖前拒绝含 `inbounds` 或 FakeIP 冲突的候选；否则回退至 `sing-box check`）、备份 `sing-box.json.bak` 并原子替换 `/data/adb/flux-rs/config/sing-box.json`。
 
 `module/sing-box.example.json` **必须**同时满足以下四项不变量（`cargo xtask engine-check` 使用零补丁裁剪宿主 `sing-box` 二进制逐项强校验，且 stdout/stderr 出现 `deprecated` 即判定失败）：
 
@@ -177,7 +177,7 @@ level = "info"       # off | error | warn | info | debug
 Flux 不内置任何第三方 Clash 面板压缩包。`webroot/index.html` 是严格驻留于管理器 WebView 原域（`https://mui.kernelsu.org`）的单文件自包含页面：
 
 - 从管理器模块卡片打开时，调用 `fluxd status --json` 渲染只读实时状态摘要（运行态、流量处置、代次、引擎 PID 与套接字数、应用选择摘要、网络策略、引导计数、上行列表、告警与最近错误，配 `Refresh` 按钮）。
-- 当 `engine.state == "running"` 时显示 `Open Clash UI` 按钮；点击后调用 `fluxd open-ui`（若未配置或配置无效则按退出码 `3`/`4`/`5`/`1` 在页内给出诊断说明），通过 `/system/bin/am start --user current -a android.intent.action.VIEW -d <url>` 拉起系统外部浏览器。
+- 当且仅当 `status.ui_available == true` 时显示 `Open Clash UI` 按钮（由 `fluxd` 结合引擎运行态与有效回环 `clash_api` 配置计算，未配置面板时不展示）；点击后调用 `fluxd open-ui`（若配置失效则按退出码 `3`/`4`/`5`/`1` 在页内给出诊断说明），通过 `/system/bin/am start --user current -a android.intent.action.VIEW -d <url>` 拉起系统外部浏览器。
 - 特权 WebView **禁止**导航跳转至明文 `http://` 地址，且**禁止**将控制器 URL、`clash_api.secret` 或节点凭据读入 WebView JavaScript 上下文（`open-ui` 退出码 `4`/`5` 的 stderr 同样**禁止**回显原始 `external_controller` 地址，见 [`control.md`](control.md)）。`clash_api.secret` **禁止**出现在 `status --json`、`bugreport`、`ui-url` 或 `open-ui` 启动 URL 中。
 
 示例配置在 `experimental` 末尾附有注释态 `clash_api` 块（`secret` 留空）并就地注明两项风险：Android 上任何持有 `INTERNET` 权限的应用均可访问 `127.0.0.1`，空 `secret` 等同向本机全体联网应用开放代理控制权；而 `external_ui_download_url` 会让 `sing-box` 在运行期经代理下载并解压无哈希校验的压缩包至 `/data/adb/flux-rs`。
@@ -198,11 +198,11 @@ Flux 不内置任何第三方 Clash 面板压缩包。`webroot/index.html` 是�
 |---|---|
 | `fluxd daemon` | 前台监督进程，负责拉起并在崩溃后退避重启反应器（见 [`control.md`](control.md)；无 `start` 或 `run` 别名） |
 | `fluxd status [--json]` | 输出人类可读状态或原始 JSON 状态快照 |
-| `fluxd check [--dump]` | 只读校验 `flux.toml`、包名解析、`sing-box.json` 以及（root 下）当前内核数据面能力；`--dump` 将诊断输出至 stderr，并将美化后的生效 JSON（含节点凭据）打印至 stdout，全程不落盘 |
+| `fluxd check [--root <dir>] [--sing-box <path>] [--dump]` | 只读校验 `flux.toml`、包名解析、`sing-box.json`（传入 `--sing-box <path>` 时校验指定候选文件）以及（root 下）当前内核数据面能力；`--dump` 将诊断输出至 stderr，并将美化后的生效 JSON（含节点凭据）打印至 stdout，全程不落盘 |
 | `fluxd ui-url` | 读取 `config/sing-box.json` 的 `experimental.clash_api`，仅向 stdout 打印仅含 fragment 且**省略 `secret`** 的外部面板 URL（`http://{authority}:{port}/ui/#/setup?hostname={h}&port={port}`；仅接受 `IpAddr` 或 `"localhost"`，`0.0.0.0 -> 127.0.0.1`、`:: -> ::1`；非回环地址向 stderr 告警并继续；退出码 `0`）；缺失退出 `3`，控制器地址非法退出 `4`（不回显原始地址），未配置 `external_ui` 退出 `5`（不回显原始地址），文件不可读或 JSONC 非法退出 `1` |
 | `fluxd open-ui` | 按与 `ui-url` 相同的规则解析面板 URL（缺失或非法时同样返回 `3`/`4`/`5`/`1`），并通过 `/system/bin/am start --user current -a android.intent.action.VIEW -d <url>` 拉起外部浏览器，捕获输出检查 `Error:` 且不回显 URL（URL 本身不含 `secret`，避免泄漏至 `logcat` 与浏览器历史） |
 | `fluxd enable` | 删除 `/data/adb/modules/flux-rs/disable` 并请求收敛 |
-| `fluxd disable` | 创建 `disable`，从内核撤回 Flux 并停止引擎；无守护进程持有 `run/daemon.lock` 时直接清扫被杀守护进程遗留的内核对象（见 [`dataplane.md`](dataplane.md)） |
+| `fluxd disable` | 创建 `disable`，从内核撤回 Flux 并停止引擎；守护进程无响应但仍持 `run/daemon.lock` 时经身份核验主动终止卡死反应器并直接清扫内核残留对象（若仍无法清扫则返回非零）；无持锁进程时直接清扫残留（见 [`control.md`](control.md)、[`dataplane.md`](dataplane.md)） |
 | `fluxd reload` | 独立调和策略候选与引擎候选；处于禁用态时返回与 `check` 相同的校验诊断 |
 | `fluxd stop` | 从内核撤回 Flux、停止引擎子进程并退出守护进程；无守护进程持有 `run/daemon.lock` 时直接清扫遗留内核对象 |
 | `fluxd bugreport` | 生成默认脱敏的诊断 ZIP 归档 |
@@ -242,11 +242,11 @@ CLI 退出码不等同于 `Response.ok`，三类结果严格区分：
 
 | 结果类别 | 退出码 | 含义 |
 |---|---|---|
-| 请求未送达存活守护进程 | `1` | 套接字缺失、超时或协议错误。仅当 `run/daemon.lock` **未被持有**且孤儿内核对象清扫成功时，`stop` 才在无套接字下返回 `0`；`disable` 的孤儿清扫若失败同样返回非零 |
+| 请求未送达存活守护进程 | `1` | 套接字缺失、超时或协议错误。`disable` / `stop` 在对端无响应时先对经身份核验的持锁反应器执行主动终止；仅当 `run/daemon.lock` 确认释放且孤儿内核对象清扫成功时返回 `0`，否则返回非零 |
 | 权威开关文件已更新 | `0`（若运行态仍在收敛则输出提示） | `enable` / `disable` 已更新 `/data/adb/modules/flux-rs/disable`，目标状态**可**仍在异步收敛 |
 | 同步请求已完成 | `Response.ok == true` 为 `0`，否则为 `1` | `reload`、`check` 与 `status` 直接反映 `Response.ok` |
 
-`status` 退出 `0` 不代表远端互联网连通。当 `run/daemon.lock` 仍被无响应的守护进程持有时，`stop` **必须**返回非零，且**禁止**越过持锁进程私自删除内核规则或路由。
+`status` 退出 `0` 不代表远端互联网连通。在 `run/daemon.lock` 仍被持锁进程占据期间（例如无法终止的反应器），`stop` 与 `disable` **必须**返回非零，且**禁止**越过活跃持锁进程私自删除内核规则或路由。
 
 ## 诊断归档包（`bugreport`）
 

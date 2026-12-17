@@ -1230,6 +1230,7 @@ mod tests {
             backoff_seconds: 0,
             root_manager: RootManagerStatus::default(),
             engine: EngineStatus::Stopped,
+            ui_available: false,
             policy: PolicyCounts::default(),
             ssid: None,
             network: Default::default(),

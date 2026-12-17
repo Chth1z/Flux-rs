@@ -2991,4 +2991,36 @@ mod tests {
             1
         );
     }
+
+    #[test]
+    fn reactor_run_epoll_drains_overdue_shutdown_timer_and_exits_incomplete() {
+        let mut fx = ReactorFixture::new(
+            "run-epoll-shutdown-overdue",
+            "[apps]\nmode = 'whitelist'\nlist = ['com.example.app']\n",
+            Some(r#"{"outbounds":[{"type":"direct","tag":"DIRECT"}]}"#),
+        );
+        fx.reactor.test_fail_withdraw = true;
+        fx.reactor.test_withdraw_calls = 0;
+
+        // Pre-enter Draining with a short bounded deadline so `Reactor::run()`
+        // exercises real `epoll_wait` + `timerfd` dispatch on both
+        // `TOK_WITHDRAW_RETRY` (250 ms) and `TOK_SHUTDOWN` (350 ms).
+        let budget = Duration::from_millis(350);
+        fx.reactor.state.shutdown = ShutdownPhase::Draining {
+            deadline: Instant::now() + budget,
+        };
+        fx.reactor.io.shutdown_timer.arm(budget);
+
+        let exit_code = fx.reactor.run();
+        assert_eq!(
+            exit_code,
+            crate::supervisor::SHUTDOWN_INCOMPLETE_EXIT_CODE,
+            "real epoll loop must dispatch TOK_SHUTDOWN and exit 4 on overdue incomplete teardown"
+        );
+        assert!(
+            fx.reactor.test_withdraw_calls >= 2,
+            "expected initial shutdown withdraw plus at least one TOK_WITHDRAW_RETRY tick, got {}",
+            fx.reactor.test_withdraw_calls
+        );
+    }
 }
