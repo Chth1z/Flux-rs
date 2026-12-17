@@ -1872,10 +1872,10 @@ list = ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "fc00::/7"]
             "runtime-failing candidate must fail `fluxd reload`: stdout={rollback_out} stderr={rollback_err}"
         );
 
-        let rolled_back = wait_active(&env, 2, Duration::from_secs(15));
+        let rolled_back = wait_active(&env, 3, Duration::from_secs(15));
         assert_eq!(
-            rolled_back.generation, 2,
-            "rollback must restore committed generation 2"
+            rolled_back.generation, 5,
+            "rollback must allocate a fresh monotonic generation after gen 2 (3=check-rejected, 4=start-failed)"
         );
         let recovered_pid = engine_pid(rolled_back.engine).expect("recovered sing-box pid");
         supervisor_guard.set_engine_pid(recovered_pid);
@@ -1915,7 +1915,7 @@ list = ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "fc00::/7"]
             restore_code, 0,
             "restoring clean gen-2 sing-box.json must succeed: stdout={restore_out} stderr={restore_err}"
         );
-        let active_final = wait_active(&env, 2, Duration::from_secs(10));
+        let active_final = wait_active(&env, rolled_back.generation, Duration::from_secs(10));
         let final_pid = engine_pid(active_final.engine).expect("final active sing-box pid");
         supervisor_guard.set_engine_pid(final_pid);
         assert_no_disk_effective_configs(&root);
